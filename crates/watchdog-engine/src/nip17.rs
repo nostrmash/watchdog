@@ -51,6 +51,10 @@ pub(crate) fn authorized_recipients(
     }
     if recipients.is_empty() {
         Err("recipient_missing")
+    } else if get("HOSTED_INSTANCE") == "true"
+        && recipients.len() > watchdog_core::hosted::LIMITS.max_notification_fanout
+    {
+        Err("recipient_limit")
     } else {
         Ok(recipients)
     }
@@ -443,6 +447,37 @@ mod tests {
     use watchdog_store::{ClaimKind, OperationalStore, OutboxClaim, SqliteStore};
 
     use super::*;
+
+    #[test]
+    fn a_hosted_instance_caps_notification_fanout() {
+        let keys: Vec<_> = (0..4)
+            .map(|_| Keys::generate().public_key().to_hex())
+            .collect();
+        let listed = keys
+            .iter()
+            .map(|hex| format!("\"{hex}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let map = format!(r#"{{"shop":[{listed}]}}"#);
+        let hosted = authorized_recipients(
+            &|key| match key {
+                "PROJECT_RECIPIENTS" => map.clone(),
+                "HOSTED_INSTANCE" => "true".into(),
+                _ => String::new(),
+            },
+            "shop",
+        );
+        assert_eq!(hosted, Err("recipient_limit"));
+        let trusted = authorized_recipients(
+            &|key| match key {
+                "PROJECT_RECIPIENTS" => map.clone(),
+                _ => String::new(),
+            },
+            "shop",
+        )
+        .unwrap();
+        assert_eq!(trusted.len(), 4);
+    }
 
     struct Scripted {
         inbox_on: String,

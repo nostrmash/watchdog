@@ -18,6 +18,7 @@ pub mod email;
 pub mod format;
 pub mod group_auth;
 pub mod heartbeat;
+pub mod hosted;
 pub mod http_judge;
 pub mod json_pointer;
 pub mod locations;
