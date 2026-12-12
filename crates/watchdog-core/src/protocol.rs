@@ -18,6 +18,13 @@ use sha2::{Digest, Sha256};
 
 use crate::domain::{check_result, CheckResult, MonitorStatus};
 
+/// NIP-33 addressable kind for one relay probe. A later event with the same
+/// `d` tag replaces this one.
+pub const RELAY_PROBE_KIND: u16 = 30_078;
+
+/// The `d` tag that keeps a single probe address per test key.
+pub const RELAY_PROBE_D_TAG: &str = "watchdog-relay-probe";
+
 /// Judges a NIP-11 information document. `require_nips` must each appear in
 /// `supported_nips`. An empty list accepts any JSON object.
 pub fn judge_nip11(
@@ -378,6 +385,75 @@ pub fn note_relay_frame(progress: &mut RelayProgress, subscription: &str, text: 
             true
         }
     }
+}
+
+/// Judges one publish followed by a fetch of that same event.
+/// A refusal does not fetch. A fetch that is not this event is not success.
+pub fn judge_relay_publication(
+    accepted: bool,
+    fetched: Option<&str>,
+    expected_id: &str,
+    expected_pubkey: &str,
+    expected_content: &str,
+    latency_ms: i64,
+) -> CheckResult {
+    if !accepted {
+        return check_result(
+            MonitorStatus::Down,
+            Some("refused"),
+            "The relay refused the test event. It was not fetched.",
+            Some(latency_ms),
+            None,
+        );
+    }
+    let Some(fetched) = fetched else {
+        return check_result(
+            MonitorStatus::Down,
+            Some("protocol"),
+            "The relay accepted the test event but did not return it.",
+            Some(latency_ms),
+            None,
+        );
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(fetched) else {
+        return protocol("The relay did not return the test event.", latency_ms);
+    };
+    let id = value
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let pubkey = value
+        .get("pubkey")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let content = value
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let kind = value
+        .get("kind")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if id != expected_id
+        || !pubkey.eq_ignore_ascii_case(expected_pubkey)
+        || content != expected_content
+        || kind != u64::from(RELAY_PROBE_KIND)
+    {
+        return check_result(
+            MonitorStatus::Down,
+            Some("protocol"),
+            "The relay did not return the test event.",
+            Some(latency_ms),
+            None,
+        );
+    }
+    check_result(
+        MonitorStatus::Healthy,
+        None,
+        "The relay stored the test event and returned it.",
+        Some(latency_ms),
+        None,
+    )
 }
 
 /// Judges the subscription after the information document was accepted.

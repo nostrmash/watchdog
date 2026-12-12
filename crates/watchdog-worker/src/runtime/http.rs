@@ -6,7 +6,8 @@ use std::time::Duration;
 use futures_util::{future::Either, StreamExt};
 use serde_json::Value;
 use watchdog_engine::{
-    ConnectRequest, HttpClient, PrimalSocket, ProbeRequest, ProbeResponse, RelaySubscription,
+    ConnectRequest, HttpClient, PrimalSocket, ProbeRequest, ProbeResponse, RelayPublication,
+    RelaySubscription,
 };
 use worker::{
     AbortController, Delay, Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Result,
@@ -80,6 +81,19 @@ impl HttpClient for WorkerHttp {
         let _ = allow_private;
         let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
         super::relay::read_subscription(url, timeout_ms).await
+    }
+
+    async fn relay_publish(
+        &self,
+        url: &str,
+        event_json: &str,
+        signer: &str,
+        timeout: Duration,
+        allow_private: bool,
+    ) -> std::result::Result<RelayPublication, String> {
+        let _ = allow_private;
+        let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
+        super::relay::publish_and_fetch(url, event_json, signer, timeout_ms).await
     }
 }
 

@@ -12,6 +12,7 @@ mod blossom;
 mod inbox;
 mod nip17;
 mod nip17_flow;
+mod relay_probe;
 
 pub use blossom::{blossom_authorization, BlossomAuth};
 pub use inbox::{
@@ -28,6 +29,7 @@ pub use nip17_flow::{
     AuthPolicy, AuthSession, CacheDecision, DiscoveryFold, InboxFrames, RelayControl, SessionStep,
     MAX_AUTH_CHALLENGES, MAX_DISCOVERY_RELAYS,
 };
+pub use relay_probe::{relay_probe_event, RelayProbeEvent};
 
 pub const MARMOT_ENGINE_STATUS: &str = "native_mdk_not_linked";
 

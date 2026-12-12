@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use watchdog_engine::{
-    ConnectRequest, HttpClient, PrimalSocket, ProbeRequest, ProbeResponse, RelaySubscription,
+    ConnectRequest, HttpClient, PrimalSocket, ProbeRequest, ProbeResponse, RelayPublication,
+    RelaySubscription,
 };
 
 use crate::{net, tls};
@@ -155,6 +156,18 @@ impl HttpClient for ReqwestClient {
     ) -> Result<RelaySubscription, String> {
         let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
         crate::relay::read_relay_subscription(url, allow_private, timeout_ms).await
+    }
+
+    async fn relay_publish(
+        &self,
+        url: &str,
+        event_json: &str,
+        signer: &str,
+        timeout: Duration,
+        allow_private: bool,
+    ) -> Result<RelayPublication, String> {
+        let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
+        crate::relay::publish_and_fetch(url, event_json, signer, allow_private, timeout_ms).await
     }
 }
 

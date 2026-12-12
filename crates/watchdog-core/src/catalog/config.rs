@@ -173,9 +173,12 @@ struct Relay {
     #[serde(default)]
     require_nips: Vec<u64>,
     max_latency_ms: Option<i64>,
-    /// Publish-and-fetch. This check refuses it.
+    /// Publish one event and fetch it. Off unless this is set.
     #[serde(default)]
     active: bool,
+    /// The setting that holds the dedicated test `nsec`. Required when `active` is set.
+    #[serde(default)]
+    identity_var: String,
     /// When set, the live AUTH observation must match.
     #[serde(default)]
     expect_auth: Option<bool>,
@@ -226,6 +229,10 @@ struct Predicate {
 fn default_interval() -> i64 {
     60
 }
+
+/// An active relay check publishes one event per run. This is the shortest
+/// interval the catalog accepts for that check.
+const ACTIVE_RELAY_INTERVAL_SECONDS: i64 = 300;
 fn default_threshold() -> i64 {
     2
 }
@@ -485,11 +492,31 @@ impl Config {
                     m.id
                 ));
             }
-            if m.relay.as_ref().is_some_and(|relay| relay.active) {
-                return Err(format!(
-                    "monitor {} asks to publish a relay event, which is not supported",
-                    m.id
-                ));
+            if let Some(relay) = &m.relay {
+                if relay.active && relay.identity_var.is_empty() {
+                    return Err(format!(
+                        "monitor {} asks to publish a relay event without a test identity",
+                        m.id
+                    ));
+                }
+                if !relay.active && !relay.identity_var.is_empty() {
+                    return Err(format!(
+                        "monitor {} names a relay test identity without asking to publish",
+                        m.id
+                    ));
+                }
+                if relay.active && m.interval_seconds < ACTIVE_RELAY_INTERVAL_SECONDS {
+                    return Err(format!(
+                        "monitor {} asks to publish a relay event more often than once every {ACTIVE_RELAY_INTERVAL_SECONDS} seconds",
+                        m.id
+                    ));
+                }
+                if relay.active && senders.contains(&relay.identity_var) {
+                    return Err(format!(
+                        "monitor {} uses a project sender as the relay test identity",
+                        m.id
+                    ));
+                }
             }
             if let Some(blob) = &m.blossom {
                 if blob.upload && !blob.sha256_var.is_empty() {
@@ -547,6 +574,12 @@ impl Config {
                         && relay
                             .max_latency_ms
                             .is_none_or(|limit| (1..=60_000).contains(&limit))
+                        && if relay.active {
+                            accept_probe(&relay.identity_var, trust)
+                                && !senders.contains(&relay.identity_var)
+                        } else {
+                            relay.identity_var.is_empty()
+                        }
                 }) && m.blossom.as_ref().is_none_or(|blob| {
                     target(&blob.url_var)
                         && blob
@@ -600,6 +633,9 @@ impl Config {
             }
             if let Some(relay) = &monitor.relay {
                 names.push(relay.url_var.as_str());
+                if !relay.identity_var.is_empty() {
+                    names.push(relay.identity_var.as_str());
+                }
             }
             if let Some(blob) = &monitor.blossom {
                 names.push(blob.url_var.as_str());
@@ -707,6 +743,8 @@ impl Monitor {
             require_nips: relay.require_nips.clone(),
             max_latency_ms: relay.max_latency_ms,
             expect_auth: relay.expect_auth,
+            active: relay.active,
+            identity_var: text(&relay.identity_var),
         });
         let blossom = self.blossom.as_ref().map(|blob| BlossomSpec {
             url_var: text(&blob.url_var),
@@ -1113,6 +1151,8 @@ mod tests {
                 require_nips: vec![1, 11],
                 max_latency_ms: Some(800),
                 expect_auth: None,
+                active: false,
+                identity_var: String::new().into(),
             })
         );
         assert!(relay.blossom.is_none() && relay.http.is_none());
@@ -1150,8 +1190,34 @@ mod tests {
                 Ok(_) => panic!("an active relay check was accepted"),
                 Err(error) => error,
             };
-            assert!(error.contains("publish"), "{error}");
+            assert!(error.contains("test identity"), "{error}");
         }
+        let hurried = catalog(&monitor(
+            "nostr_relay",
+            r#""intervalSeconds": 60, "relay": {"urlVar": "RELAY_URL", "active": true, "identityVar": "RELAY_TEST_NSEC"}"#,
+        ));
+        for runtime in [Runtime::Native, Runtime::Cloudflare] {
+            let error = match Config::parse(&hurried, runtime) {
+                Ok(_) => panic!("a relay publication faster than the limit was accepted"),
+                Err(error) => error,
+            };
+            assert!(error.contains("300"), "{error}");
+        }
+        let sender = catalog(&monitor(
+            "nostr_relay",
+            r#""intervalSeconds": 300, "relay": {"urlVar": "RELAY_URL", "active": true, "identityVar": "SHOP_BOT_NSEC"}"#,
+        ));
+        let error = match Config::parse(&sender, Runtime::Native) {
+            Ok(_) => panic!("a project sender was accepted as the relay test identity"),
+            Err(error) => error,
+        };
+        assert!(error.contains("project sender"), "{error}");
+        let published = definition(
+            "nostr_relay",
+            r#""intervalSeconds": 300, "relay": {"urlVar": "RELAY_URL", "active": true, "identityVar": "RELAY_TEST_NSEC"}"#,
+            Runtime::Cloudflare,
+        );
+        assert!(published.nostr.unwrap().active);
         let counted = definition(
             "nostr_relay",
             r#""relay": {"urlVar": "RELAY_URL", "expectAuth": true}"#,
