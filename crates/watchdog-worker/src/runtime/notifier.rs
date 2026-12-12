@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use watchdog_core::clock::SystemClock;
-use watchdog_core::marmot_conversation::{configured_recipient, ConversationConfig};
+use watchdog_core::marmot_conversation::{configured_marmot_accounts, ConversationConfig};
 use watchdog_core::marmot_failure::{Admission, Code, Failure, Stage};
 use watchdog_engine::{deliver_nip17, DeliveryOutcome, Notifier, WebhookRequest};
 use watchdog_notify::MARMOT_ENGINE_STATUS;
@@ -138,16 +138,33 @@ impl WorkerNotifier {
             .filter(|token| !token.is_empty())
     }
 
+    pub(super) fn marmot_accounts(
+        &self,
+        project: &str,
+    ) -> std::result::Result<Vec<String>, &'static str> {
+        let conversation = self.conversation_config(project)?;
+        let recipients = self.setting("PROJECT_RECIPIENTS");
+        let admin = self.setting("ADMIN_NPUB");
+        let accounts = configured_marmot_accounts(&recipients, &admin, project, conversation.mode)?;
+        let mut hexes = Vec::with_capacity(accounts.len());
+        for account in accounts {
+            hexes.push(
+                watchdog_notify::recipient_pubkey(&account).map_err(|_| "recipient_invalid")?,
+            );
+        }
+        Ok(hexes)
+    }
+
     pub(super) fn marmot_identity(
         &self,
         project: &str,
     ) -> std::result::Result<(String, String, String), &'static str> {
         let config = watchdog_core::catalog::project_by_id(project).ok_or("invalid_project")?;
-        let recipients = self.setting("PROJECT_RECIPIENTS");
-        let admin = self.setting("ADMIN_NPUB");
-        let recipient = configured_recipient(&recipients, &admin, project)?;
-        let recipient =
-            watchdog_notify::recipient_pubkey(&recipient).map_err(|_| "recipient_invalid")?;
+        let recipient = self
+            .marmot_accounts(project)?
+            .into_iter()
+            .next()
+            .ok_or("recipient_unconfigured")?;
         let secret_raw = self.setting(&config.sender_secret);
         let secret = watchdog_notify::normalize_sender_secret(&secret_raw)
             .map_err(|_| "sender_identity_invalid")?;

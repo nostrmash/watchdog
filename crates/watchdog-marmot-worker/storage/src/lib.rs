@@ -609,6 +609,13 @@ impl MemoryMdkStorage {
                     "recipient replacement requires a new sender object once a group exists".into(),
                 ));
             }
+            if !state.groups.is_empty()
+                && state.binding.extra_recipients != binding.extra_recipients
+            {
+                return Err(StorageError::Backend(
+                    "explicit group membership does not match the stored operation".into(),
+                ));
+            }
             state.binding = binding;
             Ok(())
         })

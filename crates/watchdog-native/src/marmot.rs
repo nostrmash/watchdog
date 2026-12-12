@@ -14,7 +14,9 @@ use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use watchdog_core::catalog::project_by_id;
-use watchdog_core::marmot_conversation::{configured_recipient, ConversationConfig};
+use watchdog_core::marmot_conversation::{
+    configured_marmot_accounts, configured_recipient, ConversationConfig,
+};
 use watchdog_core::settings::load_settings;
 use watchdog_engine::DeliveryOutcome;
 use watchdog_notify::{public_key_hex, recipient_pubkey};
@@ -47,19 +49,28 @@ pub async fn deliver(
         return failed("project_invalid");
     };
     let nsec = get(&project.sender_secret);
-    let recipient_raw =
-        match configured_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), &project.id) {
-            Ok(recipient) => recipient,
-            Err("recipient_unconfigured") => return failed("recipient_missing"),
-            Err(error) => return failed(error),
-        };
-    let Ok(recipient) = recipient_pubkey(&recipient_raw) else {
-        return failed("recipient_invalid");
-    };
     let conversation = match conversation_config(store, vars, &project.id) {
         Ok(conversation) => conversation,
         Err(error) => return failed(error),
     };
+    let accounts = match configured_marmot_accounts(
+        &get("PROJECT_RECIPIENTS"),
+        &get("ADMIN_NPUB"),
+        &project.id,
+        conversation.mode,
+    ) {
+        Ok(accounts) => accounts,
+        Err("recipient_unconfigured") => return failed("recipient_missing"),
+        Err(error) => return failed(error),
+    };
+    let mut recipients = Vec::new();
+    for account in accounts {
+        let Ok(account) = recipient_pubkey(&account) else {
+            return failed("recipient_invalid");
+        };
+        recipients.push(account);
+    }
+    let recipient = recipients[0].clone();
     if ensure_helper(vars, &socket).await.is_err() {
         return pending("marmot_helper_unavailable");
     }
@@ -91,7 +102,7 @@ pub async fn deliver(
                 &socket,
                 &nsec,
                 &settings.bootstrap,
-                &recipient,
+                &recipients,
                 &setup,
                 &conversation,
             ),
@@ -155,7 +166,7 @@ pub async fn deliver(
                         "op": "create_group",
                         "account": account,
                         "conversation": conversation,
-                        "members": [recipient]
+                        "members": recipients.clone()
                     }),
                     Duration::from_secs(90),
                 ),
@@ -198,7 +209,7 @@ pub async fn deliver(
                 "account": account,
                 "group": group,
                 "text": row.payload_text,
-                "allow": [recipient]
+                "allow": recipients
             }),
             Duration::from_secs(90),
         ),
@@ -507,6 +518,20 @@ fn onboard_request(
     None
 }
 
+fn roster_status_matches(status: &Value, recipients: &[String]) -> bool {
+    let stored = status
+        .get("recipients")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        });
+    watchdog_core::group_auth::stored_roster_matches(stored.as_deref(), recipients)
+}
+
 fn nonempty(value: &str) -> Option<String> {
     let value = value.trim();
     if value.is_empty() {
@@ -520,10 +545,11 @@ async fn ensure_onboard(
     socket: &Path,
     nsec: &str,
     relays: &[String],
-    recipient: &str,
+    recipients: &[String],
     setup: &OnboardRequest,
     conversation: &ConversationConfig,
 ) -> Result<(String, String), Box<DeliveryOutcome>> {
+    let recipient = recipients.first().map(String::as_str).unwrap_or("");
     let expected = public_key_hex(nsec).map_err(|_| failed("sender_key_invalid"))?;
     let status = call(
         socket,
@@ -540,7 +566,8 @@ async fn ensure_onboard(
     }
     let established = status.get("phase").and_then(Value::as_str) == Some("established")
         && status.get("recipient").and_then(Value::as_str) == Some(recipient)
-        && status.get("replace").and_then(Value::as_bool) == Some(setup.replace);
+        && status.get("replace").and_then(Value::as_bool) == Some(setup.replace)
+        && roster_status_matches(&status, recipients);
     if established {
         let account = status
             .get("account")
@@ -568,6 +595,7 @@ async fn ensure_onboard(
             "nsec": nsec,
             "relays": relays,
             "recipient": recipient,
+            "recipients": recipients,
             "replace": setup.replace,
             "conversation": conversation
         }),
@@ -580,6 +608,7 @@ async fn ensure_onboard(
     }
     if created["operation_id"].as_str() != Some(setup.operation_id.as_str())
         || created["recipient"].as_str() != Some(recipient)
+        || !roster_status_matches(&created, recipients)
         || created["replace"].as_bool() != Some(setup.replace)
         || created["account"].as_str() != Some(expected.as_str())
     {
@@ -904,23 +933,30 @@ pub async fn operator_onboard(
     if nsec.is_empty() {
         return Err("sender_key_missing".to_string());
     }
-    let recipient_raw =
-        configured_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), &project.id).map_err(
-            |error| {
-                if error == "recipient_unconfigured" {
-                    "recipient_missing"
-                } else {
-                    error
-                }
-            },
-        )?;
-    let recipient =
-        recipient_pubkey(&recipient_raw).map_err(|_| "recipient_invalid".to_string())?;
     let Some(socket) = socket_path(vars) else {
         return Err("marmot_helper_unconfigured".to_string());
     };
     ensure_helper(vars, &socket).await?;
     let conversation = conversation_config(store, vars, &project.id)?;
+    let accounts = configured_marmot_accounts(
+        &get("PROJECT_RECIPIENTS"),
+        &get("ADMIN_NPUB"),
+        &project.id,
+        conversation.mode,
+    )
+    .map_err(|error| {
+        if error == "recipient_unconfigured" {
+            "recipient_missing"
+        } else {
+            error
+        }
+        .to_string()
+    })?;
+    let mut recipients = Vec::new();
+    for account in accounts {
+        recipients.push(recipient_pubkey(&account).map_err(|_| "recipient_invalid".to_string())?);
+    }
+    let recipient = recipients[0].clone();
     let settings = load_settings(get);
     let setup = OnboardRequest {
         operation_id: operation_id.to_string(),
@@ -930,7 +966,7 @@ pub async fn operator_onboard(
         &socket,
         &nsec,
         &settings.bootstrap,
-        &recipient,
+        &recipients,
         &setup,
         &conversation,
     )

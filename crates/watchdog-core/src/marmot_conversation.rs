@@ -77,6 +77,41 @@ pub fn configured_recipient(
     Err("recipient_unconfigured")
 }
 
+/// Recipients for one Marmot conversation.
+///
+/// Direct mode stays one account and does not start a group. Group mode uses
+/// the same list NIP-17 already parsed, including one account. Duplicates
+/// collapse. This does not change the NIP-17 recipient identity.
+pub fn configured_marmot_accounts(
+    raw_map: &str,
+    admin: &str,
+    project: &str,
+    mode: MarmotConversationMode,
+) -> Result<Vec<String>, &'static str> {
+    let values = match crate::catalog::project_recipient_values(raw_map, admin, project) {
+        Ok(values) => values,
+        Err(crate::catalog::RecipientListError::Limit) => return Err("recipient_limit"),
+        Err(_) => return Err("recipient_unconfigured"),
+    };
+    if mode != MarmotConversationMode::Group && values.len() > 1 {
+        return Err("multiple_recipient_accounts_unsupported");
+    }
+    let mut accounts = Vec::new();
+    for value in values {
+        if accounts
+            .iter()
+            .any(|account: &String| account.eq_ignore_ascii_case(&value))
+        {
+            continue;
+        }
+        accounts.push(value);
+    }
+    if accounts.is_empty() {
+        return Err("recipient_unconfigured");
+    }
+    Ok(accounts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +184,34 @@ mod tests {
                 "smartflowsocial"
             ),
             Err("multiple_recipient_accounts_unsupported")
+        );
+        let map = r#"{"smartflowsocial":["peer","extra","peer"]}"#;
+        assert_eq!(
+            configured_marmot_accounts(
+                map,
+                "admin",
+                "smartflowsocial",
+                MarmotConversationMode::Direct
+            ),
+            Err("multiple_recipient_accounts_unsupported")
+        );
+        assert_eq!(
+            configured_marmot_accounts(
+                map,
+                "admin",
+                "smartflowsocial",
+                MarmotConversationMode::Group
+            ),
+            Ok(vec!["peer".into(), "extra".into()])
+        );
+        assert_eq!(
+            configured_marmot_accounts(
+                r#"{"smartflowsocial":"peer"}"#,
+                "admin",
+                "smartflowsocial",
+                MarmotConversationMode::Direct
+            ),
+            Ok(vec!["peer".into()])
         );
     }
 

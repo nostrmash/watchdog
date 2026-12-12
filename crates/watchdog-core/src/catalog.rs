@@ -486,7 +486,9 @@ pub fn enabled_monitors(get: impl Fn(&str) -> String) -> Vec<MonitorDefinition> 
         .collect()
 }
 
-/// How many NIP-17 recipients one project may name. Marmot stays one account.
+/// How many recipients one project may name. NIP-17 fans each one out.
+/// A Marmot direct conversation stays one account. An explicit Marmot group
+/// uses this same list.
 pub const NIP17_RECIPIENT_LIMIT: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

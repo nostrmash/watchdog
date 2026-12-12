@@ -51,9 +51,20 @@ fn op_onboard(session: &Session, project: &str, allow_loopback: bool, command: &
     if !command.relays.is_empty() {
         relay::validate_relays(&command.relays, allow_loopback)?;
     }
+    if !command.extra_recipients.is_empty()
+        && command.conversation.mode != marmot_worker_runtime::MarmotConversationMode::Group
+    {
+        return Err("multiple recipient accounts require an explicit group".into());
+    }
     let reused = session
         .configure(project, &recipient, &command.relays, command.replace)
         .map_err(|error| error.to_string())?;
+    if !command.extra_recipients.is_empty() {
+        command.conversation.validate()?;
+        session
+            .note_explicit_members(&command.extra_recipients)
+            .map_err(|error| error.to_string())?;
+    }
     Ok(outcome(
         &operation,
         "not_submitted",
@@ -422,6 +433,11 @@ fn op_readiness(session: &Session, project: &str, command: &Command) -> std::res
         "groupIdHex": binding.group_id_hex,
         "groupBound": binding.group_id_hex.is_some(),
         "recipient": binding.recipient_hex,
+        "recipientEvidence": if let Some(group) = binding.group_id_hex.clone() {
+            session.recipient_notification_evidence(&decode_group(Some(group))?).unwrap_or_default()
+        } else {
+            Vec::<Value>::new()
+        },
         "recipientTokenCount": tokens,
         "onboarding": onboarding,
         "canonicalMembership": devices.is_some(),
