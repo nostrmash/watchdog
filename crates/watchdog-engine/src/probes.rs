@@ -2,14 +2,15 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use serde_json::Value;
+use watchdog_core::chain::{judge_electrum, judge_lightning, parse_electrum_target};
 use watchdog_core::classify::{
     classify_alby, classify_btcpay, parse_alarms, parse_alby_info, parse_node_ready,
     parse_server_info, parse_synchronized,
 };
 use watchdog_core::clock::system_unix_ms;
 use watchdog_core::domain::{
-    check_result, misconfigured, network_failure, unknown_result, BlossomSpec, CheckResult,
-    HttpCheckSpec, MonitorDefinition, MonitorStatus, NetCheckSpec, NostrRelaySpec,
+    check_result, misconfigured, network_failure, unknown_result, BlossomSpec, ChainCheckSpec,
+    CheckResult, HttpCheckSpec, MonitorDefinition, MonitorStatus, NetCheckSpec, NostrRelaySpec,
 };
 use watchdog_core::heartbeat::{evaluate_heartbeat, HeartbeatRow};
 use watchdog_core::http_judge::{judge_http, HttpObservation};
@@ -88,6 +89,21 @@ pub trait HttpClient {
         allow_private: bool,
     ) -> impl std::future::Future<Output = Result<RelayPublication, String>> {
         let _ = (url, event_json, signer, timeout, allow_private);
+        async { Err(UNSUPPORTED.to_string()) }
+    }
+
+    /// Sends one Electrum `server.version` request and returns the reply line.
+    /// The implementation must not send any other method. A runtime that
+    /// cannot open the socket returns [`UNSUPPORTED`].
+    fn electrum_server_version(
+        &self,
+        host: &str,
+        port: u16,
+        tls: bool,
+        timeout: Duration,
+        allow_private: bool,
+    ) -> impl std::future::Future<Output = Result<String, String>> {
+        let _ = (host, port, tls, timeout, allow_private);
         async { Err(UNSUPPORTED.to_string()) }
     }
 }
@@ -350,6 +366,30 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
                 )
                 .await
             }
+        }
+        watchdog_core::CheckKind::Lightning => {
+            let Some(ChainCheckSpec::Lightning(spec)) = &monitor.chain else {
+                return unknown_result("This monitor kind is not implemented.", "schema", None);
+            };
+            let macaroon = if spec.macaroon_var.is_empty() {
+                String::new()
+            } else {
+                get(&spec.macaroon_var)
+            };
+            run_lightning(
+                &get(&spec.url_var),
+                &macaroon,
+                private_network,
+                timeout_ms,
+                http,
+            )
+            .await
+        }
+        watchdog_core::CheckKind::Electrum => {
+            let Some(ChainCheckSpec::Electrum(spec)) = &monitor.chain else {
+                return unknown_result("This monitor kind is not implemented.", "schema", None);
+            };
+            run_electrum(&get(&spec.address_var), private_network, timeout_ms, http).await
         }
     }
 }
@@ -814,7 +854,7 @@ async fn run_alby<H: HttpClient>(
     {
         Ok(response) => response,
         Err(error) => {
-            return vendor_error(
+            return hub_unreachable(
                 &error,
                 watchdog_core::clock::system_unix_ms().saturating_sub(started),
             )
@@ -879,18 +919,49 @@ async fn run_alby<H: HttpClient>(
     )
     .await;
     let done = watchdog_core::clock::system_unix_ms().saturating_sub(started);
-    let (Ok(health), Ok(node)) = (health, node) else {
-        return vendor_error("network", done);
-    };
-    if matches!(health.status, 401 | 403) || matches!(node.status, 401 | 403) {
+    let unauthorized = matches!(&health, Ok(response) if matches!(response.status, 401 | 403))
+        || matches!(&node, Ok(response) if matches!(response.status, 401 | 403));
+    if unauthorized {
         let mut result = misconfigured(
             "The Alby Hub read-only token was rejected or has expired.",
             Some(done),
         );
         result.error_class = Some("unauthorized".to_string());
-        result.observed_version = version;
+        result.observed_version = version.clone();
         return result;
     }
+    let node_unreachable = match &node {
+        Err(_) => true,
+        Ok(response) if matches!(response.status, 502..=504) => true,
+        _ => false,
+    };
+    if node_unreachable {
+        return check_result(
+            MonitorStatus::Degraded,
+            Some("node_unreachable"),
+            "The Alby Hub is up and the Lightning node could not be reached.",
+            Some(done),
+            version.clone(),
+        );
+    }
+    let Ok(health) = health else {
+        return check_result(
+            MonitorStatus::Degraded,
+            Some("http_status"),
+            "The Alby Hub is up and the health endpoint could not be reached.",
+            Some(done),
+            version,
+        );
+    };
+    let Ok(node) = node else {
+        return check_result(
+            MonitorStatus::Degraded,
+            Some("node_unreachable"),
+            "The Alby Hub is up and the Lightning node could not be reached.",
+            Some(done),
+            version,
+        );
+    };
     let (Ok(health_body), Ok(node_body)) = (parse_body(&health), parse_body(&node)) else {
         return unknown_result(
             "The Alby Hub health response did not match the expected schema.",
@@ -1568,6 +1639,145 @@ fn relay_info_url(raw: &str) -> Result<String, &'static str> {
     Err("scheme")
 }
 
+fn hub_unreachable(error: &str, latency_ms: i64) -> CheckResult {
+    let message = error.to_ascii_lowercase();
+    let summary = if message.contains("timeout") || message.contains("aborted") {
+        "The Alby Hub could not be reached before the timeout."
+    } else if message.contains("cert") || message.contains("tls") || message.contains("ssl") {
+        "The Alby Hub failed TLS validation."
+    } else if message.contains("dns")
+        || message.contains("enotfound")
+        || message.contains("getaddrinfo")
+    {
+        "The Alby Hub host could not be resolved."
+    } else {
+        "The Alby Hub could not be reached."
+    };
+    check_result(
+        MonitorStatus::Down,
+        Some("hub_unreachable"),
+        summary,
+        Some(latency_ms),
+        None,
+    )
+}
+
+fn read_only_macaroon(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 4_096
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b' ')
+        && !value.to_ascii_lowercase().starts_with("lnbc")
+        && !value.to_ascii_lowercase().starts_with("lntb")
+}
+
+async fn run_lightning<H: HttpClient>(
+    url: &str,
+    macaroon: &str,
+    private_network: bool,
+    timeout_ms: i64,
+    http: &H,
+) -> CheckResult {
+    if url.is_empty() {
+        return misconfigured("The Lightning node URL is not configured.", None);
+    }
+    if !macaroon.is_empty() && !read_only_macaroon(macaroon) {
+        return misconfigured(
+            "The Lightning credential is not a read-only macaroon.",
+            None,
+        );
+    }
+    let Ok(mut target) = probe_target(url, private_network) else {
+        return misconfigured("The Lightning node URL failed the outbound policy.", None);
+    };
+    if target.path().split('/').any(|part| {
+        let part = part.to_ascii_lowercase();
+        matches!(
+            part.as_str(),
+            "invoice" | "invoices" | "payment" | "payments" | "pay"
+        )
+    }) {
+        return misconfigured("A Lightning check only reads getinfo.", None);
+    }
+    let path = target.path().trim_end_matches('/').to_string();
+    let next = if path.is_empty() || path == "/" {
+        "/v1/getinfo".to_string()
+    } else if path.ends_with("/v1/getinfo") {
+        path
+    } else {
+        format!("{path}/v1/getinfo")
+    };
+    target.set_path(&next);
+    target.set_query(None);
+    target.set_fragment(None);
+    let mut headers = HashMap::from([("accept".to_string(), "application/json".to_string())]);
+    if !macaroon.is_empty() {
+        headers.insert("grpc-metadata-macaroon".to_string(), macaroon.to_string());
+    }
+    let started = system_unix_ms();
+    let response = http
+        .send(ProbeRequest {
+            method: "GET",
+            url: target.to_string(),
+            headers,
+            body: Vec::new(),
+            timeout: Duration::from_millis(timeout_ms.max(1) as u64),
+            max_bytes: 65_536,
+            allow_private: private_network,
+        })
+        .await;
+    let latency = system_unix_ms().saturating_sub(started);
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => return network_failure(&error, "", latency),
+    };
+    let mut result = judge_lightning(
+        response.status,
+        std::str::from_utf8(&response.body).unwrap_or(""),
+    );
+    result.latency_ms = Some(latency);
+    result
+}
+
+async fn run_electrum<H: HttpClient>(
+    address: &str,
+    private_network: bool,
+    timeout_ms: i64,
+    http: &H,
+) -> CheckResult {
+    if address.is_empty() {
+        return misconfigured("The Electrum address is not configured.", None);
+    }
+    let Ok(target) = parse_electrum_target(address, private_network) else {
+        return misconfigured("The Electrum address failed the outbound policy.", None);
+    };
+    let started = system_unix_ms();
+    let reply = http
+        .electrum_server_version(
+            &target.host,
+            target.port,
+            target.tls,
+            Duration::from_millis(timeout_ms.max(1) as u64),
+            private_network,
+        )
+        .await;
+    let latency = system_unix_ms().saturating_sub(started);
+    match reply {
+        Ok(line) => {
+            let mut result = judge_electrum(&line);
+            result.latency_ms = Some(latency);
+            result
+        }
+        Err(error) if error == UNSUPPORTED => unknown_result(
+            "This runtime cannot run an Electrum check.",
+            "probe_unsupported",
+            Some(latency),
+        ),
+        Err(error) => network_failure(&error, "", latency),
+    }
+}
+
 fn probe_target(url: &str, private_network: bool) -> Result<url::Url, ()> {
     let host = url::Url::parse(url)
         .ok()
@@ -1612,6 +1822,7 @@ mod tests {
     use std::collections::VecDeque;
     use watchdog_core::catalog::monitor_by_id;
     use watchdog_core::protocol::RelayProgress;
+    use watchdog_core::{ElectrumSpec, LightningSpec};
 
     struct ScriptedHttp {
         responses: RefCell<VecDeque<Result<ProbeResponse, String>>>,
@@ -1620,6 +1831,8 @@ mod tests {
         subscribed: Cell<bool>,
         publication: RefCell<Option<RelayPublication>>,
         published: Cell<u32>,
+        electrum: RefCell<Result<String, String>>,
+        electrum_calls: Cell<u32>,
     }
 
     impl HttpClient for ScriptedHttp {
@@ -1663,6 +1876,20 @@ mod tests {
             }
             Ok(publication)
         }
+
+        async fn electrum_server_version(
+            &self,
+            host: &str,
+            port: u16,
+            tls: bool,
+            timeout: Duration,
+            allow_private: bool,
+        ) -> Result<String, String> {
+            let _ = (host, port, tls, timeout, allow_private);
+            self.electrum_calls
+                .set(self.electrum_calls.get().saturating_add(1));
+            self.electrum.borrow().clone()
+        }
     }
 
     fn answered() -> Result<RelaySubscription, String> {
@@ -1702,6 +1929,8 @@ mod tests {
             subscribed: Cell::new(false),
             publication: RefCell::new(None),
             published: Cell::new(0),
+            electrum: RefCell::new(Err(UNSUPPORTED.to_string())),
+            electrum_calls: Cell::new(0),
         }
     }
 
@@ -1956,6 +2185,190 @@ mod tests {
             assert!(!requests[0].headers.contains_key("authorization"));
             assert_eq!(requests[1].headers["authorization"], "token fixture");
         }
+    }
+
+    #[tokio::test]
+    async fn alby_separates_an_unreachable_hub_from_an_unreachable_node() {
+        let info = r#"{"version":"1.2.3","running":true,"unlocked":true}"#;
+        let http = scripted([Err("probe_connect_failed".into())]);
+        let hub = run_alby(
+            &AlbyHub {
+                base_url: "https://hub.example",
+                routing_profile: "self_hosted",
+                hub_name: "",
+                hub_region: "",
+                token: "fixture",
+            },
+            false,
+            1000,
+            &http,
+        )
+        .await;
+        assert_eq!(hub.status, MonitorStatus::Down);
+        assert_eq!(hub.error_class.as_deref(), Some("hub_unreachable"));
+        assert_eq!(http.requests.borrow().len(), 1);
+        assert_eq!(http.requests.borrow()[0].method, "GET");
+        assert!(http.requests.borrow()[0].url.ends_with("/api/info"));
+
+        let http = scripted([
+            response(200, info),
+            response(200, r#"{"alarms":[]}"#),
+            Err("probe_connect_failed".into()),
+        ]);
+        let node = run_alby(
+            &AlbyHub {
+                base_url: "https://hub.example",
+                routing_profile: "self_hosted",
+                hub_name: "",
+                hub_region: "",
+                token: "fixture",
+            },
+            false,
+            1000,
+            &http,
+        )
+        .await;
+        assert_eq!(node.status, MonitorStatus::Degraded);
+        assert_eq!(node.error_class.as_deref(), Some("node_unreachable"));
+        assert_eq!(node.observed_version.as_deref(), Some("1.2.3"));
+        assert_eq!(http.requests.borrow().len(), 3);
+        assert!(http.requests.borrow()[2].url.ends_with("/api/node/status"));
+        assert!(http
+            .requests
+            .borrow()
+            .iter()
+            .all(|request| request.method == "GET"));
+
+        let http = scripted([
+            response(200, info),
+            response(200, r#"{"alarms":[]}"#),
+            response(503, "gateway"),
+        ]);
+        let gateway = run_alby(
+            &AlbyHub {
+                base_url: "https://hub.example",
+                routing_profile: "self_hosted",
+                hub_name: "",
+                hub_region: "",
+                token: "fixture",
+            },
+            false,
+            1000,
+            &http,
+        )
+        .await;
+        assert_eq!(gateway.error_class.as_deref(), Some("node_unreachable"));
+        assert_ne!(gateway.status, MonitorStatus::Down);
+
+        let http = scripted([
+            response(200, info),
+            Err("probe_connect_failed".into()),
+            response(200, r#"{"isReady":true}"#),
+        ]);
+        let health = run_alby(
+            &AlbyHub {
+                base_url: "https://hub.example",
+                routing_profile: "self_hosted",
+                hub_name: "",
+                hub_region: "",
+                token: "fixture",
+            },
+            false,
+            1000,
+            &http,
+        )
+        .await;
+        assert_eq!(health.status, MonitorStatus::Degraded);
+        assert_eq!(health.error_class.as_deref(), Some("http_status"));
+    }
+
+    #[tokio::test]
+    async fn btcpay_reports_a_measured_sync_gap_without_calling_it_healthy() {
+        let health = r#"{"synchronized":true}"#;
+        let behind = r#"{"version":"2.4.2","fullySynched":true,"syncStatus":[{"paymentMethodId":"BTC-CHAIN","available":true,"chainHeight":100,"syncHeight":90}]}"#;
+        let http = scripted([response(200, health), response(200, behind)]);
+        let lag = run_btcpay("https://pay.example", "fixture", false, 1000, &http).await;
+        assert_eq!(lag.status, MonitorStatus::Degraded);
+        assert_eq!(lag.error_class.as_deref(), Some("sync_lag"));
+        assert!(lag.summary.contains("10"));
+        assert!(!lag.summary.contains("BTC-"));
+        assert!(!http.requests.borrow()[0]
+            .headers
+            .contains_key("authorization"));
+        assert!(http
+            .requests
+            .borrow()
+            .iter()
+            .all(|request| request.method == "GET" && request.body.is_empty()));
+
+        let unsynced = r#"{"version":"2.4.2","fullySynched":false,"syncStatus":[{"paymentMethodId":"BTC-LN","available":true,"nodeInformation":{"headers":80,"blocks":80}}]}"#;
+        let http = scripted([response(200, health), response(200, unsynced)]);
+        let flag = run_btcpay("https://pay.example", "fixture", false, 1000, &http).await;
+        assert_eq!(flag.error_class.as_deref(), Some("unsynchronized"));
+
+        let caught_up = r#"{"version":"2.4.2","fullySynched":true,"syncStatus":[{"available":true,"chainHeight":100,"syncHeight":100}]}"#;
+        let http = scripted([response(200, health), response(200, caught_up)]);
+        let current = run_btcpay("https://pay.example", "fixture", false, 1000, &http).await;
+        assert_eq!(current.status, MonitorStatus::Healthy);
+    }
+
+    #[tokio::test]
+    async fn read_only_chain_checks_do_not_pay_or_broadcast() {
+        let pubkey = "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let macaroon = "readonly-fixture";
+        let http = scripted([response(
+            200,
+            &format!(r#"{{"identity_pubkey":"{pubkey}","synced_to_chain":true,"alias":"hidden"}}"#),
+        )]);
+        let monitor = chain_monitor(
+            watchdog_core::CheckKind::Lightning,
+            ChainCheckSpec::Lightning(LightningSpec {
+                url_var: "LN_URL".into(),
+                macaroon_var: "LN_MACAROON".into(),
+            }),
+        );
+        let get = |key: &str| match key {
+            "LN_URL" => "https://lightning.example".into(),
+            "LN_MACAROON" => macaroon.into(),
+            _ => String::new(),
+        };
+        let result = probe_monitor(&monitor, &get, &protocol_context(), &http).await;
+        assert_eq!(result.status, MonitorStatus::Healthy);
+        assert!(!result.summary.contains(macaroon));
+        assert!(!result.summary.contains("hidden"));
+        {
+            let requests = http.requests.borrow();
+            let request = &requests[0];
+            assert_eq!(request.method, "GET");
+            assert!(request.body.is_empty());
+            assert!(request.url.ends_with("/v1/getinfo"));
+            assert_eq!(request.headers["grpc-metadata-macaroon"], macaroon);
+        }
+
+        let http = scripted([response(
+            200,
+            &format!(r#"{{"identity_pubkey":"{pubkey}","synced_to_chain":false}}"#),
+        )]);
+        let behind = probe_monitor(&monitor, &get, &protocol_context(), &http).await;
+        assert_eq!(behind.error_class.as_deref(), Some("sync_lag"));
+
+        let http = scripted([]);
+        *http.electrum.borrow_mut() =
+            Ok(r#"{"jsonrpc":"2.0","result":["ElectrumX 1.16.0","1.4"],"id":1}"#.into());
+        let monitor = chain_monitor(
+            watchdog_core::CheckKind::Electrum,
+            ChainCheckSpec::Electrum(ElectrumSpec {
+                address_var: "ELECTRUM_ADDRESS".into(),
+            }),
+        );
+        let get = |key: &str| match key {
+            "ELECTRUM_ADDRESS" => "ssl://electrum.example:50002".into(),
+            _ => String::new(),
+        };
+        let version = probe_monitor(&monitor, &get, &protocol_context(), &http).await;
+        assert_eq!(version.status, MonitorStatus::Healthy);
+        assert!(http.requests.borrow().is_empty());
+        assert_eq!(http.electrum_calls.get(), 1);
     }
 
     #[tokio::test]
@@ -2233,9 +2646,16 @@ mod tests {
             net: None,
             nostr,
             blossom,
+            chain: None,
             version_vendor: None,
             public: false,
         }
+    }
+
+    fn chain_monitor(kind: watchdog_core::CheckKind, chain: ChainCheckSpec) -> MonitorDefinition {
+        let mut monitor = protocol_monitor(kind, None, None);
+        monitor.chain = Some(chain);
+        monitor
     }
 
     async fn probe_protocol(

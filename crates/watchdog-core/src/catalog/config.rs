@@ -6,9 +6,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    BlossomSpec, CheckKind, DependencyCheck, DnsCheckSpec, DnsRecordType, HttpCheckSpec,
-    JsonPredicate, LivenessFallback, MonitorDefinition, NetCheckSpec, NostrRelaySpec,
-    ProjectDefinition, Severity, TcpCheckSpec, TlsCheckSpec,
+    BlossomSpec, ChainCheckSpec, CheckKind, DependencyCheck, DnsCheckSpec, DnsRecordType,
+    ElectrumSpec, HttpCheckSpec, JsonPredicate, LightningSpec, LivenessFallback, MonitorDefinition,
+    NetCheckSpec, NostrRelaySpec, ProjectDefinition, Severity, TcpCheckSpec, TlsCheckSpec,
 };
 
 /// Where the catalog will run. Some check kinds need a runtime that can open
@@ -92,6 +92,8 @@ struct Monitor {
     tls: Option<Tls>,
     relay: Option<Relay>,
     blossom: Option<Blossom>,
+    lightning: Option<Lightning>,
+    electrum: Option<Electrum>,
 }
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
@@ -105,6 +107,8 @@ enum Kind {
     SignedHeartbeat,
     NostrRelay,
     Blossom,
+    Lightning,
+    Electrum,
 }
 
 impl Kind {
@@ -118,6 +122,8 @@ impl Kind {
             Self::SignedHeartbeat => "signed_heartbeat",
             Self::NostrRelay => "nostr_relay",
             Self::Blossom => "blossom",
+            Self::Lightning => "lightning",
+            Self::Electrum => "electrum",
         }
     }
 }
@@ -198,6 +204,22 @@ struct Blossom {
     /// The setting that holds the test identity `nsec`. Required when `upload` is set.
     #[serde(default)]
     identity_var: String,
+}
+
+/// `GET /v1/getinfo` only. `macaroonVar` is a read-only macaroon, not a seed.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Lightning {
+    url_var: String,
+    #[serde(default)]
+    macaroon_var: String,
+}
+
+/// One `server.version` request. A method field is rejected by `deny_unknown_fields`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Electrum {
+    address_var: String,
 }
 
 #[derive(Deserialize)]
@@ -478,6 +500,8 @@ impl Config {
                 (m.tls.is_some(), m.kind == Kind::TlsExpiry),
                 (m.relay.is_some(), m.kind == Kind::NostrRelay),
                 (m.blossom.is_some(), m.kind == Kind::Blossom),
+                (m.lightning.is_some(), m.kind == Kind::Lightning),
+                (m.electrum.is_some(), m.kind == Kind::Electrum),
             ];
             if sections.iter().any(|(present, wanted)| present != wanted) {
                 return Err(format!(
@@ -513,6 +537,12 @@ impl Config {
             if m.kind == Kind::TlsExpiry && runtime == Runtime::Cloudflare {
                 return Err(format!(
                     "monitor {} uses tls_expiry, which only the native runtime supports",
+                    m.id
+                ));
+            }
+            if m.kind == Kind::Electrum && runtime == Runtime::Cloudflare {
+                return Err(format!(
+                    "monitor {} uses electrum, which only the native runtime supports",
                     m.id
                 ));
             }
@@ -616,7 +646,15 @@ impl Config {
                         } else {
                             blob.identity_var.is_empty() && target(&blob.sha256_var)
                         }
-                });
+                }) && m.lightning.as_ref().is_none_or(|node| {
+                    target(&node.url_var)
+                        && (node.macaroon_var.is_empty()
+                            || (accept_probe(&node.macaroon_var, trust)
+                                && !senders.contains(&node.macaroon_var)))
+                }) && m
+                    .electrum
+                    .as_ref()
+                    .is_none_or(|server| target(&server.address_var));
             if !valid_net {
                 return Err(format!(
                     "invalid {} settings for monitor {}",
@@ -675,6 +713,15 @@ impl Config {
                     names.push(blob.identity_var.as_str());
                 }
             }
+            if let Some(node) = &monitor.lightning {
+                names.push(node.url_var.as_str());
+                if !node.macaroon_var.is_empty() {
+                    names.push(node.macaroon_var.as_str());
+                }
+            }
+            if let Some(server) = &monitor.electrum {
+                names.push(server.address_var.as_str());
+            }
         }
         names
     }
@@ -708,6 +755,8 @@ impl Monitor {
             Kind::SignedHeartbeat => CheckKind::SignedHeartbeat,
             Kind::NostrRelay => CheckKind::NostrRelay,
             Kind::Blossom => CheckKind::Blossom,
+            Kind::Lightning => CheckKind::Lightning,
+            Kind::Electrum => CheckKind::Electrum,
         };
         let http = self.http.as_ref().map(|spec| HttpCheckSpec {
             url_var: text(&spec.url_var),
@@ -778,6 +827,18 @@ impl Monitor {
             active: relay.active,
             identity_var: text(&relay.identity_var),
         });
+        let chain = if let Some(node) = &self.lightning {
+            Some(ChainCheckSpec::Lightning(LightningSpec {
+                url_var: text(&node.url_var),
+                macaroon_var: text(&node.macaroon_var),
+            }))
+        } else {
+            self.electrum.as_ref().map(|server| {
+                ChainCheckSpec::Electrum(ElectrumSpec {
+                    address_var: text(&server.address_var),
+                })
+            })
+        };
         let blossom = self.blossom.as_ref().map(|blob| BlossomSpec {
             url_var: text(&blob.url_var),
             sha256_var: text(&blob.sha256_var),
@@ -804,6 +865,7 @@ impl Monitor {
             net,
             nostr,
             blossom,
+            chain,
             version_vendor: None,
             public: self.public,
         }
@@ -1274,6 +1336,54 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("test identity"), "{error}");
+        let spend = catalog(&monitor(
+            "lightning",
+            r#""lightning": {"urlVar": "LN_URL", "pay": true}"#,
+        ));
+        assert!(
+            Config::parse(&spend, Runtime::Native).is_err(),
+            "a lightning check with a pay field was accepted"
+        );
+        let broadcast = catalog(&monitor(
+            "electrum",
+            r#""electrum": {"addressVar": "ELECTRUM_ADDRESS", "method": "blockchain.transaction.broadcast"}"#,
+        ));
+        assert!(
+            Config::parse(&broadcast, Runtime::Native).is_err(),
+            "an electrum broadcast method was accepted"
+        );
+        let worker = catalog(&monitor(
+            "electrum",
+            r#""electrum": {"addressVar": "ELECTRUM_ADDRESS"}"#,
+        ));
+        let error = match Config::parse(&worker, Runtime::Cloudflare) {
+            Ok(_) => panic!("electrum was accepted on Cloudflare"),
+            Err(error) => error,
+        };
+        assert!(error.contains("native runtime"), "{error}");
+        let lightning = definition(
+            "lightning",
+            r#""lightning": {"urlVar": "LN_URL", "macaroonVar": "LN_MACAROON"}"#,
+            Runtime::Cloudflare,
+        );
+        assert_eq!(
+            lightning.chain,
+            Some(ChainCheckSpec::Lightning(LightningSpec {
+                url_var: "LN_URL".into(),
+                macaroon_var: "LN_MACAROON".into(),
+            }))
+        );
+        let electrum = definition(
+            "electrum",
+            r#""electrum": {"addressVar": "ELECTRUM_ADDRESS"}"#,
+            Runtime::Native,
+        );
+        assert_eq!(
+            electrum.chain,
+            Some(ChainCheckSpec::Electrum(ElectrumSpec {
+                address_var: "ELECTRUM_ADDRESS".into(),
+            }))
+        );
         let active = definition(
             "blossom",
             r#""blossom": {"urlVar": "BLOB_URL", "upload": true, "identityVar": "BLOSSOM_TEST_NSEC"}"#,

@@ -84,6 +84,10 @@ fn first_check(kind: IncidentKind, probe: CheckKind) -> &'static str {
             "Check the relay information document and that a read-only subscription reaches EOSE."
         }
         (_, CheckKind::Blossom) => "Check that the blob is reachable and its SHA-256 matches.",
+        (_, CheckKind::Lightning) => {
+            "Check that the Lightning node answers getinfo. This check does not pay."
+        }
+        (_, CheckKind::Electrum) => "Check that the Electrum server answers server.version.",
     }
 }
 
