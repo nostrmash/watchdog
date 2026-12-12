@@ -62,6 +62,9 @@ impl HttpClient for ReqwestClient {
         for (key, value) in &request.headers {
             builder = builder.header(key, value);
         }
+        if !request.body.is_empty() {
+            builder = builder.body(request.body);
+        }
         let response = builder.send().await.map_err(|error| network_code(&error))?;
         let status = response.status().as_u16();
         let mut headers = HashMap::new();

@@ -215,6 +215,7 @@ impl<H: HttpClient> ProbeLocations for PeerLocations<'_, H> {
                         format!("Bearer {}", self.token),
                     )]
                     .into(),
+                    body: Vec::new(),
                     timeout,
                     max_bytes: 4_096,
                     allow_private: self.allow_private,

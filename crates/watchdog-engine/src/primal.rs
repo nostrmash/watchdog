@@ -415,6 +415,7 @@ async fn get_json<H: HttpClient>(
                 ("cache-control".to_string(), "no-store".to_string()),
             ]
             .into(),
+            body: Vec::new(),
             timeout: Duration::from_millis(timeout_ms as u64),
             max_bytes: READY_BYTES,
             allow_private,

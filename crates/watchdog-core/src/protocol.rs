@@ -3,6 +3,16 @@
 //! A transport failure and a document that fails its protocol are different
 //! results. This module judges a body or a frame the caller already received.
 //! It does not open a socket and it does not sign or publish an event.
+//!
+//! Blossom retrieval is [BUD-01](https://github.com/hzrd149/blossom/blob/master/buds/01.md):
+//! `GET /<sha256>` returns the bytes, and the digest is SHA-256 over those
+//! exact bytes. Upload is [BUD-02](https://github.com/hzrd149/blossom/blob/master/buds/02.md):
+//! `PUT /upload` answers `201` when the blob was newly stored and `200` when
+//! those bytes already existed. Authorization is [BUD-11](https://github.com/hzrd149/blossom/blob/master/buds/11.md).
+//! Delete is [BUD-12](https://github.com/hzrd149/blossom/blob/master/buds/12.md)
+//! `DELETE /<sha256>`. The BUD-02 descriptor has no owner and no reference
+//! count, so a `201` that does not add `pubkey` and `uploaders` does not
+//! authorize a delete.
 
 use sha2::{Digest, Sha256};
 
@@ -117,6 +127,131 @@ pub fn judge_blossom(
         Some(latency_ms),
         None,
     )
+}
+
+/// Lowercase hex SHA-256 of the exact blob bytes. This is the Blossom digest.
+pub fn blossom_digest(body: &[u8]) -> String {
+    hex::encode(Sha256::digest(body))
+}
+
+/// What an upload response allows the check to do next.
+///
+/// `Unique` is the only case where a later `DELETE /<sha256>` is safe: the
+/// server stored these bytes for this request, named this test identity, and
+/// said no other identity references the blob. A path or a file name is not
+/// an owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlossomUpload {
+    /// The server rejected the upload. Nothing was stored for this request.
+    Refused,
+    /// These bytes already existed, or more than one identity references them.
+    Shared,
+    /// The response does not show that this identity owns a single reference.
+    Unclear,
+    /// This request created the only reference, and the descriptor names this identity.
+    Unique,
+    /// The response is not a descriptor for the bytes that were sent.
+    NotThisBlob,
+}
+
+impl BlossomUpload {
+    /// The sentence an operator sees. It does not include a key or a URL path.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Refused => "The upload was refused.",
+            Self::Shared => "Delete was skipped because the blob is shared.",
+            Self::Unclear => "Delete was skipped because ownership is unclear.",
+            Self::Unique => "The upload is a unique object this check created.",
+            Self::NotThisBlob => "The upload response does not describe this blob.",
+        }
+    }
+
+    /// Delete is allowed only for a unique object this check created.
+    pub fn allows_delete(self) -> bool {
+        matches!(self, Self::Unique)
+    }
+}
+
+/// Judges `PUT /upload`. `signer_pubkey` is the hex public key of the test identity.
+pub fn judge_blossom_upload(
+    status: u16,
+    body: &[u8],
+    uploaded_sha256: &str,
+    uploaded_len: usize,
+    signer_pubkey: &str,
+) -> BlossomUpload {
+    if matches!(status, 401..=403) {
+        return BlossomUpload::Refused;
+    }
+    if status != 200 && status != 201 {
+        return BlossomUpload::NotThisBlob;
+    }
+    let Some(descriptor) = blob_descriptor(body) else {
+        return BlossomUpload::NotThisBlob;
+    };
+    if !descriptor.sha256.eq_ignore_ascii_case(uploaded_sha256)
+        || descriptor.size != uploaded_len as u64
+    {
+        return BlossomUpload::NotThisBlob;
+    }
+    // BUD-02: 200 means these bytes were already stored. They may be someone else's object.
+    if status == 200 {
+        return BlossomUpload::Shared;
+    }
+    let Some(pubkey) = descriptor.pubkey else {
+        return BlossomUpload::Unclear;
+    };
+    if pubkey.len() != 64
+        || !pubkey.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !pubkey.eq_ignore_ascii_case(signer_pubkey)
+    {
+        return BlossomUpload::Unclear;
+    }
+    match descriptor.uploaders {
+        Some(1) => BlossomUpload::Unique,
+        Some(count) if count > 1 => BlossomUpload::Shared,
+        _ => BlossomUpload::Unclear,
+    }
+}
+
+/// BUD-12 treats both of these as a completed delete of that one blob.
+pub fn blossom_delete_succeeded(status: u16) -> bool {
+    matches!(status, 200 | 204)
+}
+
+struct BlobDescriptor {
+    sha256: String,
+    size: u64,
+    pubkey: Option<String>,
+    uploaders: Option<u64>,
+}
+
+/// Reads the descriptor fields this check is willing to trust. `url` is ignored:
+/// a filename or a path prefix is not an identity.
+fn blob_descriptor(body: &[u8]) -> Option<BlobDescriptor> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object()?;
+    let sha256 = object.get("sha256")?.as_str()?.to_ascii_lowercase();
+    if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let size = object.get("size")?.as_u64()?;
+    let pubkey = match object.get("pubkey") {
+        None => None,
+        Some(serde_json::Value::String(value)) => Some(value.to_ascii_lowercase()),
+        Some(_) => return None,
+    };
+    let uploaders = match object.get("uploaders") {
+        None => None,
+        Some(serde_json::Value::Number(value)) => Some(value.as_u64()?),
+        Some(_) => return None,
+    };
+    Some(BlobDescriptor {
+        sha256,
+        size,
+        pubkey,
+        uploaders,
+    })
 }
 
 /// Whether the information document says authentication is required.
@@ -353,6 +488,109 @@ mod tests {
         assert_eq!(http.error_class.as_deref(), Some("http"));
         let large = judge_blossom(200, body, true, &digest, 8);
         assert_eq!(large.error_class.as_deref(), Some("response_limit"));
+        assert_eq!(blossom_digest(body), digest);
+    }
+
+    #[test]
+    fn an_upload_deletes_only_a_unique_object_this_identity_created() {
+        let body = b"unique-bytes";
+        let digest = blossom_digest(body);
+        let owner = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        let base = serde_json::json!({
+            "url": format!("https://fixture.example/named-prefix/{digest}.bin"),
+            "sha256": digest,
+            "size": body.len(),
+            "type": "application/octet-stream",
+            "uploaded": 1_725_105_921_u64,
+        });
+        let mut shared = base.clone();
+        shared["pubkey"] = serde_json::json!(owner);
+        shared["uploaders"] = serde_json::json!(1);
+        assert_eq!(
+            judge_blossom_upload(
+                200,
+                shared.to_string().as_bytes(),
+                &digest,
+                body.len(),
+                &owner
+            ),
+            BlossomUpload::Shared
+        );
+        assert!(!BlossomUpload::Shared.allows_delete());
+        assert!(BlossomUpload::Shared.summary().contains("shared"));
+
+        let mut many = base.clone();
+        many["pubkey"] = serde_json::json!(owner);
+        many["uploaders"] = serde_json::json!(2);
+        assert_eq!(
+            judge_blossom_upload(
+                201,
+                many.to_string().as_bytes(),
+                &digest,
+                body.len(),
+                &owner
+            ),
+            BlossomUpload::Shared
+        );
+
+        assert_eq!(
+            judge_blossom_upload(
+                201,
+                base.to_string().as_bytes(),
+                &digest,
+                body.len(),
+                &owner
+            ),
+            BlossomUpload::Unclear
+        );
+        assert!(BlossomUpload::Unclear
+            .summary()
+            .contains("ownership is unclear"));
+        assert!(!BlossomUpload::Unclear.allows_delete());
+
+        let mut someone_else = base.clone();
+        someone_else["pubkey"] = serde_json::json!(other);
+        someone_else["uploaders"] = serde_json::json!(1);
+        assert_eq!(
+            judge_blossom_upload(
+                201,
+                someone_else.to_string().as_bytes(),
+                &digest,
+                body.len(),
+                &owner
+            ),
+            BlossomUpload::Unclear
+        );
+
+        let mut unique = base.clone();
+        unique["pubkey"] = serde_json::json!(owner);
+        unique["uploaders"] = serde_json::json!(1);
+        let judgement = judge_blossom_upload(
+            201,
+            unique.to_string().as_bytes(),
+            &digest,
+            body.len(),
+            &owner,
+        );
+        assert_eq!(judgement, BlossomUpload::Unique);
+        assert!(judgement.allows_delete());
+        assert_eq!(
+            judge_blossom_upload(401, b"", &digest, body.len(), &owner),
+            BlossomUpload::Refused
+        );
+        assert_eq!(
+            judge_blossom_upload(403, b"no", &digest, body.len(), &owner),
+            BlossomUpload::Refused
+        );
+        let wrong_size = serde_json::json!({"sha256": digest, "size": 1}).to_string();
+        assert_eq!(
+            judge_blossom_upload(201, wrong_size.as_bytes(), &digest, body.len(), &owner),
+            BlossomUpload::NotThisBlob
+        );
+        assert!(blossom_delete_succeeded(204));
+        assert!(blossom_delete_succeeded(200));
+        assert!(!blossom_delete_succeeded(404));
     }
 
     #[test]

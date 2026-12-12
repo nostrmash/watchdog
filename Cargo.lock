@@ -2572,6 +2572,7 @@ dependencies = [
 name = "watchdog-notify"
 version = "0.4.0"
 dependencies = [
+ "base64 0.22.1",
  "nostr",
  "serde_json",
  "thiserror",

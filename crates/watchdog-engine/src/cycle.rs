@@ -286,6 +286,7 @@ where
                     method: "GET",
                     url: settings.deadman_url.clone(),
                     headers: HashMap::new(),
+                    body: Vec::new(),
                     timeout: Duration::from_secs(5),
                     max_bytes: 256,
                     allow_private: false,

@@ -8,10 +8,12 @@
 // `sign_inbox` returns `Err(())`: its only failure is an unusable signing key.
 #![allow(clippy::result_unit_err)]
 
+mod blossom;
 mod inbox;
 mod nip17;
 mod nip17_flow;
 
+pub use blossom::{blossom_authorization, BlossomAuth};
 pub use inbox::{
     select_inbox, sign_inbox, validate_inbox_relays, verify_inbox_event, VerifiedInbox,
 };

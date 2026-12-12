@@ -102,6 +102,8 @@ pub struct ProbeRequest {
     pub method: &'static str,
     pub url: String,
     pub headers: HashMap<String, String>,
+    /// Present for `PUT`. Empty for a read.
+    pub body: Vec<u8>,
     pub timeout: Duration,
     pub max_bytes: usize,
     /// Configured monitors may use the private-network profile. Discovered
@@ -276,15 +278,38 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
             let Some(spec) = &monitor.blossom else {
                 return unknown_result("This monitor kind is not implemented.", "schema", None);
             };
-            run_blossom(
-                spec,
-                &get(&spec.url_var),
-                &get(&spec.sha256_var),
-                private_network,
-                timeout_ms,
-                http,
-            )
-            .await
+            if spec.upload {
+                let identity = if spec.identity_var.is_empty() {
+                    String::new()
+                } else {
+                    get(&spec.identity_var)
+                };
+                run_blossom_upload(
+                    spec,
+                    &get(&spec.url_var),
+                    &identity,
+                    now,
+                    private_network,
+                    timeout_ms,
+                    http,
+                )
+                .await
+            } else {
+                let digest = if spec.sha256_var.is_empty() {
+                    String::new()
+                } else {
+                    get(&spec.sha256_var)
+                };
+                run_blossom(
+                    spec,
+                    &get(&spec.url_var),
+                    &digest,
+                    private_network,
+                    timeout_ms,
+                    http,
+                )
+                .await
+            }
         }
     }
 }
@@ -448,6 +473,7 @@ async fn run_budgeted<H: HttpClient>(
                     ("accept".to_string(), "text/plain".to_string()),
                     ("cache-control".to_string(), "no-cache".to_string()),
                 ]),
+                body: Vec::new(),
                 timeout: Duration::from_millis(liveness_timeout_ms as u64),
                 max_bytes: watchdog_core::catalog::LIVENESS_MAX_BYTES,
                 allow_private: private_network,
@@ -496,6 +522,7 @@ async fn fetch_checked<H: HttpClient>(
             method: "GET",
             url: target.to_string(),
             headers,
+            body: Vec::new(),
             timeout: Duration::from_millis(remaining_ms as u64),
             max_bytes: spec.max_bytes,
             allow_private: private_network,
@@ -1004,6 +1031,7 @@ async fn vendor_get<H: HttpClient>(
             method: "GET",
             url: url.to_string(),
             headers,
+            body: Vec::new(),
             timeout: Duration::from_millis(timeout_ms as u64),
             max_bytes,
             allow_private,
@@ -1040,6 +1068,7 @@ async fn run_nostr_relay<H: HttpClient>(
             method: "GET",
             url: target.to_string(),
             headers: HashMap::from([("accept".into(), "application/nostr+json".into())]),
+            body: Vec::new(),
             timeout: Duration::from_millis(timeout_ms.max(1) as u64),
             max_bytes: 65_536,
             allow_private: private_network,
@@ -1140,6 +1169,7 @@ async fn run_blossom<H: HttpClient>(
             method: "GET",
             url: target.to_string(),
             headers: HashMap::new(),
+            body: Vec::new(),
             timeout: Duration::from_millis(timeout_ms.max(1) as u64),
             max_bytes: spec.max_bytes,
             allow_private: private_network,
@@ -1157,6 +1187,250 @@ async fn run_blossom<H: HttpClient>(
         expected_sha256,
         latency,
     )
+}
+
+/// Uploads unique bytes to a fixture, fetches them back, and deletes only
+/// when the upload response says this test identity owns that one object.
+async fn run_blossom_upload<H: HttpClient>(
+    spec: &BlossomSpec,
+    url: &str,
+    identity: &str,
+    now_ms: i64,
+    private_network: bool,
+    timeout_ms: i64,
+    http: &H,
+) -> CheckResult {
+    if url.is_empty() {
+        return misconfigured("The Blossom server is not configured.", None);
+    }
+    if identity.is_empty() {
+        return misconfigured("The Blossom test identity is not configured.", None);
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return misconfigured("The Blossom server URL failed the outbound policy.", None);
+    };
+    if parsed.scheme() != "https" {
+        return misconfigured("The Blossom fixture server must use https.", None);
+    }
+    let Some(host) = parsed.host_str() else {
+        return misconfigured("The Blossom server URL failed the outbound policy.", None);
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "blossom-api.smartflow.social" | "blossom.smartflow.social"
+    ) {
+        return misconfigured(
+            "An active Blossom upload is not sent to the SmartFlowSocial server.",
+            None,
+        );
+    }
+    let Ok(mut origin) = probe_target(url, private_network) else {
+        return misconfigured("The Blossom server URL failed the outbound policy.", None);
+    };
+    // A path is not an identity and is not where the blob is stored.
+    origin.set_path("");
+    origin.set_query(None);
+    origin.set_fragment(None);
+    let bytes = match unique_blossom_bytes(now_ms) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return misconfigured("The Blossom test bytes could not be generated.", None);
+        }
+    };
+    if bytes.len() > spec.max_bytes {
+        return misconfigured("The blob is larger than the check allows.", None);
+    }
+    let digest = watchdog_core::protocol::blossom_digest(&bytes);
+    let created_at = (now_ms / 1000).max(0) as u64;
+    let created_at = created_at.saturating_sub(if created_at > 0 { 1 } else { 0 });
+    let auth = match watchdog_notify::blossom_authorization(
+        identity, "upload", &digest, &host, created_at,
+    ) {
+        Ok(auth) => auth,
+        Err(_) => return misconfigured("The Blossom test identity is not configured.", None),
+    };
+    let started = system_unix_ms();
+    let exchange = BlossomExchange {
+        http,
+        timeout_ms,
+        max_bytes: spec.max_bytes,
+        private_network,
+        started,
+    };
+    let upload_url = origin_join(&origin, "upload");
+    let uploaded = match exchange
+        .send(
+            "PUT",
+            &upload_url,
+            blossom_headers(&auth.header, Some(&digest), bytes.len()),
+            bytes.clone(),
+        )
+        .await
+    {
+        Ok(response) => response,
+        Err(result) => return result,
+    };
+    let judgement = watchdog_core::protocol::judge_blossom_upload(
+        uploaded.status,
+        &uploaded.body,
+        &digest,
+        bytes.len(),
+        &auth.pubkey,
+    );
+    if !judgement.allows_delete() {
+        return upload_stopped(judgement, uploaded.status, latency_since(started));
+    }
+    let fetched = match exchange
+        .send(
+            "GET",
+            &origin_join(&origin, &digest),
+            HashMap::new(),
+            Vec::new(),
+        )
+        .await
+    {
+        Ok(response) => response,
+        Err(result) => return result,
+    };
+    let compared = watchdog_core::protocol::judge_blossom(
+        fetched.status,
+        &fetched.body,
+        fetched.too_large,
+        &digest,
+        latency_since(started),
+    );
+    if compared.status != MonitorStatus::Healthy {
+        let mut result = compared;
+        result.summary = format!("{} Delete was skipped.", result.summary);
+        return result;
+    }
+    let delete_auth = match watchdog_notify::blossom_authorization(
+        identity, "delete", &digest, &host, created_at,
+    ) {
+        Ok(auth) => auth,
+        Err(_) => return misconfigured("The Blossom test identity is not configured.", None),
+    };
+    let deleted = match exchange
+        .send(
+            "DELETE",
+            &origin_join(&origin, &digest),
+            blossom_headers(&delete_auth.header, None, 0),
+            Vec::new(),
+        )
+        .await
+    {
+        Ok(response) => response,
+        Err(result) => return result,
+    };
+    if !watchdog_core::protocol::blossom_delete_succeeded(deleted.status) {
+        return check_result(
+            MonitorStatus::Down,
+            Some("http"),
+            "The delete was not accepted.",
+            Some(latency_since(started)),
+            None,
+        );
+    }
+    check_result(
+        MonitorStatus::Healthy,
+        None,
+        "The blob SHA-256 matches. The unique upload was deleted.",
+        Some(latency_since(started)),
+        None,
+    )
+}
+
+fn upload_stopped(
+    judgement: watchdog_core::protocol::BlossomUpload,
+    status: u16,
+    latency_ms: i64,
+) -> CheckResult {
+    use watchdog_core::protocol::BlossomUpload;
+    let (state, class) = match judgement {
+        BlossomUpload::Refused if status == 401 => (MonitorStatus::Down, Some("auth")),
+        BlossomUpload::Refused => (MonitorStatus::Down, Some("policy")),
+        BlossomUpload::Shared => (MonitorStatus::Degraded, Some("shared")),
+        BlossomUpload::Unclear => (MonitorStatus::Degraded, Some("ownership")),
+        BlossomUpload::NotThisBlob => (MonitorStatus::Down, Some("protocol")),
+        BlossomUpload::Unique => (MonitorStatus::Down, Some("protocol")),
+    };
+    check_result(state, class, judgement.summary(), Some(latency_ms), None)
+}
+
+fn unique_blossom_bytes(now_ms: i64) -> Result<Vec<u8>, &'static str> {
+    let (entropy, _) = watchdog_notify::generate_operational_token()?;
+    let mut bytes = format!("watchdog-blossom-{now_ms}-").into_bytes();
+    bytes.extend_from_slice(&entropy);
+    Ok(bytes)
+}
+
+fn blossom_headers(
+    authorization: &str,
+    digest: Option<&str>,
+    len: usize,
+) -> HashMap<String, String> {
+    let mut headers = HashMap::from([("authorization".to_string(), authorization.to_string())]);
+    if let Some(digest) = digest {
+        headers.insert(
+            "content-type".to_string(),
+            "application/octet-stream".to_string(),
+        );
+        headers.insert("content-length".to_string(), len.to_string());
+        headers.insert("x-sha-256".to_string(), digest.to_string());
+    }
+    headers
+}
+
+fn origin_join(origin: &url::Url, path: &str) -> String {
+    let mut url = origin.clone();
+    url.set_path(path);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
+}
+
+fn latency_since(started: i64) -> i64 {
+    system_unix_ms().saturating_sub(started)
+}
+
+struct BlossomExchange<'a, H: HttpClient> {
+    http: &'a H,
+    timeout_ms: i64,
+    max_bytes: usize,
+    private_network: bool,
+    started: i64,
+}
+
+impl<H: HttpClient> BlossomExchange<'_, H> {
+    async fn send(
+        &self,
+        method: &'static str,
+        url: &str,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    ) -> Result<ProbeResponse, CheckResult> {
+        let remaining = self
+            .timeout_ms
+            .saturating_sub(latency_since(self.started))
+            .max(1);
+        match self
+            .http
+            .send(ProbeRequest {
+                method,
+                url: url.to_string(),
+                headers,
+                body,
+                timeout: Duration::from_millis(remaining as u64),
+                max_bytes: self.max_bytes,
+                allow_private: self.private_network,
+            })
+            .await
+        {
+            Ok(response) => Ok(response),
+            Err(error) => Err(network_failure(&error, "", latency_since(self.started))),
+        }
+    }
 }
 
 /// `wss` becomes the HTTPS URL of the NIP-11 document. `ws` and `http` are rejected.
@@ -1956,6 +2230,8 @@ mod tests {
                 url_var: "BLOB_URL".into(),
                 sha256_var: "BLOB_SHA256".into(),
                 max_bytes: 1024,
+                upload: false,
+                identity_var: String::new().into(),
             }),
         );
         let get = |key: &str| match key {
@@ -1977,5 +2253,255 @@ mod tests {
         )
         .await;
         assert_eq!(wrong.error_class.as_deref(), Some("content_integrity"));
+        assert!(requests.iter().all(|request| request.method == "GET"));
+        assert!(requests.iter().all(|request| request.body.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_blossom_fixture_covers_upload_refusal_sharing_and_a_unique_delete() {
+        use nostr::nips::nip19::ToBech32;
+        let keys = nostr::prelude::Keys::generate();
+        let nsec = keys.secret_key().to_bech32().expect("nsec");
+        let pubkey = keys.public_key().to_hex();
+        let url = "https://fixture.example/named-prefix/customer.bin";
+
+        let refused = run_upload(&nsec, url, BlobFixture::refuse(401)).await;
+        assert_eq!(refused.0.error_class.as_deref(), Some("auth"));
+        assert!(refused.0.summary.contains("refused"));
+        assert!(refused.1.iter().all(|request| request.method != "DELETE"));
+        assert_eq!(refused.1.len(), 1);
+
+        let forbidden = run_upload(&nsec, url, BlobFixture::refuse(403)).await;
+        assert_eq!(forbidden.0.error_class.as_deref(), Some("policy"));
+        assert!(forbidden.1.iter().all(|request| request.method != "DELETE"));
+
+        let shared = run_upload(&nsec, url, BlobFixture::shared(pubkey.clone())).await;
+        assert_eq!(shared.0.error_class.as_deref(), Some("shared"));
+        assert!(shared.0.summary.contains("shared"));
+        assert!(shared.1.iter().all(|request| request.method != "DELETE"));
+        assert_eq!(shared.1[0].method, "PUT");
+        assert!(shared.1[0].url.ends_with("/upload"));
+        assert!(!shared.1[0].url.contains("named-prefix"));
+
+        let unclear = run_upload(&nsec, url, BlobFixture::unclear()).await;
+        assert_eq!(unclear.0.error_class.as_deref(), Some("ownership"));
+        assert!(unclear.0.summary.contains("ownership is unclear"));
+        assert!(unclear.1.iter().all(|request| request.method != "DELETE"));
+
+        let mismatched = run_upload(&nsec, url, BlobFixture::mismatch(pubkey.clone())).await;
+        assert_eq!(
+            mismatched.0.error_class.as_deref(),
+            Some("content_integrity")
+        );
+        assert!(mismatched.0.summary.contains("does not match"));
+        assert!(mismatched.0.summary.contains("Delete was skipped"));
+        assert_eq!(
+            mismatched
+                .1
+                .iter()
+                .map(|request| request.method)
+                .collect::<Vec<_>>(),
+            vec!["PUT", "GET"]
+        );
+
+        let unique = run_upload(&nsec, url, BlobFixture::unique(pubkey)).await;
+        assert_eq!(unique.0.status, MonitorStatus::Healthy);
+        assert!(unique.0.summary.contains("deleted"));
+        assert_eq!(
+            unique
+                .1
+                .iter()
+                .map(|request| request.method)
+                .collect::<Vec<_>>(),
+            vec!["PUT", "GET", "DELETE"]
+        );
+        let digest = watchdog_core::protocol::blossom_digest(&unique.1[0].body);
+        assert_eq!(
+            unique.1[0].headers.get("x-sha-256").map(String::as_str),
+            Some(digest.as_str())
+        );
+        assert!(unique.1[1].url.ends_with(&format!("/{digest}")));
+        assert!(unique.1[2].url.ends_with(&format!("/{digest}")));
+        assert!(unique.1[2].body.is_empty());
+        assert_eq!(unique.1[2].url, unique.1[1].url);
+        for request in &unique.1 {
+            let header = request.headers.get("authorization").map(String::as_str);
+            if request.method == "GET" {
+                assert!(header.is_none());
+            } else {
+                let header = header.expect("auth");
+                assert!(header.starts_with("Nostr "));
+                assert!(!header.contains("nsec"));
+                assert!(!header.contains(&nsec));
+            }
+            assert!(!request.url.contains("named-prefix"));
+        }
+
+        let blocked = BlobFixture::unique(keys.public_key().to_hex());
+        let monitor = upload_monitor();
+        let get = |key: &str| match key {
+            "BLOB_URL" => "https://blossom-api.smartflow.social/ready".into(),
+            "BLOSSOM_TEST_NSEC" => nsec.clone(),
+            _ => String::new(),
+        };
+        let result = probe_monitor(&monitor, &get, &protocol_context(), &blocked).await;
+        assert_eq!(result.error_class.as_deref(), Some("misconfigured"));
+        assert!(result.summary.contains("SmartFlowSocial"));
+        assert!(blocked.requests.borrow().is_empty());
+    }
+
+    fn upload_monitor() -> MonitorDefinition {
+        protocol_monitor(
+            watchdog_core::CheckKind::Blossom,
+            None,
+            Some(BlossomSpec {
+                url_var: "BLOB_URL".into(),
+                sha256_var: String::new().into(),
+                max_bytes: 65_536,
+                upload: true,
+                identity_var: "BLOSSOM_TEST_NSEC".into(),
+            }),
+        )
+    }
+
+    async fn run_upload(
+        nsec: &str,
+        url: &str,
+        http: BlobFixture,
+    ) -> (CheckResult, Vec<ProbeRequest>) {
+        let monitor = upload_monitor();
+        let get = |key: &str| match key {
+            "BLOB_URL" => url.to_string(),
+            "BLOSSOM_TEST_NSEC" => nsec.to_string(),
+            _ => String::new(),
+        };
+        let result = probe_monitor(&monitor, &get, &protocol_context(), &http).await;
+        (result, http.requests.into_inner())
+    }
+
+    struct BlobFixture {
+        mode: BlobMode,
+        pubkey: String,
+        requests: RefCell<Vec<ProbeRequest>>,
+    }
+
+    enum BlobMode {
+        Refuse(u16),
+        Shared,
+        Unclear,
+        Unique,
+        Mismatch,
+    }
+
+    impl BlobFixture {
+        fn refuse(status: u16) -> Self {
+            Self::new(BlobMode::Refuse(status), String::new())
+        }
+
+        fn shared(pubkey: String) -> Self {
+            Self::new(BlobMode::Shared, pubkey)
+        }
+
+        fn unclear() -> Self {
+            Self::new(BlobMode::Unclear, String::new())
+        }
+
+        fn unique(pubkey: String) -> Self {
+            Self::new(BlobMode::Unique, pubkey)
+        }
+
+        fn mismatch(pubkey: String) -> Self {
+            Self::new(BlobMode::Mismatch, pubkey)
+        }
+
+        fn new(mode: BlobMode, pubkey: String) -> Self {
+            Self {
+                mode,
+                pubkey,
+                requests: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn upload_response(&self, digest: &str, len: usize) -> ProbeResponse {
+            let url = format!("https://fixture.example/named-prefix/{digest}.bin");
+            let mut body = serde_json::json!({
+                "url": url,
+                "sha256": digest,
+                "size": len,
+                "type": "application/octet-stream",
+                "uploaded": 1_725_105_921_u64,
+            });
+            let status = match &self.mode {
+                BlobMode::Refuse(status) => {
+                    return ProbeResponse {
+                        status: *status,
+                        headers: HashMap::new(),
+                        body: Vec::new(),
+                        too_large: false,
+                    };
+                }
+                BlobMode::Shared => {
+                    body["pubkey"] = serde_json::json!(self.pubkey);
+                    body["uploaders"] = serde_json::json!(2);
+                    200
+                }
+                BlobMode::Unclear => 201,
+                BlobMode::Unique | BlobMode::Mismatch => {
+                    body["pubkey"] = serde_json::json!(self.pubkey);
+                    body["uploaders"] = serde_json::json!(1);
+                    201
+                }
+            };
+            ProbeResponse {
+                status,
+                headers: HashMap::new(),
+                body: body.to_string().into_bytes(),
+                too_large: false,
+            }
+        }
+    }
+
+    impl HttpClient for BlobFixture {
+        async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
+            let method = request.method;
+            let bytes = request.body.clone();
+            self.requests.borrow_mut().push(request);
+            match method {
+                "PUT" => {
+                    let digest = watchdog_core::protocol::blossom_digest(&bytes);
+                    Ok(self.upload_response(&digest, bytes.len()))
+                }
+                "GET" => {
+                    let body = if matches!(self.mode, BlobMode::Mismatch) {
+                        b"not-the-uploaded-bytes".to_vec()
+                    } else {
+                        bytes_of_last_put(&self.requests)
+                    };
+                    Ok(ProbeResponse {
+                        status: 200,
+                        headers: HashMap::new(),
+                        body,
+                        too_large: false,
+                    })
+                }
+                "DELETE" => Ok(ProbeResponse {
+                    status: 204,
+                    headers: HashMap::new(),
+                    body: Vec::new(),
+                    too_large: false,
+                }),
+                _ => Err("unexpected blossom method".into()),
+            }
+        }
+    }
+
+    fn bytes_of_last_put(requests: &RefCell<Vec<ProbeRequest>>) -> Vec<u8> {
+        requests
+            .borrow()
+            .iter()
+            .rev()
+            .find(|request| request.method == "PUT")
+            .map(|request| request.body.clone())
+            .unwrap_or_default()
     }
 }
