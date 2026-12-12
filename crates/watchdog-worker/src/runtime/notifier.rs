@@ -8,7 +8,7 @@ use serde_json::Value;
 use watchdog_core::clock::SystemClock;
 use watchdog_core::marmot_conversation::{configured_marmot_accounts, ConversationConfig};
 use watchdog_core::marmot_failure::{Admission, Code, Failure, Stage};
-use watchdog_engine::{deliver_nip17, DeliveryOutcome, Notifier, WebhookRequest};
+use watchdog_engine::{deliver_nip17, DeliveryOutcome, Notifier, SubmissionReply, WebhookRequest};
 use watchdog_notify::MARMOT_ENGINE_STATUS;
 use watchdog_store::OutboxRow;
 use worker::{D1Database, ObjectNamespace};
@@ -261,21 +261,37 @@ impl Notifier for WorkerNotifier {
     }
 
     async fn post_webhook(&self, request: WebhookRequest) -> std::result::Result<u16, String> {
+        self.post_submission(request)
+            .await
+            .map(|reply| reply.status)
+    }
+
+    async fn post_submission(
+        &self,
+        request: WebhookRequest,
+    ) -> std::result::Result<SubmissionReply, String> {
         let headers = request
             .headers
             .into_iter()
             .map(|(name, value)| (name.to_string(), value))
             .collect();
-        bounded_http(
+        let response = bounded_http(
             "POST",
             &request.url,
             &headers,
             Some(request.body.as_bytes()),
             Duration::from_millis(self.request_timeout_ms()),
-            65_536,
+            4_096,
         )
-        .await
-        .map(|response| response.status)
+        .await?;
+        Ok(SubmissionReply {
+            status: response.status,
+            body: if response.too_large {
+                Vec::new()
+            } else {
+                response.body
+            },
+        })
     }
 
     async fn deliver_marmot(&self, row: &OutboxRow, _claim: &str) -> DeliveryOutcome {

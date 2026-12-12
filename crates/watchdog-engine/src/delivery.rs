@@ -64,6 +64,30 @@ pub trait Notifier {
         let _ = request;
         async { Err("webhook_unsupported".to_string()) }
     }
+
+    /// The status and a bounded body. Email uses the body when the provider's
+    /// acceptance is more specific than the status code. The default keeps
+    /// the status and an empty body.
+    fn post_submission(
+        &self,
+        request: WebhookRequest,
+    ) -> impl std::future::Future<Output = Result<SubmissionReply, String>> {
+        async {
+            self.post_webhook(request)
+                .await
+                .map(|status| SubmissionReply {
+                    status,
+                    body: Vec::new(),
+                })
+        }
+    }
+}
+
+/// A submission response. `body` is capped by the runtime and is not stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmissionReply {
+    pub status: u16,
+    pub body: Vec<u8>,
 }
 
 /// Which half of a notification a dispatch pass works on.

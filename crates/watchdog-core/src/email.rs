@@ -93,11 +93,54 @@ pub fn email_submit_url(raw: &str, private_network: bool) -> Option<String> {
     Some(url.to_string())
 }
 
+/// Which submission contract a project uses. Unset stays the generic JSON
+/// body. `resend` is [Resend's send-email API](https://resend.com/docs/api-reference/emails/send-email).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmailProvider {
+    Generic,
+    Resend,
+}
+
+/// `EMAIL_PROVIDER`. An empty value is the generic contract. A name this
+/// binary does not implement configures nothing.
+pub fn email_provider(raw: &str) -> Option<EmailProvider> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "generic" => Some(EmailProvider::Generic),
+        "resend" => Some(EmailProvider::Resend),
+        _ => None,
+    }
+}
+
+/// Resend accepts `POST https://api.resend.com/emails` and nothing else here.
+pub const RESEND_SUBMIT_URL: &str = "https://api.resend.com/emails";
+
+fn resend_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.host_str() == Some("api.resend.com")
+        && parsed.port().is_none()
+        && parsed.path() == "/emails"
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+}
+
 /// Whether this project can be sent mail: a sender, a submission URL, and at
-/// least one mailbox.
+/// least one mailbox. Resend also requires its API token and its own URL.
 pub fn email_configured(get: &impl Fn(&str) -> String, project_id: &str) -> bool {
+    let Some(provider) = email_provider(&get("EMAIL_PROVIDER")) else {
+        return false;
+    };
+    let Some(url) = email_submit_url(&get("EMAIL_SUBMIT_URL"), allows_private(get)) else {
+        return false;
+    };
+    if provider == EmailProvider::Resend
+        && (!resend_url(&url) || token_for(get, project_id).is_none())
+    {
+        return false;
+    }
     email_from(&get("EMAIL_FROM")).is_some()
-        && email_submit_url(&get("EMAIL_SUBMIT_URL"), allows_private(get)).is_some()
         && email_recipients(&get("EMAIL_RECIPIENTS"), project_id).is_some()
 }
 
@@ -107,22 +150,7 @@ pub struct EmailMessage<'a> {
     pub text: &'a str,
 }
 
-/// The JSON submission for one alert. The token, when set, is an
-/// `Authorization` header and is not written into the body.
-pub fn email_request(
-    get: &impl Fn(&str) -> String,
-    project_id: &str,
-    message: &EmailMessage<'_>,
-) -> Result<WebhookRequest, &'static str> {
-    let from = email_from(&get("EMAIL_FROM")).ok_or("email_unavailable")?;
-    let to = email_recipients(&get("EMAIL_RECIPIENTS"), project_id).ok_or("email_unavailable")?;
-    let url = email_submit_url(&get("EMAIL_SUBMIT_URL"), allows_private(get))
-        .ok_or("email_unavailable")?;
-    let mut headers = vec![
-        ("content-type", "application/json".to_string()),
-        ("user-agent", "nostr-watchdog".to_string()),
-        ("x-watchdog-delivery", message.id.to_string()),
-    ];
+fn token_for(get: &impl Fn(&str) -> String, project_id: &str) -> Option<String> {
     let upper = project_id.to_ascii_uppercase().replace('-', "_");
     let specific = get(&format!("EMAIL_SUBMIT_TOKEN_{upper}"));
     let token_raw = if specific.is_empty() {
@@ -130,21 +158,102 @@ pub fn email_request(
     } else {
         specific
     };
-    if let Some(token) = email_token(&token_raw) {
+    email_token(&token_raw)
+}
+
+/// The JSON submission for one alert. The token, when set, is an
+/// `Authorization` header and is not written into the body.
+///
+/// The generic body is `id`, `from`, `to`, `subject`, and `text`, and any
+/// 2xx answer is acceptance of that HTTP call. `EMAIL_PROVIDER=resend` posts
+/// Resend's documented body (`from`, `to`, `subject`, `text`) to
+/// [`RESEND_SUBMIT_URL`] with the alert id in `Idempotency-Key`. Acceptance
+/// is Resend's HTTP 200 with a non-empty `id`. That id means Resend accepted
+/// the API call. It does not mean the mailbox received the message.
+pub fn email_request(
+    get: &impl Fn(&str) -> String,
+    project_id: &str,
+    message: &EmailMessage<'_>,
+) -> Result<WebhookRequest, &'static str> {
+    let provider = email_provider(&get("EMAIL_PROVIDER")).ok_or("email_unavailable")?;
+    let from = email_from(&get("EMAIL_FROM")).ok_or("email_unavailable")?;
+    let to = email_recipients(&get("EMAIL_RECIPIENTS"), project_id).ok_or("email_unavailable")?;
+    let url = email_submit_url(&get("EMAIL_SUBMIT_URL"), allows_private(get))
+        .ok_or("email_unavailable")?;
+    let subject = subject_line(message.text);
+    let text = bounded(message.text, 4096);
+    let mut headers = vec![
+        ("content-type", "application/json".to_string()),
+        ("user-agent", "nostr-watchdog".to_string()),
+    ];
+    let body = match provider {
+        EmailProvider::Generic => {
+            headers.push(("x-watchdog-delivery", message.id.to_string()));
+            json!({
+                "id": message.id,
+                "from": from,
+                "to": to,
+                "subject": subject,
+                "text": text,
+            })
+        }
+        EmailProvider::Resend => {
+            if !resend_url(&url) {
+                return Err("email_unavailable");
+            }
+            let key = idempotency_key(message.id)?;
+            headers.push(("idempotency-key", key.to_string()));
+            json!({
+                "from": from,
+                "to": to,
+                "subject": subject,
+                "text": text,
+            })
+        }
+    };
+    if let Some(token) = token_for(get, project_id) {
         headers.push(("authorization", format!("Bearer {token}")));
+    } else if provider == EmailProvider::Resend {
+        return Err("email_unavailable");
     }
     Ok(WebhookRequest {
         url,
         headers,
-        body: json!({
-            "id": message.id,
-            "from": from,
-            "to": to,
-            "subject": subject_line(message.text),
-            "text": bounded(message.text, 4096),
-        })
-        .to_string(),
+        body: body.to_string(),
     })
+}
+
+fn idempotency_key(id: &str) -> Result<&str, &'static str> {
+    if (1..=256).contains(&id.len()) && !id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        Ok(id)
+    } else {
+        Err("email_unavailable")
+    }
+}
+
+/// Whether this answer is provider acceptance. Generic acceptance is any
+/// 2xx. Resend acceptance is HTTP 200 and a JSON `id`. A 200 without that
+/// id, including an empty body, is not acceptance. Neither result is mailbox
+/// delivery.
+pub fn submission_accepted(provider: EmailProvider, status: u16, body: &[u8]) -> bool {
+    match provider {
+        EmailProvider::Generic => (200..300).contains(&status),
+        EmailProvider::Resend => resend_email_id(status, body).is_some(),
+    }
+}
+
+fn resend_email_id(status: u16, body: &[u8]) -> Option<String> {
+    if status != 200 {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let id = value.get("id")?.as_str()?;
+    if id.is_empty() || id.len() > 256 || id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    Some(id.to_string())
 }
 
 /// A single mailbox: `local@domain`, with no display name.
@@ -299,5 +408,86 @@ mod tests {
         assert_eq!(parsed["id"], "alt_1");
         assert!(email_configured(&vars, "orders"));
         assert!(!email_configured(&vars, "missing"));
+    }
+
+    fn resend_vars(key: &str) -> String {
+        match key {
+            "EMAIL_PROVIDER" => "resend".to_string(),
+            "EMAIL_SUBMIT_URL" => RESEND_SUBMIT_URL.to_string(),
+            _ => vars(key),
+        }
+    }
+
+    #[test]
+    fn resend_posts_its_documented_body_and_accepts_only_an_email_id() {
+        let request = email_request(
+            &resend_vars,
+            "orders",
+            &EmailMessage {
+                id: "alt_1",
+                text: "Orders API readiness is down\nThe check failed.",
+            },
+        )
+        .unwrap();
+        assert_eq!(request.url, RESEND_SUBMIT_URL);
+        assert!(request
+            .headers
+            .iter()
+            .any(|(name, value)| *name == "idempotency-key" && value == "alt_1"));
+        assert!(request
+            .headers
+            .iter()
+            .any(|(name, value)| *name == "authorization" && value == &format!("Bearer {TOKEN}")));
+        assert!(!request.body.contains(TOKEN));
+        assert!(!request.body.contains("alt_1"));
+        let parsed: Value = serde_json::from_str(&request.body).unwrap();
+        let keys: Vec<_> = parsed.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["from", "subject", "text", "to"]);
+        assert_eq!(parsed["from"], "watchdog@example.com");
+        assert_eq!(
+            parsed["to"],
+            json!(["ops@example.com", "oncall@example.com"])
+        );
+        assert_eq!(parsed["subject"], "Orders API readiness is down");
+        assert!(submission_accepted(
+            EmailProvider::Resend,
+            200,
+            br#"{"id":"49a3999c-0ce1-4ea6-ab68-afcd6dc2e794"}"#
+        ));
+        assert!(!submission_accepted(EmailProvider::Resend, 200, b"{}"));
+        assert!(!submission_accepted(EmailProvider::Resend, 200, b""));
+        assert!(!submission_accepted(
+            EmailProvider::Resend,
+            202,
+            br#"{"id":"49a3999c-0ce1-4ea6-ab68-afcd6dc2e794"}"#
+        ));
+        assert!(!submission_accepted(EmailProvider::Resend, 429, b"{}"));
+        assert!(submission_accepted(EmailProvider::Generic, 202, b""));
+        assert!(email_configured(&resend_vars, "orders"));
+        let elsewhere = |key: &str| {
+            if key == "EMAIL_SUBMIT_URL" {
+                "https://mail.example/submit".to_string()
+            } else {
+                resend_vars(key)
+            }
+        };
+        assert!(!email_configured(&elsewhere, "orders"));
+        assert!(email_request(
+            &elsewhere,
+            "orders",
+            &EmailMessage {
+                id: "alt_1",
+                text: "down",
+            },
+        )
+        .is_err());
+        let unnamed = |key: &str| {
+            if key == "EMAIL_PROVIDER" {
+                "postmark".to_string()
+            } else {
+                vars(key)
+            }
+        };
+        assert!(!email_configured(&unnamed, "orders"));
     }
 }
