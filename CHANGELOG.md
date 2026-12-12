@@ -18,7 +18,7 @@
 - Add a `blossom` check that fetches one blob and compares its SHA-256. A missing blob and a digest mismatch are different results. An optional upload sends unique bytes to a fixture with a BUD-11 test identity, fetches them back, and deletes only when the `201` response names that identity as the only uploader. A shared blob, or a response that does not name the owner, is not deleted. The SmartFlowSocial readiness URL is unchanged.
 - Name an Alby Hub Lightning backend and whether its chain source is Electrum, Esplora, or bitcoind. The chain source address is not recorded. A Cashu or Bark backend is not reported as a ready Lightning node.
 - Distinguish a BTCPay Lightning outage from an on-chain processor outage. The check still does not create an invoice.
-- A project may list up to eight NIP-17 recipients. Each receives its own gift wrap, retry, and inbox lookup. Marmot still accepts one recipient.
+- A project may list up to eight NIP-17 recipients. Each receives its own gift wrap, retry, and inbox lookup. Marmot direct conversation still accepts one recipient. An explicit group uses that same list, invites each account, and does not rewrite a stored operation when the list changes.
 - Pass the release smoke-test operator token into the container. The published v0.4.0 tag stays on `974d7f7`.
 
 ## 0.4.0 - 2026-12-12

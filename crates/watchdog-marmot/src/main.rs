@@ -249,7 +249,13 @@ async fn dispatch(session: &Session, request: Value) -> Value {
         "onboard" => {
             let operation_id = text(&request, "operation_id");
             let nsec = text(&request, "nsec");
-            let recipient = text(&request, "recipient");
+            let mut recipients = strings(request.get("recipients"));
+            if recipients.is_empty() {
+                let recipient = text(&request, "recipient");
+                if !recipient.is_empty() {
+                    recipients.push(recipient);
+                }
+            }
             let relays = strings(request.get("relays"));
             let replace = request
                 .get("replace")
@@ -259,7 +265,7 @@ async fn dispatch(session: &Session, request: Value) -> Value {
                 Err("sender_missing".to_string())
             } else {
                 session
-                    .onboard_conversation(&operation_id, nsec, &relays, &recipient, replace, &conversation)
+                    .onboard_conversation(&operation_id, nsec, &relays, &recipients, replace, &conversation)
                     .await
             }
         }

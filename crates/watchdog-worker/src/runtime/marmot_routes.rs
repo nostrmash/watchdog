@@ -192,9 +192,14 @@ pub(super) async fn cloudflare_onboard(
         Ok(identity) => identity,
         Err(error) => return onboard_note(response, error, false),
     };
-    if let Err(error) = notifier.conversation_config(project) {
-        return onboard_note(response, error, false);
-    }
+    let conversation = match notifier.conversation_config(project) {
+        Ok(conversation) => conversation,
+        Err(error) => return onboard_note(response, error, false),
+    };
+    let extras = match notifier.marmot_accounts(project) {
+        Ok(accounts) => accounts.into_iter().skip(1).collect::<Vec<_>>(),
+        Err(error) => return onboard_note(response, error, false),
+    };
     let relays: Vec<&str> = notifier
         .vars
         .get("MARMOT_BOOTSTRAP_RELAYS")
@@ -213,6 +218,8 @@ pub(super) async fn cloudflare_onboard(
         "operationId": operation,
         "projectId": project,
         "recipient": recipient,
+        "extraRecipients": extras,
+        "conversation": conversation,
         "replace": replace,
         "relays": relays,
         "senderSecretHex": secret

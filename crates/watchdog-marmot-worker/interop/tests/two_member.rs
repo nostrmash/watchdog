@@ -416,6 +416,186 @@ async fn a_persisted_group_is_not_onboarded_until_the_welcome_is_accepted() {
     assert!(Session::open(&key, "watchdog", &other.public_key_hex(), &sealed).is_err());
 }
 
+#[tokio::test]
+async fn an_explicit_group_invites_each_account_and_keeps_the_original_binding() {
+    use marmot_worker_runtime::push::{self, Platform, TokenRecord};
+    use nostr::key::{Keys, SecretKey};
+    let relay = "wss://relay.example".to_owned();
+    let cloud = Session::generate().unwrap();
+    let first = OfficialRecipient::generate().unwrap();
+    let second = OfficialRecipient::generate().unwrap();
+    let mut first_package = first.fresh_key_package().await.unwrap();
+    first_package.source = Some(KeyPackageSource {
+        event_id: MessageId::new(vec![0x61; 32]),
+    });
+    let mut second_package = second.fresh_key_package().await.unwrap();
+    second_package.source = Some(KeyPackageSource {
+        event_id: MessageId::new(vec![0x62; 32]),
+    });
+    cloud
+        .configure(
+            "watchdog",
+            &first.public_key_hex(),
+            std::slice::from_ref(&relay),
+            false,
+        )
+        .unwrap();
+    let (unbound, welcomes) = cloud
+        .create_group(
+            "create-unbound",
+            "Alerts",
+            vec![first_package.clone(), second_package.clone()],
+            vec![relay.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(welcomes.len(), 2);
+    assert!(cloud.conversation_membership(&unbound).unwrap().is_none());
+    assert!(cloud
+        .note_explicit_members(&[second.public_key_hex()])
+        .is_err());
+
+    let grouped = Session::generate().unwrap();
+    grouped
+        .configure(
+            "watchdog",
+            &first.public_key_hex(),
+            std::slice::from_ref(&relay),
+            false,
+        )
+        .unwrap();
+    grouped
+        .note_explicit_members(&[second.public_key_hex()])
+        .unwrap();
+    let (group, welcomes) = grouped
+        .create_group(
+            "create-group",
+            "Alerts",
+            vec![first_package, second_package],
+            vec![relay],
+        )
+        .await
+        .unwrap();
+    assert_eq!(welcomes.len(), 2);
+    first.join_welcome(welcomes[0].clone()).await.unwrap();
+    second.join_welcome(welcomes[1].clone()).await.unwrap();
+    assert!(grouped.conversation_membership(&group).unwrap().unwrap() >= 2);
+    assert_eq!(
+        grouped.conversation_profile(&group).unwrap().unwrap().mode,
+        marmot_worker_runtime::MarmotConversationMode::Group
+    );
+    let message = grouped
+        .send_chat("alert-group", &group, "group alert")
+        .await
+        .unwrap();
+    assert_eq!(
+        first.ingest(message.clone()).await.unwrap(),
+        vec!["group alert"]
+    );
+    assert_eq!(second.ingest(message).await.unwrap(), vec!["group alert"]);
+    let stored = grouped
+        .storage()
+        .publication("alert-group")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.recipient_hex, first.public_key_hex());
+    assert!(grouped
+        .note_explicit_members(&["dd".repeat(32)])
+        .unwrap_err()
+        .to_string()
+        .contains("stored operation"));
+    assert_eq!(
+        grouped.binding().unwrap().extra_recipients,
+        vec![second.public_key_hex()]
+    );
+
+    let server = Keys::new(SecretKey::from_slice(&[8u8; 32]).unwrap());
+    let server_hex = hex::encode(server.public_key().to_bytes());
+    let group_hex = hex::encode(group.as_slice());
+    for (recipient, token) in [(&first, &b"device-a"[..]), (&second, &b"device-b"[..])] {
+        let leaf = recipient.own_leaf(&group).unwrap();
+        let encrypted = push::encrypt_token(Platform::Fcm, token, &server_hex).unwrap();
+        let mut record = TokenRecord {
+            group_id_hex: group_hex.clone(),
+            member_id_hex: recipient.public_key_hex(),
+            leaf_index: leaf,
+            platform: Platform::Fcm,
+            token_fingerprint: push::token_fingerprint(Platform::Fcm, token),
+            server_pubkey_hex: server_hex.clone(),
+            relay_hint: Some("wss://relay.example".into()),
+            owner_ts: 11,
+            encrypted_token: encrypted,
+            owner_sig: String::new(),
+            removed: false,
+        };
+        record.owner_sig = push::sign_owner_proof(recipient.keys(), &record, false).unwrap();
+        let content = serde_json::json!({
+            "v": "marmot-push-v1",
+            "tokens": [{
+                "member_id_hex": record.member_id_hex,
+                "leaf_index": record.leaf_index,
+                "platform": "fcm",
+                "token_fingerprint": record.token_fingerprint,
+                "server_pubkey_hex": record.server_pubkey_hex,
+                "relay_hint": record.relay_hint,
+                "encrypted_token": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &record.encrypted_token),
+                "owner_ts": record.owner_ts,
+                "owner_sig": record.owner_sig
+            }]
+        })
+        .to_string();
+        grouped
+            .ingest(recipient.send_app(&group, 447, &content).await.unwrap())
+            .await
+            .unwrap();
+    }
+    let selected = grouped.select_push_tokens(&group).unwrap();
+    assert_eq!(selected.len(), 2);
+    assert!(selected
+        .iter()
+        .any(|wake| wake.member_id_hex == first.public_key_hex()));
+    assert!(selected
+        .iter()
+        .any(|wake| wake.member_id_hex == second.public_key_hex()));
+    let evidence = grouped.recipient_notification_evidence(&group).unwrap();
+    assert_eq!(evidence.len(), 2);
+    assert!(evidence
+        .iter()
+        .all(|row| row["tokens"] == 1 && row["devices"].as_u64().unwrap() >= 1));
+    let retired = first.own_leaf(&group).unwrap();
+    grouped
+        .storage()
+        .retire_leaf(&group_hex, &first.public_key_hex(), retired)
+        .unwrap();
+    let remaining = grouped.select_push_tokens(&group).unwrap();
+    assert!(remaining
+        .iter()
+        .all(|wake| wake.member_id_hex == second.public_key_hex()));
+    assert_eq!(remaining.len(), 1);
+
+    let key = [19u8; 32];
+    let sealed = grouped.seal(&key, "watchdog").unwrap();
+    let restarted = Session::open(&key, "watchdog", &grouped.public_key_hex(), &sealed).unwrap();
+    assert_eq!(
+        restarted.binding().unwrap().recipient_hex,
+        first.public_key_hex()
+    );
+    assert_eq!(
+        restarted.binding().unwrap().extra_recipients,
+        vec![second.public_key_hex()]
+    );
+    assert_eq!(restarted.select_push_tokens(&group).unwrap(), remaining);
+    assert_eq!(
+        restarted
+            .storage()
+            .publication("alert-group")
+            .unwrap()
+            .unwrap()
+            .recipient_hex,
+        first.public_key_hex()
+    );
+}
+
 fn assert_sqlite(storage: &SqliteAccountStorage) {
     let _ = storage;
 }

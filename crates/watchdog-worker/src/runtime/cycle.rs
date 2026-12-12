@@ -189,10 +189,16 @@ pub(super) async fn drive_marmot_lifecycle(
             return;
         }
 
+        let extras = notifier
+            .marmot_accounts(&project.id)
+            .unwrap_or_default()
+            .into_iter()
+            .skip(1)
+            .collect::<Vec<_>>();
         let call = |op, publish| {
             post_marmot(namespace, token, &url, serde_json::json!({
             "op": op, "projectId": project.id, "senderPubkey": sender, "recipient": recipient,
-            "publish": publish, "conversation": conversation,
+            "extraRecipients": extras.clone(), "publish": publish, "conversation": conversation,
         }).to_string(), remaining_timeout(deadline, notifier.timeout_ms))
         };
         let _ = call("establish", false).await;

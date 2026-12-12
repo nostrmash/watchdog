@@ -25,13 +25,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cgka_traits::{GroupId, GroupLifecycleState, SendAcceptDisposition};
 use marmot_app::{
-    AccountSetupRequest, ChatConversationKind, ChatListRow, GroupPushDebugInfo, LocalSendStatus, ManagedAccount, MarmotApp,
-    MarmotAppConfig, MarmotAppRuntime, SelfMembership,
+    AccountSetupRequest, ChatConversationKind, ChatListRow, GroupPushDebugInfo, LocalSendStatus,
+    ManagedAccount, MarmotApp, MarmotAppConfig, MarmotAppRuntime, SelfMembership,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use watchdog_core::group_auth::authorize_group_members;
+use watchdog_core::group_auth::{authorize_explicit_roster, stored_roster_matches};
 use watchdog_core::marmot_conversation::{ConversationConfig, MarmotConversationMode};
 use watchdog_core::marmot_recovery::{
     active_recipient_tokens, advance_phase, bind_stored_identity, classify_push,
@@ -162,7 +162,16 @@ impl Session {
         recipient: &str,
         replace: bool,
     ) -> Result<Value, String> {
-        self.onboard_conversation(operation_id, nsec, relays, recipient, replace, &ConversationConfig::default()).await
+        let recipient = account_list(std::slice::from_ref(&recipient.to_string()))?;
+        self.onboard_conversation(
+            operation_id,
+            nsec,
+            relays,
+            &recipient,
+            replace,
+            &ConversationConfig::default(),
+        )
+        .await
     }
 
     pub async fn onboard_conversation(
@@ -170,7 +179,7 @@ impl Session {
         operation_id: &str,
         nsec: String,
         relays: &[String],
-        recipient: &str,
+        recipients: &[String],
         replace: bool,
         config: &ConversationConfig,
     ) -> Result<Value, String> {
@@ -178,12 +187,17 @@ impl Session {
         if !operation_token(operation_id) {
             return Err("operation_id_invalid".to_string());
         }
-        let recipient = account_hex(recipient)?;
+        let recipients = account_list(recipients)?;
+        if recipients.len() > 1 && config.mode != MarmotConversationMode::Group {
+            return Err("multiple_recipient_accounts_unsupported".into());
+        }
+        let recipient = recipients[0].clone();
         let expected = public_key_hex(&nsec)?;
         let existing = self.read_onboard(operation_id)?;
         if let Some(record) = existing.as_ref() {
             if record.get("recipient").and_then(Value::as_str) != Some(recipient.as_str())
                 || record.get("replace").and_then(Value::as_bool) != Some(replace)
+                || !stored_roster_matches(recorded_recipients(record).as_deref(), &recipients)
             {
                 return Err("operation_identity_mismatch".to_string());
             }
@@ -205,8 +219,13 @@ impl Session {
                 }
                 return Ok(value);
             }
-            let recorded = record.get("conversation").cloned().map(serde_json::from_value)
-                .transpose().map_err(|_| "boundary_corrupt")?.unwrap_or_default();
+            let recorded = record
+                .get("conversation")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| "boundary_corrupt")?
+                .unwrap_or_default();
             if config != &recorded {
                 return Err("onboarding_conversation_configuration_changed".into());
             }
@@ -226,13 +245,16 @@ impl Session {
             }
             saved
         } else {
-            self.write_onboard(&json!({
-                "operation_id": operation_id,
-                "recipient": recipient,
-                "replace": replace,
-                "conversation": config,
-                "phase": "importing"
-            }))?;
+            self.write_onboard(&stamp_roster(
+                json!({
+                    "operation_id": operation_id,
+                    "recipient": recipient,
+                    "replace": replace,
+                    "conversation": config,
+                    "phase": "importing"
+                }),
+                &recipients,
+            ))?;
             match self.import_sender(nsec, relays).await {
                 Ok(account) => account,
                 Err(error)
@@ -245,25 +267,37 @@ impl Session {
                 Err(error) => return Err(error),
             }
         };
-        self.write_onboard(&json!({
-            "operation_id": operation_id,
-            "account": account,
-            "recipient": recipient,
-            "replace": replace,
-            "conversation": config,
-            "phase": "intending"
-        }))?;
-        let group = self.establish_active(&account, &recipient, replace, config).await?;
-        let value = json!({
-            "operation_id": operation_id,
-            "account": account,
-            "recipient": recipient,
-            "group": group,
-            "replace": replace,
-            "conversation": config,
-            "phase": "established",
-            "reused": false
-        });
+        self.write_onboard(&stamp_roster(
+            json!({
+                "operation_id": operation_id,
+                "account": account,
+                "recipient": recipient,
+                "replace": replace,
+                "conversation": config,
+                "phase": "intending"
+            }),
+            &recipients,
+        ))?;
+        let group = if recipients.len() == 1 {
+            self.establish_active(&account, &recipient, replace, config)
+                .await?
+        } else {
+            self.establish_explicit_group(&account, &recipients, config)
+                .await?
+        };
+        let value = stamp_roster(
+            json!({
+                "operation_id": operation_id,
+                "account": account,
+                "recipient": recipient,
+                "group": group,
+                "replace": replace,
+                "conversation": config,
+                "phase": "established",
+                "reused": false
+            }),
+            &recipients,
+        );
         self.write_onboard(&value)?;
         Ok(value)
     }
@@ -332,12 +366,17 @@ impl Session {
                 }
             }
         }
-        let profile = if group.is_empty() { None } else {
-            self.conversation_profile(&account, group)?.and_then(row_profile)
+        let profile = if group.is_empty() {
+            None
+        } else {
+            self.conversation_profile(&account, group)?
+                .and_then(row_profile)
         };
         let canonical = identity["group_available"] == true;
         let welcome_accepted = if canonical && profile.is_some() {
-            self.group_was_accepted(&account, group).await.unwrap_or(false)
+            self.group_was_accepted(&account, group)
+                .await
+                .unwrap_or(false)
         } else {
             false
         };
@@ -353,12 +392,25 @@ impl Session {
         }))
     }
 
-    pub async fn conversation_readiness(&self, account: &str, recipient: &str, group: &str, config: &ConversationConfig) -> Result<Value, String> {
+    pub async fn conversation_readiness(
+        &self,
+        account: &str,
+        recipient: &str,
+        group: &str,
+        config: &ConversationConfig,
+    ) -> Result<Value, String> {
         let account = account_hex(account)?;
         let recipient = account_hex(recipient)?;
-        let group = self.active_conversation(&account, &recipient, group).unwrap_or_default();
+        let group = self
+            .active_conversation(&account, &recipient, group)
+            .unwrap_or_default();
         let readiness = self.readiness(&account, &recipient, &group).await?;
-        let profile = if group.is_empty() { None } else { self.conversation_profile(&account, &group)?.and_then(row_profile) };
+        let profile = if group.is_empty() {
+            None
+        } else {
+            self.conversation_profile(&account, &group)?
+                .and_then(row_profile)
+        };
         Ok(json!({
             "configuredConversationMode": config.mode,
             "activeConversationMode": readiness["activeConversationMode"],
@@ -380,7 +432,8 @@ impl Session {
         _name: &str,
         members: &[String],
     ) -> Result<String, String> {
-        self.create_conversation(account, members, &ConversationConfig::default()).await
+        self.create_conversation(account, members, &ConversationConfig::default())
+            .await
     }
 
     pub async fn create_conversation(
@@ -390,30 +443,98 @@ impl Session {
         config: &ConversationConfig,
     ) -> Result<String, String> {
         let account = account_hex(account)?;
-        let peer = only_recipient(members)?;
         config.validate()?;
+        if members.len() != 1 {
+            return self
+                .establish_explicit_group(&account, members, config)
+                .await;
+        }
+        let peer = only_recipient(members)?;
         self.establish_active(&account, &peer, false, config).await
+    }
+
+    async fn establish_explicit_group(
+        &self,
+        account: &str,
+        members: &[String],
+        config: &ConversationConfig,
+    ) -> Result<String, String> {
+        if config.mode != MarmotConversationMode::Group {
+            return Err("multiple_recipient_accounts_unsupported".into());
+        }
+        let peers = account_list(members)?;
+        if peers.len() < 2 {
+            return Err("exactly_one_recipient_account_required".into());
+        }
+        if peers.iter().any(|peer| peer == account) {
+            return Err("distinct_recipient_required".into());
+        }
+        let key = explicit_group_key(account, &peers);
+        if let ConversationState::Established(saved) = self.conversation_state(&key)? {
+            self.authorize_roster(account, &saved, &peers).await?;
+            return Ok(saved);
+        }
+        let refs = peers.iter().map(String::as_str).collect::<Vec<_>>();
+        let rows = self.runtime.chat_list(account, true).map_err(safe_error)?;
+        for row in rows {
+            if row.group_name != config.name
+                || row.conversation_kind != ChatConversationKind::Group
+                || row.lifecycle_state == GroupLifecycleState::Disbanded
+                || row.disbanding
+                || row.leave_requested_at_ms.is_some()
+                || row.self_membership != SelfMembership::Member
+                || row.pending_confirmation
+            {
+                continue;
+            }
+            let observed = self.member_ids(account, &row.group_id_hex).await?;
+            if authorize_explicit_roster(&observed, account, &refs).is_ok() {
+                self.remember_explicit_group(&key, &row.group_id_hex, &peers)?;
+                return Ok(row.group_id_hex);
+            }
+        }
+        self.mark_intending(&key)?;
+        let created = self
+            .runtime
+            .create_group_detailed(account, &config.name, &peers, None)
+            .await
+            .map_err(safe_error)?;
+        let group = created
+            .operation
+            .ok_or_else(|| "no_eligible_member".to_string())?;
+        let id = group.group_id.to_string();
+        self.remember_explicit_group(&key, &id, &peers)?;
+        Ok(id)
     }
 
     pub async fn reonboard(&self, account: &str, members: &[String]) -> Result<String, String> {
         let account = account_hex(account)?;
         let peer = only_recipient(members)?;
-        self.establish_active(&account, &peer, true, &ConversationConfig::default()).await
+        self.establish_active(&account, &peer, true, &ConversationConfig::default())
+            .await
     }
 
     async fn establish_active(
-        &self, account: &str, peer: &str, replace: bool, config: &ConversationConfig,
+        &self,
+        account: &str,
+        peer: &str,
+        replace: bool,
+        config: &ConversationConfig,
     ) -> Result<String, String> {
         let key = conversation_key(account, peer);
         if let ConversationState::Established(saved) = self.conversation_state(&key)? {
-            if let Some(actual) = self.conversation_profile(account, &saved)?.and_then(row_profile) {
+            if let Some(actual) = self
+                .conversation_profile(account, &saved)?
+                .and_then(row_profile)
+            {
                 if actual != *config {
                     self.authorize_send(account, &saved, peer).await?;
                     return Ok(saved);
                 }
             }
         }
-        self.establish_conversation(account, peer, &key, config, replace).await
+        self.establish_conversation(account, peer, &key, config, replace)
+            .await
     }
 
     async fn establish_conversation(
@@ -523,14 +644,22 @@ impl Session {
         }
     }
 
-    async fn lookup_named(&self, account: &str, peer: &str, name: &str) -> Result<(ConversationLookup, Option<String>), String> {
+    async fn lookup_named(
+        &self,
+        account: &str,
+        peer: &str,
+        name: &str,
+    ) -> Result<(ConversationLookup, Option<String>), String> {
         let rows = self.runtime.chat_list(account, true).map_err(safe_error)?;
         let mut candidates = Vec::new();
         let mut awaiting_projection = false;
         for row in rows {
-            if row.group_name != name || row.conversation_kind != ChatConversationKind::Group
-                || row.lifecycle_state == GroupLifecycleState::Disbanded || row.disbanding
-                || row.leave_requested_at_ms.is_some() || row.self_membership != SelfMembership::Member
+            if row.group_name != name
+                || row.conversation_kind != ChatConversationKind::Group
+                || row.lifecycle_state == GroupLifecycleState::Disbanded
+                || row.disbanding
+                || row.leave_requested_at_ms.is_some()
+                || row.self_membership != SelfMembership::Member
             {
                 continue;
             }
@@ -539,7 +668,7 @@ impl Session {
                 continue;
             }
             let members = self.member_ids(account, &row.group_id_hex).await?;
-            if authorize_group_members(&members, account, peer).is_ok() {
+            if authorize_explicit_roster(&members, account, &[peer]).is_ok() {
                 candidates.push((row.activity_sort_at, row.group_id_hex));
             }
         }
@@ -553,13 +682,25 @@ impl Session {
         }
     }
 
-    fn conversation_profile(&self, account: &str, group: &str) -> Result<Option<ChatListRow>, String> {
-        self.runtime.chat_list_row(account, group).map_err(safe_error)
+    fn conversation_profile(
+        &self,
+        account: &str,
+        group: &str,
+    ) -> Result<Option<ChatListRow>, String> {
+        self.runtime
+            .chat_list_row(account, group)
+            .map_err(safe_error)
     }
 
     pub async fn migrate(
-        &self, action: &str, project: &str, id: &str, account: &str, recipient: &str,
-        fallback_group: &str, config: &ConversationConfig,
+        &self,
+        action: &str,
+        project: &str,
+        id: &str,
+        account: &str,
+        recipient: &str,
+        fallback_group: &str,
+        config: &ConversationConfig,
     ) -> Result<Value, String> {
         if !operation_token(project) || !operation_token(id) {
             return Err("migration_operation_id_invalid".into());
@@ -576,7 +717,8 @@ impl Session {
             }
             if record.phase != MigrationPhase::Pending {
                 let mut view = migration_view(id, record);
-                view["activeConversationId"] = json!(self.active_conversation(&account, &recipient, fallback_group)?);
+                view["activeConversationId"] =
+                    json!(self.active_conversation(&account, &recipient, fallback_group)?);
                 return Ok(view);
             }
         }
@@ -591,14 +733,20 @@ impl Session {
             if self.pending_migration(&account, &recipient)?.is_some() {
                 return Err("another_migration_is_pending".into());
             }
-            let actual = self.conversation_profile(&account, &source)?.and_then(row_profile)
+            let actual = self
+                .conversation_profile(&account, &source)?
+                .and_then(row_profile)
                 .ok_or("conversation_projection_unavailable")?;
             if actual == *config {
                 return Err("active_conversation_matches_configuration".into());
             }
             let record = ConversationMigration {
-                account: account.clone(), recipient: recipient.clone(), source: source.clone(),
-                target: None, config: config.clone(), phase: MigrationPhase::Pending,
+                account: account.clone(),
+                recipient: recipient.clone(),
+                source: source.clone(),
+                target: None,
+                config: config.clone(),
+                phase: MigrationPhase::Pending,
             };
             self.write_migration(&key, &record, None)?;
             saved = Some(record);
@@ -609,7 +757,9 @@ impl Session {
         }
         if action == "prepare" && record.target.is_none() {
             let slot = format!("candidate:{key}");
-            let target = self.establish_conversation(&account, &recipient, &slot, config, false).await?;
+            let target = self
+                .establish_conversation(&account, &recipient, &slot, config, false)
+                .await?;
             if target == source {
                 return Err("migration_conversation_mismatch".into());
             }
@@ -627,22 +777,35 @@ impl Session {
             return Ok(view);
         }
         let target_ready = readiness["conversationReady"] == true
-            && readiness["active_recipient_tokens"].as_i64().is_some_and(|count| count > 0)
-            && self.conversation_profile(&account, &target)?.and_then(row_profile).as_ref() == Some(config);
+            && readiness["active_recipient_tokens"]
+                .as_i64()
+                .is_some_and(|count| count > 0)
+            && self
+                .conversation_profile(&account, &target)?
+                .and_then(row_profile)
+                .as_ref()
+                == Some(config);
         if !target_ready {
             view["blockedBy"] = json!("migration_target_not_ready");
             return Ok(view);
         }
-        let test_id = format!("migration-test:{}", payload_hash(&format!("{project}:{id}")));
+        let test_id = format!(
+            "migration-test:{}",
+            payload_hash(&format!("{project}:{id}"))
+        );
         if action == "test" {
             let text = format!("Watchdog {project} conversation migration test ({id}).");
-            view["test"] = self.send_in_project(&test_id, project, &account, &target, &text, &[recipient]).await?;
+            view["test"] = self
+                .send_in_project(&test_id, project, &account, &target, &text, &[recipient])
+                .await?;
             return Ok(view);
         }
         if action != "commit" {
             return Err("invalid_migration_action".into());
         }
-        if !self.read_binding(&test_id)?.is_some_and(|test| test["group"] == target && test["message_state"] == "relay_accepted") {
+        if !self.read_binding(&test_id)?.is_some_and(|test| {
+            test["group"] == target && test["message_state"] == "relay_accepted"
+        }) {
             view["blockedBy"] = json!("migration_test_pending");
             return Ok(view);
         }
@@ -657,8 +820,15 @@ impl Session {
         Ok(view)
     }
 
-    fn active_conversation(&self, account: &str, recipient: &str, fallback: &str) -> Result<String, String> {
-        if let ConversationState::Established(group) = self.conversation_state(&conversation_key(account, recipient))? {
+    fn active_conversation(
+        &self,
+        account: &str,
+        recipient: &str,
+        fallback: &str,
+    ) -> Result<String, String> {
+        if let ConversationState::Established(group) =
+            self.conversation_state(&conversation_key(account, recipient))?
+        {
             Ok(group)
         } else {
             normalize_group(fallback)
@@ -666,25 +836,57 @@ impl Session {
     }
 
     pub async fn deliver(
-        &self, alert: &str, project: &str, account: &str, fallback_group: &str, text: &str, allow: &[String],
+        &self,
+        alert: &str,
+        project: &str,
+        account: &str,
+        fallback_group: &str,
+        text: &str,
+        allow: &[String],
     ) -> Result<Value, String> {
         if alert.starts_with("migration-test:") {
             return Err("alert_id_reserved_for_migration".into());
         }
         let account = account_hex(account)?;
-        let recipient = only_recipient(allow)?;
+        let recipients = account_list(allow)?;
+        let recipient = recipients[0].clone();
         let group = match self.read_binding(alert)? {
-            Some(row) if row["disposition"] != "released" =>
-                row["group"].as_str().ok_or("alert_identity_mismatch")?.to_owned(),
+            Some(row) if row["disposition"] != "released" => row["group"]
+                .as_str()
+                .ok_or("alert_identity_mismatch")?
+                .to_owned(),
             _ if self.started(alert)? => normalize_group(fallback_group)?,
-            _ => self.active_conversation(&account, &recipient, fallback_group)?,
+            _ if recipients.len() == 1 => {
+                self.active_conversation(&account, &recipient, fallback_group)?
+            }
+            _ => self.active_explicit(&account, &recipients, fallback_group)?,
         };
-        self.send_in_project(alert, project, &account, &group, text, &[recipient]).await
+        self.send_in_project(alert, project, &account, &group, text, &recipients)
+            .await
+    }
+
+    fn active_explicit(
+        &self,
+        account: &str,
+        recipients: &[String],
+        fallback: &str,
+    ) -> Result<String, String> {
+        if let ConversationState::Established(group) =
+            self.conversation_state(&explicit_group_key(account, recipients))?
+        {
+            Ok(group)
+        } else {
+            normalize_group(fallback)
+        }
     }
 
     fn read_migration(&self, key: &str) -> Result<Option<ConversationMigration>, String> {
-        self.conversations()?.get(key).cloned().map(serde_json::from_value)
-            .transpose().map_err(|_| "boundary_corrupt".into())
+        self.conversations()?
+            .get(key)
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| "boundary_corrupt".into())
     }
 
     fn pending_migration(&self, account: &str, recipient: &str) -> Result<Option<Value>, String> {
@@ -694,21 +896,35 @@ impl Session {
             if !key.starts_with("migration:") {
                 continue;
             }
-            let record: ConversationMigration = serde_json::from_value(value.clone()).map_err(|_| "boundary_corrupt")?;
-            if record.account == account && record.recipient == recipient && record.phase == MigrationPhase::Pending {
-                let (_, id) = key["migration:".len()..].split_once(':').ok_or("boundary_corrupt")?;
+            let record: ConversationMigration =
+                serde_json::from_value(value.clone()).map_err(|_| "boundary_corrupt")?;
+            if record.account == account
+                && record.recipient == recipient
+                && record.phase == MigrationPhase::Pending
+            {
+                let (_, id) = key["migration:".len()..]
+                    .split_once(':')
+                    .ok_or("boundary_corrupt")?;
                 return Ok(Some(migration_view(id, &record)));
             }
         }
         Ok(None)
     }
 
-    fn write_migration(&self, key: &str, record: &ConversationMigration, active_key: Option<&str>) -> Result<(), String> {
+    fn write_migration(
+        &self,
+        key: &str,
+        record: &ConversationMigration,
+        active_key: Option<&str>,
+    ) -> Result<(), String> {
         let mut document = self.conversations()?;
         let records = document.as_object_mut().ok_or("boundary_corrupt")?;
         records.insert(key.to_owned(), json!(record));
         if let Some(active_key) = active_key {
-            records.insert(active_key.to_owned(), json!({"group_id": record.target, "phase": "established"}));
+            records.insert(
+                active_key.to_owned(),
+                json!({"group_id": record.target, "phase": "established"}),
+            );
         }
         journal::atomic_json(&self.conversation_path(), &document)
     }
@@ -771,11 +987,13 @@ impl Session {
         let account = account_hex(account)?;
         let group_hex = normalize_group(group_hex)?;
         let group = group_id(&group_hex)?;
-        let recipient = only_recipient(allow)?;
+        let recipients = account_list(allow)?;
+        let recipient = recipients[0].clone();
         let payload = payload_hash(text);
         let binding = self.read_binding(alert_id)?;
         if let Some(value) = binding.as_ref() {
             if !journal_identity_matches(value, project, &account, &recipient, &group_hex, &payload)
+                || !stored_roster_matches(recorded_recipients(value).as_deref(), &recipients)
             {
                 return Err("alert_identity_mismatch".to_string());
             }
@@ -839,32 +1057,35 @@ impl Session {
                 if stored_phase.is_some() {
                     return Err("operation_already_recorded".to_string());
                 }
-                self.authorize_send(&account, &group_hex, &recipient)
+                self.authorize_roster(&account, &group_hex, &recipients)
                     .await?;
-                let intent = json!({
-                    "operation_id": alert_id,
-                    "project": project,
-                    "account": account,
-                    "recipient": recipient,
-                    "group": group_hex,
-                    "operation_type": "application_message",
-                    "payload_sha256": payload,
-                    "disposition": "submitting",
-                    "message_phase": "prepared",
-                    "message_state": "prepared",
-                    "published": 0,
-                    "message_ids": [],
-                    "message_event_id": Value::Null,
-                    "push": "unknown",
-                    "push_state": "unknown",
-                    "push_event_id": Value::Null,
-                    "push_evidence": "intent_recorded",
-                    "push_error": Value::Null,
-                    "push_attempts": Value::Null,
-                    "hold": true,
-                    "preserve_message": true,
-                    "terminal": false
-                });
+                let intent = stamp_roster(
+                    json!({
+                        "operation_id": alert_id,
+                        "project": project,
+                        "account": account,
+                        "recipient": recipient,
+                        "group": group_hex,
+                        "operation_type": "application_message",
+                        "payload_sha256": payload,
+                        "disposition": "submitting",
+                        "message_phase": "prepared",
+                        "message_state": "prepared",
+                        "published": 0,
+                        "message_ids": [],
+                        "message_event_id": Value::Null,
+                        "push": "unknown",
+                        "push_state": "unknown",
+                        "push_event_id": Value::Null,
+                        "push_evidence": "intent_recorded",
+                        "push_error": Value::Null,
+                        "push_attempts": Value::Null,
+                        "hold": true,
+                        "preserve_message": true,
+                        "terminal": false
+                    }),
+                    &recipients,
+                );
                 self.write_record(alert_id, &intent)?;
                 crash_after("intent")?;
                 if let Err(error) = self
@@ -924,6 +1145,16 @@ impl Session {
         group_hex: &str,
         recipient: &str,
     ) -> Result<(), String> {
+        self.authorize_roster(account, group_hex, &[recipient.to_string()])
+            .await
+    }
+
+    async fn authorize_roster(
+        &self,
+        account: &str,
+        group_hex: &str,
+        recipients: &[String],
+    ) -> Result<(), String> {
         let members = self.member_accounts(account, group_hex).await?;
         let ids: Vec<String> = members
             .into_iter()
@@ -934,10 +1165,15 @@ impl Session {
         // the kind-9 message and the current member set in one transaction.
         // A failed or unusable roster refuses the send. A roster that passes
         // can still change before the worker encrypts.
-        authorize_group_members(&ids, account, recipient)?;
-        let row = self.conversation_profile(account, group_hex)?.ok_or("conversation_projection_unavailable")?;
-        if row.disbanding || row.lifecycle_state == GroupLifecycleState::Disbanded
-            || row.self_membership != SelfMembership::Member || row.leave_requested_at_ms.is_some()
+        let refs = recipients.iter().map(String::as_str).collect::<Vec<_>>();
+        authorize_explicit_roster(&ids, account, &refs)?;
+        let row = self
+            .conversation_profile(account, group_hex)?
+            .ok_or("conversation_projection_unavailable")?;
+        if row.disbanding
+            || row.lifecycle_state == GroupLifecycleState::Disbanded
+            || row.self_membership != SelfMembership::Member
+            || row.leave_requested_at_ms.is_some()
             || row_profile(row).is_none()
         {
             return Err("conversation_not_reusable".to_string());
@@ -1003,16 +1239,29 @@ impl Session {
             (disposition, message_ids)
         };
         let message_published = disposition == "published";
+        let roster = previous
+            .and_then(recorded_recipients)
+            .unwrap_or_else(|| vec![recipient.to_string()]);
+        let mut per_recipient = Vec::new();
         let tokens = if message_published {
-            match self.recipient_token_count(account, group, recipient).await {
-                Ok(count) => count,
-                Err(_) => -1,
+            let mut total = 0_i64;
+            for id in &roster {
+                match self.recipient_token_count(account, group, id).await {
+                    Ok(count) => {
+                        total = total.saturating_add(count);
+                        per_recipient.push(json!({"account": id, "tokens": count}));
+                    }
+                    Err(_) => {
+                        total = -1;
+                        break;
+                    }
+                }
             }
+            total
         } else {
             0
         };
         let _ = push_trace::operation_push_failure();
-        let _ = previous;
         let (push, evidence) = classify_push(message_published, tokens);
         let stored_project = previous
             .and_then(|value| value.get("project"))
@@ -1048,6 +1297,10 @@ impl Session {
                 .cloned()
                 .unwrap_or(Value::Null);
             object.insert("message_event_id".to_string(), first);
+            if roster.len() > 1 {
+                object.insert("recipients".to_string(), json!(roster));
+                object.insert("recipient_tokens".to_string(), json!(per_recipient));
+            }
         }
         self.finish_record(value, prior)
     }
@@ -1393,14 +1646,53 @@ impl Session {
     }
 
     fn remember_group(&self, key: &str, group: &str) -> Result<(), String> {
+        self.remember_explicit_group(key, group, &[])
+    }
+
+    fn remember_explicit_group(
+        &self,
+        key: &str,
+        group: &str,
+        recipients: &[String],
+    ) -> Result<(), String> {
         let mut value = self.conversations()?;
         if let Some(object) = value.as_object_mut() {
             object.insert(
                 key.to_owned(),
-                json!({"group_id": group, "phase": "established"}),
+                stamp_roster(
+                    json!({"group_id": group, "phase": "established"}),
+                    recipients,
+                ),
             );
         }
         journal::atomic_json(&self.conversation_path(), &value)
+    }
+
+    fn roster_for_group(&self, account: &str, group: &str, hinted: &str) -> Vec<String> {
+        let hinted = hinted.to_ascii_lowercase();
+        let Ok(document) = self.conversations() else {
+            return vec![hinted];
+        };
+        let Some(records) = document.as_object() else {
+            return vec![hinted];
+        };
+        for (key, value) in records {
+            if !key.starts_with(&format!("{account}:")) {
+                continue;
+            }
+            let Some(saved) = value.get("group_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if !saved.eq_ignore_ascii_case(group) {
+                continue;
+            }
+            if let Some(roster) = recorded_recipients(value) {
+                if roster.iter().any(|id| id.eq_ignore_ascii_case(&hinted)) {
+                    return roster;
+                }
+            }
+        }
+        vec![hinted]
     }
 
     fn mark_intending(&self, key: &str) -> Result<(), String> {
@@ -1554,7 +1846,9 @@ impl Session {
                         .filter(|(_, devices)| *devices > 0)
                         .map(|(id, _)| id)
                         .collect();
-                    Some(authorize_group_members(&ids, account, recipient).is_ok())
+                    let roster = self.roster_for_group(account, group, recipient);
+                    let refs = roster.iter().map(String::as_str).collect::<Vec<_>>();
+                    Some(authorize_explicit_roster(&ids, account, &refs).is_ok())
                 }
                 Err(_) => Some(false),
             }
@@ -1871,13 +2165,70 @@ fn only_recipient(members: &[String]) -> Result<String, String> {
     account_hex(peer)
 }
 
+fn account_list(members: &[String]) -> Result<Vec<String>, String> {
+    if members.is_empty() || members.len() > 8 {
+        return Err(if members.is_empty() {
+            "exactly_one_recipient_account_required"
+        } else {
+            "recipient_limit"
+        }
+        .into());
+    }
+    let mut peers = Vec::new();
+    for member in members {
+        let peer = account_hex(member)?;
+        if peers.iter().any(|item| item == &peer) {
+            continue;
+        }
+        peers.push(peer);
+    }
+    if peers.is_empty() {
+        return Err("exactly_one_recipient_account_required".into());
+    }
+    Ok(peers)
+}
+
+fn recorded_recipients(value: &Value) -> Option<Vec<String>> {
+    value
+        .get("recipients")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|item| item.to_ascii_lowercase())
+                .collect()
+        })
+}
+
+fn stamp_roster(mut value: Value, recipients: &[String]) -> Value {
+    if recipients.len() > 1 {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("recipients".to_string(), json!(recipients));
+        }
+    }
+    value
+}
+
+fn explicit_group_key(account: &str, recipients: &[String]) -> String {
+    let mut peers: Vec<String> = recipients
+        .iter()
+        .map(|id| id.to_ascii_lowercase())
+        .collect();
+    peers.sort();
+    format!("{account}:group:{}", peers.join(","))
+}
+
 fn row_profile(row: ChatListRow) -> Option<ConversationConfig> {
     let mode = match row.conversation_kind {
         ChatConversationKind::Direct => MarmotConversationMode::Direct,
         ChatConversationKind::Group => MarmotConversationMode::Group,
         ChatConversationKind::Unknown => return None,
     };
-    Some(ConversationConfig { mode, name: row.group_name.trim().to_owned() })
+    Some(ConversationConfig {
+        mode,
+        name: row.group_name.trim().to_owned(),
+    })
 }
 
 fn conversation_key(account: &str, peer: &str) -> String {
@@ -2140,13 +2491,33 @@ mod admission_tests {
             "a legacy row was bound to a newly configured recipient"
         );
     }
+
+    #[test]
+    fn a_historical_operation_does_not_grow_into_a_group() {
+        let historical = json!({"recipient": "aa"});
+        let many = vec!["aa".to_string(), "bb".to_string()];
+        assert!(super::recorded_recipients(&historical).is_none());
+        assert!(!watchdog_core::group_auth::stored_roster_matches(
+            None, &many
+        ));
+        let stored = super::stamp_roster(historical, &many);
+        let recorded = super::recorded_recipients(&stored).unwrap();
+        assert!(watchdog_core::group_auth::stored_roster_matches(
+            Some(&recorded),
+            &vec!["bb".to_string(), "aa".to_string()],
+        ));
+        assert!(!watchdog_core::group_auth::stored_roster_matches(
+            Some(&recorded),
+            &["aa".to_string()],
+        ));
+    }
 }
 
 #[cfg(test)]
 mod contract_tests {
     use super::operation_contract;
     use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+    use serde_json::{json, Value};
     use watchdog_core::marmot_recovery::{advance_phase, PhaseAttempts};
 
     const NOW: i64 = 1_700_000_000_000;

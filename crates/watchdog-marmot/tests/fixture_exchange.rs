@@ -756,9 +756,9 @@ async fn named_exchange() {
     let group_config = ConversationConfig { mode: MarmotConversationMode::Group, name: "SmartFlowSocial Alerts".into() };
     let direct = ConversationConfig::default();
     let nsec = sender.secret_key().to_bech32().unwrap();
-    let first = helper.onboard_conversation("named-initial", nsec.clone(), &relays, &peer, false, &group_config).await.unwrap();
+    let first = helper.onboard_conversation("named-initial", nsec.clone(), &relays, std::slice::from_ref(&peer), false, &group_config).await.unwrap();
     let group = first["group"].as_str().unwrap();
-    let repeated = helper.onboard_conversation("named-repeat", nsec, &relays, &peer, false, &direct).await.unwrap();
+    let repeated = helper.onboard_conversation("named-repeat", nsec, &relays, std::slice::from_ref(&peer), false, &direct).await.unwrap();
     assert_eq!(repeated["group"], group);
     for _ in 0..15 {
         sync_recipient(&receiver).await;

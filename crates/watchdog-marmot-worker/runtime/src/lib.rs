@@ -199,6 +199,40 @@ impl Session {
         Ok(reused)
     }
 
+    /// Records the other accounts of an explicit group.
+    ///
+    /// The primary recipient stays the original operation binding. A different
+    /// list is refused once a group exists, so a later catalog edit cannot
+    /// rewrite that group.
+    pub fn note_explicit_members(&self, extras: &[String]) -> Result<(), SessionError> {
+        let sender = self.public_key_hex();
+        let binding = self.binding()?;
+        let mut normalized = Vec::new();
+        for extra in extras {
+            let extra = extra.trim().to_ascii_lowercase();
+            if extra.len() != 64 || !extra.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                return Err(SessionError::Engine("explicit group member is invalid".into()));
+            }
+            if extra == sender || extra == binding.recipient_hex || normalized.iter().any(|item| item == &extra) {
+                return Err(SessionError::Engine("explicit group member is not distinct".into()));
+            }
+            normalized.push(extra);
+        }
+        if normalized.len() > 7 {
+            return Err(SessionError::Engine("explicit group is too large".into()));
+        }
+        if normalized == binding.extra_recipients {
+            return Ok(());
+        }
+        if binding.group_id_hex.is_some() {
+            return Err(SessionError::Engine("explicit group membership does not match the stored operation".into()));
+        }
+        let mut next = binding;
+        next.extra_recipients = normalized;
+        self.storage.set_binding(next, false).map_err(map_storage)?;
+        Ok(())
+    }
+
     pub async fn fresh_key_package(&self) -> Result<KeyPackage, SessionError> {
         let mut engine = self.engine()?;
         let package = engine.fresh_key_package().await.map_err(map_engine)?;
@@ -339,11 +373,13 @@ impl Session {
             .ok_or_else(|| SessionError::Engine("committed conversation roster is unavailable".into()))?;
         let accounts = roster.members.ids().iter().map(|member| hex::encode(member.as_slice())).collect::<Vec<_>>();
         let sender = self.public_key_hex();
-        if watchdog_core::group_auth::authorize_group_members(&accounts, &sender, &binding.recipient_hex).is_err()
-            || watchdog_core::group_auth::authorize_group_members(&members, &sender, &binding.recipient_hex).is_err() {
+        let recipients = authorized_recipient_hexes(&binding);
+        let refs = recipients.iter().map(String::as_str).collect::<Vec<_>>();
+        if watchdog_core::group_auth::authorize_explicit_roster(&accounts, &sender, &refs).is_err()
+            || watchdog_core::group_auth::authorize_explicit_roster(&members, &sender, &refs).is_err() {
             return Ok(None);
         }
-        Ok(Some(members.iter().filter(|member| *member == &binding.recipient_hex).count()))
+        Ok(Some(members.iter().filter(|member| recipients.iter().any(|id| id == *member)).count()))
     }
 
     pub fn reusable_conversation(&self, config: &ConversationConfig, excluding: Option<&str>) -> Result<Option<GroupId>, SessionError> {
@@ -515,7 +551,8 @@ impl Session {
         let payload = app.encode().map_err(|error| SessionError::Engine(error.to_string()))?;
         let intent = |engine: &Engine<MemoryMdkStorage>| {
             let members = engine.members(group_id).map_err(map_engine)?;
-            if !members.iter().any(|member| member_hex(member) == binding.recipient_hex) {
+            let recipients = authorized_recipient_hexes(&binding);
+            if recipients.iter().any(|id| !members.iter().any(|member| member_hex(member) == *id)) {
                 return Err(SessionError::RecipientAbsent);
             }
             if members.iter().any(|member| !allowed.iter().any(|id| id == &member.id)) {
@@ -1250,7 +1287,8 @@ impl Session {
             {
                 continue;
             }
-            if binding.recipient_hex != wake.member_id_hex {
+            let recipients = authorized_recipient_hexes(&binding);
+            if !recipients.iter().any(|id| id == &wake.member_id_hex) {
                 continue;
             }
             if !leaves
@@ -1270,6 +1308,18 @@ impl Session {
             selected.push(wake);
         }
         Ok(selected)
+    }
+
+    /// Devices and notification tokens for each account this group names.
+    pub fn recipient_notification_evidence(&self, group_id: &GroupId) -> Result<Vec<serde_json::Value>, SessionError> {
+        let recipients = authorized_recipient_hexes(&self.binding()?);
+        let members = self.member_ids(group_id)?;
+        let tokens = self.select_push_tokens(group_id)?;
+        Ok(recipients.into_iter().map(|account| serde_json::json!({
+            "account": account,
+            "devices": members.iter().filter(|member| *member == &account).count(),
+            "tokens": tokens.iter().filter(|wake| wake.member_id_hex == account).count(),
+        })).collect())
     }
 
     pub fn note_token_wait(&self, alert_id: &str) -> Result<(), SessionError> {
@@ -1354,16 +1404,11 @@ impl Session {
     pub fn conversation_onboarding_view(&self, group_hex: &str) -> Result<serde_json::Value, SessionError> {
         let binding = self.binding()?;
         let welcome = self.storage.welcome_publication_for_group(group_hex).map_err(map_storage)?;
-        let recipient_seen = self
-            .storage
-            .observed_leaves()
-            .map_err(map_storage)?
-            .iter()
-            .any(|leaf| {
-                !leaf.removed
-                    && leaf.member_id_hex == binding.recipient_hex
-                    && leaf.group_id_hex == group_hex
-            });
+        let recipients = authorized_recipient_hexes(&binding);
+        let observed = self.storage.observed_leaves().map_err(map_storage)?;
+        let recipient_seen = !recipients.is_empty() && recipients.iter().all(|id| {
+            observed.iter().any(|leaf| !leaf.removed && leaf.member_id_hex == *id && leaf.group_id_hex == group_hex)
+        });
         let welcome_accepted = welcome
             .as_ref()
             .map(|row| row.message_phase == "relay_accepted")
@@ -1965,10 +2010,23 @@ fn member_hex(member: &cgka_traits::group::Member) -> String {
     hex::encode(member.id.as_slice())
 }
 
+fn authorized_recipient_hexes(binding: &AccountBinding) -> Vec<String> {
+    let mut ids = Vec::new();
+    if binding.recipient_hex.len() == 64 {
+        ids.push(binding.recipient_hex.to_ascii_lowercase());
+    }
+    for extra in &binding.extra_recipients {
+        let extra = extra.to_ascii_lowercase();
+        if extra.len() == 64 && !ids.iter().any(|id| id == &extra) {
+            ids.push(extra);
+        }
+    }
+    ids
+}
+
 fn authorized_members(sender_hex: &str, binding: &AccountBinding) -> Vec<MemberId> {
     let mut ids = Vec::new();
-    for hex_id in std::iter::once(sender_hex.to_owned())
-        .chain(std::iter::once(binding.recipient_hex.clone()))
+    for hex_id in std::iter::once(sender_hex.to_owned()).chain(authorized_recipient_hexes(binding))
     {
         if let Ok(bytes) = hex::decode(hex_id) {
             if bytes.len() == 32 {

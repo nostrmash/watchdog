@@ -158,6 +158,8 @@ struct Command {
     operation_id_camel: Option<String>,
     #[serde(default)]
     recipient: Option<String>,
+    #[serde(default, rename = "extraRecipients", alias = "extra_recipients")]
+    extra_recipients: Vec<String>,
     #[serde(rename = "senderSecretHex", default)]
     sender_secret_hex: Option<String>,
     #[serde(default, rename = "senderPubkey")]
@@ -683,7 +685,10 @@ fn establish_plan(
         return Err("a distinct recipient account is required".into());
     }
     if !binding.extra_recipients.is_empty() {
-        return Err("multiple recipient accounts are unsupported".into());
+        if command.conversation.mode != marmot_worker_runtime::MarmotConversationMode::Group {
+            return Err("multiple recipient accounts require an explicit group".into());
+        }
+        command.conversation.validate()?;
     }
     Ok(Gate {
         response: json!({}),
@@ -691,7 +696,9 @@ fn establish_plan(
         pull: Some(Pull {
             filters: vec![json!({
                 "kinds": [5, 30443],
-                "authors": [binding.recipient_hex],
+                "authors": std::iter::once(binding.recipient_hex.clone())
+                    .chain(binding.extra_recipients.iter().cloned())
+                    .collect::<Vec<_>>(),
                 "limit": 20
             })],
             relays,
@@ -753,9 +760,15 @@ async fn establish_from(
         return recovery_response(&session, operation_id, &group, &welcome_relays);
     }
 
-    let packages = Session::recipient_key_packages(&events, &binding.recipient_hex);
-    if packages.is_empty() {
-        return Err("recipient key package was not found".into());
+    let mut packages = Vec::new();
+    for recipient in std::iter::once(binding.recipient_hex.as_str())
+        .chain(binding.extra_recipients.iter().map(String::as_str))
+    {
+        let found = Session::recipient_key_packages(&events, recipient);
+        if found.is_empty() {
+            return Err("recipient key package was not found".into());
+        }
+        packages.extend(found);
     }
     let welcome_operation = migration_source.map_or_else(|| operation_id.to_owned(), |_| format!("migration-welcome:{operation_id}"));
     consult_operation(sql, &session, project, &storage_key, &welcome_operation)?;
