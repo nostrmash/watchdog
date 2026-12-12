@@ -1042,6 +1042,7 @@ async fn request_github_once<H: HttpClient>(
             method: "GET",
             url: url.to_string(),
             headers,
+            body: Vec::new(),
             timeout: Duration::from_millis(timeout_ms as u64),
             max_bytes: 262_144,
             allow_private: false,

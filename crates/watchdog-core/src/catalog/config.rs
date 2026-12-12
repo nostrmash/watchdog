@@ -185,8 +185,16 @@ struct Relay {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Blossom {
     url_var: String,
+    /// Absent when `upload` is set. An active upload must not name an existing blob.
+    #[serde(default)]
     sha256_var: String,
     max_bytes: Option<usize>,
+    /// Sends unique bytes to a fixture server. The default only fetches.
+    #[serde(default)]
+    upload: bool,
+    /// The setting that holds the test identity `nsec`. Required when `upload` is set.
+    #[serde(default)]
+    identity_var: String,
 }
 
 #[derive(Deserialize)]
@@ -483,6 +491,20 @@ impl Config {
                     m.id
                 ));
             }
+            if let Some(blob) = &m.blossom {
+                if blob.upload && !blob.sha256_var.is_empty() {
+                    return Err(format!(
+                        "monitor {} names a blob digest and an upload. An active upload generates its own bytes and must not name an existing blob",
+                        m.id
+                    ));
+                }
+                if blob.upload && blob.identity_var.is_empty() {
+                    return Err(format!(
+                        "monitor {} asks to upload a blob without a test identity",
+                        m.id
+                    ));
+                }
+            }
             if let Some(h) = &m.http {
                 if !valid_path(&h.path)
                     || h.bearer_secret
@@ -527,10 +549,16 @@ impl Config {
                             .is_none_or(|limit| (1..=60_000).contains(&limit))
                 }) && m.blossom.as_ref().is_none_or(|blob| {
                     target(&blob.url_var)
-                        && target(&blob.sha256_var)
                         && blob
                             .max_bytes
                             .is_none_or(|limit| (1_024..=1_048_576).contains(&limit))
+                        && if blob.upload {
+                            blob.sha256_var.is_empty()
+                                && accept_probe(&blob.identity_var, trust)
+                                && !senders.contains(&blob.identity_var)
+                        } else {
+                            blob.identity_var.is_empty() && target(&blob.sha256_var)
+                        }
                 });
             if !valid_net {
                 return Err(format!(
@@ -575,7 +603,12 @@ impl Config {
             }
             if let Some(blob) = &monitor.blossom {
                 names.push(blob.url_var.as_str());
-                names.push(blob.sha256_var.as_str());
+                if !blob.sha256_var.is_empty() {
+                    names.push(blob.sha256_var.as_str());
+                }
+                if !blob.identity_var.is_empty() {
+                    names.push(blob.identity_var.as_str());
+                }
             }
         }
         names
@@ -679,6 +712,8 @@ impl Monitor {
             url_var: text(&blob.url_var),
             sha256_var: text(&blob.sha256_var),
             max_bytes: blob.max_bytes.unwrap_or(262_144),
+            upload: blob.upload,
+            identity_var: text(&blob.identity_var),
         });
         MonitorDefinition {
             id: text(&self.id),
@@ -1092,12 +1127,20 @@ mod tests {
                 url_var: "BLOB_URL".into(),
                 sha256_var: "BLOB_SHA256".into(),
                 max_bytes: 262_144,
+                upload: false,
+                identity_var: String::new().into(),
             })
         );
+        let bundled = crate::catalog::monitor_by_id("sfs-blossom").expect("bundled blossom");
+        assert_eq!(bundled.kind, CheckKind::HttpJson);
+        assert!(bundled.blossom.is_none());
+        let production = include_str!("../../../../wrangler.production.toml");
+        assert!(production
+            .contains("SFS_BLOSSOM_READY_URL = \"https://blossom-api.smartflow.social/ready\""));
     }
 
     #[test]
-    fn an_active_relay_check_is_refused_and_a_blossom_upload_field_is_refused() {
+    fn an_active_relay_check_is_refused_and_a_blossom_upload_needs_its_own_identity() {
         let relay = catalog(&monitor(
             "nostr_relay",
             r#""relay": {"urlVar": "RELAY_URL", "active": true}"#,
@@ -1115,11 +1158,39 @@ mod tests {
             Runtime::Cloudflare,
         );
         assert_eq!(counted.nostr.unwrap().expect_auth, Some(true));
-        let upload = catalog(&monitor(
+        let named = catalog(&monitor(
             "blossom",
             r#""blossom": {"urlVar": "BLOB_URL", "sha256Var": "BLOB_SHA256", "upload": true}"#,
         ));
-        assert!(Config::parse(&upload, Runtime::Native).is_err());
+        let error = match Config::parse(&named, Runtime::Native) {
+            Ok(_) => panic!("an upload that names an existing blob was accepted"),
+            Err(error) => error,
+        };
+        assert!(error.contains("existing blob"), "{error}");
+        let missing = catalog(&monitor(
+            "blossom",
+            r#""blossom": {"urlVar": "BLOB_URL", "upload": true}"#,
+        ));
+        let error = match Config::parse(&missing, Runtime::Native) {
+            Ok(_) => panic!("an upload without an identity was accepted"),
+            Err(error) => error,
+        };
+        assert!(error.contains("test identity"), "{error}");
+        let active = definition(
+            "blossom",
+            r#""blossom": {"urlVar": "BLOB_URL", "upload": true, "identityVar": "BLOSSOM_TEST_NSEC"}"#,
+            Runtime::Cloudflare,
+        );
+        assert_eq!(
+            active.blossom,
+            Some(BlossomSpec {
+                url_var: "BLOB_URL".into(),
+                sha256_var: String::new().into(),
+                max_bytes: 262_144,
+                upload: true,
+                identity_var: "BLOSSOM_TEST_NSEC".into(),
+            })
+        );
     }
 
     #[test]

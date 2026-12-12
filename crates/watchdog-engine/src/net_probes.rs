@@ -120,6 +120,7 @@ pub(crate) async fn run_dns<H: HttpClient>(
                 ("accept".to_string(), "application/dns-json".to_string()),
                 ("cache-control".to_string(), "no-cache".to_string()),
             ]),
+            body: Vec::new(),
             timeout: Duration::from_millis(timeout_ms.max(1) as u64),
             max_bytes: DNS_ANSWER_MAX_BYTES,
             allow_private: private_network,

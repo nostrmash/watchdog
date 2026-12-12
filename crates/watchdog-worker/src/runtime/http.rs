@@ -23,7 +23,7 @@ impl HttpClient for WorkerHttp {
             request.method,
             &request.url,
             &request.headers,
-            None,
+            (!request.body.is_empty()).then_some(request.body.as_slice()),
             request.timeout,
             request.max_bytes,
         )
@@ -87,7 +87,7 @@ pub(super) async fn bounded_http(
     method: &str,
     url: &str,
     headers: &HashMap<String, String>,
-    body: Option<String>,
+    body: Option<&[u8]>,
     timeout: Duration,
     max_bytes: usize,
 ) -> std::result::Result<ProbeResponse, String> {
@@ -110,8 +110,9 @@ pub(super) async fn bounded_http(
     init.with_method(method)
         .with_headers(header_set)
         .with_redirect(RequestRedirect::Manual);
-    if let Some(body) = body {
-        init.with_body(Some(wasm_bindgen::JsValue::from_str(&body)));
+    if let Some(body) = body.filter(|body| !body.is_empty()) {
+        let bytes = js_sys::Uint8Array::from(body);
+        init.with_body(Some(bytes.into()));
     }
     let http_request =
         Request::new_with_init(url, &init).map_err(|_| "probe_url_invalid".to_string())?;

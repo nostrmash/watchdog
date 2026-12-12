@@ -665,12 +665,16 @@ pub struct NostrRelaySpec {
     pub expect_auth: Option<bool>,
 }
 
-/// A Blossom blob check. `sha256_var` names the expected digest.
+/// A Blossom blob check. `sha256_var` names the expected digest of a blob
+/// that already exists. `upload` generates unique bytes instead, and
+/// `identity_var` names the test key that signs that upload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlossomSpec {
     pub url_var: Label,
     pub sha256_var: Label,
     pub max_bytes: usize,
+    pub upload: bool,
+    pub identity_var: Label,
 }
 
 /// What a `tcp`, `dns` or `tls_expiry` check looks at. The address or name

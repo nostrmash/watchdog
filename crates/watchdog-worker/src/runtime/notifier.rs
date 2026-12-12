@@ -210,7 +210,7 @@ impl Notifier for WorkerNotifier {
             "POST",
             &url,
             &headers,
-            Some(body),
+            Some(body.as_bytes()),
             Duration::from_millis(self.request_timeout_ms()),
             65_536,
         )
@@ -253,7 +253,7 @@ impl Notifier for WorkerNotifier {
             "POST",
             &request.url,
             &headers,
-            Some(request.body),
+            Some(request.body.as_bytes()),
             Duration::from_millis(self.request_timeout_ms()),
             65_536,
         )

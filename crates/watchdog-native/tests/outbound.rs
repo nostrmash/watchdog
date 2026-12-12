@@ -36,6 +36,7 @@ fn probe(url: String, max_bytes: usize, allow_private: bool) -> ProbeRequest {
         method: "GET",
         url,
         headers: HashMap::from([("accept".to_string(), "application/json".to_string())]),
+        body: Vec::new(),
         timeout: Duration::from_secs(5),
         max_bytes,
         allow_private,
