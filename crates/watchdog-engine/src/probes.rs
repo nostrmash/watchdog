@@ -76,6 +76,20 @@ pub trait HttpClient {
         let _ = (url, timeout, allow_private);
         async { Err(UNSUPPORTED.to_string()) }
     }
+
+    /// Publishes one event and fetches that same event. Sends at most one
+    /// `EVENT` and one `REQ`. A runtime that cannot do this returns [`UNSUPPORTED`].
+    fn relay_publish(
+        &self,
+        url: &str,
+        event_json: &str,
+        signer: &str,
+        timeout: Duration,
+        allow_private: bool,
+    ) -> impl std::future::Future<Output = Result<RelayPublication, String>> {
+        let _ = (url, event_json, signer, timeout, allow_private);
+        async { Err(UNSUPPORTED.to_string()) }
+    }
 }
 
 /// What a read-only relay subscription observed. `latency_ms` is the time from
@@ -84,6 +98,13 @@ pub trait HttpClient {
 pub struct RelaySubscription {
     pub progress: watchdog_core::protocol::RelayProgress,
     pub latency_ms: i64,
+}
+
+/// One publish and the event the relay returned for it, if it returned one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayPublication {
+    pub accepted: bool,
+    pub fetched: Option<String>,
 }
 
 /// One connection to open, after the destination rules passed.
@@ -272,7 +293,21 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
             let Some(spec) = &monitor.nostr else {
                 return unknown_result("This monitor kind is not implemented.", "schema", None);
             };
-            run_nostr_relay(spec, &get(&spec.url_var), private_network, timeout_ms, http).await
+            let identity = if spec.identity_var.is_empty() {
+                String::new()
+            } else {
+                get(&spec.identity_var)
+            };
+            run_nostr_relay(
+                spec,
+                &get(&spec.url_var),
+                &identity,
+                now,
+                private_network,
+                timeout_ms,
+                http,
+            )
+            .await
         }
         watchdog_core::CheckKind::Blossom => {
             let Some(spec) = &monitor.blossom else {
@@ -1046,6 +1081,8 @@ async fn vendor_get<H: HttpClient>(
 async fn run_nostr_relay<H: HttpClient>(
     spec: &NostrRelaySpec,
     url: &str,
+    identity: &str,
+    now_ms: i64,
     private_network: bool,
     timeout_ms: i64,
     http: &H,
@@ -1136,14 +1173,69 @@ async fn run_nostr_relay<H: HttpClient>(
         }
         Err(error) => return network_failure(&error, "", latency),
     };
-    judge_relay_session(
+    let readonly = judge_relay_session(
         document.status == MonitorStatus::Degraded,
         &session.progress,
         nip11_auth_required(&response.body),
         spec.expect_auth,
         session.latency_ms,
         spec.max_latency_ms,
-    )
+    );
+    if !spec.active
+        || !matches!(
+            readonly.status,
+            MonitorStatus::Healthy | MonitorStatus::Degraded
+        )
+    {
+        return readonly;
+    }
+    if identity.is_empty() {
+        return misconfigured("The relay test identity is not configured.", Some(latency));
+    }
+    let created_at = (now_ms / 1000).max(0) as u64;
+    let probe = match watchdog_notify::relay_probe_event(identity, created_at) {
+        Ok(probe) => probe,
+        Err(_) => {
+            return misconfigured("The relay test identity is not configured.", Some(latency));
+        }
+    };
+    let published = match http
+        .relay_publish(
+            &socket_url,
+            &probe.json,
+            identity,
+            Duration::from_millis(timeout_ms.max(1) as u64),
+            private_network,
+        )
+        .await
+    {
+        Ok(published) => published,
+        Err(error) if error == UNSUPPORTED => {
+            return unknown_result(
+                "This runtime cannot publish a relay event.",
+                "unsupported",
+                Some(latency),
+            );
+        }
+        Err(error) => return network_failure(&error, "", latency),
+    };
+    let mut published = watchdog_core::protocol::judge_relay_publication(
+        published.accepted,
+        published.fetched.as_deref(),
+        &probe.id,
+        &probe.pubkey,
+        &probe.content,
+        latency,
+    );
+    if readonly.status == MonitorStatus::Degraded && published.status == MonitorStatus::Healthy {
+        published.status = MonitorStatus::Degraded;
+        published.error_class = readonly.error_class;
+        published.summary = format!(
+            "The relay stored the test event and returned it. {}",
+            readonly.summary
+        );
+    }
+    published
 }
 
 async fn run_blossom<H: HttpClient>(
@@ -1498,6 +1590,8 @@ mod tests {
         requests: RefCell<Vec<ProbeRequest>>,
         subscription: RefCell<Result<RelaySubscription, String>>,
         subscribed: Cell<bool>,
+        publication: RefCell<Option<RelayPublication>>,
+        published: Cell<u32>,
     }
 
     impl HttpClient for ScriptedHttp {
@@ -1518,6 +1612,28 @@ mod tests {
             let _ = (url, timeout, allow_private);
             self.subscribed.set(true);
             self.subscription.borrow().clone()
+        }
+
+        async fn relay_publish(
+            &self,
+            url: &str,
+            event_json: &str,
+            signer: &str,
+            timeout: Duration,
+            allow_private: bool,
+        ) -> Result<RelayPublication, String> {
+            let _ = (url, signer, timeout, allow_private);
+            self.published.set(self.published.get() + 1);
+            let Some(publication) = self.publication.borrow().clone() else {
+                return Err("unexpected publish".into());
+            };
+            if publication.accepted && publication.fetched.is_none() {
+                return Ok(RelayPublication {
+                    accepted: true,
+                    fetched: Some(event_json.to_string()),
+                });
+            }
+            Ok(publication)
         }
     }
 
@@ -1556,6 +1672,8 @@ mod tests {
             requests: RefCell::default(),
             subscription: RefCell::new(subscription),
             subscribed: Cell::new(false),
+            publication: RefCell::new(None),
+            published: Cell::new(0),
         }
     }
 
@@ -2096,6 +2214,8 @@ mod tests {
                 require_nips: vec![11],
                 max_latency_ms: None,
                 expect_auth: None,
+                active: false,
+                identity_var: String::new().into(),
             }),
             None,
         );
@@ -2138,6 +2258,8 @@ mod tests {
                 require_nips: vec![1],
                 max_latency_ms: None,
                 expect_auth: None,
+                active: false,
+                identity_var: String::new().into(),
             }),
             None,
         );
@@ -2173,6 +2295,8 @@ mod tests {
                 require_nips: vec![1],
                 max_latency_ms: None,
                 expect_auth: None,
+                active: false,
+                identity_var: String::new().into(),
             }),
             None,
         );
@@ -2202,6 +2326,60 @@ mod tests {
         expecting.nostr.as_mut().unwrap().expect_auth = Some(false);
         let auth = probe_monitor(&expecting, &get, &protocol_context(), &mismatched).await;
         assert!(auth.summary.contains("does not match"));
+    }
+
+    #[tokio::test]
+    async fn an_active_relay_publishes_once_after_eose_and_stops_when_refused() {
+        use nostr::nips::nip19::ToBech32;
+        let keys = nostr::prelude::Keys::generate();
+        let nsec = keys.secret_key().to_bech32().expect("nsec");
+        let mut monitor = protocol_monitor(
+            watchdog_core::CheckKind::NostrRelay,
+            Some(NostrRelaySpec {
+                url_var: "RELAY_URL".into(),
+                require_nips: vec![1],
+                max_latency_ms: None,
+                expect_auth: None,
+                active: true,
+                identity_var: "RELAY_TEST_NSEC".into(),
+            }),
+            None,
+        );
+        monitor.interval_seconds = 300;
+        let get = |key: &str| match key {
+            "RELAY_URL" => "wss://relay.example".into(),
+            "RELAY_TEST_NSEC" => nsec.clone(),
+            _ => String::new(),
+        };
+        let skipped = scripted_session(
+            [response(200, r#"{"supported_nips":[1]}"#)],
+            quiet_subscription(),
+        );
+        let early = probe_monitor(&monitor, &get, &protocol_context(), &skipped).await;
+        assert_eq!(early.error_class.as_deref(), Some("protocol"));
+        assert_eq!(skipped.published.get(), 0);
+
+        let refused_http =
+            scripted_session([response(200, r#"{"supported_nips":[1]}"#)], answered());
+        *refused_http.publication.borrow_mut() = Some(RelayPublication {
+            accepted: false,
+            fetched: None,
+        });
+        let refused = probe_monitor(&monitor, &get, &protocol_context(), &refused_http).await;
+        assert_eq!(refused.error_class.as_deref(), Some("refused"));
+        assert!(refused.summary.contains("not fetched"));
+        assert_eq!(refused_http.published.get(), 1);
+
+        let echoed = scripted_session([response(200, r#"{"supported_nips":[1]}"#)], answered());
+        *echoed.publication.borrow_mut() = Some(RelayPublication {
+            accepted: true,
+            fetched: None,
+        });
+        let fetched = probe_monitor(&monitor, &get, &protocol_context(), &echoed).await;
+        assert_eq!(fetched.status, MonitorStatus::Healthy);
+        assert!(fetched.summary.contains("returned"));
+        assert_eq!(echoed.published.get(), 1);
+        assert!(!fetched.summary.contains("nsec"));
     }
 
     fn protocol_context() -> ProbeContext<'static> {

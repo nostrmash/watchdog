@@ -33,7 +33,8 @@ pub use primal::{
     run_primal_socket, PrimalExchange, PrimalFrame, PrimalIo, PrimalProgress, PrimalSocket,
 };
 pub use probes::{
-    ConnectRequest, HttpClient, ProbeRequest, ProbeResponse, RelaySubscription, UNSUPPORTED,
+    ConnectRequest, HttpClient, ProbeRequest, ProbeResponse, RelayPublication, RelaySubscription,
+    UNSUPPORTED,
 };
 pub use ui::{page, Page, PublicStatusCache, DAILY_DAYS, HTML_CONTENT_TYPE, PUBLIC_STATUS_TTL_MS};
 pub use updates::run_update_cycle;

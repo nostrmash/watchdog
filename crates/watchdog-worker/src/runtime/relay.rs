@@ -324,3 +324,210 @@ pub(super) async fn read_subscription(
         latency_ms,
     })
 }
+
+/// Publishes one event and fetches it. A refusal closes the socket without a REQ.
+/// The socket is the same Workers client that already publishes NIP-17 events.
+pub(super) async fn publish_and_fetch(
+    relay: &str,
+    event_json: &str,
+    signer: &str,
+    timeout_ms: i64,
+) -> std::result::Result<watchdog_engine::RelayPublication, String> {
+    let event: Value =
+        serde_json::from_str(event_json).map_err(|_| "envelope_invalid".to_string())?;
+    let id = event
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if id.len() != 64 {
+        return Err("envelope_invalid".to_string());
+    }
+    let frame = serde_json::json!(["EVENT", event]).to_string();
+    if frame.len() > 65_536 {
+        return Err("relay_frame_too_large".to_string());
+    }
+    let url = watchdog_core::url_policy::workers_websocket_url(relay)
+        .map_err(|error| error.message.to_string())?;
+    let url = url.replacen("https://", "wss://", 1);
+    let parsed = url.parse().map_err(|_| "relay_url_invalid".to_string())?;
+    let deadline = now_ms() + timeout_ms.max(1);
+    let connect = WebSocket::connect(parsed);
+    futures_util::pin_mut!(connect);
+    let socket = match futures_util::future::select(
+        connect,
+        Delay::from(Duration::from_millis(
+            deadline.saturating_sub(now_ms()).max(1) as u64,
+        )),
+    )
+    .await
+    {
+        Either::Left((Ok(socket), _)) => socket,
+        Either::Left((Err(_), _)) => return Err("relay_connect_failed".to_string()),
+        Either::Right((_, _)) => return Err("relay_timeout".to_string()),
+    };
+    let mut events = socket.events().map_err(|_| "relay_closed".to_string())?;
+    socket
+        .accept()
+        .map_err(|_| "relay_connect_failed".to_string())?;
+    socket
+        .send_with_str(&frame)
+        .map_err(|_| "relay_closed".to_string())?;
+    let mut session = AuthSession::new(AuthPolicy::Publication);
+    let mut total = 0usize;
+    let mut accepted = false;
+    loop {
+        let Some(text) = next_text(&mut events, &socket, deadline, &mut total).await? else {
+            break;
+        };
+        match session.on_frame(&parse_relay_frame(&text), &id) {
+            SessionStep::Sign { challenge } => {
+                let auth =
+                    auth_frame(signer, &challenge, relay).map_err(|_| "relay_auth_required")?;
+                if let Some(auth_id) = auth_event_id(&auth) {
+                    session.note_auth_sent(&auth_id);
+                }
+                socket
+                    .send_with_str(&auth)
+                    .map_err(|_| "relay_closed".to_string())?;
+            }
+            SessionStep::ResendOriginal => {
+                socket
+                    .send_with_str(&frame)
+                    .map_err(|_| "relay_closed".to_string())?;
+            }
+            SessionStep::Accepted => {
+                accepted = true;
+                break;
+            }
+            SessionStep::Rejected => break,
+            SessionStep::Failed(error) => {
+                let _ = socket.close(Some(1008), Some("auth"));
+                return Err(error.to_string());
+            }
+            SessionStep::Continue => {}
+        }
+    }
+    if !accepted {
+        let _ = socket.close(Some(1000), Some("refused"));
+        return Ok(watchdog_engine::RelayPublication {
+            accepted: false,
+            fetched: None,
+        });
+    }
+    let sub = format!("{:032x}", now_ms() as u64);
+    let request = serde_json::json!(["REQ", sub, {"ids": [id], "limit": 1}]).to_string();
+    socket
+        .send_with_str(&request)
+        .map_err(|_| "relay_closed".to_string())?;
+    let mut fetched = None;
+    let mut frames = 0usize;
+    loop {
+        let Some(text) = next_text(&mut events, &socket, deadline, &mut total).await? else {
+            break;
+        };
+        frames = frames.saturating_add(1);
+        if frames > 8 {
+            let _ = socket.close(Some(1009), Some("events"));
+            return Err("relay_event_limit".to_string());
+        }
+        let control = parse_relay_frame(&text);
+        if let RelayControl::Event {
+            subscription,
+            event_json,
+        } = &control
+        {
+            if subscription == &sub {
+                fetched = Some(event_json.clone());
+                continue;
+            }
+        }
+        if let RelayControl::Eose { subscription } = &control {
+            if subscription == &sub {
+                break;
+            }
+        }
+        match session.on_frame(&control, &id) {
+            SessionStep::Sign { challenge } => {
+                let auth =
+                    auth_frame(signer, &challenge, relay).map_err(|_| "relay_auth_required")?;
+                if let Some(auth_id) = auth_event_id(&auth) {
+                    session.note_auth_sent(&auth_id);
+                }
+                socket
+                    .send_with_str(&auth)
+                    .map_err(|_| "relay_closed".to_string())?;
+            }
+            SessionStep::ResendOriginal => {
+                socket
+                    .send_with_str(&frame)
+                    .map_err(|_| "relay_closed".to_string())?;
+            }
+            SessionStep::Failed(error) => {
+                let _ = socket.close(Some(1008), Some("auth"));
+                return Err(error.to_string());
+            }
+            SessionStep::Accepted | SessionStep::Rejected | SessionStep::Continue => {}
+        }
+    }
+    let _ = socket.send_with_str(format!("[\"CLOSE\",\"{sub}\"]"));
+    let _ = socket.close(Some(1000), Some("done"));
+    Ok(watchdog_engine::RelayPublication {
+        accepted: true,
+        fetched,
+    })
+}
+
+async fn next_text(
+    events: &mut worker::EventStream<'_>,
+    socket: &WebSocket,
+    deadline: i64,
+    total: &mut usize,
+) -> std::result::Result<Option<String>, String> {
+    let remaining = deadline.saturating_sub(now_ms());
+    if remaining == 0 {
+        let _ = socket.close(Some(1000), Some("timeout"));
+        return Err("relay_timeout".to_string());
+    }
+    let next = events.next();
+    futures_util::pin_mut!(next);
+    let event = match futures_util::future::select(
+        next,
+        Delay::from(Duration::from_millis(remaining as u64)),
+    )
+    .await
+    {
+        Either::Left((Some(Ok(event)), _)) => event,
+        Either::Left((Some(Err(_)), _)) => {
+            let _ = socket.close(Some(1000), Some("error"));
+            return Err("relay_closed".to_string());
+        }
+        Either::Left((None, _)) => return Ok(None),
+        Either::Right((_, _)) => {
+            let _ = socket.close(Some(1000), Some("timeout"));
+            return Err("relay_timeout".to_string());
+        }
+    };
+    let text = match event {
+        worker::WebsocketEvent::Close(_) => return Ok(None),
+        worker::WebsocketEvent::Message(message) => {
+            let Some(text) = message.text() else {
+                return Ok(Some(String::new()));
+            };
+            text
+        }
+    };
+    if text.is_empty() {
+        return Ok(Some(String::new()));
+    }
+    if text.len() > 65_536 {
+        let _ = socket.close(Some(1009), Some("frame"));
+        return Err("relay_frame_too_large".to_string());
+    }
+    *total = total.saturating_add(text.len());
+    if *total > 262_144 {
+        let _ = socket.close(Some(1009), Some("size"));
+        return Err("relay_response_too_large".to_string());
+    }
+    Ok(Some(text))
+}

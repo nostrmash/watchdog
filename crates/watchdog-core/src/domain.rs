@@ -663,6 +663,10 @@ pub struct NostrRelaySpec {
     pub max_latency_ms: Option<i64>,
     /// When set, the relay's AUTH observation must match. `None` records it.
     pub expect_auth: Option<bool>,
+    /// Publish one replaceable probe and fetch it. Off unless the catalog asks.
+    pub active: bool,
+    /// The setting that holds the dedicated test `nsec`. Required when `active`.
+    pub identity_var: Label,
 }
 
 /// A Blossom blob check. `sha256_var` names the expected digest of a blob

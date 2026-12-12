@@ -275,6 +275,161 @@ where
     Ok(accepted)
 }
 
+/// Publishes one event and fetches it. A refusal closes the socket without a REQ.
+pub async fn publish_and_fetch(
+    relay: &str,
+    event_json: &str,
+    signer: &str,
+    allow_private: bool,
+    timeout_ms: i64,
+) -> Result<watchdog_engine::RelayPublication, String> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
+    let socket = connect(relay, allow_private, deadline).await?;
+    publish_and_fetch_on(socket, relay, event_json, signer, deadline).await
+}
+
+/// The publish-and-fetch exchange on an open socket.
+pub async fn publish_and_fetch_on<S>(
+    mut socket: WebSocketStream<S>,
+    relay: &str,
+    event_json: &str,
+    signer: &str,
+    deadline: Instant,
+) -> Result<watchdog_engine::RelayPublication, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let event: Value =
+        serde_json::from_str(event_json).map_err(|_| "envelope_invalid".to_string())?;
+    let id = event
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if id.len() != 64 {
+        return Err("envelope_invalid".to_string());
+    }
+    let frame = serde_json::json!(["EVENT", event]).to_string();
+    if frame.len() > MAX_FRAME_BYTES {
+        return Err("relay_frame_too_large".to_string());
+    }
+    send_text(&mut socket, &frame, deadline).await?;
+    let mut session = AuthSession::new(AuthPolicy::Publication);
+    let mut total = 0usize;
+    let mut accepted = false;
+    let decide = async {
+        while let Some(message) = socket.next().await {
+            if Instant::now() >= deadline {
+                return Err("relay_timeout".to_string());
+            }
+            let message = message.map_err(|_| "relay_malformed".to_string())?;
+            if matches!(message, Message::Close(_)) {
+                return Err("relay_closed".to_string());
+            }
+            let Message::Text(text) = message else {
+                continue;
+            };
+            total = total.saturating_add(text.len());
+            if total > MAX_SESSION_BYTES {
+                return Err("relay_response_too_large".to_string());
+            }
+            match session.on_frame(&parse_relay_frame(&text), &id) {
+                SessionStep::Sign { challenge } => {
+                    let auth = auth_frame(signer, &challenge, relay)
+                        .map_err(|_| "relay_auth_required".to_string())?;
+                    if let Some(auth_id) = auth_event_id(&auth) {
+                        session.note_auth_sent(&auth_id);
+                    }
+                    send_text(&mut socket, &auth, deadline).await?;
+                }
+                SessionStep::ResendOriginal => send_text(&mut socket, &frame, deadline).await?,
+                SessionStep::Accepted => {
+                    accepted = true;
+                    break;
+                }
+                SessionStep::Rejected => break,
+                SessionStep::Failed(error) => return Err(error.to_string()),
+                SessionStep::Continue => {}
+            }
+        }
+        Ok(())
+    };
+    let decide = timeout_until(deadline, decide).await;
+    if !accepted {
+        let _ = timeout_until(deadline, socket.close(None)).await;
+        decide??;
+        return Ok(watchdog_engine::RelayPublication {
+            accepted: false,
+            fetched: None,
+        });
+    }
+    let sub = uuid_like();
+    let request = serde_json::json!(["REQ", sub, {"ids": [id], "limit": 1}]).to_string();
+    send_text(&mut socket, &request, deadline).await?;
+    let mut fetched = None;
+    let mut frames = 0usize;
+    let read = async {
+        while let Some(message) = socket.next().await {
+            if Instant::now() >= deadline {
+                return Err("relay_timeout".to_string());
+            }
+            let message = message.map_err(|_| "relay_malformed".to_string())?;
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+            let Message::Text(text) = message else {
+                continue;
+            };
+            frames = frames.saturating_add(1);
+            if frames > 8 {
+                return Err("relay_event_limit".to_string());
+            }
+            total = total.saturating_add(text.len());
+            if total > MAX_SESSION_BYTES {
+                return Err("relay_response_too_large".to_string());
+            }
+            let control = parse_relay_frame(&text);
+            if let RelayControl::Event {
+                subscription,
+                event_json,
+            } = &control
+            {
+                if subscription == &sub {
+                    fetched = Some(event_json.clone());
+                    continue;
+                }
+            }
+            if let RelayControl::Eose { subscription } = &control {
+                if subscription == &sub {
+                    break;
+                }
+            }
+            match session.on_frame(&control, &id) {
+                SessionStep::Sign { challenge } => {
+                    let auth = auth_frame(signer, &challenge, relay)
+                        .map_err(|_| "relay_auth_required".to_string())?;
+                    if let Some(auth_id) = auth_event_id(&auth) {
+                        session.note_auth_sent(&auth_id);
+                    }
+                    send_text(&mut socket, &auth, deadline).await?;
+                }
+                SessionStep::ResendOriginal => send_text(&mut socket, &frame, deadline).await?,
+                SessionStep::Failed(error) => return Err(error.to_string()),
+                SessionStep::Accepted | SessionStep::Rejected | SessionStep::Continue => {}
+            }
+        }
+        Ok(())
+    };
+    let read = timeout_until(deadline, read).await;
+    let _ = send_text(&mut socket, &format!("[\"CLOSE\",\"{sub}\"]"), deadline).await;
+    let _ = timeout_until(deadline, socket.close(None)).await;
+    read??;
+    Ok(watchdog_engine::RelayPublication {
+        accepted: true,
+        fetched,
+    })
+}
+
 async fn send_text<S>(
     socket: &mut WebSocketStream<S>,
     text: &str,
@@ -686,5 +841,90 @@ mod tests {
         assert!(result.progress.eose);
         assert!(result.progress.auth_challenged);
         assert!(!result.progress.malformed);
+    }
+
+    fn probe_body() -> Value {
+        json!({
+            "id": "ab".repeat(32),
+            "pubkey": "cd".repeat(32),
+            "kind": 30078,
+            "created_at": 1,
+            "content": "watchdog-relay-probe ab",
+            "tags": [["d", "watchdog-relay-probe"]],
+            "sig": "11".repeat(64),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_refused_event_is_not_fetched_and_an_accepted_event_is_fetched_once() {
+        let body = probe_body();
+        let (client, server) = relay({
+            let body = body.clone();
+            move |mut socket| async move {
+                let frame = read(&mut socket).await;
+                assert_eq!(frame[0], "EVENT");
+                assert_eq!(frame[1]["id"], body["id"]);
+                write(
+                    &mut socket,
+                    json!(["OK", body["id"], false, "blocked: kind"]),
+                )
+                .await;
+                let next = tokio::time::timeout(Duration::from_millis(300), socket.next()).await;
+                match next {
+                    Ok(Some(Ok(Message::Text(text)))) => {
+                        let value: Value = serde_json::from_str(&text).unwrap();
+                        assert_ne!(value[0], "REQ", "a refused publish must not be fetched");
+                    }
+                    Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Err(_) => {}
+                    Ok(Some(Ok(_))) => {}
+                    Ok(Some(Err(_))) => {}
+                }
+            }
+        })
+        .await;
+        let refused = publish_and_fetch_on(
+            client,
+            "wss://relay.example",
+            &body.to_string(),
+            SIGNER,
+            soon(),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert!(!refused.accepted);
+        assert!(refused.fetched.is_none());
+
+        let (client, server) = relay({
+            let body = body.clone();
+            move |mut socket| async move {
+                let frame = read(&mut socket).await;
+                assert_eq!(frame[0], "EVENT");
+                write(&mut socket, json!(["OK", body["id"], true, ""])).await;
+                let request = read(&mut socket).await;
+                assert_eq!(request[0], "REQ");
+                assert_eq!(request[2]["limit"], 1);
+                assert_eq!(request[2]["ids"][0], body["id"]);
+                let sub = request[1].as_str().unwrap().to_string();
+                write(&mut socket, json!(["EVENT", sub, body])).await;
+                write(&mut socket, json!(["EOSE", sub])).await;
+                assert_eq!(read(&mut socket).await[0], "CLOSE");
+            }
+        })
+        .await;
+        let fetched = publish_and_fetch_on(
+            client,
+            "wss://relay.example",
+            &body.to_string(),
+            SIGNER,
+            soon(),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert!(fetched.accepted);
+        let returned: Value = serde_json::from_str(fetched.fetched.unwrap().as_str()).unwrap();
+        assert_eq!(returned["id"], body["id"]);
+        assert_eq!(returned["content"], body["content"]);
     }
 }
