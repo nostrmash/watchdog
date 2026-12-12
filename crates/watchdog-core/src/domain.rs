@@ -384,6 +384,8 @@ pub enum CheckKind {
     Lightning,
     /// One Electrum `server.version` request. The native runtime only.
     Electrum,
+    /// An Esplora tip: height, hash, and that block's age. No address lookup.
+    Esplora,
 }
 
 impl CheckKind {
@@ -403,6 +405,7 @@ impl CheckKind {
             Self::Blossom => "blossom",
             Self::Lightning => "lightning",
             Self::Electrum => "electrum",
+            Self::Esplora => "esplora",
         }
     }
 }
@@ -687,6 +690,15 @@ pub struct BlossomSpec {
     pub identity_var: Label,
 }
 
+/// An Esplora tip check. `url_var` names the server origin or a path prefix.
+/// The check appends the tip routes and does not accept an address or a transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EsploraSpec {
+    pub url_var: Label,
+    /// A tip older than this is degraded. The default is 90 minutes.
+    pub max_tip_age_seconds: i64,
+}
+
 /// What a `tcp`, `dns` or `tls_expiry` check looks at. The address or name
 /// itself comes from the deployment's configuration, as a probe URL does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -817,6 +829,8 @@ pub struct MonitorDefinition {
     pub blossom: Option<BlossomSpec>,
     /// Set for `lightning` and `electrum`.
     pub chain: Option<ChainCheckSpec>,
+    /// Set for `esplora`.
+    pub esplora: Option<EsploraSpec>,
     pub version_vendor: Option<VendorId>,
     /// Whether the public status page may show this monitor.
     pub public: bool,

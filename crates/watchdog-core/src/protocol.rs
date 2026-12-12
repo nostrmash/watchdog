@@ -511,6 +511,89 @@ pub fn judge_relay_session(
     )
 }
 
+/// Judges an Esplora tip. The caller already fetched the height, the hash,
+/// and that one block. [Esplora](https://github.com/Blockstream/esplora/blob/master/API.md)
+/// serves `GET /blocks/tip/height`, `GET /blocks/tip/hash`, and `GET /block/:hash`.
+/// This does not look up an address or a transaction.
+pub fn judge_esplora_tip(
+    height_body: &str,
+    hash_body: &str,
+    block_body: &[u8],
+    now_secs: i64,
+    max_age_secs: i64,
+    latency_ms: i64,
+) -> CheckResult {
+    let height = height_body.trim();
+    if height.is_empty()
+        || height.len() > 10
+        || !height.bytes().all(|byte| byte.is_ascii_digit())
+        || height
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value > 0)
+            .is_none()
+    {
+        return protocol("The Esplora tip height was not a block number.", latency_ms);
+    }
+    let hash = hash_body.trim();
+    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return protocol("The Esplora tip hash was not a block id.", latency_ms);
+    }
+    let Ok(block) = serde_json::from_slice::<serde_json::Value>(block_body) else {
+        return protocol(
+            "The Esplora block was not the expected document.",
+            latency_ms,
+        );
+    };
+    let id = block
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let timestamp = block.get("timestamp").and_then(serde_json::Value::as_i64);
+    if !id.eq_ignore_ascii_case(hash) {
+        return protocol(
+            "The Esplora block was not the tip that was named.",
+            latency_ms,
+        );
+    }
+    let Some(timestamp) = timestamp else {
+        return protocol("The Esplora block did not include a timestamp.", latency_ms);
+    };
+    if timestamp > now_secs.saturating_add(600) {
+        return protocol(
+            "The Esplora tip timestamp is ahead of this clock.",
+            latency_ms,
+        );
+    }
+    let age = now_secs.saturating_sub(timestamp);
+    if age > max_age_secs {
+        return check_result(
+            MonitorStatus::Degraded,
+            Some("sync_lag"),
+            format!("The Esplora tip is at height {height} and is older than the limit."),
+            Some(latency_ms),
+            None,
+        );
+    }
+    let age_words = if age < 60 {
+        "less than a minute".to_string()
+    } else {
+        let minutes = age / 60;
+        if minutes == 1 {
+            "1 minute".to_string()
+        } else {
+            format!("{minutes} minutes")
+        }
+    };
+    check_result(
+        MonitorStatus::Healthy,
+        None,
+        format!("The Esplora tip is at height {height} and is {age_words} old."),
+        Some(latency_ms),
+        None,
+    )
+}
+
 fn protocol(summary: impl Into<String>, latency_ms: i64) -> CheckResult {
     check_result(
         MonitorStatus::Down,
@@ -716,5 +799,25 @@ mod tests {
         assert_eq!(request[0], "REQ");
         assert_eq!(request[2]["limit"], 1);
         assert_ne!(request[0], "EVENT");
+    }
+
+    #[test]
+    fn an_esplora_tip_is_fresh_stale_or_not_the_named_block() {
+        let hash = "ab".repeat(32);
+        let block = format!(r#"{{"id":"{hash}","height":800000,"timestamp":100}}"#);
+        let fresh = judge_esplora_tip("800000\n", &hash, block.as_bytes(), 160, 5_400, 12);
+        assert_eq!(fresh.status, MonitorStatus::Healthy);
+        assert!(fresh.summary.contains("800000"));
+        assert!(fresh.summary.contains("1 minute"));
+        assert!(!fresh.summary.contains("ab"));
+        let stale = judge_esplora_tip("800000", &hash, block.as_bytes(), 10_000, 5_400, 12);
+        assert_eq!(stale.error_class.as_deref(), Some("sync_lag"));
+        let other = judge_esplora_tip("800000", &"cd".repeat(32), block.as_bytes(), 160, 5_400, 12);
+        assert_eq!(other.error_class.as_deref(), Some("protocol"));
+        assert!(
+            judge_esplora_tip("0", &hash, block.as_bytes(), 160, 5_400, 1)
+                .summary
+                .contains("height")
+        );
     }
 }
