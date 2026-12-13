@@ -162,5 +162,8 @@ sh scripts/publish-github-release.test.sh
 sh scripts/release-notes.test.sh
 sh scripts/assemble-release-manifest.test.sh
 sh scripts/record-image-digest.test.sh
+sh scripts/release-guard.test.sh
+sh scripts/confirm-published-release.test.sh
+sh scripts/finish-pinned-draft.test.sh
 
 echo "deploy gate ok"

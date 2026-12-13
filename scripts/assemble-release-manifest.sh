@@ -1,14 +1,14 @@
 #!/bin/sh
 # Build one multi-arch manifest from the two digests this run pushed.
 #
-# The sources are registry digests, not the movable arch tags. A later push
-# of those tags cannot change which images this manifest contains. After the
-# manifest is written, it is read back and rejected unless both digests are
-# still the ones named here. Two runs can still race that read-back. The
-# caller must not publish the GitHub release when this script fails.
+# The sources are registry digests, not movable tags. A tag that already
+# points at different images is left untouched. GHCR has no compare-and-swap
+# for tags, so the caller must claim scripts/release-guard.sh before the
+# first create. After a create, both tags are read back and rejected unless
+# they still name these digests. The caller must not publish the GitHub
+# release when this script fails.
 #
-# --check-only reads the version tag and does not create or replace it. A
-# published release uses that path so a retry cannot substitute another image.
+# --check-only reads both release tags and does not create or replace them.
 set -eu
 
 check_only=0
@@ -65,15 +65,68 @@ inspect_platform() {
 
 inspect_platform amd64 "$amd"
 inspect_platform arm64 "$arm"
-if [ "$check_only" -eq 0 ]; then
-  docker buildx imagetools create --tag "${repo}:${version}" "$amd" "$arm"
-  docker buildx imagetools create --tag "${repo}:${tag}" "$amd" "$arm"
-fi
-docker buildx imagetools inspect "${repo}:${version}" | tee "$out"
-for ref in "$amd" "$arm"; do
-  short=${ref##*@}
-  if ! grep -F -q "$short" "$out"; then
-    echo "manifest does not contain this run's digest" >&2
+
+version_ref="${repo}:${version}"
+name_ref="${repo}:${tag}"
+
+tag_state() {
+  ref=$1
+  report=$(mktemp)
+  err=$(mktemp)
+  if docker buildx imagetools inspect "$ref" >"$report" 2>"$err"; then
+    state=match
+    for ref_digest in "$amd" "$arm"; do
+      short=${ref_digest##*@}
+      if ! grep -F -q "$short" "$report"; then
+        state=differ
+      fi
+    done
+  elif grep -Eq 'manifest unknown|no such manifest|not found|MANIFEST_UNKNOWN' "$err"; then
+    state=absent
+  else
+    cat "$err" >&2
+    rm -f "$report" "$err"
+    echo "could not read ${ref}" >&2
     exit 1
   fi
-done
+  rm -f "$report" "$err"
+  printf '%s\n' "$state"
+}
+
+require_same() {
+  ref=$1
+  report=$2
+  for ref_digest in "$amd" "$arm"; do
+    short=${ref_digest##*@}
+    if ! grep -F -q "$short" "$report"; then
+      echo "manifest does not contain this run's digest" >&2
+      exit 1
+    fi
+  done
+}
+
+version_state=$(tag_state "$version_ref") || exit 1
+name_state=$(tag_state "$name_ref") || exit 1
+if [ "$version_state" = differ ] || [ "$name_state" = differ ]; then
+  echo "registry tag already points at different images" >&2
+  exit 1
+fi
+if [ "$check_only" -eq 1 ]; then
+  if [ "$version_state" != match ] || [ "$name_state" != match ]; then
+    echo "registry tag is missing" >&2
+    exit 1
+  fi
+else
+  if [ "$version_state" = absent ]; then
+    docker buildx imagetools create --tag "$version_ref" "$amd" "$arm"
+  fi
+  if [ "$name_state" = absent ]; then
+    docker buildx imagetools create --tag "$name_ref" "$amd" "$arm"
+  fi
+fi
+docker buildx imagetools inspect "$version_ref" | tee "$out"
+name_report=$(mktemp)
+docker buildx imagetools inspect "$name_ref" >"$name_report"
+require_same "$version_ref" "$out"
+require_same "$name_ref" "$name_report"
+rm -f "$name_report"
