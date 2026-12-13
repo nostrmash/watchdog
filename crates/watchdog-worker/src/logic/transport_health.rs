@@ -281,6 +281,38 @@ fn capacity_view(authority: &Value, enabled: bool, warning: u64, critical: u64) 
     })
 }
 
+/// The identity and readiness the authenticated Marmot authority actually
+/// returned. A missing field stays null. A conversation id is not membership.
+fn authority_contract(authority: &Value, last_sync: Option<i64>) -> Value {
+    let mut stored = Map::new();
+    for key in [
+        "binding",
+        "projectId",
+        "senderPubkey",
+        "recipientPubkey",
+        "conversationId",
+        "canonicalMembership",
+        "accountInitialized",
+        "conversationReady",
+        "recipientTokenReady",
+        "storageIntegrity",
+        "failure",
+    ] {
+        stored.insert(
+            key.to_owned(),
+            authority.get(key).cloned().unwrap_or(Value::Null),
+        );
+    }
+    stored.insert(
+        "lastSuccessfulSynchronizationAt".to_owned(),
+        match last_sync {
+            Some(at) => json!(at),
+            None => Value::Null,
+        },
+    );
+    Value::Object(stored)
+}
+
 /// What the Worker read for one project before judging it.
 #[derive(Clone, Copy)]
 pub(crate) struct Evidence<'a> {
@@ -391,12 +423,8 @@ pub(crate) fn assess(
             }),
         );
     }
-    channels.get_mut("marmot").expect("known transport")["authority"] = json!({
-        "binding": authority["binding"], "lastSuccessfulSynchronizationAt": last_sync,
-        "accountInitialized": authority["accountInitialized"], "conversationReady": authority["conversationReady"],
-        "recipientTokenReady": authority["recipientTokenReady"], "storageIntegrity": authority["storageIntegrity"],
-        "failure": authority["failure"],
-    });
+    channels.get_mut("marmot").expect("known transport")["authority"] =
+        authority_contract(authority, last_sync);
     let marmot_enabled = subjects
         .iter()
         .any(|subject| subject.destination == Destination::Marmot && subject.enabled);
