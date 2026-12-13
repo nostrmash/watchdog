@@ -6,12 +6,29 @@ use serde::Deserialize;
 
 pub fn load_vars() -> Result<HashMap<String, String>, String> {
     let config = std::env::var("WATCHDOG_CONFIG").ok();
-    let vars = merge_vars(config.as_deref(), std::env::vars())?;
-    watchdog_core::catalog::configure(
+    let mut vars = merge_vars(config.as_deref(), std::env::vars())?;
+    let policy = stamp_policy(&mut vars);
+    watchdog_core::catalog::configure_for(
         catalog_source(&vars)?.as_deref(),
         watchdog_core::catalog::Runtime::Native,
+        &policy,
     )?;
     Ok(vars)
+}
+
+pub fn runtime_policy(vars: &HashMap<String, String>) -> watchdog_core::trust::RuntimePolicy {
+    watchdog_core::trust::RuntimePolicy::load(
+        |key| vars.get(key).cloned().unwrap_or_default(),
+        watchdog_core::catalog::Runtime::Native,
+    )
+}
+
+fn stamp_policy(vars: &mut HashMap<String, String>) -> watchdog_core::trust::RuntimePolicy {
+    watchdog_core::trust::stamp_runtime(vars, watchdog_core::catalog::Runtime::Native);
+    watchdog_core::trust::RuntimePolicy::load(
+        |key| vars.get(key).cloned().unwrap_or_default(),
+        watchdog_core::catalog::Runtime::Native,
+    )
 }
 
 /// The `[vars]` table of the file at `config`, overlaid with `env`. The
@@ -50,7 +67,15 @@ pub fn reload_catalog(vars: &HashMap<String, String>) -> Result<bool, String> {
     let text =
         std::fs::read_to_string(path).map_err(|error| format!("cannot read catalog: {error}"))?;
     let before = watchdog_core::catalog::active_source();
-    watchdog_core::catalog::reload(Some(&text), watchdog_core::catalog::Runtime::Native)?;
+    let policy = watchdog_core::trust::RuntimePolicy::load(
+        |key| vars.get(key).cloned().unwrap_or_default(),
+        watchdog_core::catalog::Runtime::Native,
+    );
+    watchdog_core::catalog::reload_for(
+        Some(&text),
+        watchdog_core::catalog::Runtime::Native,
+        &policy,
+    )?;
     Ok(watchdog_core::catalog::active_source().as_deref() != before.as_deref())
 }
 
@@ -80,10 +105,15 @@ pub fn reload_preferred(
     }
     let before = watchdog_core::catalog::active_source();
     let base = catalog_source(vars)?;
-    watchdog_core::catalog::reload_layered(
+    let policy = watchdog_core::trust::RuntimePolicy::load(
+        |key| vars.get(key).cloned().unwrap_or_default(),
+        watchdog_core::catalog::Runtime::Native,
+    );
+    watchdog_core::catalog::reload_layered_for(
         stored,
         base.as_deref(),
         watchdog_core::catalog::Runtime::Native,
+        &policy,
     )?;
     Ok(watchdog_core::catalog::active_source().as_deref() != before.as_deref())
 }

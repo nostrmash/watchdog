@@ -69,14 +69,22 @@ pub(super) async fn handle(
         Ok(loaded) => loaded,
         Err(error) => return store_error(error),
     };
-    let trust = operator_trust(env);
+    let policy = super::process_policy(env);
+    if let Some(error) = policy.route_block(action) {
+        return json_error(error, 400);
+    }
+    let trust = if policy.hosted {
+        OperatorTrust::Hosted
+    } else {
+        OperatorTrust::Trusted
+    };
     if action == "resume" {
         let notifier = super::authority_notifier(env, db).await;
         if let Err(error) = guard_resume(&loaded.book, &request, notifier.as_ref()).await {
             return operator_error(&error);
         }
     }
-    let outcome = dispatch(&mut loaded, action, &request, &key, trust);
+    let outcome = dispatch(&mut loaded, action, &request, &key, trust, &policy);
     let mut value = match outcome {
         Ok(value) => value,
         Err(error) => return operator_error(&error),
@@ -108,6 +116,7 @@ fn dispatch(
     request: &Value,
     key: &[u8; 32],
     trust: OperatorTrust,
+    policy: &watchdog_core::trust::RuntimePolicy,
 ) -> Result<Value, String> {
     match action {
         "catalog" => Ok(json!({
@@ -140,7 +149,7 @@ fn dispatch(
         }
         "backup" => backup(loaded, key),
         "recover" => recover(loaded, key, request),
-        _ => publish_change(loaded, action, request, trust),
+        _ => publish_change(loaded, action, request, trust, policy),
     }
 }
 
@@ -149,7 +158,11 @@ fn publish_change(
     action: &str,
     request: &Value,
     trust: OperatorTrust,
+    policy: &watchdog_core::trust::RuntimePolicy,
 ) -> Result<Value, String> {
+    if let Some(error) = policy.route_block(action) {
+        return Err(error.into());
+    }
     let expected = expected_revision(request)?;
     let current = loaded.book.export_document().unwrap_or("").to_string();
     let document = operator::apply_change(
@@ -164,13 +177,20 @@ fn publish_change(
     if document == current {
         return Ok(json!({"revision": loaded.book.active_id(), "unchanged": true}));
     }
+    policy.admit_document(&document)?;
+    let refs = policy.issued.iter().map(String::as_str).collect::<Vec<_>>();
+    let catalog_trust = if policy.hosted {
+        CatalogTrust::Hosted { issued: &refs }
+    } else {
+        CatalogTrust::SelfHosted
+    };
     let revision = loaded.book.publish(
         &document,
         expected,
         "operator",
         now_ms(),
         Runtime::Cloudflare,
-        CatalogTrust::SelfHosted,
+        catalog_trust,
     )?;
     Ok(json!({"revision": revision}))
 }
@@ -483,22 +503,6 @@ async fn guard_resume(
         Ok(())
     } else {
         Err("alerts_not_ready".into())
-    }
-}
-
-fn operator_trust(env: &Env) -> OperatorTrust {
-    let hosted = env
-        .var("HOSTED_INSTANCE")
-        .ok()
-        .is_some_and(|value| value.to_string() == "true")
-        || env
-            .var("WATCHDOG_OPERATOR_TRUST")
-            .ok()
-            .is_some_and(|value| value.to_string() == "hosted");
-    if hosted {
-        OperatorTrust::Hosted
-    } else {
-        OperatorTrust::Trusted
     }
 }
 

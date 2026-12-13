@@ -33,7 +33,7 @@ mod transport;
 mod vendor;
 
 pub use catalog::{
-    catalog_snapshot, commit_book, load_book, publish_self_hosted, rollback_self_hosted,
+    catalog_snapshot, commit_book, load_book, publish_catalog, rollback_catalog,
     stale_publisher_drill, CatalogSnapshot, LoadedBook,
 };
 pub use probe::probe_completion_fence;

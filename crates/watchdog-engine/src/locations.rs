@@ -113,8 +113,8 @@ pub async fn probe_once<H: HttpClient>(
                 progress_seconds: settings.progress_seconds,
                 heartbeat: None,
                 dns_resolver: &settings.dns_resolver,
-                pins_dns: get("WATCHDOG_RUNTIME") != "cloudflare",
-                hosted: get("HOSTED_INSTANCE") == "true",
+                pins_dns: settings.pins_dns,
+                hosted: settings.hosted,
             },
             http,
         )
@@ -185,11 +185,19 @@ impl<'a, H: HttpClient> PeerLocations<'a, H> {
     pub fn from_config(http: &'a H, settings: &Settings, get: &impl Fn(&str) -> String) -> Self {
         let configured = get("PROBE_PEER_TOKEN");
         let token = peer_token(&configured).unwrap_or("").to_string();
-        let peers = if token.is_empty() {
+        let mut peers = if token.is_empty() {
             Vec::new()
         } else {
             probe_peers(&get("PROBE_PEERS"), settings.private_network)
         };
+        if settings.hosted && !settings.pins_dns {
+            peers.retain(|peer| {
+                url::Url::parse(peer).ok().is_some_and(|url| {
+                    url.host_str()
+                        .is_some_and(|host| !watchdog_core::url_policy::operator_host_is_name(host))
+                })
+            });
+        }
         Self {
             http,
             peers,
@@ -236,6 +244,35 @@ impl<H: HttpClient> ProbeLocations for PeerLocations<'_, H> {
 mod tests {
     use super::*;
     use watchdog_core::domain::check_result;
+
+    struct Silent;
+
+    impl HttpClient for Silent {
+        async fn send(
+            &self,
+            _request: ProbeRequest,
+        ) -> Result<crate::probes::ProbeResponse, String> {
+            Err("not sent".into())
+        }
+    }
+
+    #[test]
+    fn a_hosted_worker_drops_hostname_peers() {
+        let settings = watchdog_core::settings::load_settings(|key: &str| match key {
+            "HOSTED_INSTANCE" => "true".into(),
+            "WATCHDOG_RUNTIME" => "cloudflare".into(),
+            _ => String::new(),
+        });
+        let token = "p".repeat(32);
+        let peers = "https://example.com,https://1.1.1.1,https://127.0.0.1";
+        let locations = PeerLocations::from_config(&Silent, &settings, &|key: &str| match key {
+            "PROBE_PEER_TOKEN" => token.clone(),
+            "PROBE_PEERS" => peers.into(),
+            _ => String::new(),
+        });
+        assert_eq!(locations.count(), 1);
+        assert!(!settings.private_network);
+    }
 
     #[test]
     fn an_answer_is_read_back_only_for_the_monitor_that_was_asked_about() {

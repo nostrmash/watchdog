@@ -80,6 +80,10 @@ pub async fn handle(
             Json(json!({"error":"personal_key_rejected"})),
         );
     }
+    let policy = crate::config::runtime_policy(&state.vars);
+    if let Some(error) = policy.route_block(action) {
+        return operator_error(error);
+    }
     let Some(key) = seal_key(&state.vars) else {
         return (
             StatusCode::CONFLICT,
@@ -110,7 +114,7 @@ pub async fn handle(
         "rotate" => rotate(&mut session, &request),
         "revoke" => revoke(&mut session, &request),
         "delete" => delete_credential(&mut session, &request),
-        _ => publish_change(&mut session, action, &request, operator_trust(&state.vars)),
+        _ => publish_change(&mut session, action, &request, &policy),
     };
     let value = match outcome {
         Ok(value) => value,
@@ -137,8 +141,16 @@ fn publish_change(
     session: &mut CatalogSession,
     action: &str,
     request: &Value,
-    trust: OperatorTrust,
+    policy: &watchdog_core::trust::RuntimePolicy,
 ) -> Result<Value, String> {
+    if let Some(error) = policy.route_block(action) {
+        return Err(error.into());
+    }
+    let trust = if policy.hosted {
+        OperatorTrust::Hosted
+    } else {
+        OperatorTrust::Trusted
+    };
     let expected = expected_revision(request)?;
     let current = session.book.export_document().unwrap_or("").to_string();
     let document = operator::apply_change(
@@ -153,13 +165,20 @@ fn publish_change(
     if document == current {
         return Ok(json!({"revision": session.book.active_id(), "unchanged": true}));
     }
+    policy.admit_document(&document)?;
+    let refs = policy.issued.iter().map(String::as_str).collect::<Vec<_>>();
+    let catalog_trust = if policy.hosted {
+        CatalogTrust::Hosted { issued: &refs }
+    } else {
+        CatalogTrust::SelfHosted
+    };
     let revision = session.book.publish(
         &document,
         expected,
         "operator",
         now_ms(),
         Runtime::Native,
-        CatalogTrust::SelfHosted,
+        catalog_trust,
     )?;
     Ok(json!({"revision": revision}))
 }
@@ -507,16 +526,6 @@ fn observed_status(book: &CatalogBook, project: &str, observation: AuthorityObse
         object.insert("revision".into(), json!(book.active_id()));
     }
     status
-}
-
-fn operator_trust(vars: &HashMap<String, String>) -> OperatorTrust {
-    if vars.get("HOSTED_INSTANCE").map(String::as_str) == Some("true")
-        || vars.get("WATCHDOG_OPERATOR_TRUST").map(String::as_str) == Some("hosted")
-    {
-        OperatorTrust::Hosted
-    } else {
-        OperatorTrust::Trusted
-    }
 }
 
 fn public_credentials(book: &CatalogBook) -> Vec<Value> {

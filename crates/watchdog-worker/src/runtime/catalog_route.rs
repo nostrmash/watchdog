@@ -1,8 +1,9 @@
-//! `POST /v1/catalog` and `POST /v1/catalog/rollback` for a self-hosted document.
+//! `POST /v1/catalog` and `POST /v1/catalog/rollback`.
 //!
-//! The document names bindings. A customer URL is not accepted. Sealed
-//! credentials are not opened. This runs before the catalog is installed, so
-//! an invalid stored revision can be replaced.
+//! The document is published under the process trust policy. A hosted process
+//! accepts only an allowlisted customer catalog. Sealed credentials are not
+//! opened. This runs before the catalog is installed, so an invalid stored
+//! revision can be replaced.
 
 use serde_json::json;
 use worker::{Env, Request, Response, Result};
@@ -35,11 +36,14 @@ pub(super) async fn handle(
         Ok(command) => command,
         Err(error) => return json_error(error, 400),
     };
+    let policy = super::process_policy(env);
     let at = now_ms();
     let written = if let Some(revision) = command.rollback {
-        d1_store::rollback_self_hosted(db, revision, command.expected, at).await
+        d1_store::rollback_catalog(db, revision, command.expected, at, &policy).await
+    } else if let Err(error) = policy.admit_document(&command.document) {
+        return json_error(&error, 400);
     } else {
-        d1_store::publish_self_hosted(db, &command.document, command.expected, at).await
+        d1_store::publish_catalog(db, &command.document, command.expected, at, &policy).await
     };
     match written {
         Ok(revision) => Response::from_json(&json!({"revision": revision})),

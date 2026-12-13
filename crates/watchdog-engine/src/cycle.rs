@@ -165,7 +165,12 @@ where
         // `catalog` is the head from when these monitors were loaded. A
         // publication after that read matches zero rows in the commit.
         let due = due_monitors(store, &monitors, started).await?;
-        let width = settings.concurrency.max(1) as usize;
+        let width = if settings.hosted {
+            (settings.concurrency.max(1) as u32).min(watchdog_core::hosted::LIMITS.max_concurrency)
+                as usize
+        } else {
+            settings.concurrency.max(1) as usize
+        };
         // The Primal socket needs several seconds. Run it beside the short
         // probes so it does not stretch their wave or their request timeout.
         let (primal_due, rest): (Vec<_>, Vec<_>) = due
@@ -404,8 +409,8 @@ where
             progress_seconds: observation.settings.progress_seconds,
             heartbeat: heartbeat.as_ref(),
             dns_resolver: &observation.settings.dns_resolver,
-            pins_dns: (observation.get)("WATCHDOG_RUNTIME") != "cloudflare",
-            hosted: (observation.get)("HOSTED_INSTANCE") == "true",
+            pins_dns: observation.settings.pins_dns,
+            hosted: observation.settings.hosted,
         },
         observation.http,
     )

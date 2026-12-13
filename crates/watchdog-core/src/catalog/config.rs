@@ -902,7 +902,23 @@ impl Monitor {
 }
 
 fn snapshot(raw: &str, runtime: Runtime) -> Result<Snapshot, String> {
-    let config = Config::parse(raw, runtime)?;
+    snapshot_for(raw, runtime, &crate::trust::RuntimePolicy::trusted(runtime))
+}
+
+fn snapshot_for(
+    raw: &str,
+    runtime: Runtime,
+    policy: &crate::trust::RuntimePolicy,
+) -> Result<Snapshot, String> {
+    if policy.hosted {
+        policy.admit_document(raw)?;
+    }
+    let refs = policy.issued.iter().map(String::as_str).collect::<Vec<_>>();
+    let config = if policy.hosted {
+        Config::parse_with(raw, runtime, CatalogTrust::Hosted { issued: &refs })?
+    } else {
+        Config::parse(raw, runtime)?
+    };
     Ok(Snapshot {
         source: raw.to_string(),
         projects: config
@@ -924,6 +940,23 @@ fn snapshot(raw: &str, runtime: Runtime) -> Result<Snapshot, String> {
     })
 }
 
+fn hosted_idle() -> Snapshot {
+    Snapshot {
+        source: crate::trust::HOSTED_IDLE.to_string(),
+        projects: Vec::new(),
+        monitors: Vec::new(),
+        overlay: BTreeMap::new(),
+    }
+}
+
+/// A hosted process must not keep serving the built-in catalog while a
+/// customer document is missing or rejected.
+fn displace_builtin(policy: &crate::trust::RuntimePolicy) {
+    if policy.hosted && current().is_none() {
+        install(Some(hosted_idle()));
+    }
+}
+
 /// Installs a stored document. A full catalog replaces the base. An operator
 /// layer is merged onto the file catalog, or onto the built-in catalog when
 /// there is no file.
@@ -932,9 +965,39 @@ pub fn reload_layered(
     base: Option<&str>,
     runtime: Runtime,
 ) -> Result<(), String> {
+    reload_layered_for(
+        stored,
+        base,
+        runtime,
+        &crate::trust::RuntimePolicy::trusted(runtime),
+    )
+}
+
+/// Installs a stored document under `policy`. A hosted process does not merge
+/// an operator layer onto the built-in catalog, and a rejected document does
+/// not fall through to the environment file.
+pub fn reload_layered_for(
+    stored: Option<&str>,
+    base: Option<&str>,
+    runtime: Runtime,
+    policy: &crate::trust::RuntimePolicy,
+) -> Result<(), String> {
+    if policy.hosted {
+        displace_builtin(policy);
+        let stored = stored.map(str::trim).filter(|text| !text.is_empty());
+        if let Some(stored) = stored {
+            return reload_for(Some(stored), runtime, policy);
+        }
+        let base = base.map(str::trim).filter(|text| !text.is_empty());
+        return reload_for(base, runtime, policy);
+    }
     let stored = stored.map(str::trim).filter(|text| !text.is_empty());
     let Some(stored) = stored else {
-        return reload(base, runtime);
+        return reload_for(
+            base,
+            runtime,
+            &crate::trust::RuntimePolicy::trusted(runtime),
+        );
     };
     if !crate::operator::is_operator_layer(stored) {
         return reload(Some(stored), runtime);
@@ -982,6 +1045,29 @@ fn install(snapshot: Option<Snapshot>) {
 /// Installs the catalog for this process. A second call with the same text
 /// succeeds. A different text is refused: use [`reload`] to replace it.
 pub fn configure(raw: Option<&str>, runtime: Runtime) -> Result<(), String> {
+    configure_for(raw, runtime, &crate::trust::RuntimePolicy::trusted(runtime))
+}
+
+/// Installs the startup catalog under `policy`. A hosted process with no
+/// document installs an empty catalog instead of the built-in one.
+pub fn configure_for(
+    raw: Option<&str>,
+    runtime: Runtime,
+    policy: &crate::trust::RuntimePolicy,
+) -> Result<(), String> {
+    if policy.hosted && raw.map(str::trim).unwrap_or("").is_empty() {
+        let source = crate::trust::HOSTED_IDLE;
+        if let Some(active) = current() {
+            if active.source == source {
+                return Ok(());
+            }
+            return Err(
+                "catalog changed in an active runtime; restart with the new configuration".into(),
+            );
+        }
+        install(Some(hosted_idle()));
+        return Ok(());
+    }
     let source = raw.unwrap_or("");
     if let Some(active) = current() {
         if active.source == source {
@@ -994,7 +1080,7 @@ pub fn configure(raw: Option<&str>, runtime: Runtime) -> Result<(), String> {
     let Some(raw) = raw else {
         return Ok(());
     };
-    install(Some(snapshot(raw, runtime)?));
+    install(Some(snapshot_for(raw, runtime, policy)?));
     Ok(())
 }
 
@@ -1002,11 +1088,34 @@ pub fn configure(raw: Option<&str>, runtime: Runtime) -> Result<(), String> {
 /// catalog stays in place when validation fails, and an identical text is
 /// left as it is. `None` restores the built-in catalog.
 pub fn reload(raw: Option<&str>, runtime: Runtime) -> Result<(), String> {
-    let Some(raw) = raw else {
+    reload_for(raw, runtime, &crate::trust::RuntimePolicy::trusted(runtime))
+}
+
+/// Replaces the active catalog after `policy` accepts the text. A hosted
+/// process with no document installs the empty catalog, not the built-in one.
+/// A document `policy` rejects leaves the previous catalog in place, except
+/// that the built-in catalog is displaced first so it cannot run.
+pub fn reload_for(
+    raw: Option<&str>,
+    runtime: Runtime,
+    policy: &crate::trust::RuntimePolicy,
+) -> Result<(), String> {
+    if policy.hosted {
+        displace_builtin(policy);
+    }
+    let Some(raw) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
+        if policy.hosted {
+            let next = hosted_idle();
+            if current().is_some_and(|active| active.source == next.source) {
+                return Ok(());
+            }
+            install(Some(next));
+            return Ok(());
+        }
         install(None);
         return Ok(());
     };
-    let next = snapshot(raw, runtime)?;
+    let next = snapshot_for(raw, runtime, policy)?;
     if current().is_some_and(|active| active.source == next.source) {
         return Ok(());
     }

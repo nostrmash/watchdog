@@ -51,7 +51,7 @@ pub(crate) fn authorized_recipients(
     }
     if recipients.is_empty() {
         Err("recipient_missing")
-    } else if get("HOSTED_INSTANCE") == "true"
+    } else if watchdog_core::trust::selected(get)
         && recipients.len() > watchdog_core::hosted::LIMITS.max_notification_fanout
     {
         Err("recipient_limit")

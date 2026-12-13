@@ -1,7 +1,8 @@
 mod config;
 pub use config::{
-    active_source, configure, epoch, overlay_map, overlay_value, reload, reload_layered,
-    validate_catalog, CatalogTrust, Runtime, LIVENESS_MAX_BYTES,
+    active_source, configure, configure_for, epoch, overlay_map, overlay_value, reload, reload_for,
+    reload_layered, reload_layered_for, validate_catalog, CatalogTrust, Runtime,
+    LIVENESS_MAX_BYTES,
 };
 
 use serde_json::{json, Value};

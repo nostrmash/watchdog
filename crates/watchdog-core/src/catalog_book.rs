@@ -572,28 +572,54 @@ impl CatalogBook {
         at: i64,
         runtime: Runtime,
     ) -> Result<PlannedRevision, String> {
+        Self::plan_publication(
+            revisions,
+            active,
+            change,
+            expected_active,
+            at,
+            &crate::trust::RuntimePolicy::trusted(runtime),
+        )
+    }
+
+    /// Validates a publish or rollback with the process trust policy.
+    /// A hosted policy rejects a self-hosted document and an operator layer.
+    pub fn plan_publication(
+        revisions: Vec<StoredRevision>,
+        active: Option<u64>,
+        change: DocumentChange<'_>,
+        expected_active: Option<u64>,
+        at: i64,
+        policy: &crate::trust::RuntimePolicy,
+    ) -> Result<PlannedRevision, String> {
         let mut book = Self::restore(CatalogSnapshot {
             revisions,
             active,
             credentials: Vec::new(),
             audits: Vec::new(),
         })?;
+        let refs = policy.issued.iter().map(String::as_str).collect::<Vec<_>>();
+        let trust = if policy.hosted {
+            CatalogTrust::Hosted { issued: &refs }
+        } else {
+            CatalogTrust::SelfHosted
+        };
         let id = match change {
             DocumentChange::Publish { document } => book.publish(
                 document,
                 expected_active,
                 "operator",
                 at,
-                runtime,
-                CatalogTrust::SelfHosted,
+                policy.runtime,
+                trust,
             )?,
             DocumentChange::Rollback { revision_id } => book.rollback(
                 revision_id,
                 expected_active,
                 "operator",
                 at,
-                runtime,
-                CatalogTrust::SelfHosted,
+                policy.runtime,
+                trust,
             )?,
         };
         let snapshot = book.snapshot();
