@@ -445,6 +445,15 @@
     acting: false,
     refreshes: 0,
     test: { projectId: "", transport: "nip17", result: null },
+    manage: {
+      revision: null,
+      layer: null,
+      revisions: [],
+      credentials: [],
+      note: "",
+      archiveText: "",
+      draft: {},
+    },
   };
 
   function storedToken() {
@@ -501,6 +510,15 @@
       loadError: "",
       refreshes: 0,
     });
+    state.manage = {
+      revision: null,
+      layer: null,
+      revisions: [],
+      credentials: [],
+      note: "",
+      archiveText: "",
+      draft: {},
+    };
     render();
   }
 
@@ -548,6 +566,7 @@
         state.closedIncidents = closed.ok ? closed.data.incidents : [];
         state.failed = failed.ok ? failed.data.alerts : [];
         state.deliveries = deliveries.ok ? deliveries.data.deliveries : [];
+        await loadManage();
       }
       if (withDaily) Object.keys(state.expanded).forEach(loadDetail);
     } catch {
@@ -1066,7 +1085,7 @@
           clock(incident.openedAt) +
           (typeof incident.ackedAt === "number"
             ? ". Acknowledged " + ago(incident.ackedAt, now)
-            : ". Not acknowledged") +
+            : ". Not acknowledged. Acknowledgement stops reminders and does not resume a monitor.") +
           (silenced ? ". Silenced until " + clock(incident.silencedUntil) : "") +
           (typeof incident.secondaryPagedAt === "number"
             ? ". Secondary route paged " + ago(incident.secondaryPagedAt, now)
@@ -1225,6 +1244,10 @@
       "section",
       { class: "card" },
       el("header", {}, el("h2", { text: "Delivery" })),
+      el("p", {
+        class: "small muted",
+        text: "These rows are the stored delivery words for each destination. A failed test alert stays in this list and does not start ordinary checks.",
+      }),
       state.deliveries.length === 0
         ? el("p", { class: "empty", text: "No delivery is stored in the outbox." })
         : state.deliveries.map((row) =>
@@ -1344,6 +1367,10 @@
       "section",
       { class: "card" },
       el("header", {}, el("h2", { text: "Send a test alert" })),
+      el("p", {
+        class: "small muted",
+        text: "A failed test does not start ordinary checks and does not change the catalog.",
+      }),
       el(
         "div",
         { class: "body" },
@@ -1367,6 +1394,347 @@
           }),
         ),
       ),
+    );
+  }
+
+  async function loadManage() {
+    try {
+      const [catalog, revisions, credentials] = await Promise.all([
+        api("/v1/operator/catalog"),
+        api("/v1/operator/revisions"),
+        api("/v1/operator/credentials"),
+      ]);
+      if (catalog.ok && typeof catalog.data.revision === "number") {
+        state.manage.revision = catalog.data.revision;
+        if (typeof catalog.data.document === "string" && catalog.data.document) {
+          try {
+            state.manage.layer = JSON.parse(catalog.data.document);
+          } catch {
+            state.manage.layer = null;
+          }
+        } else state.manage.layer = null;
+      }
+      state.manage.revisions =
+        revisions.ok && Array.isArray(revisions.data.revisions) ? revisions.data.revisions : [];
+      state.manage.credentials =
+        credentials.ok && Array.isArray(credentials.data.credentials)
+          ? credentials.data.credentials
+          : [];
+    } catch {
+      /* The monitor list still stands when the catalog read fails. */
+    }
+  }
+
+  async function operatorWrite(path, body) {
+    const send = () =>
+      api(path, {
+        method: "POST",
+        body: Object.assign({ expectedRevision: state.manage.revision }, body || {}),
+      });
+    let result = await send();
+    if (result.status === 409) {
+      await loadManage();
+      result = await send();
+      if (!result.ok) {
+        state.manage.note =
+          "The catalog changed. The current revision was loaded. " +
+          ((result.data && result.data.error) || "Try the change again.");
+      }
+    }
+    if (result.ok && result.data && typeof result.data.revision === "number") {
+      state.manage.revision = result.data.revision;
+    }
+    return result;
+  }
+
+  async function manageChange(path, body, done) {
+    if (state.acting) return;
+    state.acting = true;
+    state.manage.note = "";
+    render();
+    try {
+      const result = await operatorWrite(path, body);
+      if (result.status === 401) state.manage.note = "That action needs the operator token.";
+      else if (result.ok) state.manage.note = done;
+      else if (!state.manage.note) {
+        state.manage.note = (result.data && result.data.error) || "The change was rejected.";
+      }
+    } catch {
+      state.manage.note = "The server could not be reached.";
+    }
+    try {
+      await refresh(false);
+    } finally {
+      state.acting = false;
+      render();
+    }
+  }
+
+  function manageField(key, label) {
+    return el(
+      "label",
+      { class: "small" },
+      label,
+      el("input", {
+        "data-key": "manage:" + key,
+        type: "text",
+        autocomplete: "off",
+        value: state.manage.draft[key] || "",
+        oninput: (event) => {
+          state.manage.draft[key] = event.target.value;
+        },
+      }),
+    );
+  }
+
+  async function showHistory(id) {
+    const name = (id || "").trim();
+    if (!name || state.acting) return;
+    const history = await api("/v1/monitors/" + encodeURIComponent(name) + "/history?limit=20");
+    if (history.status === 404) state.manage.archiveText = "No stored history for " + name + ".";
+    else if (!history.ok) state.manage.archiveText = "History for " + name + " could not be read.";
+    else {
+      const checks = Array.isArray(history.data.checks) ? history.data.checks : [];
+      state.manage.archiveText =
+        checks.length === 0
+          ? "No checks are stored for " + name + "."
+          : checks
+              .map(
+                (check) =>
+                  clock(check.at) +
+                  " " +
+                  (check.status || "unknown") +
+                  (check.errorClass ? " (" + check.errorClass + ")" : ""),
+              )
+              .join(". ") + ".";
+    }
+    render();
+  }
+
+  function manageCard() {
+    const layer = state.manage.layer || { projects: [], monitors: [], removedMonitors: [] };
+    const projects = Array.isArray(layer.projects) ? layer.projects : [];
+    const monitors = Array.isArray(layer.monitors) ? layer.monitors : [];
+    const removed = Array.isArray(layer.removedMonitors) ? layer.removedMonitors : [];
+    const draft = state.manage.draft;
+    return el(
+      "section",
+      { class: "card" },
+      el("header", {}, el("h2", { text: "Catalog" })),
+      el("p", {
+        class: "small muted",
+        text: "Ordinary checks stay paused until the recipient has joined and a push token is ready. Resume is refused until then. A conflict reloads the current revision and tries once.",
+      }),
+      state.manage.note ? notice("warn", state.manage.note) : null,
+      projects.length === 0
+        ? el("p", { class: "empty", text: "No operator project is saved." })
+        : projects.map((project) =>
+            el("div", {
+              class: "small",
+              text: project.name + " \u00b7 " + project.id,
+            }),
+          ),
+      el(
+        "div",
+        { class: "row" },
+        manageField("projectId", "Project id"),
+        manageField("projectName", "Project name"),
+        el("button", {
+          type: "button",
+          text: "Save project",
+          disabled: state.acting,
+          onclick: () =>
+            manageChange(
+              "/v1/operator/projects",
+              {
+                id: (draft.projectId || "").trim(),
+                name: (draft.projectName || "").trim(),
+              },
+              "Project saved. An existing project with the same name is left as it is.",
+            ),
+        }),
+      ),
+      monitors.map((monitor) =>
+        el(
+          "div",
+          { class: "row" },
+          el("span", {
+            class: "grow",
+            text: monitor.name + " \u00b7 " + monitor.id + " \u00b7 " + monitor.project,
+          }),
+          el("button", {
+            type: "button",
+            text: "Pause",
+            disabled: state.acting,
+            onclick: () =>
+              manageChange(
+                "/v1/operator/monitors/pause",
+                { id: monitor.id },
+                "Monitor paused. Ordinary checks stay off.",
+              ),
+          }),
+          el("button", {
+            type: "button",
+            text: "Resume",
+            disabled: state.acting,
+            onclick: () =>
+              manageChange(
+                "/v1/operator/monitors/resume",
+                { id: monitor.id },
+                "Monitor resumed. Ordinary checks start on the next cycle.",
+              ),
+          }),
+          el("button", {
+            type: "button",
+            text: "Remove",
+            disabled: state.acting,
+            onclick: () =>
+              manageChange(
+                "/v1/operator/monitors/remove",
+                { id: monitor.id },
+                "Monitor removed. Stored checks for this id stay available as history.",
+              ),
+          }),
+        ),
+      ),
+      el(
+        "div",
+        { class: "row" },
+        manageField("monitorId", "Monitor id"),
+        manageField("monitorProject", "Project"),
+        manageField("monitorName", "Monitor name"),
+        manageField("monitorUrl", "HTTPS URL"),
+        el("button", {
+          type: "button",
+          text: "Save monitor",
+          disabled: state.acting,
+          onclick: () => {
+            const id = (draft.monitorId || "").trim();
+            const existing = monitors.some((monitor) => monitor.id === id);
+            return manageChange(
+              existing ? "/v1/operator/monitors/edit" : "/v1/operator/monitors",
+              {
+                id: id,
+                project: (draft.monitorProject || "").trim(),
+                name: (draft.monitorName || "").trim(),
+                url: (draft.monitorUrl || "").trim(),
+              },
+              existing
+                ? "Monitor updated. A paused monitor stays paused."
+                : "Monitor saved and paused until configuration is ready.",
+            );
+          },
+        }),
+      ),
+      el("h3", { text: "Credentials" }),
+      state.manage.credentials.length === 0
+        ? el("p", { class: "empty", text: "No credential is stored." })
+        : state.manage.credentials.map((row) =>
+            el("div", {
+              class: "small",
+              text:
+                (row.projectId || "") +
+                " \u00b7 " +
+                (row.purpose || "") +
+                " \u00b7 " +
+                (row.usable ? "usable" : "not usable") +
+                " \u00b7 " +
+                (row.id || ""),
+            }),
+          ),
+      el("h3", { text: "Notification route" }),
+      el(
+        "div",
+        { class: "row" },
+        manageField("routeProject", "Project"),
+        manageField("recipient", "Recipient public key"),
+        manageField("groupName", "Group name"),
+        el(
+          "label",
+          { class: "small" },
+          el("input", {
+            "data-key": "manage:group",
+            type: "checkbox",
+            checked: draft.group ? true : false,
+            onchange: (event) => {
+              draft.group = event.target.checked;
+            },
+          }),
+          " Use a group conversation",
+        ),
+        el("button", {
+          type: "button",
+          text: "Save route",
+          disabled: state.acting,
+          onclick: () =>
+            manageChange(
+              "/v1/operator/routes",
+              {
+                project: (draft.routeProject || "").trim(),
+                recipient: (draft.recipient || "").trim(),
+                conversation: draft.group ? "group" : "direct",
+                groupName: (draft.groupName || "").trim(),
+              },
+              "Notification route saved. Direct conversation is the default.",
+            ),
+        }),
+      ),
+      el("h3", { text: "Revisions" }),
+      state.manage.revisions.length === 0
+        ? el("p", { class: "empty", text: "No catalog revision is stored." })
+        : state.manage.revisions.map((row) =>
+            el(
+              "div",
+              { class: "row" },
+              el("span", {
+                class: "grow",
+                text: "Revision " + row.id + " by " + (row.author || "") + " at " + clock(row.at),
+              }),
+              row.id === state.manage.revision
+                ? el("span", { class: "small muted", text: "current" })
+                : el("button", {
+                    type: "button",
+                    text: "Roll back",
+                    disabled: state.acting,
+                    onclick: () =>
+                      manageChange(
+                        "/v1/catalog/rollback",
+                        { revision: row.id },
+                        "Rolled back to revision " + row.id + ". The running catalog updates on the next cycle.",
+                      ),
+                  }),
+            ),
+          ),
+      el("h3", { text: "Archived monitor history" }),
+      el("p", {
+        class: "small muted",
+        text: "A removed monitor keeps the checks already stored for its id.",
+      }),
+      removed.map((id) =>
+        el(
+          "div",
+          { class: "row" },
+          el("span", { class: "mono grow", text: id }),
+          el("button", {
+            type: "button",
+            text: "Show history",
+            disabled: state.acting,
+            onclick: () => showHistory(id),
+          }),
+        ),
+      ),
+      el(
+        "div",
+        { class: "row" },
+        manageField("archiveId", "Monitor id"),
+        el("button", {
+          type: "button",
+          text: "Show history",
+          disabled: state.acting,
+          onclick: () => showHistory(draft.archiveId),
+        }),
+      ),
+      state.manage.archiveText ? el("p", { text: state.manage.archiveText }) : null,
     );
   }
 
@@ -1426,6 +1794,7 @@
     }
     children.push(monitorsCard(overview));
     if (state.operator) {
+      children.push(manageCard());
       children.push(
         el(
           "p",
@@ -1475,32 +1844,84 @@
   }
 
   function startSetup() {
-    const box = { token: storedToken(), revision: null, note: "", ready: null };
+    const box = {
+      token: storedToken(),
+      revision: null,
+      note: "",
+      ready: null,
+      group: false,
+      fields: {},
+    };
     const field = (key, label, type) =>
       el(
         "label",
         { class: "small" },
         label,
-        el("input", { "data-key": key, type: type || "text", autocomplete: "off" }),
+        el("input", {
+          "data-key": key,
+          type: type || "text",
+          autocomplete: "off",
+          value: box.fields[key] || "",
+          oninput: (event) => {
+            box.fields[key] = event.target.value;
+          },
+        }),
       );
     function value(key) {
-      const node = app.querySelector("[data-key='" + key + "']");
-      return node ? node.value.trim() : "";
+      return (box.fields[key] || "").trim();
+    }
+    async function currentRevision() {
+      const catalog = await api("/v1/operator/catalog");
+      if (catalog.ok && typeof catalog.data.revision === "number") {
+        box.revision = catalog.data.revision;
+      }
+      return catalog;
     }
     async function call(path, body) {
       state.token = box.token;
-      const result = await api(path, { method: "POST", body: Object.assign({ expectedRevision: box.revision }, body) });
-      if (result.data && typeof result.data.revision === "number") box.revision = result.data.revision;
-      if (!result.ok) box.note = (result.data && result.data.error) || "The change was rejected.";
-      else box.note = "";
+      const send = () =>
+        api(path, {
+          method: "POST",
+          body: Object.assign({ expectedRevision: box.revision }, body),
+        });
+      let result = await send();
+      if (result.status === 409) {
+        await currentRevision();
+        result = await send();
+        if (!result.ok) {
+          box.note =
+            "The catalog changed. The current revision was loaded. " +
+            ((result.data && result.data.error) || "The change was rejected.");
+        }
+      } else if (!result.ok) {
+        box.note = (result.data && result.data.error) || "The change was rejected.";
+      } else box.note = "";
+      if (result.data && typeof result.data.revision === "number") {
+        box.revision = result.data.revision;
+      }
       return result;
+    }
+    function readinessView(status) {
+      if (!status) return null;
+      const summary = typeof status.summary === "string" ? status.summary : "";
+      return el(
+        "div",
+        {},
+        el("p", { text: summary || "Readiness could not be summarized." }),
+        el(
+          "details",
+          {},
+          el("summary", { text: "Technical detail" }),
+          el("pre", { text: JSON.stringify(status, null, 2) }),
+        ),
+      );
     }
     async function draw() {
       const children = [
         el("h1", { text: "Set up a project" }),
         el("p", {
           class: "small muted",
-          text: "Direct conversation is the default. A group is used only when you ask for one. This page does not send a test alert.",
+          text: "Direct conversation is the default. A group is used only when you ask for one. This page does not send a test alert. Saving again keeps the same sender.",
         }),
       ];
       if (!box.token) {
@@ -1509,9 +1930,11 @@
           el("button", {
             type: "button",
             text: "Continue",
-            onclick: () => {
+            onclick: async () => {
               box.token = value("token");
               storeToken(box.token);
+              state.token = box.token;
+              await currentRevision();
               draw();
             },
           }),
@@ -1524,7 +1947,19 @@
           field("monitorName", "Monitor name"),
           field("url", "HTTPS URL"),
           field("recipient", "Recipient public key"),
-          el("label", { class: "small" }, el("input", { "data-key": "group", type: "checkbox" }), " Use a group conversation"),
+          el(
+            "label",
+            { class: "small" },
+            el("input", {
+              "data-key": "group",
+              type: "checkbox",
+              checked: box.group ? true : false,
+              onchange: (event) => {
+                box.group = event.target.checked;
+              },
+            }),
+            " Use a group conversation",
+          ),
           field("groupName", "Group name"),
           el("button", {
             type: "button",
@@ -1534,18 +1969,20 @@
         );
       }
       if (box.note) children.push(el("p", { class: "notice warn", text: box.note }));
-      if (box.ready) {
-        children.push(el("pre", { text: JSON.stringify(box.ready, null, 2) }));
-      }
+      if (box.ready) children.push(readinessView(box.ready));
       children.push(el("p", { class: "small" }, el("a", { href: "/dashboard", text: "Dashboard" })));
       replace(app, children);
     }
     async function save() {
       const project = value("project");
+      state.token = box.token;
+      const before = await api("/v1/operator/onboarding?project=" + encodeURIComponent(project));
+      const join = before.ok && before.data ? before.data.join : "";
       const created = await call("/v1/operator/projects", { id: project, name: value("name") });
       if (!created.ok) return draw();
+      const monitorId = value("monitor");
       const monitor = await call("/v1/operator/monitors", {
-        id: value("monitor"),
+        id: monitorId,
         project,
         name: value("monitorName"),
         url: value("url"),
@@ -1555,23 +1992,50 @@
         project,
         purpose: "nostr_sender",
         attach: true,
+        operationId: "setup:" + project + ":sender",
       });
       if (!sender.ok) return draw();
+      const kept = sender.data && sender.data.reused === true;
       const route = await call("/v1/operator/routes", {
         project,
         recipient: value("recipient"),
-        conversation: app.querySelector("[data-key='group']").checked ? "group" : "direct",
+        conversation: box.group ? "group" : "direct",
         groupName: value("groupName"),
       });
       if (!route.ok) return draw();
-      state.token = box.token;
+      if (join === "invitation_cancelled") {
+        box.note = kept
+          ? "The invitation was cancelled. Setup kept the existing sender and did not open another conversation."
+          : "The invitation was cancelled. Setup did not open another conversation.";
+      } else if (!box.group) {
+        const opened = await api("/v1/diagnostics/marmot/onboard", {
+          method: "POST",
+          body: {
+            projectId: project,
+            operationId: "initial:" + project,
+            replace: false,
+          },
+        });
+        if (!opened.ok) {
+          box.note =
+            "The conversation was not opened. Ordinary alerts stay paused. " +
+            ((opened.data && opened.data.error) || "");
+        } else if (kept) box.note = "The existing sender was kept.";
+      } else if (kept) box.note = "The existing sender was kept.";
       const status = await api("/v1/operator/onboarding?project=" + encodeURIComponent(project));
-      box.ready = status.data;
-      if (box.ready) box.ready.senderPublicKey = sender.data.publicKey || "";
+      box.ready = status.ok ? status.data : null;
+      if (box.ready && sender.data) box.ready.senderReused = sender.data.reused === true;
+      if (box.ready && box.ready.alerts === "ready") {
+        const resumed = await call("/v1/operator/monitors/resume", { id: monitorId });
+        if (!resumed.ok && !box.note) {
+          box.note = (resumed.data && resumed.data.error) || "The monitor stayed paused.";
+        }
+      }
       draw();
     }
     state.token = box.token;
-    draw();
+    if (box.token) currentRevision().then(draw, draw);
+    else draw();
   }
 
   if (view === "public") startPublic();

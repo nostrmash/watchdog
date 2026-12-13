@@ -18,6 +18,29 @@ use crate::url_policy::{assert_operator_url, operator_host_is_name};
 
 const LAYER: &str = "operator";
 
+/// Who is configuring a monitor URL.
+///
+/// A trusted operator owns the process and may watch a public HTTPS hostname.
+/// A hosted customer stays on the restricted target rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperatorTrust {
+    Trusted,
+    Hosted,
+}
+
+/// Cloudflare fetches a hostname without pinning the address it resolves to.
+/// Checking the URL string does not prevent DNS rebinding. The native process
+/// still resolves the name and connects to those addresses.
+pub const CLOUDFLARE_DNS_LIMIT: &str = "Cloudflare fetches a hostname without pinning the address it resolves to. Checking the URL string does not prevent DNS rebinding. The native process still resolves the name and connects to those addresses.";
+
+/// What an authenticated Marmot authority said about the recipient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthorityObservation {
+    pub join: &'static str,
+    pub recipient_token_ready: bool,
+    pub binding: &'static str,
+}
+
 /// Whether a stored catalog document is the operator layer rather than a
 /// full self-hosted catalog.
 pub fn is_operator_layer(raw: &str) -> bool {
@@ -63,16 +86,33 @@ pub struct MergedCatalog {
 }
 
 pub fn validate_layer(raw: &str, runtime: Runtime) -> Result<(), String> {
-    let layer = parse(raw)?;
-    check_layer(&layer, runtime, &[])
+    validate_layer_for(raw, runtime, OperatorTrust::Trusted)
 }
 
-pub fn create_project(raw: &str, id: &str, name: &str, base: &BaseIndex) -> Result<String, String> {
+pub fn validate_layer_for(raw: &str, runtime: Runtime, trust: OperatorTrust) -> Result<(), String> {
+    let layer = parse(raw)?;
+    check_layer(&layer, runtime, &[], trust)
+}
+
+pub fn create_project(
+    raw: &str,
+    id: &str,
+    name: &str,
+    base: &BaseIndex,
+    runtime: Runtime,
+    trust: OperatorTrust,
+) -> Result<String, String> {
     let mut layer = parse(raw)?;
     if !id_ok(id) || !name_ok(name) {
         return Err("project is invalid".into());
     }
-    if base.projects.contains(id) || layer.projects.iter().any(|project| project.id == id) {
+    if let Some(project) = layer.projects.iter().find(|project| project.id == id) {
+        if project.name == name {
+            return finish(layer, runtime, trust);
+        }
+        return Err("project already exists".into());
+    }
+    if base.projects.contains(id) {
         return Err("project already exists".into());
     }
     layer.projects.push(LayerProject {
@@ -80,7 +120,7 @@ pub fn create_project(raw: &str, id: &str, name: &str, base: &BaseIndex) -> Resu
         name: name.to_string(),
         sender_credential: String::new(),
     });
-    finish(layer)
+    finish(layer, runtime, trust)
 }
 
 pub fn set_project_sender(
@@ -88,6 +128,8 @@ pub fn set_project_sender(
     project_id: &str,
     credential_id: &str,
     known: &[KnownCredential],
+    runtime: Runtime,
+    trust: OperatorTrust,
 ) -> Result<String, String> {
     let mut layer = parse(raw)?;
     let project = layer
@@ -95,9 +137,12 @@ pub fn set_project_sender(
         .iter_mut()
         .find(|project| project.id == project_id)
         .ok_or_else(|| "project is missing".to_string())?;
+    if project.sender_credential == credential_id {
+        return finish(layer, runtime, trust);
+    }
     require_credential(known, credential_id, project_id, "nostr_sender")?;
     project.sender_credential = credential_id.to_string();
-    finish(layer)
+    finish(layer, runtime, trust)
 }
 
 pub fn add_monitor(
@@ -105,14 +150,24 @@ pub fn add_monitor(
     draft: MonitorDraft<'_>,
     base: &BaseIndex,
     runtime: Runtime,
+    trust: OperatorTrust,
 ) -> Result<String, String> {
     let mut layer = parse(raw)?;
-    if base.monitors.contains_key(draft.id)
-        || layer.monitors.iter().any(|monitor| monitor.id == draft.id)
-    {
+    if let Some(existing) = layer.monitors.iter().find(|monitor| monitor.id == draft.id) {
+        if existing.project == draft.project
+            && existing.name == draft.name
+            && existing.url == draft.url
+            && existing.predicate == draft.predicate
+            && existing.predicate_equals == draft.predicate_equals
+        {
+            return finish(layer, runtime, trust);
+        }
         return Err("monitor already exists".into());
     }
-    let monitor = draft.into_monitor()?;
+    if base.monitors.contains_key(draft.id) {
+        return Err("monitor already exists".into());
+    }
+    let monitor = draft.into_monitor(runtime, trust)?;
     if !layer
         .projects
         .iter()
@@ -121,13 +176,15 @@ pub fn add_monitor(
     {
         return Err("project is missing".into());
     }
-    layer.bindings.insert(on_key(&monitor.id), "true".into());
+    // A new monitor stays paused. Resume is the step that starts ordinary alerts.
+    layer.paused.push(monitor.id.clone());
+    layer.bindings.insert(on_key(&monitor.id), "false".into());
     layer
         .bindings
         .insert(url_key(&monitor.id), monitor.url.clone());
     layer.monitors.push(monitor);
-    check_layer(&layer, runtime, &[])?;
-    finish(layer)
+    check_layer(&layer, runtime, &[], trust)?;
+    finish(layer, runtime, trust)
 }
 
 pub fn edit_monitor(
@@ -135,9 +192,12 @@ pub fn edit_monitor(
     draft: MonitorDraft<'_>,
     base: &BaseIndex,
     runtime: Runtime,
+    trust: OperatorTrust,
 ) -> Result<String, String> {
     let mut layer = parse(raw)?;
-    let monitor = draft.into_monitor()?;
+    let was_paused = layer.paused.iter().any(|id| id == draft.id);
+    let previous_on = layer.bindings.get(&on_key(draft.id)).cloned();
+    let monitor = draft.into_monitor(runtime, trust)?;
     if !base.monitors.contains_key(&monitor.id)
         && !layer.monitors.iter().any(|row| row.id == monitor.id)
     {
@@ -152,17 +212,30 @@ pub fn edit_monitor(
         return Err("project is missing".into());
     }
     layer.monitors.retain(|row| row.id != monitor.id);
-    layer.bindings.insert(on_key(&monitor.id), "true".into());
+    let enabled = if was_paused {
+        "false"
+    } else {
+        previous_on.as_deref().unwrap_or("false")
+    };
+    layer
+        .bindings
+        .insert(on_key(&monitor.id), enabled.to_string());
     layer
         .bindings
         .insert(url_key(&monitor.id), monitor.url.clone());
     layer.removed_monitors.retain(|id| id != &monitor.id);
     layer.monitors.push(monitor);
-    check_layer(&layer, runtime, &[])?;
-    finish(layer)
+    check_layer(&layer, runtime, &[], trust)?;
+    finish(layer, runtime, trust)
 }
 
-pub fn pause_monitor(raw: &str, id: &str, base: &BaseIndex) -> Result<String, String> {
+pub fn pause_monitor(
+    raw: &str,
+    id: &str,
+    base: &BaseIndex,
+    runtime: Runtime,
+    trust: OperatorTrust,
+) -> Result<String, String> {
     let mut layer = parse(raw)?;
     if !known_monitor(&layer, base, id) {
         return Err("monitor is missing".into());
@@ -174,10 +247,16 @@ pub fn pause_monitor(raw: &str, id: &str, base: &BaseIndex) -> Result<String, St
         layer.bindings.insert(enable.clone(), "false".into());
     }
     layer.bindings.insert(on_key(id), "false".into());
-    finish(layer)
+    finish(layer, runtime, trust)
 }
 
-pub fn resume_monitor(raw: &str, id: &str, base: &BaseIndex) -> Result<String, String> {
+pub fn resume_monitor(
+    raw: &str,
+    id: &str,
+    base: &BaseIndex,
+    runtime: Runtime,
+    trust: OperatorTrust,
+) -> Result<String, String> {
     let mut layer = parse(raw)?;
     if !known_monitor(&layer, base, id) {
         return Err("monitor is missing".into());
@@ -187,10 +266,16 @@ pub fn resume_monitor(raw: &str, id: &str, base: &BaseIndex) -> Result<String, S
         layer.bindings.insert(enable.clone(), "true".into());
     }
     layer.bindings.insert(on_key(id), "true".into());
-    finish(layer)
+    finish(layer, runtime, trust)
 }
 
-pub fn remove_monitor(raw: &str, id: &str, base: &BaseIndex) -> Result<String, String> {
+pub fn remove_monitor(
+    raw: &str,
+    id: &str,
+    base: &BaseIndex,
+    runtime: Runtime,
+    trust: OperatorTrust,
+) -> Result<String, String> {
     let mut layer = parse(raw)?;
     if !known_monitor(&layer, base, id) {
         return Err("monitor is missing".into());
@@ -200,7 +285,8 @@ pub fn remove_monitor(raw: &str, id: &str, base: &BaseIndex) -> Result<String, S
     if !layer.removed_monitors.iter().any(|removed| removed == id) {
         layer.removed_monitors.push(id.to_string());
     }
-    finish(layer)
+    layer.bindings.insert(on_key(id), "false".into());
+    finish(layer, runtime, trust)
 }
 
 pub fn set_route(
@@ -210,6 +296,7 @@ pub fn set_route(
     base: &BaseIndex,
     known: &[KnownCredential],
     runtime: Runtime,
+    trust: OperatorTrust,
 ) -> Result<String, String> {
     let mut layer = parse(raw)?;
     if !layer
@@ -220,10 +307,10 @@ pub fn set_route(
     {
         return Err("project is missing".into());
     }
-    let stored = route.into_route(project_id, known)?;
+    let stored = route.into_route(project_id, known, runtime, trust)?;
     layer.routes.insert(project_id.to_string(), stored);
-    check_layer(&layer, runtime, known)?;
-    finish(layer)
+    check_layer(&layer, runtime, known, trust)?;
+    finish(layer, runtime, trust)
 }
 
 /// Merge a layer onto a base catalog. The base lists are not mutated.
@@ -234,7 +321,7 @@ pub fn merge(
     runtime: Runtime,
 ) -> Result<MergedCatalog, String> {
     let layer = parse(raw)?;
-    check_layer(&layer, runtime, &[])?;
+    check_layer(&layer, runtime, &[], OperatorTrust::Trusted)?;
     let mut projects = base_projects;
     for project in &layer.projects {
         projects.retain(|row| row.id.as_ref() != project.id);
@@ -330,13 +417,14 @@ pub fn apply_change(
     base: &BaseIndex,
     known: &[KnownCredential],
     runtime: Runtime,
+    trust: OperatorTrust,
 ) -> Result<String, String> {
     if action == "import" {
         let document = body
             .get("document")
             .and_then(Value::as_str)
             .ok_or_else(|| "catalog layer is invalid".to_string())?;
-        validate_layer(document, runtime)?;
+        validate_layer_for(document, runtime, trust)?;
         return Ok(document.to_string());
     }
     let current = if current.trim().is_empty() {
@@ -347,18 +435,25 @@ pub fn apply_change(
         return Err("catalog_managed_as_document".into());
     };
     match action {
-        "project" => create_project(&current, field(body, "id")?, field(body, "name")?, base),
+        "project" => create_project(
+            &current,
+            field(body, "id")?,
+            field(body, "name")?,
+            base,
+            runtime,
+            trust,
+        ),
         "monitor" | "monitor-edit" => {
             let draft = monitor_draft(body)?;
             if action == "monitor" {
-                add_monitor(&current, draft, base, runtime)
+                add_monitor(&current, draft, base, runtime, trust)
             } else {
-                edit_monitor(&current, draft, base, runtime)
+                edit_monitor(&current, draft, base, runtime, trust)
             }
         }
-        "pause" => pause_monitor(&current, field(body, "id")?, base),
-        "resume" => resume_monitor(&current, field(body, "id")?, base),
-        "remove" => remove_monitor(&current, field(body, "id")?, base),
+        "pause" => pause_monitor(&current, field(body, "id")?, base, runtime, trust),
+        "resume" => resume_monitor(&current, field(body, "id")?, base, runtime, trust),
+        "remove" => remove_monitor(&current, field(body, "id")?, base, runtime, trust),
         "route" => {
             let recipients = string_list(body, "emailRecipients")?;
             set_route(
@@ -377,10 +472,128 @@ pub fn apply_change(
                 base,
                 known,
                 runtime,
+                trust,
             )
         }
         _ => Err("unknown operator action".into()),
     }
+}
+
+/// The project that owns an operator-layer monitor, when this id is one.
+pub fn operator_monitor_project(raw: &str, monitor_id: &str) -> Option<String> {
+    let layer = parse(raw).ok()?;
+    layer
+        .monitors
+        .iter()
+        .find(|monitor| monitor.id == monitor_id)
+        .map(|monitor| monitor.project.clone())
+}
+
+pub fn operation_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 96
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':'))
+}
+
+/// Maps an authority payload to a join word. A payload that is not
+/// authenticated is `not_observed`, which is neither joined nor not joined.
+pub fn observe_authority(evidence: &Value) -> AuthorityObservation {
+    let binding = evidence
+        .get("binding")
+        .and_then(Value::as_str)
+        .unwrap_or("not_observed");
+    if binding != "authenticated" {
+        return AuthorityObservation {
+            join: "not_observed",
+            recipient_token_ready: false,
+            binding: match binding {
+                "unauthorized" => "unauthorized",
+                "unavailable" => "unavailable",
+                "identity_mismatch" => "identity_mismatch",
+                "helper_unconfigured" => "helper_unconfigured",
+                "helper_unavailable" => "helper_unavailable",
+                _ => "not_observed",
+            },
+        };
+    }
+    let tokens = evidence.get("recipientTokenReady") == Some(&Value::Bool(true));
+    if invitation_cancelled(evidence) {
+        return AuthorityObservation {
+            join: "invitation_cancelled",
+            recipient_token_ready: tokens,
+            binding: "authenticated",
+        };
+    }
+    let ready = evidence.get("conversationReady") == Some(&Value::Bool(true));
+    let welcome = evidence.get("welcomeAccepted") == Some(&Value::Bool(true));
+    let join = if ready && tokens {
+        "joined"
+    } else if ready {
+        "tokens_missing"
+    } else if welcome {
+        "invited"
+    } else {
+        "not_joined"
+    };
+    AuthorityObservation {
+        join,
+        recipient_token_ready: tokens,
+        binding: "authenticated",
+    }
+}
+
+fn invitation_cancelled(evidence: &Value) -> bool {
+    evidence.get("invitationCancelled") == Some(&Value::Bool(true))
+        || evidence
+            .pointer("/pendingMigration/migrationStatus")
+            .and_then(Value::as_str)
+            == Some("cancelled")
+        || evidence
+            .pointer("/pendingMigration/phase")
+            .and_then(Value::as_str)
+            == Some("cancelled")
+}
+
+/// Normalizes a native helper readiness payload. Cloudflare evidence that
+/// already says `binding: authenticated` is kept. Anything else is not an
+/// observation that the recipient joined.
+pub fn evidence_from_helper(value: &Value) -> Value {
+    match value.get("binding").and_then(Value::as_str) {
+        Some("authenticated") => return value.clone(),
+        Some(binding) => return json!({"binding": binding}),
+        None => {}
+    }
+    if value.get("error").is_some() || value.get("conversationReady").is_none() {
+        return json!({"binding": "not_observed"});
+    }
+    let tokens = value
+        .get("activeRecipientTokens")
+        .and_then(Value::as_u64)
+        .is_some_and(|count| count > 0)
+        || value.get("recipientTokenReady") == Some(&Value::Bool(true));
+    json!({
+        "binding": "authenticated",
+        "conversationReady": value.get("conversationReady").cloned().unwrap_or(Value::Bool(false)),
+        "canonicalMembership": value.get("canonicalMembership").cloned().unwrap_or(Value::Bool(false)),
+        "recipientTokenReady": tokens,
+        "welcomeAccepted": value.get("welcomeAccepted").cloned().unwrap_or(Value::Bool(false)),
+        "invitationCancelled": invitation_cancelled(value),
+        "pendingMigration": value.get("pendingMigration").cloned().unwrap_or(Value::Null),
+    })
+}
+
+/// Ordinary checks may run only after the recipient has joined and a push
+/// token is ready. A cancelled invitation, a missing token, or an authority
+/// that was not read does not qualify. A failed test alert is not an input.
+pub fn ordinary_alerts_ready(status: &Value) -> bool {
+    status.get("project") == Some(&Value::Bool(true))
+        && status.get("check") == Some(&Value::Bool(true))
+        && status.get("sender") == Some(&Value::Bool(true))
+        && status.get("recipient") == Some(&Value::Bool(true))
+        && status.get("join").and_then(Value::as_str) == Some("joined")
+        && status.get("recipientTokenReady") == Some(&Value::Bool(true))
 }
 
 fn monitor_draft(body: &Value) -> Result<MonitorDraft<'_>, String> {
@@ -418,7 +631,13 @@ fn string_list(body: &Value, key: &str) -> Result<Vec<String>, String> {
     }
 }
 
-pub fn onboarding(raw: &str, project_id: &str, known: &[KnownCredential], joined: bool) -> Value {
+pub fn onboarding(
+    raw: &str,
+    project_id: &str,
+    known: &[KnownCredential],
+    runtime: Runtime,
+    observation: AuthorityObservation,
+) -> Value {
     let layer = parse(raw).unwrap_or_default();
     let project = layer
         .projects
@@ -446,16 +665,83 @@ pub fn onboarding(raw: &str, project_id: &str, known: &[KnownCredential], joined
             }
         })
         .unwrap_or("direct");
-    json!({
+    let dns_pinning = if runtime == Runtime::Cloudflare {
+        "unavailable"
+    } else {
+        "native"
+    };
+    let mut status = json!({
         "project": project.is_some(),
         "target": monitor,
         "check": monitor,
         "sender": sender,
         "recipient": recipient,
         "conversation": conversation,
-        "join": if joined { "joined" } else { "not_joined" },
-        "notifications": if sender && recipient { "ready" } else { "incomplete" },
-    })
+        "join": observation.join,
+        "recipientTokenReady": observation.recipient_token_ready,
+        "authority": observation.binding,
+        "notifications": if sender && recipient { "configured" } else { "incomplete" },
+        "dnsPinning": dns_pinning,
+    });
+    let alerts = if ordinary_alerts_ready(&status) {
+        "ready"
+    } else {
+        "paused"
+    };
+    if let Some(object) = status.as_object_mut() {
+        object.insert("alerts".into(), json!(alerts));
+    }
+    let summary = readiness_summary(&status);
+    if let Some(object) = status.as_object_mut() {
+        object.insert("summary".into(), json!(summary));
+        if runtime == Runtime::Cloudflare {
+            object.insert("dnsLimit".into(), json!(CLOUDFLARE_DNS_LIMIT));
+        }
+    }
+    status
+}
+
+pub fn readiness_summary(status: &Value) -> String {
+    let mut lines = Vec::new();
+    if status.get("project") == Some(&Value::Bool(true)) {
+        lines.push("The project is saved.".to_string());
+    } else {
+        lines.push("The project is not saved yet.".to_string());
+    }
+    if status.get("check") == Some(&Value::Bool(true)) {
+        lines.push(
+            "The monitor is saved. Ordinary checks stay paused until configuration is ready."
+                .to_string(),
+        );
+    }
+    if status.get("sender") == Some(&Value::Bool(true)) {
+        lines.push("A dedicated sender is ready for this project.".to_string());
+    }
+    if status.get("recipient") == Some(&Value::Bool(true)) {
+        lines.push("The recipient public key is saved.".to_string());
+    }
+    lines.push(match status.get("join").and_then(Value::as_str) {
+        Some("joined") => "The recipient has joined and a push token is ready.".to_string(),
+        Some("tokens_missing") => {
+            "The recipient has joined, and no push token is ready. Ordinary alerts stay off."
+                .to_string()
+        }
+        Some("invited") => "An invitation was sent. The recipient has not joined.".to_string(),
+        Some("invitation_cancelled") => {
+            "The invitation was cancelled. Ordinary alerts stay off, and setup does not create another sender.".to_string()
+        }
+        Some("not_joined") => "The authority has not seen the recipient join.".to_string(),
+        _ => "The conversation authority could not be read. This is not treated as joined or as not joined.".to_string(),
+    });
+    if status.get("dnsPinning").and_then(Value::as_str) == Some("unavailable") {
+        lines.push(CLOUDFLARE_DNS_LIMIT.to_string());
+    }
+    if status.get("alerts").and_then(Value::as_str) == Some("ready") {
+        lines.push("Ordinary alerts can run.".to_string());
+    } else {
+        lines.push("Ordinary alerts stay paused.".to_string());
+    }
+    lines.join(" ")
 }
 
 /// A monitor the operator is creating or editing. Only HTTP checks are
@@ -482,11 +768,11 @@ pub struct RouteDraft<'a> {
 }
 
 impl MonitorDraft<'_> {
-    fn into_monitor(self) -> Result<LayerMonitor, String> {
+    fn into_monitor(self, runtime: Runtime, trust: OperatorTrust) -> Result<LayerMonitor, String> {
         if !id_ok(self.id) || !name_ok(self.name) || !id_ok(self.project) {
             return Err("monitor is invalid".into());
         }
-        assert_operator_url(self.url).map_err(|error| error.message.to_string())?;
+        accept_operator_target(self.url, runtime, trust)?;
         let kind = if self.predicate.is_empty() {
             "http".to_string()
         } else if self.predicate.starts_with('/') && !self.predicate_equals.is_empty() {
@@ -507,7 +793,13 @@ impl MonitorDraft<'_> {
 }
 
 impl RouteDraft<'_> {
-    fn into_route(self, project_id: &str, known: &[KnownCredential]) -> Result<LayerRoute, String> {
+    fn into_route(
+        self,
+        project_id: &str,
+        known: &[KnownCredential],
+        runtime: Runtime,
+        trust: OperatorTrust,
+    ) -> Result<LayerRoute, String> {
         if !self.recipient.is_empty() && !pubkey_ok(self.recipient) {
             return Err("recipient is invalid".into());
         }
@@ -519,7 +811,7 @@ impl RouteDraft<'_> {
             return Err("conversation mode is invalid".into());
         };
         if !self.webhook_url.is_empty() {
-            assert_operator_url(self.webhook_url).map_err(|error| error.message.to_string())?;
+            accept_operator_target(self.webhook_url, runtime, trust)?;
         }
         if !self.email_credential.is_empty() {
             require_credential(known, self.email_credential, project_id, "email")?;
@@ -630,7 +922,27 @@ fn merge_maps(base: &str, extra: &str) -> String {
     Value::Object(left).to_string()
 }
 
-fn check_layer(layer: &Layer, runtime: Runtime, known: &[KnownCredential]) -> Result<(), String> {
+fn accept_operator_target(raw: &str, runtime: Runtime, trust: OperatorTrust) -> Result<(), String> {
+    let url = assert_operator_url(raw).map_err(|error| error.message.to_string())?;
+    let host = url.host_str().unwrap_or("");
+    if runtime == Runtime::Cloudflare
+        && operator_host_is_name(host)
+        && trust == OperatorTrust::Hosted
+    {
+        return Err(
+            "This runtime cannot pin DNS. A URL-string check does not prevent rebinding, so a hosted target cannot be a hostname here."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn check_layer(
+    layer: &Layer,
+    runtime: Runtime,
+    known: &[KnownCredential],
+    trust: OperatorTrust,
+) -> Result<(), String> {
     if layer.version != 1 || layer.layer != LAYER {
         return Err("catalog layer is invalid".into());
     }
@@ -667,13 +979,7 @@ fn check_layer(layer: &Layer, runtime: Runtime, known: &[KnownCredential]) -> Re
         if monitor.kind != "http" && monitor.kind != "http_json" {
             return Err("check_kind_disabled".into());
         }
-        let url = assert_operator_url(&monitor.url).map_err(|error| error.message.to_string())?;
-        if runtime == Runtime::Cloudflare {
-            let host = url.host_str().unwrap_or("");
-            if operator_host_is_name(host) {
-                return Err("operator_url_needs_pinned_dns".into());
-            }
-        }
+        accept_operator_target(&monitor.url, runtime, trust)?;
         if monitor.kind == "http_json"
             && (!monitor.predicate.starts_with('/') || monitor.predicate_equals.is_empty())
         {
@@ -685,12 +991,7 @@ fn check_layer(layer: &Layer, runtime: Runtime, known: &[KnownCredential]) -> Re
             return Err("route is invalid".into());
         }
         if !route.webhook_url.is_empty() {
-            let url = assert_operator_url(&route.webhook_url)
-                .map_err(|error| error.message.to_string())?;
-            if runtime == Runtime::Cloudflare && operator_host_is_name(url.host_str().unwrap_or(""))
-            {
-                return Err("operator_url_needs_pinned_dns".into());
-            }
+            accept_operator_target(&route.webhook_url, runtime, trust)?;
         }
         if route.conversation == "group" && route.group_name.trim().is_empty() {
             return Err("conversation mode is invalid".into());
@@ -754,8 +1055,8 @@ fn known_monitor(layer: &Layer, base: &BaseIndex, id: &str) -> bool {
     base.monitors.contains_key(id) || layer.monitors.iter().any(|monitor| monitor.id == id)
 }
 
-fn finish(layer: Layer) -> Result<String, String> {
-    check_layer(&layer, Runtime::Native, &[])?;
+fn finish(layer: Layer, runtime: Runtime, trust: OperatorTrust) -> Result<String, String> {
+    check_layer(&layer, runtime, &[], trust)?;
     Ok(layer_text(&layer))
 }
 
@@ -1004,7 +1305,15 @@ mod tests {
 
     #[test]
     fn operator_adds_a_monitor_without_replacing_the_base() {
-        let created = create_project(blank_layer().as_str(), "orders", "Orders", &index()).unwrap();
+        let created = create_project(
+            blank_layer().as_str(),
+            "orders",
+            "Orders",
+            &index(),
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
         let added = add_monitor(
             &created,
             MonitorDraft {
@@ -1017,6 +1326,7 @@ mod tests {
             },
             &index(),
             Runtime::Cloudflare,
+            OperatorTrust::Trusted,
         )
         .unwrap();
         assert!(!added.contains("nsec1"));
@@ -1033,7 +1343,15 @@ mod tests {
 
     #[test]
     fn operator_urls_reject_private_metadata_and_unpinnable_names() {
-        let created = create_project(blank_layer().as_str(), "orders", "Orders", &index()).unwrap();
+        let created = create_project(
+            blank_layer().as_str(),
+            "orders",
+            "Orders",
+            &index(),
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
         for url in [
             "http://1.1.1.1/health",
             "https://169.254.169.254/",
@@ -1053,11 +1371,12 @@ mod tests {
                 },
                 &index(),
                 Runtime::Native,
+                OperatorTrust::Trusted,
             )
             .unwrap_err();
             assert_ne!(error, "ok", "{url}");
         }
-        let named = add_monitor(
+        let trusted = add_monitor(
             &created,
             MonitorDraft {
                 id: "orders-api",
@@ -1069,8 +1388,27 @@ mod tests {
             },
             &index(),
             Runtime::Cloudflare,
+            OperatorTrust::Trusted,
         );
-        assert_eq!(named.unwrap_err(), "operator_url_needs_pinned_dns");
+        assert!(trusted.is_ok(), "{}", trusted.unwrap_err());
+        let hosted = add_monitor(
+            &created,
+            MonitorDraft {
+                id: "orders-api",
+                project: "orders",
+                name: "Orders API",
+                url: "https://example.com/health",
+                predicate: "",
+                predicate_equals: "",
+            },
+            &index(),
+            Runtime::Cloudflare,
+            OperatorTrust::Hosted,
+        );
+        let hosted_error = hosted.unwrap_err();
+        assert!(hosted_error.contains("cannot pin DNS"), "{hosted_error}");
+        assert!(hosted_error.contains("does not prevent"), "{hosted_error}");
+        assert!(!hosted_error.contains("prevents DNS rebinding"));
         assert!(add_monitor(
             &created,
             MonitorDraft {
@@ -1083,13 +1421,37 @@ mod tests {
             },
             &index(),
             Runtime::Native,
+            OperatorTrust::Trusted,
         )
         .is_ok());
+        assert!(add_monitor(
+            &created,
+            MonitorDraft {
+                id: "orders-hosted",
+                project: "orders",
+                name: "Orders hosted",
+                url: "https://169.254.169.254/",
+                predicate: "",
+                predicate_equals: "",
+            },
+            &index(),
+            Runtime::Native,
+            OperatorTrust::Hosted,
+        )
+        .is_err());
     }
 
     #[test]
     fn disabled_check_kinds_stay_off_the_operator_path() {
-        let created = create_project(blank_layer().as_str(), "orders", "Orders", &index()).unwrap();
+        let created = create_project(
+            blank_layer().as_str(),
+            "orders",
+            "Orders",
+            &index(),
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
         let error = add_monitor(
             &created,
             MonitorDraft {
@@ -1102,6 +1464,7 @@ mod tests {
             },
             &index(),
             Runtime::Native,
+            OperatorTrust::Trusted,
         )
         .unwrap_err();
         assert_eq!(error, "check_kind_disabled");
@@ -1109,7 +1472,15 @@ mod tests {
 
     #[test]
     fn pause_resume_and_remove_keep_history_ids() {
-        let created = create_project(blank_layer().as_str(), "orders", "Orders", &index()).unwrap();
+        let created = create_project(
+            blank_layer().as_str(),
+            "orders",
+            "Orders",
+            &index(),
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
         let added = add_monitor(
             &created,
             MonitorDraft {
@@ -1122,9 +1493,17 @@ mod tests {
             },
             &index(),
             Runtime::Native,
+            OperatorTrust::Trusted,
         )
         .unwrap();
-        let paused = pause_monitor(&added, "orders-api", &index()).unwrap();
+        let paused = pause_monitor(
+            &added,
+            "orders-api",
+            &index(),
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
         let merged = merge(Vec::new(), Vec::new(), &paused, Runtime::Native).unwrap();
         assert_eq!(
             merged
@@ -1133,7 +1512,14 @@ mod tests {
                 .map(String::as_str),
             Some("false")
         );
-        let resumed = resume_monitor(&paused, "orders-api", &index()).unwrap();
+        let resumed = resume_monitor(
+            &paused,
+            "orders-api",
+            &index(),
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
         let merged = merge(Vec::new(), Vec::new(), &resumed, Runtime::Native).unwrap();
         assert_eq!(
             merged
@@ -1142,7 +1528,14 @@ mod tests {
                 .map(String::as_str),
             Some("true")
         );
-        let removed = remove_monitor(&resumed, "orders-api", &index()).unwrap();
+        let removed = remove_monitor(
+            &resumed,
+            "orders-api",
+            &index(),
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
         let merged = merge(Vec::new(), Vec::new(), &removed, Runtime::Native).unwrap();
         assert!(merged.monitors.is_empty());
         assert!(removed.contains("orders-api"));
@@ -1199,14 +1592,22 @@ mod tests {
             .bindings
             .insert("WATCHDOG_REVISION".into(), sha.into());
         assert_eq!(
-            check_layer(&layer, Runtime::Native, &[]).unwrap_err(),
+            check_layer(&layer, Runtime::Native, &[], OperatorTrust::Trusted).unwrap_err(),
             "binding is invalid"
         );
     }
 
     #[test]
     fn a_sender_cannot_be_used_as_another_projects_email_token() {
-        let created = create_project(blank_layer().as_str(), "orders", "Orders", &index()).unwrap();
+        let created = create_project(
+            blank_layer().as_str(),
+            "orders",
+            "Orders",
+            &index(),
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
         let known = [KnownCredential {
             id: "cred-sender-aaaaaaaaaaaaaaaa".into(),
             project_id: "orders".into(),
@@ -1229,6 +1630,7 @@ mod tests {
             &index(),
             &known,
             Runtime::Native,
+            OperatorTrust::Trusted,
         )
         .unwrap_err();
         assert_eq!(error, "credential_purpose_mismatch");
@@ -1236,7 +1638,15 @@ mod tests {
 
     #[test]
     fn direct_conversation_is_the_default() {
-        let created = create_project(blank_layer().as_str(), "orders", "Orders", &index()).unwrap();
+        let created = create_project(
+            blank_layer().as_str(),
+            "orders",
+            "Orders",
+            &index(),
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
         let updated = set_route(
             &created,
             "orders",
@@ -1253,6 +1663,7 @@ mod tests {
             &index(),
             &[],
             Runtime::Native,
+            OperatorTrust::Trusted,
         )
         .unwrap();
         let merged = merge(Vec::new(), Vec::new(), &updated, Runtime::Native).unwrap();
@@ -1263,8 +1674,47 @@ mod tests {
                 .map(String::as_str),
             Some("direct")
         );
-        let status = onboarding(&updated, "orders", &[], false);
+        let missing = AuthorityObservation {
+            join: "not_observed",
+            recipient_token_ready: false,
+            binding: "not_observed",
+        };
+        let status = onboarding(&updated, "orders", &[], Runtime::Cloudflare, missing);
         assert_eq!(status["conversation"], "direct");
-        assert_eq!(status["join"], "not_joined");
+        assert_eq!(status["join"], "not_observed");
+        assert_eq!(status["alerts"], "paused");
+        assert!(status["summary"]
+            .as_str()
+            .unwrap()
+            .contains("could not be read"));
+        assert!(status["dnsLimit"]
+            .as_str()
+            .unwrap()
+            .contains("does not prevent"));
+        let joined = observe_authority(&json!({
+            "binding": "authenticated",
+            "conversationReady": true,
+            "canonicalMembership": true,
+            "recipientTokenReady": true,
+            "welcomeAccepted": true,
+        }));
+        assert_eq!(joined.join, "joined");
+        let cancelled = observe_authority(&json!({
+            "binding": "authenticated",
+            "conversationReady": false,
+            "pendingMigration": {"migrationStatus": "cancelled"},
+        }));
+        assert_eq!(cancelled.join, "invitation_cancelled");
+        let tokens = observe_authority(&json!({
+            "binding": "authenticated",
+            "conversationReady": true,
+            "recipientTokenReady": false,
+            "welcomeAccepted": true,
+        }));
+        assert_eq!(tokens.join, "tokens_missing");
+        assert_eq!(
+            observe_authority(&json!({"binding": "unavailable"})).join,
+            "not_observed"
+        );
     }
 }

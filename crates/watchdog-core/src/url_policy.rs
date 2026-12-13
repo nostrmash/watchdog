@@ -77,8 +77,9 @@ pub fn assert_probe_url(raw: &str, policy: UrlPolicy<'_>) -> Result<Url, UrlPoli
 /// A URL an operator typed. It is https on port 443, has no userinfo, and is
 /// not a private, loopback, link-local, or metadata destination. The private
 /// network profile does not relax this: an operator URL is not an internal
-/// probe. Fetching it must not follow redirects. A DNS name can be checked
-/// only where the runtime pins the resolved address.
+/// probe. Fetching it must not follow redirects. This string check accepts a
+/// public DNS name. It does not prevent DNS rebinding. A hosted customer on
+/// a runtime that cannot pin DNS must reject that name separately.
 pub fn assert_operator_url(raw: &str) -> Result<Url, UrlPolicyError> {
     let url = Url::parse(raw).map_err(|_| UrlPolicyError {
         message: "The monitor URL is not a valid absolute URL.",

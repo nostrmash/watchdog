@@ -1,14 +1,18 @@
 //! Operator catalog and credential routes on the Worker.
 //!
 //! Authorization matches the native routes: the operator token, never a
-//! reader token. A DNS name is rejected here because this runtime cannot pin
-//! it. Secrets stay sealed.
+//! reader token. A trusted operator may monitor a public hostname. This
+//! runtime cannot pin DNS, and a URL-string check does not prevent
+//! rebinding. A hosted customer cannot use a hostname here. Secrets stay
+//! sealed.
 
 use std::collections::HashMap;
 
 use serde_json::{json, Value};
 use watchdog_core::catalog::{CatalogTrust, Runtime};
-use watchdog_core::operator::{self, BaseIndex, KnownCredential};
+use watchdog_core::operator::{
+    self, AuthorityObservation, BaseIndex, KnownCredential, OperatorTrust,
+};
 use watchdog_notify::{
     generate_dedicated_sender, generate_operational_token, import_dedicated_sender, public_key_hex,
 };
@@ -65,33 +69,27 @@ pub(super) async fn handle(
         Ok(loaded) => loaded,
         Err(error) => return store_error(error),
     };
-    let outcome = dispatch(&mut loaded, action, &request, &key);
+    let trust = operator_trust(env);
+    if action == "resume" {
+        let notifier = super::authority_notifier(env, db).await;
+        if let Err(error) = guard_resume(&loaded.book, &request, notifier.as_ref()).await {
+            return operator_error(&error);
+        }
+    }
+    let outcome = dispatch(&mut loaded, action, &request, &key, trust);
     let mut value = match outcome {
         Ok(value) => value,
         Err(error) => return operator_error(&error),
     };
     if action == "onboarding" {
         let project = request.get("project").and_then(Value::as_str).unwrap_or("");
-        let joined = crate::d1_store::D1Store::new(db)
-            .marmot_project(project)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|row| {
-                row.peer_pubkey
-                    .as_ref()
-                    .is_some_and(|peer| !peer.is_empty())
-                    && row
-                        .conversation_id
-                        .as_ref()
-                        .is_some_and(|conversation| !conversation.is_empty())
-            });
-        if let Some(object) = value.as_object_mut() {
-            object.insert(
-                "join".into(),
-                json!(if joined { "joined" } else { "not_joined" }),
-            );
-        }
+        let notifier = super::authority_notifier(env, db).await;
+        let evidence = match &notifier {
+            Some(notifier) => notifier.marmot_evidence(project).await,
+            None => json!({"binding": "not_observed"}),
+        };
+        let observation = operator::observe_authority(&operator::evidence_from_helper(&evidence));
+        value = onboarding(&loaded.book, &request, observation);
     }
     if !matches!(
         action,
@@ -109,6 +107,7 @@ fn dispatch(
     action: &str,
     request: &Value,
     key: &[u8; 32],
+    trust: OperatorTrust,
 ) -> Result<Value, String> {
     match action {
         "catalog" => Ok(json!({
@@ -117,7 +116,15 @@ fn dispatch(
         })),
         "revisions" => Ok(revisions(&loaded.book)),
         "credentials" => Ok(json!({"credentials": public_credentials(&loaded.book)})),
-        "onboarding" => Ok(onboarding(&loaded.book, request)),
+        "onboarding" => Ok(onboarding(
+            &loaded.book,
+            request,
+            AuthorityObservation {
+                join: "not_observed",
+                recipient_token_ready: false,
+                binding: "not_observed",
+            },
+        )),
         "generate" => generate(loaded, request),
         "import-credential" => import_credential(loaded, request),
         "rotate" => rotate(loaded, request),
@@ -133,11 +140,16 @@ fn dispatch(
         }
         "backup" => backup(loaded, key),
         "recover" => recover(loaded, key, request),
-        _ => publish_change(loaded, action, request),
+        _ => publish_change(loaded, action, request, trust),
     }
 }
 
-fn publish_change(loaded: &mut LoadedBook, action: &str, request: &Value) -> Result<Value, String> {
+fn publish_change(
+    loaded: &mut LoadedBook,
+    action: &str,
+    request: &Value,
+    trust: OperatorTrust,
+) -> Result<Value, String> {
     let expected = expected_revision(request)?;
     let current = loaded.book.export_document().unwrap_or("").to_string();
     let document = operator::apply_change(
@@ -147,7 +159,11 @@ fn publish_change(loaded: &mut LoadedBook, action: &str, request: &Value) -> Res
         &base_index(),
         &known(&loaded.book),
         Runtime::Cloudflare,
+        trust,
     )?;
+    if document == current {
+        return Ok(json!({"revision": loaded.book.active_id(), "unchanged": true}));
+    }
     let revision = loaded.book.publish(
         &document,
         expected,
@@ -165,6 +181,29 @@ fn generate(loaded: &mut LoadedBook, request: &Value) -> Result<Value, String> {
         .get("purpose")
         .and_then(Value::as_str)
         .unwrap_or("nostr_sender");
+    let operation = request.get("operationId").and_then(Value::as_str);
+    if let Some(operation) = operation {
+        if !operator::operation_id_ok(operation) {
+            return Err("operation_identity_invalid".into());
+        }
+        if let Some(existing) = loaded.book.credential_for_operation(operation) {
+            if existing.project_id != project || existing.purpose != purpose {
+                return Err("operation_identity_mismatch".into());
+            }
+            return present_existing(loaded, request, &existing);
+        }
+    }
+    let replace = request.get("replace").and_then(Value::as_bool) == Some(true);
+    if !replace {
+        if let Some(existing) = loaded.book.usable_project_credential(project, purpose) {
+            if let Some(operation) = operation {
+                loaded
+                    .book
+                    .bind_operation(operation, &existing.id, now_ms())?;
+            }
+            return present_existing(loaded, request, &existing);
+        }
+    }
     let (material, entropy, public_key) = if purpose == "nostr_sender" {
         let sender = generate_dedicated_sender()?;
         reject_recipient(&loaded.book, project, &sender.public_key)?;
@@ -175,9 +214,15 @@ fn generate(loaded: &mut LoadedBook, request: &Value) -> Result<Value, String> {
     } else {
         return Err("credential purpose is invalid".into());
     };
-    let id = loaded
-        .book
-        .import_material(project, purpose, &material, &entropy, now_ms())?;
+    let id = if let Some(operation) = operation {
+        loaded
+            .book
+            .import_operation(project, purpose, &material, &entropy, now_ms(), operation)?
+    } else {
+        loaded
+            .book
+            .import_material(project, purpose, &material, &entropy, now_ms())?
+    };
     attach_sender(loaded, request, project, &id)?;
     drop(material);
     Ok(json!({
@@ -185,6 +230,38 @@ fn generate(loaded: &mut LoadedBook, request: &Value) -> Result<Value, String> {
         "projectId": project,
         "purpose": purpose,
         "publicKey": public_key,
+        "usable": true,
+        "reused": false,
+        "revision": loaded.book.active_id(),
+    }))
+}
+
+fn present_existing(
+    loaded: &mut LoadedBook,
+    request: &Value,
+    existing: &watchdog_core::catalog_book::CredentialMeta,
+) -> Result<Value, String> {
+    if existing.usable {
+        attach_sender(loaded, request, &existing.project_id, &existing.id)?;
+    }
+    let public_key = loaded
+        .book
+        .opened_secrets()
+        .get(&existing.id)
+        .and_then(|secret| {
+            if existing.purpose == "nostr_sender" {
+                public_key_hex(secret).ok()
+            } else {
+                None
+            }
+        });
+    Ok(json!({
+        "id": existing.id,
+        "projectId": existing.project_id,
+        "purpose": existing.purpose,
+        "publicKey": public_key,
+        "usable": existing.usable,
+        "reused": true,
         "revision": loaded.book.active_id(),
     }))
 }
@@ -338,7 +415,17 @@ fn attach_sender(
     }
     let expected = expected_revision(request)?;
     let current = loaded.book.export_document().unwrap_or("").to_string();
-    let document = operator::set_project_sender(&current, project, id, &known(&loaded.book))?;
+    let document = operator::set_project_sender(
+        &current,
+        project,
+        id,
+        &known(&loaded.book),
+        Runtime::Cloudflare,
+        OperatorTrust::Trusted,
+    )?;
+    if document == current {
+        return Ok(());
+    }
     loaded.book.publish(
         &document,
         expected,
@@ -350,15 +437,69 @@ fn attach_sender(
     Ok(())
 }
 
-fn onboarding(book: &watchdog_core::catalog_book::CatalogBook, request: &Value) -> Value {
+fn onboarding(
+    book: &watchdog_core::catalog_book::CatalogBook,
+    request: &Value,
+    observation: AuthorityObservation,
+) -> Value {
     let project = request.get("project").and_then(Value::as_str).unwrap_or("");
     let document = book.export_document().unwrap_or("");
-    let mut status = operator::onboarding(document, project, &known(book), false);
+    let mut status = operator::onboarding(
+        document,
+        project,
+        &known(book),
+        Runtime::Cloudflare,
+        observation,
+    );
     if let Some(object) = status.as_object_mut() {
         object.insert("revision".into(), json!(book.active_id()));
-        object.insert("join".into(), json!("not_joined"));
     }
     status
+}
+
+async fn guard_resume(
+    book: &watchdog_core::catalog_book::CatalogBook,
+    request: &Value,
+    notifier: Option<&super::notifier::WorkerNotifier>,
+) -> Result<(), String> {
+    let id = request.get("id").and_then(Value::as_str).unwrap_or("");
+    let document = book.export_document().unwrap_or("");
+    let Some(project) = operator::operator_monitor_project(document, id) else {
+        return Ok(());
+    };
+    let evidence = match notifier {
+        Some(notifier) => notifier.marmot_evidence(&project).await,
+        None => json!({"binding": "not_observed"}),
+    };
+    let observation = operator::observe_authority(&operator::evidence_from_helper(&evidence));
+    let status = operator::onboarding(
+        document,
+        &project,
+        &known(book),
+        Runtime::Cloudflare,
+        observation,
+    );
+    if operator::ordinary_alerts_ready(&status) {
+        Ok(())
+    } else {
+        Err("alerts_not_ready".into())
+    }
+}
+
+fn operator_trust(env: &Env) -> OperatorTrust {
+    let hosted = env
+        .var("HOSTED_INSTANCE")
+        .ok()
+        .is_some_and(|value| value.to_string() == "true")
+        || env
+            .var("WATCHDOG_OPERATOR_TRUST")
+            .ok()
+            .is_some_and(|value| value.to_string() == "hosted");
+    if hosted {
+        OperatorTrust::Hosted
+    } else {
+        OperatorTrust::Trusted
+    }
 }
 
 fn public_credentials(book: &watchdog_core::catalog_book::CatalogBook) -> Vec<Value> {

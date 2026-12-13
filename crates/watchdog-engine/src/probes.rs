@@ -181,8 +181,9 @@ pub(crate) struct ProbeContext<'a> {
     pub heartbeat: Option<&'a HeartbeatStored>,
     /// The DNS-over-HTTPS resolver for `dns` checks.
     pub dns_resolver: &'a str,
-    /// False on the Worker, which cannot pin a DNS answer. An operator URL
-    /// that is still a name is not fetched there.
+    /// False on the Worker, which cannot pin a DNS answer. A hosted operator
+    /// URL that is still a name is not fetched there. A trusted operator URL
+    /// is fetched, and the residual rebinding risk remains.
     pub pins_dns: bool,
     /// A dedicated customer instance. Redirects are not followed, and a
     /// private-network profile is refused.
@@ -617,13 +618,16 @@ async fn run_http<H: HttpClient>(
             None,
         );
     }
-    if spec.url_var.starts_with("OPERATOR_URL_") && !pins_dns {
+    if hosted && spec.url_var.starts_with("OPERATOR_URL_") && !pins_dns {
         let named = url::Url::parse(url)
             .ok()
             .and_then(|parsed| parsed.host_str().map(str::to_string))
             .is_some_and(|host| watchdog_core::url_policy::operator_host_is_name(&host));
         if named {
-            return misconfigured("The monitor URL needs a runtime that pins DNS.", None);
+            return misconfigured(
+                "This runtime cannot pin DNS. A URL-string check does not prevent rebinding, so a hosted target cannot be a hostname here.",
+                None,
+            );
         }
     }
     let host = url::Url::parse(url).map(|item| item.host_str().unwrap_or("").to_string());
@@ -2631,6 +2635,66 @@ mod tests {
         assert_eq!(check.status, MonitorStatus::Misconfigured);
         assert!(check.summary.contains("hosted probe"));
         assert_eq!(http.requests.borrow().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_trusted_hostname_is_fetched_when_cloudflare_cannot_pin_dns() {
+        let mut spec = plain_spec();
+        spec.url_var = "OPERATOR_URL_ORDERS_API".into();
+        spec.expected_path = "/health".into();
+        spec.bearer_secret = None;
+        let budget = ProbeBudget {
+            default_timeout_ms: 1_000,
+            cycle_remaining_ms: 5_000,
+        };
+        let http = scripted([Ok(ProbeResponse {
+            status: 200,
+            headers: HashMap::new(),
+            body: Vec::new(),
+            too_large: false,
+        })]);
+        let check = run_http(
+            &spec,
+            "https://example.com/health",
+            false,
+            false,
+            budget,
+            &|_| String::new(),
+            &http,
+            false,
+        )
+        .await;
+        assert_eq!(http.requests.borrow().len(), 1, "{}", check.summary);
+        assert!(!check.summary.contains("does not prevent"));
+        let hosted = scripted([Ok(ProbeResponse {
+            status: 200,
+            headers: HashMap::new(),
+            body: Vec::new(),
+            too_large: false,
+        })]);
+        let refused = run_http(
+            &spec,
+            "https://example.com/health",
+            false,
+            false,
+            budget,
+            &|_| String::new(),
+            &hosted,
+            true,
+        )
+        .await;
+        assert!(
+            refused.summary.contains("cannot pin DNS"),
+            "{}",
+            refused.summary
+        );
+        assert!(
+            refused.summary.contains("does not prevent"),
+            "{}",
+            refused.summary
+        );
+        assert!(!refused.summary.contains("prevents DNS rebinding"));
+        assert!(hosted.requests.borrow().is_empty());
     }
 
     async fn probe_spec(
