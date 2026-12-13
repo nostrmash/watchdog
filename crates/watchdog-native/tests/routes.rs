@@ -1245,6 +1245,7 @@ async fn an_operator_configures_a_project_without_replacing_builtin_monitors() {
         "/v1/operator/credentials/generate",
         "/v1/operator/credentials/import",
         "/v1/operator/catalog/import",
+        "/v1/operator/setup/test",
     ] {
         assert_eq!(
             server
@@ -1383,6 +1384,19 @@ async fn an_operator_configures_a_project_without_replacing_builtin_monitors() {
         .await;
     assert_eq!(resumed.status(), StatusCode::BAD_REQUEST);
     assert_eq!(body(resumed).await["error"], "alerts_not_ready");
+    let overridden = server
+        .post(
+            "/v1/operator/monitors/resume",
+            Some(OPERATOR),
+            json!({
+                "id":"orders-api",
+                "overrideAcknowledgement":"enable-without-accepted-test",
+                "expectedRevision": generated["revision"].as_u64().unwrap()
+            }),
+        )
+        .await;
+    assert_eq!(overridden.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body(overridden).await["error"], "alerts_not_ready");
     assert_eq!(
         watchdog_core::catalog::overlay_value("OPERATOR_ON_ORDERS_API").as_deref(),
         Some("false")
@@ -1468,7 +1482,10 @@ async fn an_operator_configures_a_project_without_replacing_builtin_monitors() {
     assert_eq!(setup.status(), StatusCode::OK);
     let html = setup.text().await.unwrap();
     assert!(html.contains("data-view=\"setup\""));
-    assert!(html.contains("does not send a test alert"));
+    assert!(html.contains("does not send a test alert until you press"));
+    assert!(html.contains("Send the test alert"));
+    assert!(html.contains("Enable monitoring"));
+    assert!(html.contains("Physical phone delivery is separate"));
     assert!(html.contains("Technical detail"));
     assert!(!html.contains("https://"));
 }
@@ -1554,6 +1571,18 @@ async fn a_hosted_process_refuses_self_hosted_publication_on_every_route() {
         )
         .await;
     assert_eq!(project.status(), StatusCode::BAD_REQUEST);
+    let bound = server
+        .post(
+            "/v1/operator/setup/test",
+            Some(OPERATOR),
+            json!({"project":"orders","alertId":"alt_setup"}),
+        )
+        .await;
+    assert_eq!(bound.status(), StatusCode::BAD_REQUEST);
+    assert!(body(bound).await["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("operator layer"));
     for (path, payload) in [
         (
             "/v1/operator/credentials/generate",

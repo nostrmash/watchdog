@@ -407,10 +407,31 @@ pub async fn commit_book(
         .map(|id| i64::try_from(id).map_err(|_| StoreError::Invalid))
         .transpose()?;
     let mut statements = Vec::new();
+    // The revision row has to exist before the head names it. D1 keeps
+    // foreign keys on, so the head statement comes after these inserts.
+    for row in &snapshot.revisions {
+        let id = i64::try_from(row.id).map_err(|_| StoreError::Invalid)?;
+        statements.push(store.prepare(
+            "INSERT INTO catalog_revisions (id, document, hash, author, created_at)
+             SELECT ?1, ?2, ?3, ?4, ?5
+             WHERE COALESCE((SELECT generation FROM catalog_head WHERE singleton = 1), 0) = ?6
+               AND NOT EXISTS (SELECT 1 FROM catalog_revisions WHERE id = ?1)",
+            &[
+                number(id),
+                text(&row.document),
+                text(&row.hash),
+                text(&row.author),
+                number(row.at),
+                number(loaded.generation),
+            ],
+        )?);
+    }
+    let head_index = statements.len();
     if loaded.head_present {
         statements.push(store.prepare(
             "UPDATE catalog_head SET revision_id = ?1, generation = ?2
-             WHERE singleton = 1 AND generation = ?3",
+             WHERE singleton = 1 AND generation = ?3
+               AND (?1 IS NULL OR EXISTS (SELECT 1 FROM catalog_revisions WHERE id = ?1))",
             &[
                 optional_number(revision),
                 number(next),
@@ -421,25 +442,9 @@ pub async fn commit_book(
         statements.push(store.prepare(
             "INSERT INTO catalog_head (singleton, revision_id, generation)
              SELECT 1, ?1, ?2
-             WHERE NOT EXISTS (SELECT 1 FROM catalog_head WHERE singleton = 1)",
+             WHERE NOT EXISTS (SELECT 1 FROM catalog_head WHERE singleton = 1)
+               AND (?1 IS NULL OR EXISTS (SELECT 1 FROM catalog_revisions WHERE id = ?1))",
             &[optional_number(revision), number(next)],
-        )?);
-    }
-    for row in &snapshot.revisions {
-        let id = i64::try_from(row.id).map_err(|_| StoreError::Invalid)?;
-        statements.push(store.prepare(
-            "INSERT INTO catalog_revisions (id, document, hash, author, created_at)
-             SELECT ?1, ?2, ?3, ?4, ?5
-             WHERE (SELECT generation FROM catalog_head WHERE singleton = 1) = ?6
-               AND NOT EXISTS (SELECT 1 FROM catalog_revisions WHERE id = ?1)",
-            &[
-                number(id),
-                text(&row.document),
-                text(&row.hash),
-                text(&row.author),
-                number(row.at),
-                number(next),
-            ],
         )?);
     }
     for row in &snapshot.credentials {
@@ -521,7 +526,7 @@ pub async fn commit_book(
         .await
         .map_err(|error| StoreError::Database(error.to_string()))?;
     let stored = results
-        .first()
+        .get(head_index)
         .and_then(|result| result.meta().ok().flatten())
         .and_then(|meta| meta.changes)
         .unwrap_or(0);

@@ -19,7 +19,9 @@ use watchdog_core::operator::{
 use watchdog_notify::{
     generate_dedicated_sender, generate_operational_token, import_dedicated_sender, public_key_hex,
 };
-use watchdog_store::{open_secret, CatalogSession, SealedCredentialRow, SqliteStore, StoreError};
+use watchdog_store::{
+    open_secret, CatalogSession, OperationalStore, SealedCredentialRow, SqliteStore, StoreError,
+};
 
 use crate::{now_ms, AppState};
 
@@ -94,6 +96,11 @@ pub async fn handle(
         Ok(session) => session,
         Err(error) => return failure(error),
     };
+    if action == "bind-test" {
+        if let Err(error) = confirm_setup_test(&state.store, &request).await {
+            return operator_error(&error);
+        }
+    }
     if action == "resume" {
         if let Err(error) = guard_resume(&state, &session.book, &request).await {
             return operator_error(&error);
@@ -488,7 +495,63 @@ async fn onboarding_body(state: &AppState, book: &CatalogBook, request: &Value) 
     let project = request.get("project").and_then(Value::as_str).unwrap_or("");
     let evidence = crate::marmot::conversation_readiness(&state.store, &state.vars, project).await;
     let observation = operator::observe_authority(&operator::evidence_from_helper(&evidence));
-    observed_status(book, project, observation)
+    let mut status = observed_status(book, project, observation);
+    attach_test(&state.store, project, &mut status).await;
+    status
+}
+
+async fn attach_test(store: &SqliteStore, project: &str, status: &mut Value) {
+    let alert_id = status
+        .get("testAlertId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let row = setup_test_row(store, project, alert_id)
+        .await
+        .ok()
+        .flatten();
+    let (message, push, overall) = match &row {
+        Some(row) => (
+            row.message_state.as_deref(),
+            row.push_state.as_deref(),
+            row.state.as_str(),
+        ),
+        None => (None, None, ""),
+    };
+    operator::with_test_evidence(status, message, push, overall);
+}
+
+async fn setup_test_row(
+    store: &SqliteStore,
+    project: &str,
+    alert_id: &str,
+) -> Result<Option<watchdog_store::OutboxRow>, String> {
+    if alert_id.is_empty() {
+        return Ok(None);
+    }
+    match store.read_alert(alert_id).await {
+        Ok(Some(row))
+            if operator::counts_as_setup_test(
+                project,
+                &row.project_id,
+                &row.monitor_id,
+                row.destination.as_str(),
+                row.alert_class.as_str(),
+            ) =>
+        {
+            Ok(Some(row))
+        }
+        Ok(_) => Ok(None),
+        Err(_) => Err("outbox_unavailable".into()),
+    }
+}
+
+async fn confirm_setup_test(store: &SqliteStore, request: &Value) -> Result<(), String> {
+    let project = request.get("project").and_then(Value::as_str).unwrap_or("");
+    let alert_id = request.get("alertId").and_then(Value::as_str).unwrap_or("");
+    match setup_test_row(store, project, alert_id).await? {
+        Some(_) => Ok(()),
+        None => Err("test_alert_missing".into()),
+    }
 }
 
 async fn guard_resume(state: &AppState, book: &CatalogBook, request: &Value) -> Result<(), String> {
@@ -499,18 +562,39 @@ async fn guard_resume(state: &AppState, book: &CatalogBook, request: &Value) -> 
     };
     let evidence = crate::marmot::conversation_readiness(&state.store, &state.vars, &project).await;
     let observation = operator::observe_authority(&operator::evidence_from_helper(&evidence));
-    let status = operator::onboarding(
+    let mut status = operator::onboarding(
         document,
         &project,
         &known(book),
         Runtime::Native,
         observation,
     );
-    if operator::ordinary_alerts_ready(&status) {
-        Ok(())
-    } else {
-        Err("alerts_not_ready".into())
-    }
+    let alert_id = status
+        .get("testAlertId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let row = setup_test_row(&state.store, &project, &alert_id).await?;
+    let (message, push, overall) = match &row {
+        Some(row) => (
+            row.message_state.clone(),
+            row.push_state.clone(),
+            row.state.as_str().to_string(),
+        ),
+        None => (None, None, String::new()),
+    };
+    operator::with_test_evidence(&mut status, message.as_deref(), push.as_deref(), &overall);
+    operator::release_decision(
+        &status,
+        message.as_deref(),
+        push.as_deref(),
+        &overall,
+        request
+            .get("overrideAcknowledgement")
+            .and_then(Value::as_str),
+    )
+    .map(|_| ())
+    .map_err(str::to_string)
 }
 
 fn observed_status(book: &CatalogBook, project: &str, observation: AuthorityObservation) -> Value {

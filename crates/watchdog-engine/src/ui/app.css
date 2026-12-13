@@ -692,3 +692,27 @@ footer {
       filter 0.12s ease;
   }
 }
+
+.setup-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 16px;
+  padding: 0;
+  list-style: none;
+}
+
+.setup-steps button {
+  background: var(--raised);
+  color: var(--text);
+}
+
+.setup-steps button[aria-current="step"] {
+  background: var(--accent);
+  color: var(--accent-text);
+  font-weight: 700;
+}
+
+.setup-steps button:disabled {
+  opacity: 0.55;
+}

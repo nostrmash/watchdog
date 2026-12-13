@@ -113,8 +113,7 @@
         class: "chart",
         viewBox: "0 0 " + width + " " + height,
         role: "img",
-        "aria-label":
-          "Latency of the last " + points.length + " checks, peak " + peak + " ms",
+        "aria-label": "Latency of the last " + points.length + " checks, peak " + peak + " ms",
       },
       svgEl("polyline", {
         points: coords,
@@ -1133,10 +1132,7 @@
     return rows.map((row) =>
       el("div", {
         class: "small",
-        text:
-          row.destination +
-          ": " +
-          (row.words || []).map(wordLabel).join(", "),
+        text: row.destination + ": " + (row.words || []).map(wordLabel).join(", "),
       }),
     );
   }
@@ -1700,7 +1696,9 @@
                       manageChange(
                         "/v1/catalog/rollback",
                         { revision: row.id },
-                        "Rolled back to revision " + row.id + ". The running catalog updates on the next cycle.",
+                        "Rolled back to revision " +
+                          row.id +
+                          ". The running catalog updates on the next cycle.",
                       ),
                   }),
             ),
@@ -1796,11 +1794,7 @@
     if (state.operator) {
       children.push(manageCard());
       children.push(
-        el(
-          "p",
-          { class: "small" },
-          el("a", { href: "/setup", text: "Set up a project" }),
-        ),
+        el("p", { class: "small" }, el("a", { href: "/setup", text: "Set up a project" })),
         closedIncidentsCard(),
         deliveryCard(),
         failedCard(),
@@ -1843,85 +1837,786 @@
     }, 60000);
   }
 
+  const SETUP_KEY = "watchdog.setup";
+  const SETUP_STEPS = [
+    ["project", "Project"],
+    ["target", "Target"],
+    ["check", "Check"],
+    ["sender", "Sender"],
+    ["recipient", "Recipient"],
+    ["conversation", "Conversation"],
+    ["acceptance", "Acceptance"],
+    ["test", "Test alert"],
+    ["enable", "Monitoring"],
+  ];
+
+  function readProgress() {
+    try {
+      const raw = sessionStorage.getItem(SETUP_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function writeProgress(progress) {
+    try {
+      sessionStorage.setItem(SETUP_KEY, JSON.stringify(progress));
+    } catch {
+      /* The server catalog remains the record if this tab cannot store one. */
+    }
+  }
+
   function startSetup() {
+    const remembered = readProgress();
+    const requested = new URLSearchParams(location.search).get("project") || "";
     const box = {
       token: storedToken(),
       revision: null,
       note: "",
-      ready: null,
-      group: false,
+      noteKind: "",
+      status: null,
+      step: "project",
+      projectId: requested || remembered.projectId || "",
       fields: {},
+      alertId: "",
+      polling: 0,
+      override: false,
+      busy: false,
+      focusStep: false,
     };
-    const field = (key, label, type) =>
-      el(
-        "label",
-        { class: "small" },
-        label,
-        el("input", {
-          "data-key": key,
-          type: type || "text",
-          autocomplete: "off",
-          value: box.fields[key] || "",
-          oninput: (event) => {
-            box.fields[key] = event.target.value;
-          },
-        }),
+    function remember(extra) {
+      const saved = readProgress();
+      writeProgress(
+        Object.assign({}, saved, { projectId: box.projectId, revision: box.revision }, extra || {}),
       );
+    }
+    function field(key, label, type, extra) {
+      const id = "setup-" + key;
+      return el(
+        "label",
+        { class: "small", for: id },
+        label,
+        el(
+          "input",
+          Object.assign(
+            {
+              id: id,
+              "data-key": key,
+              type: type || "text",
+              autocomplete: "off",
+              spellcheck: "false",
+              value: box.fields[key] || "",
+              oninput: (event) => {
+                box.fields[key] = event.target.value;
+                if (key === "nsec" || key === "token") return;
+                const saved = readProgress();
+                const draft = Object.assign({}, saved.draft || {});
+                draft[key] = event.target.value;
+                writeProgress(
+                  Object.assign({}, saved, {
+                    projectId: box.projectId,
+                    revision: box.revision,
+                    draft: draft,
+                  }),
+                );
+              },
+            },
+            extra || {},
+          ),
+        ),
+      );
+    }
     function value(key) {
       return (box.fields[key] || "").trim();
     }
-    async function currentRevision() {
-      const catalog = await api("/v1/operator/catalog");
+    function integer(key, fallback) {
+      const parsed = Number(value(key));
+      return Number.isFinite(parsed) ? Math.trunc(parsed) : fallback;
+    }
+    function rank(name) {
+      return SETUP_STEPS.findIndex((item) => item[0] === name);
+    }
+    function furthest(status) {
+      if (!status || status.project !== true) return "project";
+      if (status.target !== true) return "target";
+      if (status.thresholdsSet !== true) return "check";
+      if (status.sender !== true) return "sender";
+      if (status.recipient !== true) return "recipient";
+      if (status.join === "invitation_cancelled") return "acceptance";
+      if (status.conversationAuthority !== "established") return "conversation";
+      if (status.join !== "joined" || status.recipientTokenReady !== true) return "acceptance";
+      const test = status.test || {};
+      if (test.relay !== "accepted" || test.push !== "accepted") return "test";
+      return "enable";
+    }
+    function fillFields(status) {
+      const saved = readProgress();
+      const draft = saved.revision === box.revision && saved.draft ? saved.draft : {};
+      const pick = (key, server) =>
+        draft[key] !== undefined && String(draft[key]) !== "" ? String(draft[key]) : server || "";
+      box.fields.project = box.projectId || "";
+      box.fields.name = pick("name", status && status.projectName);
+      box.fields.monitor = pick("monitor", status && status.monitorId);
+      box.fields.monitorName = pick("monitorName", status && status.monitorName);
+      box.fields.url = pick("url", status && status.url);
+      box.fields.interval = pick("interval", String((status && status.intervalSeconds) || 60));
+      box.fields.failure = pick("failure", String((status && status.failureThreshold) || 2));
+      box.fields.recovery = pick("recovery", String((status && status.recoveryThreshold) || 2));
+      box.fields.recipient = pick("recipient", status && status.recipientKey);
+      box.fields.groupName = pick("groupName", status && status.groupName);
+      box.fields.conversation = pick("conversation", (status && status.conversation) || "direct");
+      if (box.fields.conversation !== "group") box.fields.conversation = "direct";
+    }
+    async function loadStatus(discardDraft) {
+      state.token = box.token;
+      if (!box.projectId) {
+        box.status = null;
+        return;
+      }
+      let catalog;
+      let status;
+      try {
+        catalog = await api("/v1/operator/catalog");
+        status = await api("/v1/operator/onboarding?project=" + encodeURIComponent(box.projectId));
+      } catch {
+        box.note = "The server could not be reached. Nothing was changed.";
+        box.noteKind = "warn";
+        return;
+      }
       if (catalog.ok && typeof catalog.data.revision === "number") {
         box.revision = catalog.data.revision;
       }
-      return catalog;
+      if (!status.ok) {
+        box.note = (status.data && status.data.error) || "The project could not be read.";
+        box.noteKind = "bad";
+        return;
+      }
+      if (discardDraft) {
+        const saved = readProgress();
+        writeProgress({
+          projectId: box.projectId,
+          revision: box.revision,
+          alertId: saved.alertId || "",
+          alertSender: saved.alertSender || "",
+          alertRecipient: saved.alertRecipient || "",
+        });
+      }
+      box.status = status.data;
+      fillFields(status.data);
+      const saved = readProgress();
+      if (
+        !status.data.testAlertId &&
+        saved.alertId &&
+        saved.alertSender === status.data.senderCredential &&
+        saved.alertRecipient === status.data.recipientKey
+      ) {
+        const bound = await call(
+          "/v1/operator/setup/test",
+          { project: box.projectId, alertId: saved.alertId },
+          true,
+        );
+        if (bound.ok) {
+          const again = await api(
+            "/v1/operator/onboarding?project=" + encodeURIComponent(box.projectId),
+          );
+          if (again.ok) {
+            box.status = again.data;
+            if (typeof again.data.revision === "number") box.revision = again.data.revision;
+          }
+        }
+      }
     }
-    async function call(path, body) {
+    async function call(path, body, quiet) {
       state.token = box.token;
-      const send = () =>
-        api(path, {
+      let result;
+      try {
+        result = await api(path, {
           method: "POST",
           body: Object.assign({ expectedRevision: box.revision }, body),
         });
-      let result = await send();
+      } catch {
+        box.note = "The server could not be reached. Nothing was changed.";
+        box.noteKind = "warn";
+        return { ok: false, status: 0, data: {} };
+      }
       if (result.status === 409) {
-        await currentRevision();
-        result = await send();
-        if (!result.ok) {
+        if (!quiet) {
           box.note =
-            "The catalog changed. The current revision was loaded. " +
-            ((result.data && result.data.error) || "The change was rejected.");
+            "The catalog changed in another session. This page is showing that revision. The edit was not applied.";
+          box.noteKind = "warn";
+          await loadStatus(true);
         }
-      } else if (!result.ok) {
+        return result;
+      }
+      if (!result.ok) {
         box.note = (result.data && result.data.error) || "The change was rejected.";
-      } else box.note = "";
+        box.noteKind = "bad";
+      } else if (!quiet) {
+        box.note = "";
+        box.noteKind = "";
+      }
       if (result.data && typeof result.data.revision === "number") {
         box.revision = result.data.revision;
       }
       return result;
     }
-    function readinessView(status) {
-      if (!status) return null;
-      const summary = typeof status.summary === "string" ? status.summary : "";
-      return el(
-        "div",
-        {},
-        el("p", { text: summary || "Readiness could not be summarized." }),
-        el(
-          "details",
-          {},
-          el("summary", { text: "Technical detail" }),
-          el("pre", { text: JSON.stringify(status, null, 2) }),
-        ),
-      );
+    async function advance(result) {
+      if (!result.ok) return draw();
+      await loadStatus(true);
+      box.step = furthest(box.status);
+      box.focusStep = true;
+      draw();
     }
-    async function draw() {
+    function phaseWord(value) {
+      if (
+        value === "relay_accepted" ||
+        value === "push_trigger_accepted" ||
+        value === "accepted" ||
+        value === "message_accepted" ||
+        value === "published"
+      ) {
+        return "accepted";
+      }
+      if (value === "failed" || value === "rejected" || value === "terminal_failure")
+        return "failed";
+      if (!value) return "not sent";
+      return "waiting";
+    }
+    function shownPhase(word) {
+      if (word === "not_sent" || !word) return "not sent";
+      return word;
+    }
+    function deliveryLines() {
+      const test = (box.status && box.status.test) || {};
+      const row = box.delivery || {};
+      const relay = box.delivery ? phaseWord(row.messageState) : shownPhase(test.relay);
+      const push = box.delivery ? phaseWord(row.pushState) : shownPhase(test.push);
+      return { relay: relay, push: push };
+    }
+    function stopPoll() {
+      if (!box.polling) return;
+      clearInterval(box.polling);
+      box.polling = 0;
+    }
+    async function refreshDelivery() {
+      const id = (box.status && box.status.testAlertId) || box.alertId;
+      if (!id) return;
+      try {
+        const row = await api("/v1/outbox/" + encodeURIComponent(id));
+        if (row.ok) box.delivery = row.data;
+        const status = await api(
+          "/v1/operator/onboarding?project=" + encodeURIComponent(box.projectId),
+        );
+        if (status.ok) box.status = status.data;
+      } catch {
+        box.note = "The server could not be reached. The test alert was not sent again.";
+        box.noteKind = "warn";
+      }
+      draw();
+    }
+    function armPoll() {
+      if (box.polling) return;
+      box.polling = setInterval(() => {
+        if (box.step !== "test") {
+          stopPoll();
+          return;
+        }
+        refreshDelivery();
+      }, 3000);
+    }
+    function monitorBody(thresholdsSet) {
+      const status = box.status || {};
+      return {
+        id: value("monitor") || status.monitorId,
+        project: box.projectId,
+        name: value("monitorName") || status.monitorName,
+        url: value("url") || status.url,
+        intervalSeconds: thresholdsSet ? integer("interval", 60) : status.intervalSeconds || 60,
+        failureThreshold: thresholdsSet ? integer("failure", 2) : status.failureThreshold || 2,
+        recoveryThreshold: thresholdsSet ? integer("recovery", 2) : status.recoveryThreshold || 2,
+        thresholdsSet: thresholdsSet,
+      };
+    }
+    async function saveProject() {
+      if (box.busy) return;
+      box.busy = true;
+      box.projectId = value("project");
+      const result = await call("/v1/operator/projects", {
+        id: box.projectId,
+        name: value("name"),
+      });
+      box.busy = false;
+      await advance(result);
+    }
+    async function saveTarget() {
+      if (box.busy) return;
+      box.busy = true;
+      const path =
+        box.status && box.status.target ? "/v1/operator/monitors/edit" : "/v1/operator/monitors";
+      const result = await call(path, monitorBody(false));
+      box.busy = false;
+      await advance(result);
+    }
+    async function saveCheck() {
+      if (box.busy) return;
+      box.busy = true;
+      const path =
+        box.status && box.status.target ? "/v1/operator/monitors/edit" : "/v1/operator/monitors";
+      const result = await call(path, monitorBody(true));
+      box.busy = false;
+      await advance(result);
+    }
+    async function generateSender() {
+      if (box.busy) return;
+      box.busy = true;
+      const result = await call("/v1/operator/credentials/generate", {
+        project: box.projectId,
+        purpose: "nostr_sender",
+        attach: true,
+        operationId: "setup:" + box.projectId + ":sender",
+      });
+      box.busy = false;
+      if (result.ok && result.data && result.data.reused === true) {
+        box.note = "The existing sender was kept.";
+        box.noteKind = "";
+      } else if (result.ok) {
+        box.note = "A dedicated sender is ready. Its private key stays on this server.";
+        box.noteKind = "";
+      }
+      if (result.ok) {
+        await loadStatus(true);
+        box.step = furthest(box.status);
+        box.focusStep = true;
+      }
+      draw();
+    }
+    async function importSender() {
+      if (box.busy) return;
+      box.busy = true;
+      const secret = value("nsec");
+      box.fields.nsec = "";
+      const result = await call("/v1/operator/credentials/import", {
+        project: box.projectId,
+        purpose: "nostr_sender",
+        sender: secret,
+        attach: true,
+      });
+      box.busy = false;
+      if (result.ok) {
+        box.note =
+          "The dedicated sender was imported. The private key is not shown again. A previous test no longer counts.";
+        box.noteKind = "";
+        await loadStatus(true);
+        box.step = furthest(box.status);
+        box.focusStep = true;
+      }
+      draw();
+    }
+    async function saveRoute() {
+      const conversation = box.fields.conversation === "group" ? "group" : "direct";
+      return call("/v1/operator/routes", {
+        project: box.projectId,
+        recipient: value("recipient"),
+        conversation: conversation,
+        groupName: conversation === "group" ? value("groupName") : "",
+      });
+    }
+    async function saveRecipient() {
+      if (box.busy) return;
+      box.busy = true;
+      const result = await saveRoute();
+      box.busy = false;
+      await advance(result);
+    }
+    async function establish() {
+      if (box.busy) return;
+      if (box.status && box.status.join === "invitation_cancelled") {
+        box.note =
+          "The invitation was cancelled. Setup does not open another conversation. Ordinary alerts stay paused.";
+        box.noteKind = "warn";
+        draw();
+        return;
+      }
+      box.busy = true;
+      const saved = await saveRoute();
+      if (!saved.ok) {
+        box.busy = false;
+        draw();
+        return;
+      }
+      await loadStatus(true);
+      const mode = box.status && box.status.conversation === "group" ? "group" : "direct";
+      let opened;
+      try {
+        opened = await api("/v1/diagnostics/marmot/onboard", {
+          method: "POST",
+          body: {
+            projectId: box.projectId,
+            operationId:
+              mode === "group" ? "initial:" + box.projectId + ":group" : "initial:" + box.projectId,
+            replace: false,
+          },
+        });
+      } catch {
+        box.busy = false;
+        box.note = "The server could not be reached. The conversation was not opened.";
+        box.noteKind = "warn";
+        draw();
+        return;
+      }
+      await loadStatus(false);
+      box.busy = false;
+      const authority = box.status && box.status.conversationAuthority;
+      if (!opened.ok || (opened.data && opened.data.connected === false)) {
+        box.note =
+          mode === "group"
+            ? "The authority did not establish the group. A group saved only here is not ready. Ordinary alerts stay paused."
+            : "The authority did not establish the conversation. Ordinary alerts stay paused.";
+        box.noteKind = "warn";
+      } else if (authority === "local_only") {
+        box.note =
+          "A group is saved only on this server. The authority has not established it. Ordinary alerts stay paused.";
+        box.noteKind = "warn";
+      } else if (authority === "established") {
+        box.note =
+          "The conversation is established on the authority. Ask the recipient to accept it in WhiteNoise.";
+        box.noteKind = "";
+      } else if (authority === "cancelled") {
+        box.note =
+          "The invitation was cancelled. Setup does not open another conversation. Ordinary alerts stay paused.";
+        box.noteKind = "warn";
+      } else {
+        box.note =
+          "The authority was asked. It has not confirmed the conversation yet. Ordinary alerts stay paused.";
+        box.noteKind = "warn";
+      }
+      box.step = furthest(box.status);
+      box.focusStep = true;
+      draw();
+    }
+    async function sendTest() {
+      if (box.busy) return;
+      box.busy = true;
+      let result;
+      try {
+        result = await api("/v1/diagnostics/test-alert", {
+          method: "POST",
+          body: { projectId: box.projectId, transport: "marmot" },
+        });
+      } catch {
+        box.busy = false;
+        box.note = "The server could not be reached. The test alert was not sent.";
+        box.noteKind = "warn";
+        draw();
+        return;
+      }
+      box.busy = false;
+      if (result.status !== 202) {
+        box.note =
+          result.status === 429
+            ? "Not sent. A project may send three test alerts an hour, and this one has used them."
+            : "The test alert was refused: " +
+              ((result.data && result.data.error) || "HTTP " + result.status) +
+              ".";
+        box.noteKind = "bad";
+        draw();
+        return;
+      }
+      box.alertId = (result.data && result.data.alertId) || "";
+      remember({
+        alertId: box.alertId,
+        alertSender: box.status && box.status.senderCredential,
+        alertRecipient: box.status && box.status.recipientKey,
+        draft: {},
+      });
+      const bound = await call("/v1/operator/setup/test", {
+        project: box.projectId,
+        alertId: box.alertId,
+      });
+      if (bound.ok) {
+        box.note =
+          "The test alert was sent because you asked. Relay acceptance and push-trigger acceptance are below. Physical phone delivery is separate and was not observed.";
+        box.noteKind = "";
+      }
+      await refreshDelivery();
+      armPoll();
+    }
+    async function enableMonitoring(override) {
+      if (box.busy) return;
+      if (box.status && box.status.monitoring === "enabled") {
+        location.assign("/dashboard");
+        return;
+      }
+      if (override && !box.override) {
+        box.note = "Check the warning before enabling monitoring without an accepted test.";
+        box.noteKind = "warn";
+        draw();
+        return;
+      }
+      box.busy = true;
+      const body = { id: box.status && box.status.monitorId };
+      if (override) body.overrideAcknowledgement = "enable-without-accepted-test";
+      const result = await call("/v1/operator/monitors/resume", body);
+      box.busy = false;
+      if (!result.ok) {
+        if (!box.note) {
+          box.note = (result.data && result.data.error) || "Monitoring stayed paused.";
+          box.noteKind = "warn";
+        }
+        draw();
+        return;
+      }
+      location.assign("/dashboard");
+    }
+    function acceptanceCopy(status) {
+      if (!status) return "Readiness could not be summarized.";
+      if (status.join === "invitation_cancelled") {
+        return "The invitation was cancelled. Setup does not open another conversation. Ordinary alerts stay paused.";
+      }
+      if (status.join === "joined" && status.recipientTokenReady === true) {
+        return "The recipient has joined and a push token is ready.";
+      }
+      if (status.join === "tokens_missing") {
+        return "The recipient has joined, and no push token is ready. Ordinary alerts stay paused.";
+      }
+      if (status.join === "invited") {
+        return "An invitation was sent. Ask the recipient to accept it in WhiteNoise. Ordinary alerts stay paused.";
+      }
+      if (status.conversationAuthority === "not_observed") {
+        return "The conversation authority could not be read. This is not treated as joined or as not joined.";
+      }
+      return "The authority has not seen the recipient join. Ordinary alerts stay paused.";
+    }
+    function stepPanel() {
+      const status = box.status;
+      if (box.step === "project") {
+        return [
+          field("project", "Project id"),
+          field("name", "Project name"),
+          el("button", {
+            type: "button",
+            "data-action": "save-project",
+            text: "Save project",
+            onclick: saveProject,
+          }),
+        ];
+      }
+      if (box.step === "target") {
+        return [
+          field("monitor", "Monitor id"),
+          field("monitorName", "Monitor name"),
+          field("url", "HTTPS URL", "url"),
+          el("button", {
+            type: "button",
+            "data-action": "save-target",
+            text: "Save target",
+            onclick: saveTarget,
+          }),
+        ];
+      }
+      if (box.step === "check") {
+        return [
+          field("interval", "Check interval in seconds", "number", { min: "60", max: "86400" }),
+          field("failure", "Failures before an alert", "number", { min: "1", max: "10" }),
+          field("recovery", "Successes before recovery", "number", { min: "1", max: "10" }),
+          el("p", {
+            class: "small muted",
+            text: "The monitor stays paused. Saving these thresholds does not start ordinary alerts.",
+          }),
+          el("button", {
+            type: "button",
+            "data-action": "save-check",
+            text: "Save check",
+            onclick: saveCheck,
+          }),
+        ];
+      }
+      if (box.step === "sender") {
+        return [
+          el("p", {
+            class: "small",
+            text:
+              status && status.sender
+                ? "A dedicated sender is already saved. Generating again keeps that sender."
+                : "Generate a dedicated sender here, or import one. Do not paste a personal Nostr private key.",
+          }),
+          el("button", {
+            type: "button",
+            "data-action": "generate-sender",
+            text: "Generate a dedicated sender",
+            onclick: generateSender,
+          }),
+          field("nsec", "Import a dedicated sender", "password"),
+          el("button", {
+            type: "button",
+            "data-action": "import-sender",
+            text: "Import dedicated sender",
+            onclick: importSender,
+          }),
+        ];
+      }
+      if (box.step === "recipient") {
+        return [
+          field("recipient", "Recipient Nostr public key"),
+          el(
+            "fieldset",
+            {},
+            el("legend", { class: "small", text: "Conversation" }),
+            el(
+              "label",
+              { class: "small" },
+              el("input", {
+                type: "radio",
+                name: "conversation",
+                value: "direct",
+                checked: box.fields.conversation !== "group",
+                onchange: () => {
+                  box.fields.conversation = "direct";
+                  draw();
+                },
+              }),
+              " Direct conversation",
+            ),
+            el(
+              "label",
+              { class: "small" },
+              el("input", {
+                type: "radio",
+                name: "conversation",
+                value: "group",
+                checked: box.fields.conversation === "group",
+                onchange: () => {
+                  box.fields.conversation = "group";
+                  draw();
+                },
+              }),
+              " Explicit group",
+            ),
+          ),
+          box.fields.conversation === "group" ? field("groupName", "Group name") : null,
+          el("button", {
+            type: "button",
+            "data-action": "save-recipient",
+            text: "Save recipient",
+            onclick: saveRecipient,
+          }),
+        ];
+      }
+      if (box.step === "conversation") {
+        const cancelled = status && status.join === "invitation_cancelled";
+        return [
+          el("p", {
+            text: cancelled
+              ? "The invitation was cancelled. Setup does not open another conversation."
+              : status && status.conversation === "group"
+                ? "Establish the group on the authority. A group name saved only here is not a conversation."
+                : "Establish the direct conversation on the authority.",
+          }),
+          cancelled
+            ? null
+            : el("button", {
+                type: "button",
+                "data-action": "establish",
+                text: "Establish the conversation",
+                onclick: establish,
+              }),
+        ];
+      }
+      if (box.step === "acceptance") {
+        return [
+          el("p", { text: acceptanceCopy(status) }),
+          el("p", {
+            class: "small",
+            text: "Push readiness is shown separately from whether the recipient has joined.",
+          }),
+          el("p", {
+            text:
+              status && status.recipientTokenReady === true
+                ? "A push token is ready."
+                : "No push token is ready.",
+          }),
+        ];
+      }
+      if (box.step === "test") {
+        const lines = deliveryLines();
+        const established = status && status.conversationAuthority === "established";
+        return [
+          el("p", {
+            text: "The test alert is sent only when you press the button. It does not enable monitoring.",
+          }),
+          el("button", {
+            type: "button",
+            "data-action": "send-test",
+            text: "Send the test alert",
+            disabled: established ? false : true,
+            onclick: sendTest,
+          }),
+          el("p", { "data-delivery": "relay", text: "Relay acceptance: " + lines.relay + "." }),
+          el("p", {
+            "data-delivery": "push",
+            text: "Push-trigger acceptance: " + lines.push + ".",
+          }),
+          el("p", {
+            "data-delivery": "phone",
+            text: "Physical phone delivery is separate and was not observed.",
+          }),
+        ];
+      }
+      const lines = deliveryLines();
+      const accepted = lines.relay === "accepted" && lines.push === "accepted";
+      return [
+        el("p", {
+          text: "Ordinary alerts stay paused until you enable monitoring. Relay acceptance and push-trigger acceptance are not phone delivery.",
+        }),
+        el("p", { text: "Relay acceptance: " + lines.relay + "." }),
+        el("p", { text: "Push-trigger acceptance: " + lines.push + "." }),
+        el("p", { text: "Physical phone delivery is separate and was not observed." }),
+        el("button", {
+          type: "button",
+          "data-action": "enable",
+          text:
+            status && status.monitoring === "enabled"
+              ? "Open the project dashboard"
+              : "Enable monitoring",
+          disabled: status && status.monitoring === "enabled" ? false : !accepted,
+          onclick: () => enableMonitoring(false),
+        }),
+        el("p", {
+          class: "notice warn",
+          text: "Enabling monitoring without an accepted test can page the recipient before a relay and a push trigger have accepted a test alert. Physical phone delivery is still separate.",
+        }),
+        el(
+          "label",
+          { class: "small" },
+          el("input", {
+            type: "checkbox",
+            "data-action": "override",
+            checked: box.override,
+            onchange: (event) => {
+              box.override = event.target.checked;
+              draw();
+            },
+          }),
+          " I understand and want to enable monitoring without an accepted test",
+        ),
+        el("button", {
+          type: "button",
+          "data-action": "enable-override",
+          text: "Enable without an accepted test",
+          disabled: box.override ? false : true,
+          onclick: () => enableMonitoring(true),
+        }),
+      ];
+    }
+    function draw() {
+      const limit = box.status ? rank(furthest(box.status)) : 0;
       const children = [
         el("h1", { text: "Set up a project" }),
         el("p", {
           class: "small muted",
-          text: "Direct conversation is the default. A group is used only when you ask for one. This page does not send a test alert. Saving again keeps the same sender.",
+          text: "Direct conversation is the default. A group is used only when you ask for one, and only the authority can establish it. This page does not send a test alert until you press Send the test alert. It does not enable monitoring until you press Enable monitoring. Saving again keeps the same sender. Physical phone delivery is separate.",
         }),
       ];
       if (!box.token) {
@@ -1929,113 +2624,92 @@
           field("token", "Operator token", "password"),
           el("button", {
             type: "button",
+            "data-action": "continue",
             text: "Continue",
             onclick: async () => {
               box.token = value("token");
               storeToken(box.token);
               state.token = box.token;
-              await currentRevision();
+              await loadStatus(false);
+              box.step = furthest(box.status);
               draw();
             },
           }),
         );
       } else {
         children.push(
-          field("project", "Project id"),
-          field("name", "Project name"),
-          field("monitor", "Monitor id"),
-          field("monitorName", "Monitor name"),
-          field("url", "HTTPS URL"),
-          field("recipient", "Recipient public key"),
           el(
-            "label",
-            { class: "small" },
-            el("input", {
-              "data-key": "group",
-              type: "checkbox",
-              checked: box.group ? true : false,
-              onchange: (event) => {
-                box.group = event.target.checked;
-              },
-            }),
-            " Use a group conversation",
+            "ol",
+            { class: "setup-steps" },
+            SETUP_STEPS.map((item, index) =>
+              el(
+                "li",
+                {},
+                el("button", {
+                  type: "button",
+                  text: index + 1 + ". " + item[1],
+                  "data-step": item[0],
+                  "aria-current": box.step === item[0] ? "step" : false,
+                  "aria-disabled": index > limit ? "true" : "false",
+                  onclick: () => {
+                    box.step = item[0];
+                    box.focusStep = true;
+                    draw();
+                  },
+                }),
+              ),
+            ),
           ),
-          field("groupName", "Group name"),
-          el("button", {
-            type: "button",
-            text: "Save",
-            onclick: save,
+          el("h2", { id: "setup-heading", tabindex: "-1", text: heading(box.step) }),
+          ...stepPanel(),
+        );
+      }
+      if (box.note) {
+        children.push(
+          el("p", {
+            class: box.noteKind === "bad" ? "notice bad" : "notice warn",
+            role: "status",
+            "aria-live": "polite",
+            text: box.note,
           }),
         );
       }
-      if (box.note) children.push(el("p", { class: "notice warn", text: box.note }));
-      if (box.ready) children.push(readinessView(box.ready));
-      children.push(el("p", { class: "small" }, el("a", { href: "/dashboard", text: "Dashboard" })));
-      replace(app, children);
-    }
-    async function save() {
-      const project = value("project");
-      state.token = box.token;
-      const before = await api("/v1/operator/onboarding?project=" + encodeURIComponent(project));
-      const join = before.ok && before.data ? before.data.join : "";
-      const created = await call("/v1/operator/projects", { id: project, name: value("name") });
-      if (!created.ok) return draw();
-      const monitorId = value("monitor");
-      const monitor = await call("/v1/operator/monitors", {
-        id: monitorId,
-        project,
-        name: value("monitorName"),
-        url: value("url"),
-      });
-      if (!monitor.ok) return draw();
-      const sender = await call("/v1/operator/credentials/generate", {
-        project,
-        purpose: "nostr_sender",
-        attach: true,
-        operationId: "setup:" + project + ":sender",
-      });
-      if (!sender.ok) return draw();
-      const kept = sender.data && sender.data.reused === true;
-      const route = await call("/v1/operator/routes", {
-        project,
-        recipient: value("recipient"),
-        conversation: box.group ? "group" : "direct",
-        groupName: value("groupName"),
-      });
-      if (!route.ok) return draw();
-      if (join === "invitation_cancelled") {
-        box.note = kept
-          ? "The invitation was cancelled. Setup kept the existing sender and did not open another conversation."
-          : "The invitation was cancelled. Setup did not open another conversation.";
-      } else if (!box.group) {
-        const opened = await api("/v1/diagnostics/marmot/onboard", {
-          method: "POST",
-          body: {
-            projectId: project,
-            operationId: "initial:" + project,
-            replace: false,
-          },
-        });
-        if (!opened.ok) {
-          box.note =
-            "The conversation was not opened. Ordinary alerts stay paused. " +
-            ((opened.data && opened.data.error) || "");
-        } else if (kept) box.note = "The existing sender was kept.";
-      } else if (kept) box.note = "The existing sender was kept.";
-      const status = await api("/v1/operator/onboarding?project=" + encodeURIComponent(project));
-      box.ready = status.ok ? status.data : null;
-      if (box.ready && sender.data) box.ready.senderReused = sender.data.reused === true;
-      if (box.ready && box.ready.alerts === "ready") {
-        const resumed = await call("/v1/operator/monitors/resume", { id: monitorId });
-        if (!resumed.ok && !box.note) {
-          box.note = (resumed.data && resumed.data.error) || "The monitor stayed paused.";
-        }
+      if (box.status && box.status.summary) {
+        children.push(
+          el(
+            "details",
+            {},
+            el("summary", { text: "Technical detail" }),
+            el("p", { text: box.status.summary }),
+          ),
+        );
       }
-      draw();
+      children.push(
+        el("p", { class: "small" }, el("a", { href: "/dashboard", text: "Dashboard" })),
+      );
+      replace(app, children);
+      if (box.focusStep) {
+        const headingNode = document.getElementById("setup-heading");
+        if (headingNode) headingNode.focus();
+        box.focusStep = false;
+      }
+      const lines = deliveryLines();
+      const waiting =
+        box.step === "test" && (lines.relay === "waiting" || lines.push === "waiting");
+      if (waiting) armPoll();
+      else if (box.step !== "test") stopPoll();
+    }
+    function heading(step) {
+      const found = SETUP_STEPS.find((item) => item[0] === step);
+      return found ? found[1] : "Set up a project";
     }
     state.token = box.token;
-    if (box.token) currentRevision().then(draw, draw);
-    else draw();
+    if (box.token) {
+      loadStatus(false).then(() => {
+        box.step = furthest(box.status);
+        draw();
+      }, draw);
+    } else draw();
   }
 
   if (view === "public") startPublic();

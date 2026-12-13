@@ -59,6 +59,23 @@ jobs:
       - name: Release binary
         run: cargo build --locked --release -p watchdog-native
 
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Install Chrome
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+
+      - name: Setup page in a browser
+        env:
+          CHROME: ${{ steps.chrome.outputs.chrome-path }}
+          WATCHDOG_TEST_BINARY: target/release/nostr-watchdog
+        run: sh tests/runtime/setup-browser.sh native
+
       - name: Install cargo-deny and cargo-audit
         run: |
           cargo install cargo-deny --version 0.22.1 --locked
@@ -241,6 +258,17 @@ jobs:
 
       - name: Workerd scheduled suite
         run: sh tests/runtime/worker-scheduled.sh
+
+      - name: Install Chrome
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+
+      - name: Setup page in a browser
+        env:
+          CHROME: ${{ steps.chrome.outputs.chrome-path }}
+        run: sh tests/runtime/setup-browser.sh worker
 
   native-marmot:
     runs-on: ubuntu-latest
