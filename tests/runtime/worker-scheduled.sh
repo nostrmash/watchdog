@@ -306,6 +306,81 @@ print("incident", open_rows[0]["id"])
 open(persist + "/incident", "w").write(open_rows[0]["id"])
 PY
 
+echo "the checks row names the revision from the Worker configuration"
+python3 - "$persist" "$config" "$root" <<'PY'
+import importlib.util, json, os, shutil, subprocess, sys
+from pathlib import Path
+persist, config, root = sys.argv[1:]
+spec = importlib.util.spec_from_file_location(
+    "production_evidence", str(Path(root) / "scripts" / "production_evidence.py")
+)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+revision = "0123456789abcdef0123456789abcdef01234567"
+raw = subprocess.check_output([
+    "npx", "--yes", "wrangler@4.166.0", "d1", "execute", "nostr-watchdog-runtime-test",
+    "--local", "--persist-to", persist, "--config", config,
+    "--json", "--command",
+    "SELECT job_name, last_started_at, last_finished_at, last_success_at, last_error, run_owner FROM scheduler_runs WHERE job_name = 'checks'",
+], text=True)
+rows = mod.d1_rows(json.loads(raw))
+assert len(rows) == 1, rows
+row = rows[0]
+assert str(row["run_owner"]).endswith(":" + revision), row
+assert row["last_error"] in (None, ""), row
+assert int(row["last_success_at"]) >= int(row["last_started_at"]), row
+fixture = Path(persist) / "revision-fixture"
+out = Path(persist) / "revision-evidence"
+if fixture.exists():
+    shutil.rmtree(fixture)
+fixture.mkdir()
+(fixture / "scheduler.json").write_text(raw)
+(fixture / "deployment.json").write_text(json.dumps({"sha": revision}))
+for name, body in {
+    "healthz.json": {"live": True, "status": "ok"},
+    "readyz.json": {"database": "ok", "schema": "ok", "configuration": "ok"},
+    "schedules.json": {"scripts": [{"name": "watchdog", "crons": ["* * * * *"]}]},
+    "bindings.json": {"names": ["DB", "MARMOT_SENDER"]},
+    "authority.json": mod.healthy_authority(revision),
+    "monitors.json": {"results": []},
+    "vendor.json": {"results": []},
+    "dead.json": {"results": []},
+}.items():
+    (fixture / name).write_text(json.dumps(body))
+(fixture / "canonical.txt").write_text("ok\n")
+(fixture / "workers_dev.txt").write_text("ok\n")
+env = os.environ.copy()
+env["EXPECTED_SHA"] = revision
+env["DEPLOY_STARTED_MS"] = str(int(row["last_started_at"]))
+subprocess.check_call(
+    ["python3", str(Path(root) / "scripts" / "production_evidence.py"), "--fixture", str(fixture), str(out)],
+    env=env,
+)
+collected = json.loads((out / "scheduler.json").read_text())
+assert collected["successAfterUpload"] is True, collected
+assert collected["buildId"] == revision, collected
+evidence = Path(persist) / "revision-verify"
+if evidence.exists():
+    shutil.rmtree(evidence)
+evidence.mkdir()
+for name in (
+    "expected_sha", "healthz.json", "readyz.json", "schedules.json", "bindings.json",
+    "scheduler.json", "dead_letters.json", "canonical.txt", "workers_dev.txt",
+    "after.json", "authority.json",
+):
+    shutil.copy(out / name, evidence / name)
+shutil.copy(out / "expected_sha", evidence / "deployment_sha")
+shutil.copy(out / "after.json", evidence / "baseline.json")
+verified = subprocess.run(
+    ["sh", str(Path(root) / "scripts" / "verify-production.sh"), "--fixture", str(evidence)],
+    check=False, text=True, capture_output=True,
+)
+sys.stdout.write(verified.stdout)
+sys.stderr.write(verified.stderr)
+assert verified.returncode == 0, verified.returncode
+assert "correctness: pass" in verified.stdout
+PY
+
 echo "check history, uptime, incidents and metrics on D1"
 d1 "SELECT (SELECT COUNT(*) FROM check_history WHERE monitor_id = 'sfs-web') AS checks,
            (SELECT COUNT(*) FROM check_history WHERE monitor_id = 'sfs-web' AND status = 'down') AS down,

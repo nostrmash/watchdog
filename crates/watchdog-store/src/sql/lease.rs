@@ -14,8 +14,9 @@ WHERE scheduler_leases.lease_until <= ?4";
 SET lease_until = CASE WHEN ?1 > lease_until THEN ?1 ELSE lease_until END
 WHERE job_name = ?2 AND owner = ?3 AND lease_until >= ?4";
 
-    /// Records the start or the end of a job run. An older run cannot overwrite a newer one, and a
-    /// failed run keeps the previous success time.
+    /// Records the start or the end of a job run. An older run cannot overwrite a newer one.
+    /// A failed or unfinished run keeps both the previous success time and the owner that
+    /// recorded it. Only a committed success may name a new owner.
     MARK_RUN = "INSERT INTO scheduler_runs (
    job_name, last_started_at, last_finished_at, last_error, last_success_at, run_owner
 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -28,12 +29,19 @@ ON CONFLICT(job_name) DO UPDATE SET
       THEN excluded.last_success_at
     ELSE scheduler_runs.last_success_at
   END,
-  run_owner = excluded.run_owner
+  run_owner = CASE
+    WHEN excluded.last_error IS NULL AND excluded.last_success_at IS NOT NULL
+      THEN excluded.run_owner
+    ELSE scheduler_runs.run_owner
+  END
 WHERE scheduler_runs.last_started_at IS NULL
    OR excluded.last_started_at > scheduler_runs.last_started_at
    OR (
      excluded.last_started_at = scheduler_runs.last_started_at
-     AND excluded.run_owner = scheduler_runs.run_owner
      AND COALESCE(excluded.last_finished_at, 0) >= COALESCE(scheduler_runs.last_finished_at, 0)
+     AND (
+       excluded.run_owner = scheduler_runs.run_owner
+       OR scheduler_runs.last_finished_at IS NULL
+     )
    )";
 }

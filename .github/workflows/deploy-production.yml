@@ -330,7 +330,9 @@ jobs:
         run: |
           set -eu
           if [ "$(cat "$RUNNER_TEMP/deploy-mode" 2>/dev/null || true)" = "verify" ]; then
-            started=0
+            # The same commit is already uploaded. This verification still
+            # needs a checks success that starts now, not an earlier one.
+            started=$(date +%s%3N)
           else
             started=$(cat "$RUNNER_TEMP/deploy-started")
           fi
@@ -351,6 +353,7 @@ jobs:
               "$RUNNER_TEMP/after/after.json" "$RUNNER_TEMP/after/authority.json" \
               "$RUNNER_TEMP/evidence/"
             cp "$RUNNER_TEMP/baseline/observation.json" "$RUNNER_TEMP/evidence/baseline.json"
+            cp "$RUNNER_TEMP/baseline/authority.json" "$RUNNER_TEMP/evidence/baseline-authority.json"
             if sh scripts/verify-production.sh --fixture "$RUNNER_TEMP/evidence"; then
               ok=1
               break

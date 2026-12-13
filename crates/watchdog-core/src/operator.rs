@@ -289,6 +289,8 @@ pub fn resolve_setting(
     overlay: &BTreeMap<String, String>,
     credentials: &HashMap<String, String>,
 ) -> String {
+    // These stay with the process. A published catalog must not replace the
+    // executing revision or a platform credential.
     if matches!(
         key,
         "OPERATOR_TOKEN"
@@ -297,6 +299,7 @@ pub fn resolve_setting(
             | "STATUS_READER_TOKEN"
             | "STATUS_SIGNING_KEY"
             | "WATCHDOG_STATE_KEY"
+            | "WATCHDOG_REVISION"
     ) {
         return env(key);
     }
@@ -810,6 +813,7 @@ fn reserved_binding(key: &str) -> bool {
             | "STATUS_READER_TOKEN"
             | "STATUS_SIGNING_KEY"
             | "WATCHDOG_STATE_KEY"
+            | "WATCHDOG_REVISION"
     )
 }
 
@@ -1167,6 +1171,34 @@ mod tests {
         assert_eq!(
             resolve_setting("OPERATOR_URL_ORDERS_API", &env, &overlay, &credentials),
             "https://1.1.1.1/"
+        );
+    }
+
+    #[test]
+    fn an_operator_layer_cannot_replace_the_executing_revision() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut overlay = BTreeMap::new();
+        overlay.insert("WATCHDOG_REVISION".into(), "a".repeat(40));
+        let mut credentials = HashMap::new();
+        credentials.insert("WATCHDOG_REVISION".into(), "b".repeat(40));
+        let env = |key: &str| {
+            if key == "WATCHDOG_REVISION" {
+                sha.to_string()
+            } else {
+                String::new()
+            }
+        };
+        assert_eq!(
+            resolve_setting("WATCHDOG_REVISION", &env, &overlay, &credentials),
+            sha
+        );
+        let mut layer = Layer::default();
+        layer
+            .bindings
+            .insert("WATCHDOG_REVISION".into(), sha.into());
+        assert_eq!(
+            check_layer(&layer, Runtime::Native, &[]).unwrap_err(),
+            "binding is invalid"
         );
     }
 

@@ -5,6 +5,16 @@ cd "$(dirname "$0")/.."
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 
+write_authority() {
+  python3 - "$1" "$2" <<'PY'
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("production_evidence", "scripts/production_evidence.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+json.dump(mod.healthy_authority(sys.argv[2]), open(sys.argv[1], "w"))
+PY
+}
+
 write_base() {
   dir=$1
   mkdir -p "$dir"
@@ -14,7 +24,7 @@ write_base() {
   printf '%s\n' '{"ready":true,"database":"ok","schema":"ok","configuration":"ok","scheduler":"fresh","transports":{"marmot":"ready","telegram":"intentionally_disabled"}}' >"$dir/readyz.json"
   printf '%s\n' '{"scripts":[{"name":"watchdog","crons":["* * * * *"]}]}' >"$dir/schedules.json"
   printf '%s\n' '{"names":["DB","MARMOT_SENDER"]}' >"$dir/bindings.json"
-  printf '%s\n' "{\"available\":true,\"databaseId\":\"db\",\"durableObject\":\"MARMOT_SENDER\",\"revision\":\"$2\",\"pendingAgeMs\":0,\"conversationReady\":true,\"recipientTokenReady\":true,\"storageIntegrity\":\"checked\",\"capacityWarning\":null}" >"$dir/authority.json"
+  write_authority "$dir/authority.json" "$2"
   printf '%s\n' '{"successAfterUpload":true}' >"$dir/scheduler.json"
   printf '%s\n' '{"newDeployFaults":0}' >"$dir/dead_letters.json"
   printf '%s\n' 'challenge' >"$dir/canonical.txt"
@@ -189,5 +199,115 @@ if sh scripts/verify-production.sh --fixture "$root/denied" >/tmp/verify-denied.
   exit 1
 fi
 grep -q "healthz is not live" /tmp/verify-denied.txt
+
+# conversationReady false is not readiness, and it is not reported healthy.
+write_base "$root/false-ready" abc abc
+python3 - "$root/false-ready/authority.json" <<'PY'
+import json, sys
+body = json.load(open(sys.argv[1]))
+body["projects"][0]["conversationReady"] = False
+body["projects"][0]["canonicalMembership"] = False
+json.dump(body, open(sys.argv[1], "w"))
+PY
+if sh scripts/verify-production.sh --fixture "$root/false-ready" >/tmp/verify-false-ready.txt 2>&1; then
+  echo "false readiness passed verification" >&2
+  exit 1
+fi
+grep -q "correctness: fail" /tmp/verify-false-ready.txt
+grep -q "authority smartflowsocial: authority not ready" /tmp/verify-false-ready.txt
+if grep -q "authority smartflowsocial: healthy" /tmp/verify-false-ready.txt; then
+  echo "false readiness was reported healthy" >&2
+  exit 1
+fi
+
+# The same false readiness, already present before this upload, is not a rollback.
+write_base "$root/false-ready-old" abc abc
+cp "$root/false-ready/authority.json" "$root/false-ready-old/authority.json"
+cp "$root/false-ready/authority.json" "$root/false-ready-old/baseline-authority.json"
+out=$(sh scripts/verify-production.sh --fixture "$root/false-ready-old")
+printf '%s\n' "$out" | grep -q "correctness: pass"
+printf '%s\n' "$out" | grep -q "authority not ready was already the case"
+if printf '%s\n' "$out" | grep -q "authority smartflowsocial: healthy"; then
+  echo "a pre-existing failure was reported healthy" >&2
+  exit 1
+fi
+
+# Corrupt storage against a healthy baseline fails. The same corruption already
+# stored does not.
+write_base "$root/corrupt" abc abc
+python3 - "$root/corrupt/authority.json" <<'PY'
+import json, sys
+body = json.load(open(sys.argv[1]))
+body["projects"][0]["storageIntegrity"] = "corrupt"
+json.dump(body, open(sys.argv[1], "w"))
+PY
+if sh scripts/verify-production.sh --fixture "$root/corrupt" >/tmp/verify-corrupt.txt 2>&1; then
+  echo "corrupt storage passed verification" >&2
+  exit 1
+fi
+grep -q "corrupt storage" /tmp/verify-corrupt.txt
+write_base "$root/corrupt-old" abc abc
+cp "$root/corrupt/authority.json" "$root/corrupt-old/authority.json"
+cp "$root/corrupt/authority.json" "$root/corrupt-old/baseline-authority.json"
+out=$(sh scripts/verify-production.sh --fixture "$root/corrupt-old")
+printf '%s\n' "$out" | grep -q "correctness: pass"
+printf '%s\n' "$out" | grep -q "corrupt storage was already the case"
+
+write_base "$root/namespace" abc abc
+python3 - "$root/namespace/authority.json" <<'PY'
+import json, sys
+body = json.load(open(sys.argv[1]))
+body["namespaceId"] = "00000000000000000000000000000000"
+json.dump(body, open(sys.argv[1], "w"))
+PY
+if sh scripts/verify-production.sh --fixture "$root/namespace" >/tmp/verify-namespace.txt 2>&1; then
+  echo "an unexpected namespace passed verification" >&2
+  exit 1
+fi
+grep -q "durable object namespace does not match" /tmp/verify-namespace.txt
+
+write_base "$root/stale-authority" abc abc
+python3 - "$root/stale-authority/authority.json" <<'PY'
+import json, sys
+body = json.load(open(sys.argv[1]))
+body["projects"][0]["sampleStatus"] = "stale"
+json.dump(body, open(sys.argv[1], "w"))
+PY
+if sh scripts/verify-production.sh --fixture "$root/stale-authority" >/tmp/verify-stale-authority.txt 2>&1; then
+  echo "a stale authority observation passed verification" >&2
+  exit 1
+fi
+grep -q "stale authority observation" /tmp/verify-stale-authority.txt
+if grep -q "authority smartflowsocial: healthy" /tmp/verify-stale-authority.txt; then
+  echo "a stale observation was reported healthy" >&2
+  exit 1
+fi
+write_base "$root/stale-old" abc abc
+cp "$root/stale-authority/authority.json" "$root/stale-old/authority.json"
+cp "$root/stale-authority/authority.json" "$root/stale-old/baseline-authority.json"
+out=$(sh scripts/verify-production.sh --fixture "$root/stale-old")
+printf '%s\n' "$out" | grep -q "correctness: pass"
+printf '%s\n' "$out" | grep -q "stale authority observation was already the case"
+
+write_base "$root/missing-project" abc abc
+python3 - "$root/missing-project/authority.json" <<'PY'
+import json, sys
+body = json.load(open(sys.argv[1]))
+body["projects"] = [item for item in body["projects"] if item["id"] != "nostrmash"]
+json.dump(body, open(sys.argv[1], "w"))
+PY
+if sh scripts/verify-production.sh --fixture "$root/missing-project" >/tmp/verify-missing-project.txt 2>&1; then
+  echo "missing project evidence passed verification" >&2
+  exit 1
+fi
+grep -q "missing required project evidence: nostrmash" /tmp/verify-missing-project.txt
+grep -q "authority nostrmash: unknown" /tmp/verify-missing-project.txt
+
+# Both required projects, the expected database, and the expected namespace.
+write_base "$root/healthy-authority" abc abc
+out=$(sh scripts/verify-production.sh --fixture "$root/healthy-authority")
+printf '%s\n' "$out" | grep -q "correctness: pass"
+printf '%s\n' "$out" | grep -q "authority smartflowsocial: healthy"
+printf '%s\n' "$out" | grep -q "authority nostrmash: healthy"
 
 echo "verify production ok"

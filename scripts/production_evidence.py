@@ -15,6 +15,10 @@ from pathlib import Path
 
 
 DEPLOY_FAULTS = ("schema", "binding", "panic")
+EXPECTED_DATABASE_ID = "fbb00d08-4cd1-40a3-a4c5-437a439c1a09"
+EXPECTED_NAMESPACE_ID = "b47d426a56c1400394b9006a7225c355"
+REQUIRED_PROJECTS = ("smartflowsocial", "nostrmash")
+SAMPLE_FRESH_MS = 180_000
 
 
 class Unavailable(Exception):
@@ -116,6 +120,7 @@ def collect(source, out: Path, expected_sha: str, started_ms: int):
                     "lastFinishedAt": row.get("last_finished_at"),
                     "runOwner": row.get("run_owner"),
                     "failed": bool(row.get("last_error")),
+                    "row": row,
                 }
         checks = jobs.get("checks") or {}
         success_at = checks.get("lastSuccessAt")
@@ -126,8 +131,6 @@ def collect(source, out: Path, expected_sha: str, started_ms: int):
         except (TypeError, ValueError):
             success_at = 0
             finished_at = 0
-        now_ms = int(os.environ.get("NOW_MS", "0") or 0)
-        fresh_ms = int(os.environ.get("CHECKS_FRESH_MS", "180000") or 180000)
         owner = str(checks.get("runOwner") or "")
         suffix = owner.rsplit(":", 1)[-1] if ":" in owner else ""
         identified = (
@@ -136,20 +139,29 @@ def collect(source, out: Path, expected_sha: str, started_ms: int):
             and suffix == expected_sha
             and all(ch in "0123456789abcdef" for ch in suffix)
         )
-        present = (
-            identified
-            and "checks" in jobs
+        raw = checks.get("row") if isinstance(checks.get("row"), dict) else {}
+        has_start = "last_started_at" in raw
+        try:
+            started_at = int(raw.get("last_started_at") or 0)
+        except (TypeError, ValueError):
+            started_at = 0
+            has_start = False
+        # The success has to belong to this attempt. A start that kept an
+        # earlier success time, or a row with no start, does not qualify.
+        belongs = (
+            has_start
             and success_at > 0
+            and success_at >= started_at
             and success_at >= finished_at
             and not checks.get("failed")
         )
-        if started_ms > 0:
-            success = present and success_at >= started_ms
-        else:
-            success = present and now_ms > 0 and now_ms - success_at <= fresh_ms
+        present = identified and "checks" in jobs and belongs
+        # A repeat of the same commit still needs a success after this
+        # verification opened. A freshness window is not that execution.
+        success = present and started_ms > 0 and success_at >= started_ms
         failed = "checks" in jobs and finished_at > 0 and (
             started_ms <= 0 or finished_at >= started_ms
-        ) and (checks.get("failed") or success_at < finished_at)
+        ) and (checks.get("failed") or (has_start and success_at < finished_at))
         scheduler = {
             "available": True,
             "successAfterUpload": success,
@@ -302,7 +314,9 @@ def live_source(account, token, base, workers):
                     document_from(*fetch(f"{host}/readyz")) if host else None,
                 )
             if name == "scheduler.json":
-                return d1("SELECT job_name, last_finished_at, last_success_at, last_error, run_owner FROM scheduler_runs")
+                return d1(
+                    "SELECT job_name, last_started_at, last_finished_at, last_success_at, last_error, run_owner FROM scheduler_runs"
+                )
             if name == "monitors.json":
                 return d1(
                     "SELECT m.monitor_id, m.status, (SELECT h.error_class FROM check_history h WHERE h.monitor_id = m.monitor_id ORDER BY h.checked_at DESC LIMIT 1) AS error_class FROM monitor_state m"
@@ -316,61 +330,50 @@ def live_source(account, token, base, workers):
                 bindings = (settings_body.get("result") or {}).get("bindings") or []
                 database = ""
                 durable = ""
+                namespace = ""
                 for item in bindings:
                     if item.get("name") == "DB":
-                        database = item.get("id") or item.get("database_id") or "bound"
+                        database = item.get("id") or item.get("database_id") or ""
                     if item.get("name") == "MARMOT_SENDER":
                         durable = "MARMOT_SENDER"
-                pending_age = None
-                try:
-                    rows = d1_rows(
-                        d1(
-                            "SELECT MIN(created_at) AS oldest FROM alert_outbox WHERE state IN ('queued','retrying','claimed')"
-                        )
-                    )
-                    oldest = rows[0].get("oldest") if rows else None
-                    now_ms = int(os.environ.get("NOW_MS", "0") or 0)
-                    if oldest in (None, ""):
-                        pending_age = 0
-                    elif now_ms:
-                        pending_age = max(0, now_ms - int(oldest))
-                    else:
-                        pending_age = 0
-                except Exception:
-                    pending_age = None
-                ready = {}
-                try:
-                    ready = self.read("readyz.json")
-                except Exception:
-                    ready = {}
+                        namespace = item.get("namespace_id") or item.get("namespaceId") or ""
                 revision = ""
                 try:
                     revision = (self.read("deployment.json") or {}).get("sha") or ""
                 except Exception:
                     revision = ""
-                capacity = None
-                if isinstance(pending_age, int) and pending_age > 86_400_000:
-                    capacity = "pending operations are older than a day"
-                present = (
-                    bool(database)
-                    and durable == "MARMOT_SENDER"
-                    and bool(revision)
-                    and pending_age is not None
-                    and "conversationReady" in ready
-                    and "recipientTokenReady" in ready
-                    and "storageIntegrity" in ready
+                try:
+                    now_ms = int(os.environ.get("NOW_MS", "0") or 0)
+                except ValueError:
+                    now_ms = 0
+                try:
+                    marmot = d1_rows(
+                        d1(
+                            "SELECT project_id, pubkey, conversation_id, group_id_hex, peer_pubkey FROM marmot_projects"
+                        )
+                    )
+                    health = d1_rows(
+                        d1(
+                            "SELECT source_key, payload_json, fetched_at FROM upstream_cache WHERE source_key LIKE 'transport-health/v1/%'"
+                        )
+                    )
+                    pending = d1_rows(
+                        d1(
+                            "SELECT project_id, MIN(created_at) AS oldest FROM alert_outbox WHERE state IN ('queued','retrying','claimed') GROUP BY project_id"
+                        )
+                    )
+                except Exception:
+                    return {
+                        "available": False,
+                        "databaseId": database,
+                        "durableObject": durable,
+                        "namespaceId": namespace,
+                        "revision": revision,
+                        "projects": [],
+                    }
+                return assemble_authority(
+                    database, durable, namespace, revision, marmot, health, pending, now_ms
                 )
-                return {
-                    "available": present,
-                    "databaseId": database,
-                    "durableObject": durable,
-                    "revision": revision,
-                    "pendingAgeMs": pending_age,
-                    "conversationReady": ready.get("conversationReady"),
-                    "recipientTokenReady": ready.get("recipientTokenReady"),
-                    "storageIntegrity": ready.get("storageIntegrity"),
-                    "capacityWarning": capacity,
-                }
             raise Unavailable(name)
 
         def text(self, name):
@@ -384,6 +387,299 @@ def live_source(account, token, base, workers):
             raise Unavailable(name)
 
     return Live()
+
+
+def hex64(value):
+    text = value.lower() if isinstance(value, str) else ""
+    return len(text) == 64 and all(ch in "0123456789abcdef" for ch in text)
+
+
+def as_int(value, default=None):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def healthy_project(project_id, **overrides):
+    body = {
+        "id": project_id,
+        "accessible": True,
+        "binding": "authenticated",
+        "projectId": project_id,
+        "conversationId": "ab" * 32,
+        "senderPubkey": "cd" * 32,
+        "recipientPubkey": "ef" * 32,
+        "canonicalMembership": True,
+        "conversationReady": True,
+        "recipientTokenReady": True,
+        "storageIntegrity": "checked",
+        "routeReady": True,
+        "pendingAgeMs": 0,
+        "capacityWarning": None,
+        "sampleStatus": "current",
+        "intent": None,
+    }
+    body.update(overrides)
+    return body
+
+
+def healthy_authority(revision):
+    return {
+        "available": True,
+        "databaseId": EXPECTED_DATABASE_ID,
+        "durableObject": "MARMOT_SENDER",
+        "namespaceId": EXPECTED_NAMESPACE_ID,
+        "revision": revision,
+        "projects": [healthy_project(project_id) for project_id in REQUIRED_PROJECTS],
+    }
+
+
+def project_record(project_id, marmot, health, pending, now_ms):
+    """One project's stored authority. A missing sample is not a healthy one."""
+    payload = {}
+    if isinstance(health, dict):
+        raw = health.get("payload_json") if "payload_json" in health else health.get("payload")
+        if isinstance(raw, str):
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError:
+                payload = {}
+        elif isinstance(raw, dict):
+            payload = raw
+    view = payload.get("view") if isinstance(payload.get("view"), dict) else {}
+    transports = view.get("transports") if isinstance(view.get("transports"), dict) else {}
+    channel = transports.get("marmot") if isinstance(transports.get("marmot"), dict) else {}
+    authority = channel.get("authority") if isinstance(channel.get("authority"), dict) else {}
+    observed = as_int(view.get("observedAt"), 0) or as_int((health or {}).get("fetched_at"), 0)
+    if not marmot and not health:
+        sample = "missing"
+    elif not health or not authority or observed <= 0 or now_ms <= 0:
+        sample = "unverified"
+    elif now_ms - observed > SAMPLE_FRESH_MS:
+        sample = "stale"
+    else:
+        sample = "current"
+    marmot = marmot or {}
+    group = marmot.get("group_id_hex") or marmot.get("conversation_id") or ""
+    ready = authority.get("conversationReady")
+    health_name = channel.get("health")
+    if health_name == "disabled":
+        intent = "disabled"
+        route_ready = None
+    elif health_name == "healthy":
+        intent = None
+        route_ready = True
+    elif health_name:
+        intent = None
+        route_ready = False
+    else:
+        intent = None
+        route_ready = None
+    binding = authority.get("binding")
+    if not marmot and not health:
+        accessible = None
+    elif binding == "authenticated":
+        accessible = True
+    elif binding:
+        accessible = False
+    else:
+        accessible = None
+    oldest = (pending or {}).get("oldest")
+    if oldest in (None, ""):
+        pending_age = 0
+    elif now_ms:
+        pending_age = max(0, now_ms - as_int(oldest, now_ms))
+    else:
+        pending_age = None
+    capacity = view.get("capacity") if isinstance(view.get("capacity"), dict) else {}
+    warning = "storage capacity warning" if capacity.get("warnings") else None
+    named = view.get("projectId") if view else marmot.get("project_id")
+    return {
+        "id": project_id,
+        "accessible": accessible,
+        "binding": binding,
+        "projectId": named,
+        "conversationId": group or None,
+        "senderPubkey": marmot.get("pubkey") or None,
+        "recipientPubkey": marmot.get("peer_pubkey") or None,
+        "canonicalMembership": ready is True and hex64(group),
+        "conversationReady": ready,
+        "recipientTokenReady": authority.get("recipientTokenReady"),
+        "storageIntegrity": authority.get("storageIntegrity"),
+        "routeReady": route_ready,
+        "pendingAgeMs": pending_age,
+        "capacityWarning": warning,
+        "sampleStatus": sample,
+        "intent": intent,
+    }
+
+
+def assemble_authority(database_id, durable, namespace_id, revision, marmot_rows, health_rows, pending_rows, now_ms):
+    health_by = {}
+    for row in health_rows or []:
+        key = str(row.get("source_key") or "")
+        prefix = "transport-health/v1/"
+        if key.startswith(prefix):
+            health_by[key[len(prefix) :]] = row
+    marmot_by = {row.get("project_id"): row for row in (marmot_rows or []) if isinstance(row, dict)}
+    pending_by = {row.get("project_id"): row for row in (pending_rows or []) if isinstance(row, dict)}
+    projects = [
+        project_record(
+            project_id,
+            marmot_by.get(project_id),
+            health_by.get(project_id),
+            pending_by.get(project_id),
+            now_ms,
+        )
+        for project_id in REQUIRED_PROJECTS
+    ]
+    return {
+        "available": True,
+        "databaseId": database_id,
+        "durableObject": durable,
+        "namespaceId": namespace_id,
+        "revision": revision,
+        "projects": projects,
+    }
+
+
+def classify_project(project):
+    """The state of one project. Presence of a field is not readiness."""
+    if not isinstance(project, dict):
+        return "unknown"
+    if project.get("intent") == "disabled":
+        return "intentionally_disabled"
+    sample = project.get("sampleStatus")
+    if sample == "missing":
+        return "unknown"
+    if sample == "unverified" and project.get("accessible") is not True:
+        return "configured_unverified"
+    if project.get("accessible") is not True:
+        binding = project.get("binding")
+        if binding in (
+            "identity_mismatch",
+            "identity_invalid",
+            "configuration_invalid",
+            "unauthorized",
+        ):
+            return "identity_mismatch"
+        if project.get("accessible") is None and not binding:
+            return "unknown"
+        return "inaccessible"
+    if project.get("projectId") != project.get("id"):
+        return "identity_mismatch"
+    if not all(
+        hex64(project.get(key))
+        for key in ("conversationId", "senderPubkey", "recipientPubkey")
+    ):
+        return "unknown"
+    storage = project.get("storageIntegrity")
+    if storage in (False, "corrupt", "failed"):
+        return "corrupt"
+    if storage is not True and storage != "checked":
+        return "unknown"
+    crypto = ("canonicalMembership", "conversationReady", "recipientTokenReady")
+    if any(project.get(key) is not True for key in crypto):
+        if any(project.get(key) is False for key in crypto):
+            return "unready"
+        return "unknown"
+    if sample == "stale":
+        return "stale"
+    if sample == "unverified":
+        return "configured_unverified"
+    if project.get("routeReady") is False:
+        return "external_route"
+    if project.get("routeReady") is not True or sample != "current":
+        return "unknown"
+    if not isinstance(project.get("pendingAgeMs"), int) or project["pendingAgeMs"] < 0:
+        return "unknown"
+    return "healthy"
+
+
+def authority_label(state):
+    return {
+        "healthy": "healthy",
+        "intentionally_disabled": "intentionally disabled",
+        "configured_unverified": "configured but unverified",
+        "unready": "authority not ready",
+        "corrupt": "corrupt storage",
+        "inaccessible": "authority inaccessible",
+        "identity_mismatch": "identity mismatch",
+        "external_route": "required route unavailable",
+        "stale": "stale authority observation",
+        "unknown": "unknown",
+    }.get(state, "unknown")
+
+
+# A repeated copy of one of these is an external or already-known condition.
+# It is not evidence that this upload should be replaced.
+PREEXISTING = {
+    "unready",
+    "corrupt",
+    "inaccessible",
+    "stale",
+    "configured_unverified",
+    "intentionally_disabled",
+    "external_route",
+}
+
+
+def judge_authority(authority, baseline):
+    """Failures roll back the claim of a good deploy. Warnings do not."""
+    notes = []
+    warnings = []
+    failures = []
+    if not isinstance(authority, dict) or authority.get("available") is not True:
+        return ["authority evidence is unavailable"], warnings, notes
+    if authority.get("databaseId") != EXPECTED_DATABASE_ID:
+        failures.append("database identity does not match")
+    if (
+        authority.get("namespaceId") != EXPECTED_NAMESPACE_ID
+        or authority.get("durableObject") != "MARMOT_SENDER"
+    ):
+        failures.append("durable object namespace does not match")
+    projects = authority.get("projects")
+    if not isinstance(projects, list):
+        failures.append("authority evidence is unavailable")
+        return failures, warnings, notes
+    previous = {}
+    if isinstance(baseline, dict):
+        for item in baseline.get("projects") or []:
+            if isinstance(item, dict) and item.get("id"):
+                previous[item["id"]] = classify_project(item)
+    by_id = {item.get("id"): item for item in projects if isinstance(item, dict)}
+    for project_id in REQUIRED_PROJECTS:
+        project = by_id.get(project_id)
+        if project is None:
+            notes.append(f"authority {project_id}: unknown")
+            failures.append(f"missing required project evidence: {project_id}")
+            continue
+        state = classify_project(project)
+        notes.append(f"authority {project_id}: {authority_label(state)}")
+        if state == "healthy":
+            if project.get("capacityWarning"):
+                warnings.append(f"{project_id} capacity: {project['capacityWarning']}")
+            age = project.get("pendingAgeMs")
+            if isinstance(age, int) and age > 86_400_000:
+                warnings.append(f"{project_id} pending operations are older than a day")
+            continue
+        before = previous.get(project_id)
+        if state == "external_route":
+            if before == "external_route":
+                notes[-1] = f"authority {project_id}: existing external degradation"
+                warnings.append(f"{project_id} required route was already unavailable")
+            else:
+                warnings.append(f"{project_id} required route is unavailable")
+            continue
+        if before == state and state in PREEXISTING:
+            warnings.append(f"{project_id} {authority_label(state)} was already the case")
+            continue
+        if before in PREEXISTING and state in PREEXISTING:
+            warnings.append(f"{project_id} {authority_label(state)} follows an existing degradation")
+            continue
+        failures.append(f"{project_id} {authority_label(state)}")
+    return failures, warnings, notes
 
 
 def api(account, token, path):
