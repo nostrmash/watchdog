@@ -5,6 +5,8 @@
 //! the only MLS implementation. This crate does not publish to relays.
 
 pub mod clock;
+mod roster;
+use roster::Admission;
 pub use watchdog_core::marmot_failure;
 pub mod inbox;
 pub mod publication;
@@ -73,6 +75,14 @@ pub enum SessionError {
     EpochChanged,
     #[error("group epoch requires repair")]
     EpochRepairRequired,
+    #[error("membership transition withheld this operation")]
+    MembershipHeld,
+    #[error("a roster transition is pending for this conversation")]
+    TransitionPending,
+    #[error("new alert is not published to a removed account")]
+    RemovedAccount,
+    #[error("{0}")]
+    Roster(&'static str),
 }
 
 pub struct Session {
@@ -192,6 +202,9 @@ impl Session {
                     nostr_group_hex: existing.nostr_group_hex,
                     group_id_hex: existing.group_id_hex,
                     migrations: existing.migrations,
+                    membership_generation: existing.membership_generation,
+                    roster_transitions: existing.roster_transitions,
+                    membership_intents: existing.membership_intents,
                 },
                 replace,
             )
@@ -325,6 +338,9 @@ impl Session {
             binding.group_id_hex = Some(group_hex);
             binding.nostr_group_hex = Some(route);
             binding.welcome_relays = relays;
+            if binding.membership_generation == 0 {
+                binding.membership_generation = 1;
+            }
         }
         self.storage.set_binding(binding, false).map_err(map_storage)?;
         self.storage
@@ -535,12 +551,25 @@ impl Session {
             }
             return Ok(existing.message);
         }
+        let admission = self.prepare_admission(alert_id, group_id, text)?;
+        self.encrypt_chat(alert_id, group_id, text, payload_sha256, admission)
+            .await
+    }
+
+    async fn encrypt_chat(
+        &self,
+        alert_id: &str,
+        group_id: &GroupId,
+        text: &str,
+        payload_sha256: [u8; 32],
+        admission: Admission,
+    ) -> Result<TransportMessage, SessionError> {
         let binding = self.binding()?;
         if binding.recipient_hex.len() != 64 {
             return Err(SessionError::RecipientAbsent);
         }
         let mut engine = self.engine()?;
-        let allowed = authorized_members(&self.public_key_hex(), &binding);
+        let allowed = member_ids_for(&self.public_key_hex(), &admission.roster);
         let app = MarmotAppEvent::new(
             self.public_key_hex(),
             unix_now(),
@@ -549,9 +578,9 @@ impl Session {
             text,
         );
         let payload = app.encode().map_err(|error| SessionError::Engine(error.to_string()))?;
+        let recipients = admission.roster.clone();
         let intent = |engine: &Engine<MemoryMdkStorage>| {
             let members = engine.members(group_id).map_err(map_engine)?;
-            let recipients = authorized_recipient_hexes(&binding);
             if recipients.iter().any(|id| !members.iter().any(|member| member_hex(member) == *id)) {
                 return Err(SessionError::RecipientAbsent);
             }
@@ -599,18 +628,25 @@ impl Session {
         // A send's convergence pass can deliver previously retained token
         // updates and member removals. Apply them before preparing a trigger.
         self.record_group_events(events)?;
+        let mut publication = blank_publication(
+            alert_id,
+            "chat",
+            payload_sha256,
+            group_id.clone(),
+            msg.clone(),
+            None,
+            false,
+            Vec::new(),
+            "not_attempted",
+        );
+        publication.authorized_recipients.clone_from(&admission.roster);
+        publication.membership_generation = admission.generation;
+        publication.device_authorization.clone_from(&admission.devices);
+        if publication.recipient_hex.is_empty() {
+            publication.recipient_hex.clone_from(&binding.recipient_hex);
+        }
         self.storage
-            .put_publication(blank_publication(
-                alert_id,
-                "chat",
-                payload_sha256,
-                group_id.clone(),
-                msg.clone(),
-                None,
-                false,
-                Vec::new(),
-                "not_attempted",
-            ))
+            .put_publication(publication)
             .map_err(map_storage)?;
         self.note_epochs()?;
         let _ = self.storage.bump_revision().map_err(map_storage)?;
@@ -2024,6 +2060,19 @@ fn authorized_recipient_hexes(binding: &AccountBinding) -> Vec<String> {
     ids
 }
 
+fn member_ids_for(sender_hex: &str, roster: &[String]) -> Vec<MemberId> {
+    let mut ids = Vec::new();
+    for hex_id in std::iter::once(sender_hex.to_owned()).chain(roster.iter().cloned()) {
+        if let Ok(bytes) = hex::decode(&hex_id) {
+            if bytes.len() == 32 {
+                ids.push(MemberId::new(bytes));
+            }
+        }
+    }
+    ids
+}
+
+#[cfg(test)]
 fn authorized_members(sender_hex: &str, binding: &AccountBinding) -> Vec<MemberId> {
     let mut ids = Vec::new();
     for hex_id in std::iter::once(sender_hex.to_owned()).chain(authorized_recipient_hexes(binding))
@@ -2052,6 +2101,9 @@ fn blank_publication(
     PreparedPublication {
         alert_id: alert_id.to_owned(),
         recipient_hex: String::new(),
+        authorized_recipients: Vec::new(),
+        membership_generation: 0,
+        device_authorization: Vec::new(),
         operation_kind: kind.to_owned(),
         payload_sha256,
         group_id,
@@ -2167,6 +2219,9 @@ mod tests {
         mdk_do_storage::PreparedPublication {
             alert_id: id.to_owned(),
             recipient_hex: String::new(),
+            authorized_recipients: Vec::new(),
+            membership_generation: 0,
+            device_authorization: Vec::new(),
             operation_kind: "chat".into(),
             payload_sha256: [7u8; 32],
             group_id: cgka_traits::GroupId::new(vec![1, 2, 3, 4]),

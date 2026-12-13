@@ -10,7 +10,10 @@ async fn cloud_sender_exchanges_marmot_chats_with_official_sqlite_mdk() {
     let native = OfficialRecipient::generate().expect("official recipient");
     assert_sqlite(native.storage());
 
-    let mut package = native.fresh_key_package().await.expect("recipient key package");
+    let mut package = native
+        .fresh_key_package()
+        .await
+        .expect("recipient key package");
     assert_eq!(
         package.protocol_profile,
         cgka_traits::group::ProtocolProfile::Current
@@ -45,7 +48,11 @@ async fn cloud_sender_exchanges_marmot_chats_with_official_sqlite_mdk() {
     assert!(!stored.confirmed);
     assert!(cloud.stage_push("alert-1", b"trigger-bytes").is_err());
     assert!(cloud
-        .send_chat("alert-1", &cgka_traits::GroupId::new(vec![9; 16]), "relay down")
+        .send_chat(
+            "alert-1",
+            &cgka_traits::GroupId::new(vec![9; 16]),
+            "relay down"
+        )
         .await
         .is_err());
     cloud
@@ -54,7 +61,10 @@ async fn cloud_sender_exchanges_marmot_chats_with_official_sqlite_mdk() {
         .expect("record message acceptance");
     let staged = cloud.stage_push("alert-1", b"trigger-bytes").unwrap();
     cloud.note_push("alert-1", "rejected", None).unwrap();
-    assert_eq!(cloud.stage_push("alert-1", b"other-trigger").unwrap(), staged);
+    assert_eq!(
+        cloud.stage_push("alert-1", b"other-trigger").unwrap(),
+        staged
+    );
     assert_eq!(
         native.ingest(first.clone()).await.expect("decrypt first"),
         vec!["relay down".to_owned()]
@@ -78,7 +88,10 @@ async fn cloud_sender_exchanges_marmot_chats_with_official_sqlite_mdk() {
         .await
         .expect("send after restore");
     assert_eq!(
-        native.ingest(second.clone()).await.expect("decrypt restored"),
+        native
+            .ingest(second.clone())
+            .await
+            .expect("decrypt restored"),
         vec!["after restart".to_owned()]
     );
     let repeated = cloud
@@ -86,12 +99,10 @@ async fn cloud_sender_exchanges_marmot_chats_with_official_sqlite_mdk() {
         .await
         .expect("retry");
     assert_eq!(repeated, second);
-    assert!(
-        cloud
-            .send_chat("alert-2", &group_id, "different")
-            .await
-            .is_err()
-    );
+    assert!(cloud
+        .send_chat("alert-2", &group_id, "different")
+        .await
+        .is_err());
 
     let before = cloud.epoch(&group_id).expect("epoch");
     let (commit, pending) = cloud
@@ -135,10 +146,20 @@ async fn recipient_token_gossip_is_admitted_for_the_sender() {
         event_id: MessageId::new(vec![0x45; 32]),
     });
     cloud
-        .configure("watchdog", &native.public_key_hex(), &["wss://relay.example".into()], false)
+        .configure(
+            "watchdog",
+            &native.public_key_hex(),
+            &["wss://relay.example".into()],
+            false,
+        )
         .unwrap();
     let (group_id, welcomes) = cloud
-        .create_group("create-1", "watchdog", vec![package], vec!["wss://relay.example".into()])
+        .create_group(
+            "create-1",
+            "watchdog",
+            vec![package],
+            vec!["wss://relay.example".into()],
+        )
         .await
         .unwrap();
     native.join_welcome(welcomes[0].clone()).await.unwrap();
@@ -198,7 +219,8 @@ async fn recipient_token_gossip_is_admitted_for_the_sender() {
     native.settle(&group_id).await.unwrap();
     let sealing_key = [22u8; 32];
     let sealed = cloud.seal(&sealing_key, "watchdog").unwrap();
-    let restarted = Session::open(&sealing_key, "watchdog", &cloud.public_key_hex(), &sealed).unwrap();
+    let restarted =
+        Session::open(&sealing_key, "watchdog", &cloud.public_key_hex(), &sealed).unwrap();
     assert_eq!(restarted.select_push_tokens(&group_id).unwrap(), selected);
 }
 
@@ -218,10 +240,20 @@ async fn a_noncanonical_leaf_is_not_authorized_and_a_second_device_is_not_a_new_
         event_id: MessageId::new(vec![0x47; 32]),
     });
     cloud
-        .configure("watchdog", &native.public_key_hex(), &["wss://relay.example".into()], false)
+        .configure(
+            "watchdog",
+            &native.public_key_hex(),
+            &["wss://relay.example".into()],
+            false,
+        )
         .unwrap();
     let (group_id, welcomes) = cloud
-        .create_group("create-1", "watchdog", vec![package, sibling_package], vec!["wss://relay.example".into()])
+        .create_group(
+            "create-1",
+            "watchdog",
+            vec![package, sibling_package],
+            vec!["wss://relay.example".into()],
+        )
         .await
         .unwrap();
     native.join_welcome(welcomes[0].clone()).await.unwrap();
@@ -229,7 +261,10 @@ async fn a_noncanonical_leaf_is_not_authorized_and_a_second_device_is_not_a_new_
     let leaf = native.own_leaf(&group_id).unwrap();
     let sibling_leaf = sibling.own_leaf(&group_id).unwrap();
     assert_ne!(leaf, sibling_leaf);
-    let members = cloud.member_ids(&group_id).unwrap().into_iter()
+    let members = cloud
+        .member_ids(&group_id)
+        .unwrap()
+        .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(members.len(), 2);
     assert_eq!(cloud.conversation_membership(&group_id).unwrap(), Some(2));
@@ -285,7 +320,8 @@ async fn a_noncanonical_leaf_is_not_authorized_and_a_second_device_is_not_a_new_
             cloud.epoch(&group_id).unwrap(),
         )
         .unwrap();
-    let second_content = |record: &TokenRecord| serde_json::json!({
+    let second_content = |record: &TokenRecord| {
+        serde_json::json!({
         "v": "marmot-push-v1",
         "tokens": [{
             "member_id_hex": record.member_id_hex,
@@ -298,25 +334,40 @@ async fn a_noncanonical_leaf_is_not_authorized_and_a_second_device_is_not_a_new_
             "owner_ts": record.owner_ts,
             "owner_sig": record.owner_sig
         }]
-    }).to_string();
+    }).to_string()
+    };
     let mut second = records[1].clone();
     second.leaf_index = sibling_leaf;
     second.owner_ts = 12;
     second.owner_sig = push::sign_owner_proof(sibling.keys(), &second, false).unwrap();
     cloud
-        .ingest(sibling.send_app(&group_id, 447, &second_content(&second)).await.unwrap())
+        .ingest(
+            sibling
+                .send_app(&group_id, 447, &second_content(&second))
+                .await
+                .unwrap(),
+        )
         .await
         .unwrap();
     let selected = cloud.select_push_tokens(&group_id).unwrap();
     assert_eq!(selected.len(), 2);
     assert!(selected.iter().any(|wake| wake.leaf_index == sibling_leaf));
-    assert!(selected.iter().all(|wake| wake.member_id_hex == native.public_key_hex()));
+    assert!(selected
+        .iter()
+        .all(|wake| wake.member_id_hex == native.public_key_hex()));
     assert_eq!(cloud.conversation_membership(&group_id).unwrap(), Some(2));
     cloud
         .storage()
-        .retire_leaf(&hex::encode(group_id.as_slice()), &native.public_key_hex(), leaf)
+        .retire_leaf(
+            &hex::encode(group_id.as_slice()),
+            &native.public_key_hex(),
+            leaf,
+        )
         .unwrap();
-    let replay = native.send_app(&group_id, 448, &second_content(&records[0])).await.unwrap();
+    let replay = native
+        .send_app(&group_id, 448, &second_content(&records[0]))
+        .await
+        .unwrap();
     cloud.ingest(replay).await.unwrap();
     let selected = cloud.select_push_tokens(&group_id).unwrap();
     assert!(selected.iter().all(|wake| wake.leaf_index != leaf));
@@ -326,10 +377,16 @@ async fn a_noncanonical_leaf_is_not_authorized_and_a_second_device_is_not_a_new_
     let mut renewed = records[0].clone();
     renewed.owner_ts += 1;
     renewed.owner_sig = push::sign_owner_proof(native.keys(), &renewed, false).unwrap();
-    let echoed = sibling.send_app(&group_id, 448, &second_content(&renewed)).await.unwrap();
+    let echoed = sibling
+        .send_app(&group_id, 448, &second_content(&renewed))
+        .await
+        .unwrap();
     cloud.ingest(echoed).await.unwrap();
     assert_eq!(cloud.select_push_tokens(&group_id).unwrap().len(), 1);
-    let renewed_by_owner = native.send_app(&group_id, 447, &second_content(&renewed)).await.unwrap();
+    let renewed_by_owner = native
+        .send_app(&group_id, 447, &second_content(&renewed))
+        .await
+        .unwrap();
     cloud.ingest(renewed_by_owner).await.unwrap();
     assert_eq!(cloud.select_push_tokens(&group_id).unwrap().len(), 2);
 }
@@ -345,7 +402,12 @@ async fn a_persisted_group_is_not_onboarded_until_the_welcome_is_accepted() {
     });
     let replacement = native.fresh_key_package().await.unwrap();
     cloud
-        .configure("watchdog", &native.public_key_hex(), &["wss://relay.example".into()], false)
+        .configure(
+            "watchdog",
+            &native.public_key_hex(),
+            &["wss://relay.example".into()],
+            false,
+        )
         .unwrap();
     let (_group, welcomes) = cloud
         .create_group(
@@ -378,22 +440,41 @@ async fn a_persisted_group_is_not_onboarded_until_the_welcome_is_accepted() {
         )
         .await
         .expect_err("a new operation must not replace the group");
-    assert!(again.to_string().contains("conversation already exists"), "{again}");
+    assert!(
+        again.to_string().contains("conversation already exists"),
+        "{again}"
+    );
     assert_eq!(
-        cloud.storage().welcome_publication().unwrap().unwrap().welcomes[0],
+        cloud
+            .storage()
+            .welcome_publication()
+            .unwrap()
+            .unwrap()
+            .welcomes[0],
         welcomes[0]
     );
-    let event_id = marmot_worker_runtime::Session::transport_json(&welcomes[0])
-        .unwrap()["id"]
+    let event_id = marmot_worker_runtime::Session::transport_json(&welcomes[0]).unwrap()["id"]
         .as_str()
         .unwrap()
         .to_owned();
     cloud
-        .note_message_outcome("onboard-1", "rejected", &event_id, "wss://relay.example", "attempt-1", "relay_rejected")
+        .note_message_outcome(
+            "onboard-1",
+            "rejected",
+            &event_id,
+            "wss://relay.example",
+            "attempt-1",
+            "relay_rejected",
+        )
         .await
         .unwrap();
     assert_eq!(
-        cloud.storage().welcome_publication().unwrap().unwrap().message_phase,
+        cloud
+            .storage()
+            .welcome_publication()
+            .unwrap()
+            .unwrap()
+            .message_phase,
         "rejected"
     );
     assert_eq!(cloud.onboarding_view().unwrap()["welcomeAccepted"], false);
@@ -598,4 +679,227 @@ async fn an_explicit_group_invites_each_account_and_keeps_the_original_binding()
 
 fn assert_sqlite(storage: &SqliteAccountStorage) {
     let _ = storage;
+}
+
+async fn packaged(recipient: &OfficialRecipient, mark: u8) -> cgka_traits::KeyPackage {
+    let mut package = recipient.fresh_key_package().await.expect("key package");
+    package.source = Some(KeyPackageSource {
+        event_id: MessageId::new(vec![mark; 32]),
+    });
+    package
+}
+
+fn sorted(mut ids: Vec<String>) -> Vec<String> {
+    ids.sort();
+    ids
+}
+
+fn did_not_decrypt(result: Result<Vec<String>, String>, secret: &str) {
+    match result {
+        Ok(chats) => assert!(
+            !chats.iter().any(|chat| chat.contains(secret)),
+            "unexpected plaintext {chats:?}"
+        ),
+        Err(_) => {}
+    }
+}
+
+#[tokio::test]
+async fn an_explicit_group_changes_roster_without_widening_old_alerts() {
+    let relay = "wss://relay.example".to_string();
+    let cloud = Session::generate().unwrap();
+    let first = OfficialRecipient::generate().unwrap();
+    let second = OfficialRecipient::generate().unwrap();
+    let third = OfficialRecipient::generate().unwrap();
+    cloud
+        .configure(
+            "watchdog",
+            &first.public_key_hex(),
+            std::slice::from_ref(&relay),
+            false,
+        )
+        .unwrap();
+    cloud
+        .note_explicit_members(&[second.public_key_hex()])
+        .unwrap();
+    let (group, welcomes) = cloud
+        .create_group(
+            "create-roster",
+            "Alerts",
+            vec![packaged(&first, 0x21).await, packaged(&second, 0x22).await],
+            vec![relay.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(welcomes.len(), 2);
+    first.join_welcome(welcomes[0].clone()).await.unwrap();
+    second.join_welcome(welcomes[1].clone()).await.unwrap();
+    let old = cloud
+        .send_chat("alert-old", &group, "old roster")
+        .await
+        .unwrap();
+    let stored = cloud.storage().publication("alert-old").unwrap().unwrap();
+    assert_eq!(
+        sorted(stored.authorized_recipients.clone()),
+        sorted(vec![first.public_key_hex(), second.public_key_hex()])
+    );
+    assert_ne!(
+        stored.authorized_recipients,
+        vec![stored.recipient_hex.clone()]
+    );
+    assert!(stored.membership_generation >= 1);
+    assert!(stored.device_authorization.len() >= 2);
+    assert_eq!(
+        first.ingest(old.clone()).await.unwrap(),
+        vec!["old roster".to_string()]
+    );
+    assert_eq!(
+        second.ingest(old.clone()).await.unwrap(),
+        vec!["old roster".to_string()]
+    );
+    did_not_decrypt(third.ingest(old.clone()).await, "old roster");
+
+    cloud
+        .intend_chat("alert-held", &group, "not encrypted")
+        .unwrap();
+    let (target, welcomes) = cloud
+        .prepare_roster_transition(
+            "roster-1",
+            "Alerts",
+            &[first.public_key_hex(), third.public_key_hex()],
+            vec![packaged(&first, 0x31).await, packaged(&third, 0x33).await],
+            vec![relay],
+        )
+        .await
+        .unwrap();
+    assert_ne!(target, group);
+    assert_eq!(
+        cloud.binding().unwrap().group_id_hex.unwrap(),
+        hex::encode(group.as_slice())
+    );
+    assert_eq!(
+        cloud.binding().unwrap().extra_recipients,
+        vec![second.public_key_hex()]
+    );
+    assert!(cloud
+        .send_chat("alert-held", &group, "not encrypted")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("withheld"));
+    assert!(cloud.storage().publication("alert-held").unwrap().is_none());
+    did_not_decrypt(third.ingest(old.clone()).await, "old roster");
+    assert!(cloud
+        .send_chat("alert-during", &group, "still old")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("pending"));
+
+    assert_eq!(welcomes.len(), 2);
+    first.join_welcome(welcomes[0].clone()).await.unwrap();
+    third.join_welcome(welcomes[1].clone()).await.unwrap();
+    let proof = cloud
+        .send_roster_test("roster-1", "roster qualification")
+        .await
+        .unwrap();
+    assert_eq!(
+        third.ingest(proof.clone()).await.unwrap(),
+        vec!["roster qualification".to_string()]
+    );
+    did_not_decrypt(second.ingest(proof).await, "roster qualification");
+    cloud.commit_roster_transition("roster-1").unwrap();
+    let binding = cloud.binding().unwrap();
+    assert_eq!(binding.membership_generation, 2);
+    assert_eq!(
+        binding.group_id_hex.as_deref(),
+        Some(hex::encode(target.as_slice()).as_str())
+    );
+    assert_eq!(
+        sorted(
+            std::iter::once(binding.recipient_hex.clone())
+                .chain(binding.extra_recipients)
+                .collect()
+        ),
+        sorted(vec![first.public_key_hex(), third.public_key_hex()])
+    );
+    assert!(second.project_chat(&group).is_ok());
+    did_not_decrypt(third.ingest(old.clone()).await, "old roster");
+    let renewed = cloud
+        .send_chat("alert-new", &target, "new roster")
+        .await
+        .unwrap();
+    assert_eq!(
+        third.ingest(renewed.clone()).await.unwrap(),
+        vec!["new roster".to_string()]
+    );
+    did_not_decrypt(second.ingest(renewed).await, "new roster");
+    assert!(cloud
+        .send_chat("alert-removed", &group, "after removal")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("removed"));
+    let kept = cloud.storage().publication("alert-old").unwrap().unwrap();
+    assert_eq!(kept.group_id, group);
+    assert_eq!(kept.authorized_recipients, stored.authorized_recipients);
+    assert_eq!(kept.message, old);
+
+    let key = [23u8; 32];
+    let sealed = cloud.seal(&key, "watchdog").unwrap();
+    let restarted = Session::open(&key, "watchdog", &cloud.public_key_hex(), &sealed).unwrap();
+    assert_eq!(restarted.binding().unwrap().membership_generation, 2);
+    assert_eq!(
+        restarted
+            .send_chat("alert-old", &group, "old roster")
+            .await
+            .unwrap(),
+        old
+    );
+    assert!(restarted
+        .send_chat("alert-held", &group, "not encrypted")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("withheld"));
+}
+
+#[tokio::test]
+async fn a_direct_conversation_refuses_a_roster_transition() {
+    let cloud = Session::generate().unwrap();
+    let first = OfficialRecipient::generate().unwrap();
+    let second = OfficialRecipient::generate().unwrap();
+    let relay = "wss://relay.example".to_string();
+    cloud
+        .configure(
+            "watchdog",
+            &first.public_key_hex(),
+            std::slice::from_ref(&relay),
+            false,
+        )
+        .unwrap();
+    cloud
+        .create_group(
+            "create-direct",
+            "",
+            vec![packaged(&first, 0x41).await],
+            vec![relay.clone()],
+        )
+        .await
+        .unwrap();
+    let error = cloud
+        .prepare_roster_transition(
+            "roster-direct",
+            "",
+            &[first.public_key_hex(), second.public_key_hex()],
+            vec![packaged(&first, 0x42).await, packaged(&second, 0x43).await],
+            vec![relay],
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("direct_conversation_roster_fixed"),
+        "{error}"
+    );
 }

@@ -54,8 +54,8 @@ use state::{
 
 pub use state::{
     HistoryManifest,
-    AccountBinding, ConversationMigration, ObservedLeaf, OperationTombstone, PreparedPublication, PublicationRecord,
-    ServerRelays, StoredWake, SyncCursor,
+    AccountBinding, ConversationMigration, MembershipIntent, ObservedLeaf, OperationTombstone, PreparedPublication, PublicationRecord,
+    RosterTransition, ServerRelays, StoredWake, SyncCursor,
 };
 
 const KEY_PACKAGE_LABEL: &[u8] = b"KeyPackage";
@@ -614,6 +614,35 @@ impl MemoryMdkStorage {
             {
                 return Err(StorageError::Backend(
                     "explicit group membership does not match the stored operation".into(),
+                ));
+            }
+            state.binding = binding;
+            Ok(())
+        })
+    }
+
+    /// Records a committed roster generation without deleting MLS groups.
+    ///
+    /// `set_binding` refuses a roster edit once a group exists. This is the
+    /// only writer that may replace the active roster, and only with the
+    /// binding the session already checked against a qualified transition.
+    pub fn commit_membership(&self, binding: AccountBinding) -> StorageResult<()> {
+        if binding.project_id.is_empty() || binding.recipient_hex.len() != 64 {
+            return Err(StorageError::Backend(
+                "project and recipient are required".into(),
+            ));
+        }
+        self.mutate(|state| {
+            if state.groups.is_empty() {
+                return Err(StorageError::Backend(
+                    "roster transition requires the existing conversation".into(),
+                ));
+            }
+            if !state.binding.project_id.is_empty()
+                && state.binding.project_id != binding.project_id
+            {
+                return Err(StorageError::Backend(
+                    "project id does not match the stored account".into(),
                 ));
             }
             state.binding = binding;
@@ -2458,6 +2487,9 @@ mod tests {
         PreparedPublication {
             alert_id: format!("alert-{id}"),
             recipient_hex: String::new(),
+            authorized_recipients: Vec::new(),
+            membership_generation: 0,
+            device_authorization: Vec::new(),
             operation_kind: "chat".into(),
             payload_sha256: hash,
             group_id: GroupId::new(vec![1, 2, 3, 4]),
@@ -2499,6 +2531,9 @@ mod tests {
         PreparedPublication {
             alert_id: format!("alert-{id}"),
             recipient_hex: String::new(),
+            authorized_recipients: Vec::new(),
+            membership_generation: 0,
+            device_authorization: Vec::new(),
             operation_kind: "chat".into(),
             payload_sha256: [id; 32],
             group_id: GroupId::new(vec![1, 2, 3, 4]),

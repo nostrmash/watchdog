@@ -31,7 +31,10 @@ use marmot_app::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use watchdog_core::group_auth::{authorize_explicit_roster, stored_roster_matches};
+use watchdog_core::group_auth::{
+    authorize_explicit_roster, authorize_roster_transition, pending_disposition,
+    stored_roster_matches, PendingDisposition, TransitionPhase,
+};
 use watchdog_core::marmot_conversation::{ConversationConfig, MarmotConversationMode};
 use watchdog_core::marmot_recovery::{
     active_recipient_tokens, advance_phase, bind_stored_identity, classify_push,
@@ -489,7 +492,7 @@ impl Session {
             }
             let observed = self.member_ids(account, &row.group_id_hex).await?;
             if authorize_explicit_roster(&observed, account, &refs).is_ok() {
-                self.remember_explicit_group(&key, &row.group_id_hex, &peers)?;
+                self.remember_explicit_group(&key, &row.group_id_hex, &peers, None)?;
                 return Ok(row.group_id_hex);
             }
         }
@@ -503,7 +506,7 @@ impl Session {
             .operation
             .ok_or_else(|| "no_eligible_member".to_string())?;
         let id = group.group_id.to_string();
-        self.remember_explicit_group(&key, &id, &peers)?;
+        self.remember_explicit_group(&key, &id, &peers, None)?;
         Ok(id)
     }
 
@@ -847,6 +850,9 @@ impl Session {
         if alert.starts_with("migration-test:") {
             return Err("alert_id_reserved_for_migration".into());
         }
+        if alert.starts_with("roster-test:") {
+            return Err("alert_id_reserved_for_roster_transition".into());
+        }
         let account = account_hex(account)?;
         let recipients = account_list(allow)?;
         let recipient = recipients[0].clone();
@@ -972,6 +978,404 @@ impl Session {
             .await
     }
 
+    /// Opens a new explicit conversation for `roster`. The source group stays
+    /// the active binding until `commit`. Removing an account does not revoke
+    /// a message that account already decrypted.
+    pub async fn roster(
+        &self,
+        action: &str,
+        operation_id: &str,
+        account: &str,
+        source_group: &str,
+        name: &str,
+        roster: &[String],
+    ) -> Result<Value, String> {
+        if !transition_id_ok(operation_id) {
+            return Err("roster_transition_id_invalid".into());
+        }
+        let account = account_hex(account)?;
+        match action {
+            "prepare" => {
+                self.prepare_roster(&account, operation_id, source_group, name, roster)
+                    .await
+            }
+            "commit" => self.commit_roster(&account, operation_id).await,
+            "cancel" => self.cancel_roster(&account, operation_id).await,
+            _ => Err("invalid_roster_action".into()),
+        }
+    }
+
+    async fn prepare_roster(
+        &self,
+        account: &str,
+        operation_id: &str,
+        source_group: &str,
+        name: &str,
+        roster: &[String],
+    ) -> Result<Value, String> {
+        let source_group = normalize_group(source_group)?;
+        let target_roster = account_list(roster)?;
+        if let Some(existing) = self.read_roster(account, operation_id)? {
+            if existing["phase"] == "cancelled" {
+                return Err("roster_transition_cancelled".into());
+            }
+            let saved = string_list(&existing["target_roster"]);
+            if !stored_roster_matches(Some(&saved), &target_roster) {
+                return Err("operation_identity_mismatch".into());
+            }
+            if existing["phase"] == "committed"
+                || existing["target"].as_str().is_some_and(|id| !id.is_empty())
+            {
+                return Ok(roster_view(operation_id, &existing));
+            }
+        }
+        let profile = self
+            .conversation_profile(account, &source_group)?
+            .ok_or("conversation_projection_unavailable")?;
+        let direct = profile.conversation_kind == ChatConversationKind::Direct
+            || (profile.group_name.trim().is_empty()
+                && self.member_ids(account, &source_group).await?.len() == 2);
+        let source_roster = self.source_roster(account, &source_group)?;
+        let (_, canonical) =
+            authorize_roster_transition(direct, account, &source_roster, &target_roster)
+                .map_err(|error| error.to_string())?;
+        let generation_before = self
+            .generation_of_group(account, &source_group)?
+            .unwrap_or(1);
+        let mut record = json!({
+            "account": account,
+            "source": source_group,
+            "target": "",
+            "source_roster": source_roster,
+            "target_roster": canonical,
+            "generation_before": generation_before,
+            "generation_after": generation_before.saturating_add(1),
+            "phase": "pending",
+            "name": name,
+        });
+        self.write_roster(account, operation_id, &record)?;
+        self.withhold_unencrypted(account, &source_group).await?;
+        let created = match self
+            .runtime
+            .create_group_detailed(account, name, &canonical, None)
+            .await
+        {
+            Ok(created) => created,
+            Err(error) => {
+                record["phase"] = json!("cancelled");
+                self.write_roster(account, operation_id, &record)?;
+                return Err(safe_error(error));
+            }
+        };
+        let group = created
+            .operation
+            .ok_or_else(|| "no_eligible_member".to_string())?;
+        let target = group.group_id.to_string();
+        if target.eq_ignore_ascii_case(&source_group) {
+            record["phase"] = json!("cancelled");
+            self.write_roster(account, operation_id, &record)?;
+            return Err("roster_transition_reused_source".into());
+        }
+        record["target"] = json!(target);
+        self.write_roster(account, operation_id, &record)?;
+        let mut view = roster_view(operation_id, &record);
+        view["removalRevokesDecryptedMessages"] = json!(false);
+        Ok(view)
+    }
+
+    async fn commit_roster(&self, account: &str, operation_id: &str) -> Result<Value, String> {
+        let Some(mut record) = self.read_roster(account, operation_id)? else {
+            return Err("roster_transition_absent".into());
+        };
+        if record["phase"] == "committed" {
+            return Ok(roster_view(operation_id, &record));
+        }
+        if record["phase"] != "pending" {
+            return Err("roster_transition_absent".into());
+        }
+        let target = record["target"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("roster_transition_absent")?
+            .to_string();
+        let roster = string_list(&record["target_roster"]);
+        let devices = self.device_rows(account, &target, &roster).await?;
+        if roster
+            .iter()
+            .any(|id| !devices.iter().any(|row| row.starts_with(&format!("{id}:"))))
+        {
+            return Err("recipient_device_absent".into());
+        }
+        let test_id = format!("roster-test:{operation_id}");
+        let group = group_id(&target)?;
+        let admitted = self
+            .runtime
+            .local_send_status(account, &group, &test_id)
+            .map_err(safe_error)?
+            .is_some();
+        let stored = self.read_binding(&test_id)?;
+        let stored_ok = stored.as_ref().is_some_and(|row| {
+            row["group"].as_str() == Some(target.as_str())
+                && stored_roster_matches(recorded_recipients(row).as_deref(), &roster)
+        });
+        if !admitted || !stored_ok {
+            return Err("roster_test_pending".into());
+        }
+        record["phase"] = json!("committed");
+        record["device_authorization"] = json!(devices);
+        self.write_roster(account, operation_id, &record)?;
+        let generation = record["generation_after"].as_u64();
+        // A named group that shrinks to one account stays on the group key.
+        // The direct-conversation key is a different binding.
+        let key = explicit_group_key(account, &roster);
+        self.remember_explicit_group(&key, &target, &roster, generation)?;
+        let mut view = roster_view(operation_id, &record);
+        view["removalRevokesDecryptedMessages"] = json!(false);
+        Ok(view)
+    }
+
+    async fn cancel_roster(&self, account: &str, operation_id: &str) -> Result<Value, String> {
+        let Some(mut record) = self.read_roster(account, operation_id)? else {
+            return Err("roster_transition_absent".into());
+        };
+        if record["phase"] == "committed" {
+            return Err("roster_transition_committed".into());
+        }
+        record["phase"] = json!("cancelled");
+        self.write_roster(account, operation_id, &record)?;
+        let source = record["source"].as_str().unwrap_or("").to_string();
+        let pending = self.journal()?.submitting_for_group(&source);
+        for (id, mut value) in pending {
+            if value.get("withheld").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            let group = group_id(&source)?;
+            if self
+                .runtime
+                .local_send_status(account, &group, &id)
+                .map_err(safe_error)?
+                .is_some()
+            {
+                continue;
+            }
+            if let Some(object) = value.as_object_mut() {
+                object.insert("withheld".to_string(), json!(false));
+            }
+            self.write_record(&id, &value)?;
+        }
+        Ok(roster_view(operation_id, &record))
+    }
+
+    fn membership_disposition(
+        &self,
+        account: &str,
+        group_hex: &str,
+        recipients: &[String],
+        recorded: bool,
+    ) -> Result<PendingDisposition, String> {
+        let records = self.roster_records(account)?;
+        let pending = records.iter().any(|row| row["phase"] == "pending");
+        let committed = records.iter().any(|row| row["phase"] == "committed");
+        let phase = if pending {
+            TransitionPhase::Pending
+        } else if committed {
+            TransitionPhase::Committed
+        } else {
+            return Ok(PendingDisposition::Admit);
+        };
+        let on_source = records.iter().any(|row| {
+            (row["phase"] == "pending" || row["phase"] == "committed")
+                && row["source"]
+                    .as_str()
+                    .is_some_and(|source| source.eq_ignore_ascii_case(group_hex))
+        });
+        let group_key = explicit_group_key(account, recipients);
+        let on_group = matches!(
+            self.conversation_state(&group_key)?,
+            ConversationState::Established(saved) if saved.eq_ignore_ascii_case(group_hex)
+        );
+        let on_direct = if recipients.len() == 1 {
+            matches!(
+                self.conversation_state(&conversation_key(account, &recipients[0]))?,
+                ConversationState::Established(saved) if saved.eq_ignore_ascii_case(group_hex)
+            )
+        } else {
+            false
+        };
+        let on_active = on_group || on_direct;
+        Ok(pending_disposition(
+            false, recorded, on_source, on_active, phase,
+        ))
+    }
+
+    fn membership_refusal(&self, account: &str) -> String {
+        let committed = self.roster_records(account).ok().is_some_and(|records| {
+            records.iter().any(|row| row["phase"] == "committed")
+                && records.iter().all(|row| row["phase"] != "pending")
+        });
+        if committed {
+            "new alert is not published to a removed account".into()
+        } else {
+            "a roster transition is pending for this conversation".into()
+        }
+    }
+
+    fn roster_test_matches(
+        &self,
+        alert_id: &str,
+        account: &str,
+        group_hex: &str,
+        recipients: &[String],
+    ) -> Result<bool, String> {
+        let Some(operation_id) = alert_id.strip_prefix("roster-test:") else {
+            return Ok(false);
+        };
+        let Some(record) = self.read_roster(account, operation_id)? else {
+            return Err("roster_transition_absent".into());
+        };
+        if record["phase"] != "pending" {
+            return Err("roster_transition_absent".into());
+        }
+        if record["target"].as_str() != Some(group_hex) {
+            return Err("roster_transition_absent".into());
+        }
+        let target = string_list(&record["target_roster"]);
+        if !stored_roster_matches(Some(&target), recipients) {
+            return Err("operation_identity_mismatch".into());
+        }
+        Ok(true)
+    }
+
+    async fn withhold_unencrypted(&self, account: &str, group_hex: &str) -> Result<(), String> {
+        let pending = self.journal()?.submitting_for_group(group_hex);
+        let group = group_id(group_hex)?;
+        for (id, mut value) in pending {
+            if self
+                .runtime
+                .local_send_status(account, &group, &id)
+                .map_err(safe_error)?
+                .is_some()
+            {
+                continue;
+            }
+            if let Some(object) = value.as_object_mut() {
+                object.insert("withheld".to_string(), json!(true));
+                object.insert(
+                    "status_detail".to_string(),
+                    json!("membership_generation_held"),
+                );
+            }
+            self.write_record(&id, &value)?;
+        }
+        Ok(())
+    }
+
+    async fn stamp_membership(
+        &self,
+        value: &mut Value,
+        account: &str,
+        group_hex: &str,
+        recipients: &[String],
+    ) -> Result<(), String> {
+        let Some(object) = value.as_object_mut() else {
+            return Ok(());
+        };
+        if let Some(generation) = self.generation_of_group(account, group_hex)? {
+            object.insert("membership_generation".to_string(), json!(generation));
+        }
+        let devices = self.device_rows(account, group_hex, recipients).await?;
+        if !devices.is_empty() {
+            object.insert("device_authorization".to_string(), json!(devices));
+        }
+        Ok(())
+    }
+
+    async fn device_rows(
+        &self,
+        account: &str,
+        group_hex: &str,
+        recipients: &[String],
+    ) -> Result<Vec<String>, String> {
+        let members = self.member_accounts(account, group_hex).await?;
+        let mut rows = Vec::new();
+        for (id, devices) in members {
+            if devices == 0 || !recipients.iter().any(|recipient| recipient == &id) {
+                continue;
+            }
+            rows.push(format!("{id}:{devices}"));
+        }
+        rows.sort();
+        Ok(rows)
+    }
+
+    fn generation_of_group(&self, account: &str, group_hex: &str) -> Result<Option<u64>, String> {
+        let document = self.conversations()?;
+        let Some(records) = document.as_object() else {
+            return Ok(None);
+        };
+        for (key, value) in records {
+            if !key.starts_with(&format!("{account}:")) || key.contains("roster:") {
+                continue;
+            }
+            if value.get("group_id").and_then(Value::as_str) == Some(group_hex) {
+                return Ok(value.get("membership_generation").and_then(Value::as_u64));
+            }
+        }
+        Ok(None)
+    }
+
+    fn source_roster(&self, account: &str, group_hex: &str) -> Result<Vec<String>, String> {
+        let document = self.conversations()?;
+        let records = document.as_object().ok_or("boundary_corrupt")?;
+        for (key, value) in records {
+            if !key.starts_with(&format!("{account}:")) {
+                continue;
+            }
+            if value.get("group_id").and_then(Value::as_str) != Some(group_hex) {
+                continue;
+            }
+            if let Some(roster) = recorded_recipients(value) {
+                return Ok(roster);
+            }
+            if let Some((_, peer)) = key.split_once(':') {
+                if peer.len() == 64 && peer.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                    return Ok(vec![peer.to_string()]);
+                }
+            }
+        }
+        Err("conversation_unavailable".into())
+    }
+
+    fn roster_records(&self, account: &str) -> Result<Vec<Value>, String> {
+        let document = self.conversations()?;
+        let records = document.as_object().ok_or("boundary_corrupt")?;
+        let prefix = format!("roster:{account}:");
+        Ok(records
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, value)| value.clone())
+            .collect())
+    }
+
+    fn read_roster(&self, account: &str, operation_id: &str) -> Result<Option<Value>, String> {
+        Ok(self
+            .conversations()?
+            .get(&roster_key(account, operation_id))
+            .cloned())
+    }
+
+    fn write_roster(
+        &self,
+        account: &str,
+        operation_id: &str,
+        record: &Value,
+    ) -> Result<(), String> {
+        let mut document = self.conversations()?;
+        let records = document.as_object_mut().ok_or("boundary_corrupt")?;
+        records.insert(roster_key(account, operation_id), record.clone());
+        journal::atomic_json(&self.conversation_path(), &document)
+    }
+
     pub async fn send_in_project(
         &self,
         alert_id: &str,
@@ -992,9 +1396,14 @@ impl Session {
         let payload = payload_hash(text);
         let binding = self.read_binding(alert_id)?;
         if let Some(value) = binding.as_ref() {
-            if !journal_identity_matches(value, project, &account, &recipient, &group_hex, &payload)
-                || !stored_roster_matches(recorded_recipients(value).as_deref(), &recipients)
-            {
+            if !journal_identity_matches(
+                value,
+                project,
+                &account,
+                &recipients,
+                &group_hex,
+                &payload,
+            ) {
                 return Err("alert_identity_mismatch".to_string());
             }
         }
@@ -1017,6 +1426,43 @@ impl Session {
             .runtime
             .local_send_status(&account, &group, alert_id)
             .map_err(safe_error)?;
+        if status.is_none() {
+            if stored
+                .as_ref()
+                .is_some_and(|row| row.get("withheld").and_then(Value::as_bool) == Some(true))
+            {
+                return Err("membership_generation_held".to_string());
+            }
+            let qualification =
+                self.roster_test_matches(alert_id, &account, &group_hex, &recipients)?;
+            if !qualification {
+                match self.membership_disposition(
+                    &account,
+                    &group_hex,
+                    &recipients,
+                    stored.is_some(),
+                )? {
+                    PendingDisposition::Admit | PendingDisposition::Replay => {}
+                    PendingDisposition::Withhold => {
+                        if let Some(row) = stored.clone() {
+                            let mut held = row;
+                            if let Some(object) = held.as_object_mut() {
+                                object.insert("withheld".to_string(), json!(true));
+                                object.insert(
+                                    "status_detail".to_string(),
+                                    json!("membership_generation_held"),
+                                );
+                            }
+                            self.write_record(alert_id, &held)?;
+                        }
+                        return Err("membership_generation_held".to_string());
+                    }
+                    PendingDisposition::Refuse => {
+                        return Err(self.membership_refusal(&account));
+                    }
+                }
+            }
+        }
         match reconcile_send(stored_phase, true, upstream_of(status.as_ref())) {
             SendStep::IdentityMismatch => Err("alert_identity_mismatch".to_string()),
             SendStep::ProjectUpstream => {
@@ -1059,7 +1505,7 @@ impl Session {
                 }
                 self.authorize_roster(&account, &group_hex, &recipients)
                     .await?;
-                let intent = stamp_roster(
+                let mut intent = stamp_roster(
                     json!({
                         "operation_id": alert_id,
                         "project": project,
@@ -1086,6 +1532,8 @@ impl Session {
                     }),
                     &recipients,
                 );
+                self.stamp_membership(&mut intent, &account, &group_hex, &recipients)
+                    .await?;
                 self.write_record(alert_id, &intent)?;
                 crash_after("intent")?;
                 if let Err(error) = self
@@ -1300,6 +1748,14 @@ impl Session {
             if roster.len() > 1 {
                 object.insert("recipients".to_string(), json!(roster));
                 object.insert("recipient_tokens".to_string(), json!(per_recipient));
+            }
+            if let Some(previous) = previous {
+                if let Some(generation) = previous.get("membership_generation") {
+                    object.insert("membership_generation".to_string(), generation.clone());
+                }
+                if let Some(devices) = previous.get("device_authorization") {
+                    object.insert("device_authorization".to_string(), devices.clone());
+                }
             }
         }
         self.finish_record(value, prior)
@@ -1646,7 +2102,7 @@ impl Session {
     }
 
     fn remember_group(&self, key: &str, group: &str) -> Result<(), String> {
-        self.remember_explicit_group(key, group, &[])
+        self.remember_explicit_group(key, group, &[], None)
     }
 
     fn remember_explicit_group(
@@ -1654,16 +2110,43 @@ impl Session {
         key: &str,
         group: &str,
         recipients: &[String],
+        generation: Option<u64>,
     ) -> Result<(), String> {
         let mut value = self.conversations()?;
+        let previous = value.get(key).cloned();
+        let mut record = stamp_roster(
+            json!({"group_id": group, "phase": "established"}),
+            recipients,
+        );
+        if let Some(object) = record.as_object_mut() {
+            let same_group = previous
+                .as_ref()
+                .and_then(|row| row.get("group_id"))
+                .and_then(Value::as_str)
+                .is_some_and(|saved| saved.eq_ignore_ascii_case(group));
+            let generation = if let Some(generation) = generation {
+                generation
+            } else if same_group {
+                previous
+                    .as_ref()
+                    .and_then(|row| row.get("membership_generation"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+            } else {
+                1
+            };
+            object.insert("membership_generation".to_string(), json!(generation));
+            if same_group {
+                if let Some(devices) = previous
+                    .as_ref()
+                    .and_then(|row| row.get("device_authorization"))
+                {
+                    object.insert("device_authorization".to_string(), devices.clone());
+                }
+            }
+        }
         if let Some(object) = value.as_object_mut() {
-            object.insert(
-                key.to_owned(),
-                stamp_roster(
-                    json!({"group_id": group, "phase": "established"}),
-                    recipients,
-                ),
-            );
+            object.insert(key.to_owned(), record);
         }
         journal::atomic_json(&self.conversation_path(), &value)
     }
@@ -2025,7 +2508,7 @@ fn journal_identity_matches(
     value: &Value,
     project: &str,
     account: &str,
-    recipient: &str,
+    recipients: &[String],
     group: &str,
     payload: &str,
 ) -> bool {
@@ -2052,13 +2535,37 @@ fn journal_identity_matches(
             Some(stored_payload),
         ) => {
             stored_account.eq_ignore_ascii_case(account)
-                && stored_recipient.eq_ignore_ascii_case(recipient)
+                && recipient_identity(value, stored_recipient, recipients)
                 && stored_group.eq_ignore_ascii_case(group)
                 && stored_payload == payload
+                && generation_identity(value)
         }
         // A legacy row with no recipient is not bound to whoever is configured now.
         _ => false,
     }
+}
+
+/// A stored roster is the whole set. The stored recipient only has to belong
+/// to that set. A row with no roster authorizes its one recipient field.
+fn recipient_identity(value: &Value, stored_recipient: &str, recipients: &[String]) -> bool {
+    match recorded_recipients(value) {
+        Some(stored) => {
+            stored_roster_matches(Some(&stored), recipients)
+                && recipients
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(stored_recipient))
+        }
+        None => recipients.len() == 1 && stored_recipient.eq_ignore_ascii_case(&recipients[0]),
+    }
+}
+
+/// An old row has no generation and still matches a retry of that same row.
+/// A row that records a generation keeps it; callers do not supply a newer one.
+fn generation_identity(value: &Value) -> bool {
+    value
+        .get("membership_generation")
+        .map(|generation| generation.as_u64().is_some_and(|generation| generation > 0))
+        .unwrap_or(true)
 }
 
 fn unknown_value(
@@ -2208,6 +2715,45 @@ fn stamp_roster(mut value: Value, recipients: &[String]) -> Value {
         }
     }
     value
+}
+
+fn roster_key(account: &str, operation_id: &str) -> String {
+    format!("roster:{account}:{operation_id}")
+}
+
+fn roster_view(id: &str, record: &Value) -> Value {
+    json!({
+        "ok": true,
+        "operationId": id,
+        "phase": record["phase"],
+        "sourceGroup": record["source"],
+        "targetGroup": record["target"],
+        "sourceRoster": record["source_roster"],
+        "targetRoster": record["target_roster"],
+        "membershipGeneration": record["generation_after"],
+        "removalRevokesDecryptedMessages": false
+    })
+}
+
+fn transition_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '-' || character == '_'
+        })
+}
+
+fn string_list(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|item| item.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn explicit_group_key(account: &str, recipients: &[String]) -> String {
@@ -2435,7 +2981,7 @@ mod admission_tests {
             &released,
             "smartflowsocial",
             "aa",
-            "cc",
+            &one("cc"),
             "bb",
             "payload"
         ));
@@ -2443,7 +2989,7 @@ mod admission_tests {
             &released,
             "smartflowsocial",
             "aa",
-            "dd",
+            &one("dd"),
             "bb",
             "payload"
         ));
@@ -2451,7 +2997,7 @@ mod admission_tests {
             &bound("cc", "payload"),
             "smartflowsocial",
             "ff",
-            "cc",
+            &one("cc"),
             "bb",
             "payload"
         ));
@@ -2459,7 +3005,7 @@ mod admission_tests {
             &bound("cc", "payload"),
             "smartflowsocial",
             "aa",
-            "cc",
+            &one("cc"),
             "ee",
             "payload"
         ));
@@ -2467,7 +3013,7 @@ mod admission_tests {
             &bound("cc", "payload"),
             "smartflowsocial",
             "aa",
-            "cc",
+            &one("cc"),
             "bb",
             "other"
         ));
@@ -2475,7 +3021,7 @@ mod admission_tests {
             &bound("cc", "payload"),
             "nostrmash",
             "aa",
-            "cc",
+            &one("cc"),
             "bb",
             "payload"
         ));
@@ -2487,9 +3033,46 @@ mod admission_tests {
             "disposition": "published"
         });
         assert!(
-            !journal_identity_matches(&legacy, "smartflowsocial", "aa", "cc", "bb", "payload"),
+            !journal_identity_matches(
+                &legacy,
+                "smartflowsocial",
+                "aa",
+                &one("cc"),
+                "bb",
+                "payload"
+            ),
             "a legacy row was bound to a newly configured recipient"
         );
+        let grouped = json!({
+            "project": "smartflowsocial",
+            "account": "aa",
+            "recipient": "bb",
+            "recipients": ["bb", "cc"],
+            "group": "group",
+            "operation_type": "application_message",
+            "payload_sha256": "payload",
+            "membership_generation": 1
+        });
+        assert!(journal_identity_matches(
+            &grouped,
+            "smartflowsocial",
+            "aa",
+            &vec!["cc".to_string(), "bb".to_string()],
+            "group",
+            "payload"
+        ));
+        assert!(!journal_identity_matches(
+            &grouped,
+            "smartflowsocial",
+            "aa",
+            &one("bb"),
+            "group",
+            "payload"
+        ));
+    }
+
+    fn one(recipient: &str) -> Vec<String> {
+        vec![recipient.to_string()]
     }
 
     #[test]
