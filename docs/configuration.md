@@ -142,6 +142,8 @@ A self-hosted catalog names environment variables, such as `ORDERS_BOT_NSEC`. A 
 - **Blossom blob.** For `blossom`, provide a `blossom` object with `urlVar` and `sha256Var`. The second setting holds the expected SHA-256 as 64 hexadecimal characters. The check reads at most `maxBytes` (1024 to 1048576, default 262144). A non-200 answer or a body over that limit is not an integrity failure. A 200 body with a different digest is `content_integrity`. The digest is SHA-256 of the exact response bytes, which is the digest [BUD-01](https://github.com/hzrd149/blossom/blob/master/buds/01.md) uses for `GET /<sha256>`. This read does not upload or delete.
 
   `"upload": true` is optional and is for a fixture server. Omit `sha256Var` and set `identityVar` to a dedicated test `nsec` that is not a project sender. `urlVar` is the server origin, such as `https://fixture.example`. A path on that URL is ignored, and a file name is not an identity. The check does not upload to `blossom-api.smartflow.social` or `blossom.smartflow.social`. The bundled SmartFlowSocial monitor stays the readiness URL. The upload is `PUT /upload` ([BUD-02](https://github.com/hzrd149/blossom/blob/master/buds/02.md)) with `X-SHA-256` and a [BUD-11](https://github.com/hzrd149/blossom/blob/master/buds/11.md) `Authorization: Nostr` token of kind 24242, scoped to that host and that digest. `201` means the blob was newly stored. `200` means those bytes already existed. The check then fetches `GET /<sha256>`. It calls `DELETE /<sha256>` ([BUD-12](https://github.com/hzrd149/blossom/blob/master/buds/12.md)) only when the `201` body names this test identity in `pubkey` and `uploaders` is `1`. A `200`, more than one uploader, or a descriptor that does not name the owner skips the delete and says so. A BUD-02 descriptor alone has no owner, so it does not authorize a delete.
+- **Lightning node.** For `lightning`, provide a `lightning` object with `urlVar` and optional `macaroonVar`. The check sends `GET /v1/getinfo` only. See [Lightning node](#lightning-node).
+- **Electrum server.** For `electrum`, provide an `electrum` object with `addressVar`. The check sends `server.version` only and runs on the native runtime. See [Electrum](#electrum).
 - **Public status page.** Optional `public` (default `false`) lets the [public status page](operations.md#public-status-page) show the monitor's name, state and uptime. The page itself is off until `PUBLIC_STATUS_PAGE=true`.
 - **Degraded results.** Optional `incidentOnDegraded` decides whether a confirmed `degraded` result opens an incident. It defaults to `true` for `signed_heartbeat` and `tls_expiry` and to `false` for the other kinds.
 - **Targets.** `addressVar` and `nameVar` may not name a setting the watchdog reads for itself or a sender secret, because the value is connected to or sent to the resolver. Addresses follow the same outbound policy as probe URLs. [Complete example](../examples/shop/catalog.json)
@@ -256,9 +258,10 @@ Rotation: copy the current JSON to `HEARTBEAT_KEYS_PREVIOUS`, put the new JSON i
 
 `ALBY_AUTH_TOKEN` must be a read-only JWT from `hub-cli unlock --permission readonly`. Do not use a wallet password, mnemonic, full-access JWT, or an NWC connection string. Without the token, a successful info response is still `misconfigured`. Redirects are not followed.
 
-- The API is unreachable: `down`.
+- The info request cannot reach the hub: `down`, `hub_unreachable`. A timeout, a DNS failure, and a TLS failure stay in that class.
+- The hub answered, and the node status request fails to connect or returns HTTP 502, 503, or 504: `degraded`, `node_unreachable`. The hub is not reported down.
 - HTTP 401 or 403 on health or node status: `misconfigured`.
-- The node is not running or not ready: `degraded`, not a host-down outage.
+- The node is not running or not ready: `degraded`, `node_not_ready`, not a host-down outage.
 - Known channel, relay, subscription, or service alarms: `degraded`.
 - An unrecognized alarm or a body that does not match the schema: `unknown`.
 - `backendType` of `CASHU` or `BARK`: `degraded`. Those are not Lightning nodes. `LDK`, `LND`, `PHOENIX`, and `CLN` are.
@@ -273,8 +276,28 @@ The adapter does not log node internals.
 With `BTCPAY_API_KEY`, the Worker also calls `GET /api/v1/server/info`. Create that key as its own read-only credential. Do not reuse a key that can create invoices or move funds.
 
 - 401 or 403 on server info: `misconfigured`. The instance may still be up.
-- `fullySynched: false`: degraded.
+- `fullySynched: false` without a measured height gap: degraded, `unsynchronized`.
+- `chainHeight` ahead of `syncHeight`, or `nodeInformation.headers` ahead of `blocks`: degraded, `sync_lag`. That is not a healthy result. A processor that is unavailable keeps its processor class.
 - A `BTC-LN` processor reported unavailable: degraded, `lightning_unavailable`.
 - A `BTC-CHAIN` processor reported unavailable: degraded, `chain_unavailable`.
 - An unlabeled processor, or more than one processor, reported unavailable: degraded, `processor_unavailable`.
-- Redirects are not followed. The check never creates an invoice.
+- Redirects are not followed. The check never creates an invoice. A `sync_lag` label does not restore vendor coverage.
+
+## Lightning node
+
+For `lightning`, provide a `lightning` object with `urlVar`. The setting holds the node REST origin, such as `https://lightning.example`. The check sends `GET /v1/getinfo` and nothing else. Optional `macaroonVar` names a setting that holds an LND macaroon baked with `info:read` only. That value is sent as `Grpc-Metadata-macaroon`. A macaroon that can create invoices or pay is not required, and an invoice (`lnbc...`) is rejected. The check does not call addinvoice, sendpayment, or any other method.
+
+- A synced `getinfo` is healthy.
+- `synced_to_chain: false` is `degraded`, `sync_lag`.
+- A connection failure is `down`.
+- HTTP 401 or 403 is `misconfigured`.
+
+## Electrum
+
+For `electrum`, provide an `electrum` object with `addressVar`. The setting holds `host:port`, `tcp://host:port`, or `ssl://host:port`. The check sends one JSON-RPC `server.version` request and reads one line. It does not call `blockchain.transaction.broadcast` or any other method. A `method` field in the catalog is rejected. Only the native runtime supports this kind. A Cloudflare catalog that uses it is rejected.
+
+- A version pair is healthy.
+- A JSON-RPC error is `degraded`.
+- A connection failure is `down`.
+
+These checks do not start a payment and do not restore Alby Hub or BTCPay vendor coverage.

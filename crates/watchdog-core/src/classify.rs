@@ -241,6 +241,8 @@ pub struct BtcpayInfo {
     pub lightning_unavailable: bool,
     pub chain_unavailable: bool,
     pub processor_unavailable: bool,
+    /// Blocks the server is behind, when both sides of a height pair are present.
+    pub sync_lag: Option<u64>,
 }
 
 pub fn classify_btcpay(synchronized: bool, info: &BtcpayInfo, latency_ms: i64) -> CheckResult {
@@ -300,6 +302,16 @@ pub fn classify_btcpay(synchronized: bool, info: &BtcpayInfo, latency_ms: i64) -
             info.version.clone(),
         );
     }
+    if let Some(blocks) = info.sync_lag {
+        let unit = if blocks == 1 { "block" } else { "blocks" };
+        return check_result(
+            MonitorStatus::Degraded,
+            Some("sync_lag"),
+            format!("BTCPay is up and {blocks} {unit} behind the chain tip."),
+            Some(latency_ms),
+            info.version.clone(),
+        );
+    }
     if unsynced {
         return check_result(
             MonitorStatus::Degraded,
@@ -337,9 +349,14 @@ pub fn parse_server_info(value: &Value) -> Option<BtcpayInfo> {
     let mut lightning_unavailable = false;
     let mut chain_unavailable = false;
     let mut processor_unavailable = false;
+    let mut sync_lag = 0u64;
     if let Some(entries) = body.get("syncStatus").and_then(Value::as_array) {
         for entry in entries {
             let entry = entry.as_object()?;
+            let gap = entry_gap(entry).ok()?;
+            if gap > sync_lag {
+                sync_lag = gap;
+            }
             let unavailable = match entry.get("available") {
                 Some(Value::Bool(false)) => true,
                 Some(Value::Bool(true)) | None => false,
@@ -365,7 +382,32 @@ pub fn parse_server_info(value: &Value) -> Option<BtcpayInfo> {
         lightning_unavailable,
         chain_unavailable,
         processor_unavailable,
+        sync_lag: (sync_lag > 0).then_some(sync_lag),
     })
+}
+
+/// The larger measured gap in this sync row. A missing side is not a gap.
+/// A value that is present and not a whole number is a schema error.
+fn entry_gap(entry: &serde_json::Map<String, Value>) -> Result<u64, ()> {
+    let heights = height_gap(entry.get("chainHeight"), entry.get("syncHeight"))?;
+    let blocks = match entry.get("nodeInformation") {
+        None => 0,
+        Some(Value::Object(node)) => height_gap(node.get("headers"), node.get("blocks"))?,
+        Some(_) => return Err(()),
+    };
+    Ok(heights.max(blocks))
+}
+
+fn height_gap(ahead: Option<&Value>, behind: Option<&Value>) -> Result<u64, ()> {
+    match (ahead, behind) {
+        (None, _) | (_, None) => Ok(0),
+        (Some(Value::Number(ahead)), Some(Value::Number(behind))) => {
+            let ahead = ahead.as_u64().ok_or(())?;
+            let behind = behind.as_u64().ok_or(())?;
+            Ok(ahead.saturating_sub(behind))
+        }
+        _ => Err(()),
+    }
 }
 
 enum PaymentProcessor {

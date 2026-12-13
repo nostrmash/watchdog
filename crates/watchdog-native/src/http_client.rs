@@ -1,8 +1,15 @@
 //! The probe HTTP client: pinned DNS, no redirects, no proxy, bounded bodies.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
+use rustls::pki_types::ServerName;
+use rustls::ClientConfig;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 use watchdog_engine::{
     ConnectRequest, HttpClient, PrimalSocket, ProbeRequest, ProbeResponse, RelayPublication,
     RelaySubscription,
@@ -169,6 +176,102 @@ impl HttpClient for ReqwestClient {
         let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
         crate::relay::publish_and_fetch(url, event_json, signer, allow_private, timeout_ms).await
     }
+
+    async fn electrum_server_version(
+        &self,
+        host: &str,
+        port: u16,
+        tls: bool,
+        timeout: Duration,
+        allow_private: bool,
+    ) -> Result<String, String> {
+        let request = ConnectRequest {
+            host: host.to_string(),
+            port,
+            timeout,
+            allow_private,
+        };
+        let (address, remaining) = pinned(&request).await?;
+        electrum_exchange(host, address, tls, remaining).await
+    }
+}
+
+/// The only Electrum request this process sends. It asks for the server
+/// version and does not broadcast a transaction.
+const ELECTRUM_SERVER_VERSION: &[u8] =
+    b"{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"server.version\",\"params\":[\"nostr-watchdog\",\"1.4\"]}\n";
+
+async fn electrum_exchange(
+    host: &str,
+    address: SocketAddr,
+    tls: bool,
+    timeout: Duration,
+) -> Result<String, String> {
+    let exchange = async {
+        if tls {
+            let name =
+                ServerName::try_from(host.to_string()).map_err(|_| "probe_tls_name_invalid")?;
+            let config = ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| "probe_tls_failed")?
+            .with_root_certificates(tls::public_roots())
+            .with_no_client_auth();
+            let stream = TcpStream::connect(address)
+                .await
+                .map_err(|_| "probe_connect_failed".to_string())?;
+            let mut stream = TlsConnector::from(Arc::new(config))
+                .connect(name, stream)
+                .await
+                .map_err(|_| "probe_tls_failed".to_string())?;
+            write_version_and_read(&mut stream).await
+        } else {
+            let mut stream = TcpStream::connect(address)
+                .await
+                .map_err(|_| "probe_connect_failed".to_string())?;
+            write_version_and_read(&mut stream).await
+        }
+    };
+    tokio::time::timeout(timeout, exchange)
+        .await
+        .map_err(|_| "probe_timeout".to_string())?
+}
+
+async fn write_version_and_read<S>(stream: &mut S) -> Result<String, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    stream
+        .write_all(ELECTRUM_SERVER_VERSION)
+        .await
+        .map_err(|_| "probe_failed".to_string())?;
+    stream
+        .flush()
+        .await
+        .map_err(|_| "probe_failed".to_string())?;
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if buf.len() >= 4_096 {
+            return Err("probe_failed".to_string());
+        }
+        let read = stream
+            .read(&mut byte)
+            .await
+            .map_err(|_| "probe_failed".to_string())?;
+        if read == 0 {
+            break;
+        }
+        buf.push(byte[0]);
+        if byte[0] == b'\n' {
+            break;
+        }
+    }
+    if buf.is_empty() {
+        return Err("probe_failed".to_string());
+    }
+    String::from_utf8(buf).map_err(|_| "probe_failed".to_string())
 }
 
 pub fn network_code(error: &reqwest::Error) -> String {
@@ -178,5 +281,52 @@ pub fn network_code(error: &reqwest::Error) -> String {
         "probe_connect_failed".to_string()
     } else {
         "probe_failed".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn electrum_sends_only_server_version() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            let mut byte = [0u8; 1];
+            loop {
+                let read = socket.read(&mut byte).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                line.push(byte[0] as char);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            assert!(line.contains("\"method\":\"server.version\""));
+            assert!(!line.contains("broadcast"));
+            assert!(!line.contains("blockchain.transaction"));
+            socket
+                .write_all(
+                    br#"{"jsonrpc":"2.0","result":["ElectrumX 1.16.0","1.4"],"id":1}
+"#,
+                )
+                .await
+                .unwrap();
+        });
+        let line = electrum_exchange(
+            "127.0.0.1",
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            false,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let judged = watchdog_core::chain::judge_electrum(&line);
+        assert_eq!(judged.status, watchdog_core::MonitorStatus::Healthy);
+        server.await.unwrap();
     }
 }

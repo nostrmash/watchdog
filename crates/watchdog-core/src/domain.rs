@@ -380,6 +380,10 @@ pub enum CheckKind {
     NostrRelay,
     /// A known Blossom blob, checked by SHA-256.
     Blossom,
+    /// `GET /v1/getinfo` on a Lightning node. This does not pay or invoice.
+    Lightning,
+    /// One Electrum `server.version` request. The native runtime only.
+    Electrum,
 }
 
 impl CheckKind {
@@ -397,6 +401,8 @@ impl CheckKind {
             Self::PrimalWs => "primal_ws",
             Self::NostrRelay => "nostr_relay",
             Self::Blossom => "blossom",
+            Self::Lightning => "lightning",
+            Self::Electrum => "electrum",
         }
     }
 }
@@ -809,9 +815,33 @@ pub struct MonitorDefinition {
     pub nostr: Option<NostrRelaySpec>,
     /// Set for `blossom`.
     pub blossom: Option<BlossomSpec>,
+    /// Set for `lightning` and `electrum`.
+    pub chain: Option<ChainCheckSpec>,
     pub version_vendor: Option<VendorId>,
     /// Whether the public status page may show this monitor.
     pub public: bool,
+}
+
+/// The read-only chain check named by the catalog kind.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChainCheckSpec {
+    Lightning(LightningSpec),
+    Electrum(ElectrumSpec),
+}
+
+/// `GET /v1/getinfo`. `macaroon_var` is empty when the node needs no credential.
+/// The value, when set, is a read-only macaroon. It is not a wallet seed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LightningSpec {
+    pub url_var: Label,
+    pub macaroon_var: Label,
+}
+
+/// One Electrum `server.version` exchange. The address is `host:port`,
+/// `tcp://host:port`, or `ssl://host:port`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ElectrumSpec {
+    pub address_var: Label,
 }
 
 #[derive(Clone, Debug)]
