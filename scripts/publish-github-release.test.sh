@@ -32,9 +32,19 @@ grep -q 'name: tagged-changelog' .github/workflows/release.yml
 grep -q 'dist/tagged-changelog/CHANGELOG.md' .github/workflows/release.yml
 grep -q 'path: trusted' .github/workflows/release.yml
 grep -q 'trusted/scripts/record-image-digest.sh' .github/workflows/release.yml
+grep -q 'trusted/scripts/release-target.sh' .github/workflows/release.yml
 grep -q 'group: release-image' .github/workflows/release.yml
 grep -q 'cancel-in-progress: false' .github/workflows/release.yml
 grep -q 'watchdog-linux-${ARCH}.digest' .github/workflows/release.yml
+grep -q 'run${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}' .github/workflows/release.yml
+grep -q 'refusing to push a shared release tag' .github/workflows/release.yml
+grep -q 'scripts/release-guard.sh claim' .github/workflows/release.yml
+grep -q 'scripts/confirm-published-release.sh' .github/workflows/release.yml
+grep -q 'scripts/finish-pinned-draft.sh' .github/workflows/release.yml
+if grep -q ':${version}-${ARCH}"' .github/workflows/release.yml; then
+  echo "the workflow pushes the shared architecture tag" >&2
+  exit 1
+fi
 if grep -q 'docker manifest create' .github/workflows/release.yml; then
   echo "the manifest is assembled from movable tags" >&2
   exit 1

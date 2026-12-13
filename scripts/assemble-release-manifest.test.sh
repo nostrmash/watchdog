@@ -23,7 +23,15 @@ if [ "$1" = "buildx" ] && [ "$2" = "imagetools" ] && [ "$3" = "inspect" ]; then
     *@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)
       printf '%s\n' "Platform: linux/arm64" "org.opencontainers.image.revision: ${EXPECTED_SHA}"
       ;;
-    ghcr.io/nostrmash/watchdog:0.4.0)
+    ghcr.io/nostrmash/watchdog:0.4.0|ghcr.io/nostrmash/watchdog:v0.4.0)
+      if [ "${TAG_DIFFERENT:-}" = "1" ]; then
+        printf '%s\n' "ghcr.io/nostrmash/watchdog@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        exit 0
+      fi
+      if [ "${TAG_PRESENT:-}" != "1" ] && ! grep -q 'imagetools create' "$DOCKER_LOG"; then
+        echo "manifest unknown" >&2
+        exit 1
+      fi
       printf '%s\n' \
         "ghcr.io/nostrmash/watchdog@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
         "ghcr.io/nostrmash/watchdog@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -62,12 +70,32 @@ if grep -q 'watchdog:0.4.0-amd64' "$log" || grep -q 'watchdog:0.4.0-arm64' "$log
 fi
 
 : >"$log"
-sh scripts/assemble-release-manifest.sh --check-only \
+TAG_PRESENT=1 sh scripts/assemble-release-manifest.sh --check-only \
   ghcr.io/nostrmash/watchdog 0.4.0 v0.4.0 "$sha" "$amd" "$arm" "$out"
 if grep -q 'imagetools create' "$log"; then
   echo "a published release moved the manifest" >&2
   exit 1
 fi
+
+: >"$log"
+TAG_PRESENT=1 sh scripts/assemble-release-manifest.sh \
+  ghcr.io/nostrmash/watchdog 0.4.0 v0.4.0 "$sha" "$amd" "$arm" "$out"
+if grep -q 'imagetools create' "$log"; then
+  echo "an existing manifest was created again" >&2
+  exit 1
+fi
+
+: >"$log"
+if TAG_DIFFERENT=1 sh scripts/assemble-release-manifest.sh \
+  ghcr.io/nostrmash/watchdog 0.4.0 v0.4.0 "$sha" "$amd" "$arm" "$out" >/tmp/assemble-different.txt 2>&1; then
+  echo "a different manifest was replaced" >&2
+  exit 1
+fi
+if grep -q 'imagetools create' "$log"; then
+  echo "a different manifest was written" >&2
+  exit 1
+fi
+grep -q "different images" /tmp/assemble-different.txt
 
 printf '%s\n' 'ghcr.io/nostrmash/watchdog@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' >"$arm"
 if sh scripts/assemble-release-manifest.sh \
