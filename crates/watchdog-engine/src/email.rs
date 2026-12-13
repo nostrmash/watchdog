@@ -2,7 +2,10 @@
 //! module decides whether the answer is acceptance, a retry, or a permanent
 //! configuration failure.
 
-use watchdog_core::email::{email_configured, email_request, EmailMessage};
+use watchdog_core::email::{
+    email_configured, email_provider, email_request, submission_accepted, EmailMessage,
+    EmailProvider,
+};
 use watchdog_core::settings::{
     email_route_fingerprint, route_binding, route_for, route_target_status, Settings,
 };
@@ -69,9 +72,14 @@ pub(crate) async fn deliver_email<N: Notifier>(
         Ok(request) => request,
         Err(reason) => return outcome(false, true, Some(reason)),
     };
+    let provider = email_provider(&get("EMAIL_PROVIDER")).unwrap_or(EmailProvider::Generic);
     // The notifier's own error can name a URL. Keep the stored reason static.
-    match notifier.post_webhook(request).await {
-        Ok(status) if (200..300).contains(&status) => outcome(true, false, None),
+    // A generic 2xx accepts that HTTP call. Resend accepts only HTTP 200 with
+    // an email id. Neither means the mailbox received the message.
+    match notifier.post_submission(request).await {
+        Ok(reply) if submission_accepted(provider, reply.status, &reply.body) => {
+            outcome(true, false, None)
+        }
         Ok(_) => outcome(false, false, Some("email_rejected")),
         Err(_) => outcome(false, false, Some("email_failed")),
     }

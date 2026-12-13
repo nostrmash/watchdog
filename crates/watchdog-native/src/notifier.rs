@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use watchdog_core::catalog::telegram_chat;
 use watchdog_core::clock::SystemClock;
-use watchdog_engine::{DeliveryOutcome, Notifier, WebhookRequest};
+use watchdog_engine::{DeliveryOutcome, Notifier, SubmissionReply, WebhookRequest};
 use watchdog_store::{OutboxRow, SqliteStore};
 
 use crate::{marmot, net, now_ms, relay, AppState};
@@ -36,11 +36,17 @@ impl Notifier for NativeNotifier {
     }
 
     async fn post_webhook(&self, request: WebhookRequest) -> Result<u16, String> {
+        self.post_submission(request)
+            .await
+            .map(|reply| reply.status)
+    }
+
+    async fn post_submission(&self, request: WebhookRequest) -> Result<SubmissionReply, String> {
         let allow_private = self
             .vars
             .get("PRIVATE_NETWORK_PROFILE")
             .is_some_and(|value| value == "true");
-        post_webhook(request, allow_private, self.remaining_ms()).await
+        post_submission(request, allow_private, self.remaining_ms()).await
     }
 
     async fn deliver_marmot(&self, row: &OutboxRow, claim: &str) -> DeliveryOutcome {
@@ -186,6 +192,19 @@ pub async fn post_webhook(
     allow_private: bool,
     timeout_ms: i64,
 ) -> Result<u16, String> {
+    post_submission(request, allow_private, timeout_ms)
+        .await
+        .map(|reply| reply.status)
+}
+
+/// The same post, keeping at most 4 KiB of the body. A larger body is
+/// dropped. The status is kept so a caller can refuse to treat it as
+/// acceptance.
+pub async fn post_submission(
+    request: WebhookRequest,
+    allow_private: bool,
+    timeout_ms: i64,
+) -> Result<SubmissionReply, String> {
     let url = reqwest::Url::parse(&request.url).map_err(|_| "webhook_url_invalid".to_string())?;
     let host = url
         .host_str()
@@ -220,7 +239,33 @@ pub async fn post_webhook(
             "webhook_failed".to_string()
         }
     })?;
-    Ok(response.status().as_u16())
+    let status = response.status().as_u16();
+    if response
+        .content_length()
+        .is_some_and(|length| length > 4_096)
+    {
+        return Ok(SubmissionReply {
+            status,
+            body: Vec::new(),
+        });
+    }
+    let mut body = Vec::new();
+    let mut response = response;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if body.len().saturating_add(chunk.len()) <= 4_096 => {
+                body.extend_from_slice(&chunk);
+            }
+            Ok(Some(_)) | Err(_) => {
+                return Ok(SubmissionReply {
+                    status,
+                    body: Vec::new(),
+                });
+            }
+            Ok(None) => break,
+        }
+    }
+    Ok(SubmissionReply { status, body })
 }
 
 pub fn terminal(error: &str) -> DeliveryOutcome {

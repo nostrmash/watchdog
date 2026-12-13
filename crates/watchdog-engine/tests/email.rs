@@ -10,7 +10,7 @@ use watchdog_core::domain::Destination;
 use watchdog_core::{catalog, clock::ManualClock, settings::load_settings};
 use watchdog_engine::{
     dispatch_due, run_check_cycle, DeliveryOutcome, Engine, HttpClient, Notifier, ProbeRequest,
-    ProbeResponse, WebhookRequest,
+    ProbeResponse, SubmissionReply, WebhookRequest,
 };
 use watchdog_store::{OutboxRow, SqliteStore};
 
@@ -22,6 +22,7 @@ const MAILBOX: &str = "ops@example.com";
 struct World {
     ready: RefCell<bool>,
     answers: RefCell<VecDeque<Result<u16, String>>>,
+    bodies: RefCell<VecDeque<Vec<u8>>>,
     posts: RefCell<Vec<WebhookRequest>>,
 }
 
@@ -30,6 +31,7 @@ impl World {
         Self {
             ready: RefCell::new(true),
             answers: RefCell::default(),
+            bodies: RefCell::default(),
             posts: RefCell::default(),
         }
     }
@@ -64,6 +66,14 @@ impl Notifier for World {
     async fn post_webhook(&self, request: WebhookRequest) -> Result<u16, String> {
         self.posts.borrow_mut().push(request);
         self.answers.borrow_mut().pop_front().unwrap_or(Ok(202))
+    }
+
+    async fn post_submission(&self, request: WebhookRequest) -> Result<SubmissionReply, String> {
+        let status = self.post_webhook(request).await?;
+        Ok(SubmissionReply {
+            status,
+            body: self.bodies.borrow_mut().pop_front().unwrap_or_default(),
+        })
     }
 }
 
@@ -199,6 +209,66 @@ async fn an_outage_is_submitted_retried_and_accepted_without_leaking_the_token()
     );
     let settled = store.read_outbox_row(alert_id).unwrap().unwrap();
     assert!(settled.last_error.is_none());
+}
+
+#[tokio::test]
+async fn resend_accepts_only_an_email_id_and_retries_the_same_alert() {
+    configure();
+    let store = SqliteStore::memory().unwrap();
+    let world = World::new();
+    let mut vars = configured();
+    vars.retain(|(name, _)| *name != "EMAIL_SUBMIT_URL");
+    vars.extend([
+        ("EMAIL_PROVIDER", "resend"),
+        ("EMAIL_SUBMIT_URL", "https://api.resend.com/emails"),
+    ]);
+
+    let healthy = run(&store, &world, &vars, START, 1).await;
+    *world.ready.borrow_mut() = false;
+    world.answers.borrow_mut().push_back(Ok(503));
+    let opened = run(&store, &world, &vars, healthy, 2).await;
+
+    let first = world.posts.borrow()[0].clone();
+    assert_eq!(first.url, "https://api.resend.com/emails");
+    let sent: Value = serde_json::from_str(&first.body).unwrap();
+    let keys: Vec<_> = sent.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(keys, ["from", "subject", "text", "to"]);
+    assert!(!first.body.contains(TOKEN));
+    assert!(first.body.contains(MAILBOX));
+    let alert_id = header(&first, "idempotency-key").unwrap();
+    assert!(!first.body.contains(alert_id));
+    assert_eq!(
+        store.outbox_state(alert_id).unwrap().as_deref(),
+        Some("retrying")
+    );
+
+    world.answers.borrow_mut().push_back(Ok(200));
+    world.bodies.borrow_mut().push_back(b"{}".to_vec());
+    dispatch(&store, &world, &vars, opened + 3_600_000).await;
+    assert_eq!(
+        store.outbox_state(alert_id).unwrap().as_deref(),
+        Some("retrying")
+    );
+    assert_eq!(
+        header(&world.posts.borrow()[1], "idempotency-key"),
+        Some(alert_id)
+    );
+
+    world.answers.borrow_mut().push_back(Ok(200));
+    world
+        .bodies
+        .borrow_mut()
+        .push_back(br#"{"id":"49a3999c-0ce1-4ea6-ab68-afcd6dc2e794"}"#.to_vec());
+    dispatch(&store, &world, &vars, opened + 7_200_000).await;
+    assert_eq!(
+        store.outbox_state(alert_id).unwrap().as_deref(),
+        Some("relay_accepted")
+    );
+    let settled = store.read_outbox_row(alert_id).unwrap().unwrap();
+    assert!(settled.last_error.is_none());
+    assert!(!settled.payload_text.contains(TOKEN));
+    assert!(!settled.payload_text.contains(MAILBOX));
+    assert!(!settled.payload_text.contains("49a3999c"));
 }
 
 #[tokio::test]

@@ -20,6 +20,24 @@ pub(crate) fn health_budget_ms(extra_probe_budget_ms: i64) -> i64 {
     12_000 + extra_probe_budget_ms.clamp(0, 6_000)
 }
 
+/// `worker` 0.9 `Socket::opened` returns the remote address and the local
+/// address. `Socket::start_tls` returns another socket. Neither value is the
+/// peer certificate, so a Worker cannot read `notAfter`. The native binary
+/// does. `None` is that result, not a missing certificate on a live server.
+pub(crate) fn peer_certificate_from_tcp_connect() -> Option<i64> {
+    None
+}
+
+/// Cloudflare Cron Triggers use five fields and have no seconds field, so
+/// the fastest schedule is one minute. A Durable Object alarm can be set
+/// more often, and Cloudflare documents that it can still run up to a minute
+/// late. This Worker does not add that alarm beside the existing cron.
+/// The host test reads this. The Worker does not, because the cron stays as it is.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn cloudflare_check_floor_seconds() -> i64 {
+    60
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -41,5 +59,11 @@ mod tests {
         assert_eq!(health_budget_ms(6_000), 18_000);
         assert_eq!(health_budget_ms(60_000), 18_000);
         assert_eq!(health_budget_ms(-1), 12_000);
+    }
+
+    #[test]
+    fn a_worker_cannot_read_a_peer_certificate_or_schedule_inside_a_minute() {
+        assert!(peer_certificate_from_tcp_connect().is_none());
+        assert_eq!(cloudflare_check_floor_seconds(), 60);
     }
 }

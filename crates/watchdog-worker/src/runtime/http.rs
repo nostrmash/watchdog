@@ -7,7 +7,7 @@ use futures_util::{future::Either, StreamExt};
 use serde_json::Value;
 use watchdog_engine::{
     ConnectRequest, HttpClient, PrimalSocket, ProbeRequest, ProbeResponse, RelayPublication,
-    RelaySubscription,
+    RelaySubscription, UNSUPPORTED,
 };
 use worker::{
     AbortController, Delay, Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Result,
@@ -34,8 +34,8 @@ impl HttpClient for WorkerHttp {
     /// Workers open TCP sockets with `connect()`. The caller has already
     /// refused a literal private address, and a name resolves on Cloudflare's
     /// network, not the operator's, so `allow_private` is not consulted.
-    /// `certificate_expiry` keeps its default: a Worker cannot read the
-    /// certificate of a socket it opens.
+    /// The opened socket reports addresses only. Certificate expiry is a
+    /// separate method, and it cannot read the peer certificate.
     async fn connect(&self, request: ConnectRequest) -> std::result::Result<(), String> {
         let mut socket = Socket::builder()
             .connect(request.host, request.port)
@@ -59,6 +59,22 @@ impl HttpClient for WorkerHttp {
         futures_util::pin_mut!(close);
         let _ = futures_util::future::select(close, Delay::from(Duration::from_millis(250))).await;
         outcome
+    }
+
+    /// `worker` 0.9 reports `remoteAddress` and `localAddress` from
+    /// `Socket::opened`. `start_tls` returns another socket. Neither value
+    /// is the peer certificate, so this runtime cannot read `notAfter`.
+    /// The native binary does that check. A catalog that names `tls_expiry`
+    /// is rejected on Cloudflare before a cycle reaches this method.
+    async fn certificate_expiry(
+        &self,
+        request: ConnectRequest,
+    ) -> std::result::Result<i64, String> {
+        let _ = request;
+        match crate::logic::peer_certificate_from_tcp_connect() {
+            Some(expiry) => Ok(expiry),
+            None => Err(UNSUPPORTED.to_string()),
+        }
     }
 
     async fn primal_cache(
