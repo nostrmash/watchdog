@@ -147,6 +147,8 @@ async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
     let mut incomplete = 0;
     let mut rate_limited = 0;
     let mut partial = 0;
+    // Releases and advisories for every vendor share one GitHub credential.
+    let mut gate = GithubGate::default();
     for (monitor, vendor, previous) in vendors {
         let now = clock.unix_ms();
         if cycle.deadline_ms.saturating_sub(now) < settings.timeout_ms {
@@ -158,7 +160,11 @@ async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
         {
             return Ok(Some("lease_lost"));
         }
-        let outcome = match check_vendor(store, settings, get, http, &monitor, vendor, now).await {
+        let outcome = match check_vendor(
+            store, settings, get, http, &monitor, vendor, now, &mut gate,
+        )
+        .await
+        {
             Ok(outcome) => outcome,
             Err(_) => Outcome {
                 monitor_id: monitor.id.to_string(),
@@ -246,6 +252,7 @@ struct Outcome {
     version_generation: i64,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn check_vendor<S: OperationalStore, H: HttpClient>(
     store: &S,
     settings: &Settings,
@@ -254,10 +261,12 @@ async fn check_vendor<S: OperationalStore, H: HttpClient>(
     monitor: &MonitorDefinition,
     vendor: VendorId,
     now: i64,
+    gate: &mut GithubGate,
 ) -> Result<Outcome, watchdog_store::StoreError> {
     let (owner, repo) = vendor.github();
     let installed = store.installed_version(&monitor.id).await?;
     let token = get("GITHUB_TOKEN");
+    absorb_limits(store, gate, now).await?;
     let releases = load_feed(
         store,
         http,
@@ -271,6 +280,7 @@ async fn check_vendor<S: OperationalStore, H: HttpClient>(
         },
         now,
         parse_releases,
+        gate,
     )
     .await?;
     let advisories = load_feed(
@@ -286,6 +296,7 @@ async fn check_vendor<S: OperationalStore, H: HttpClient>(
         },
         now,
         parse_advisories,
+        gate,
     )
     .await?;
     let previous = store.read_version(&monitor.id).await?;
@@ -637,7 +648,11 @@ fn vendor_error<T, U>(
     {
         if matches!(
             code,
-            "rate_limited" | "permission_denied" | "timeout" | "response_too_large"
+            "rate_limited"
+                | "permission_denied"
+                | "timeout"
+                | "response_too_large"
+                | "page_truncated"
         ) {
             return Some(code);
         }
@@ -683,6 +698,153 @@ struct SecurityFinding<'a> {
     url: Option<&'a str>,
 }
 
+/// One public Alby release page is about 500 KB. The stored row is the parsed list.
+const GITHUB_LIST_MAX_BYTES: usize = 1_048_576;
+const GITHUB_LIMIT_TOKEN: &str = "github-limit:token";
+const GITHUB_LIMIT_ANON: &str = "github-limit:anon";
+
+/// In-cycle view of the shared GitHub rate limit.
+///
+/// `closed` stops later requests when the server sent a limit but no reset
+/// time. A stored `until` also stops them after this process restarts.
+#[derive(Default)]
+struct GithubGate {
+    token_until: Option<i64>,
+    anon_until: Option<i64>,
+    token_closed: bool,
+    anon_closed: bool,
+}
+
+impl GithubGate {
+    fn blocked(&self, auth: &str, now: i64) -> bool {
+        let (closed, until) = if auth == "anon" {
+            (self.anon_closed, self.anon_until)
+        } else {
+            (self.token_closed, self.token_until)
+        };
+        closed || until.is_some_and(|at| at > now)
+    }
+
+    fn note_until(&mut self, auth: &str, until: i64) {
+        let slot = if auth == "anon" {
+            &mut self.anon_until
+        } else {
+            &mut self.token_until
+        };
+        *slot = Some(slot.map_or(until, |current| current.max(until)));
+    }
+
+    fn close(&mut self, auth: &str) {
+        if auth == "anon" {
+            self.anon_closed = true;
+        } else {
+            self.token_closed = true;
+        }
+    }
+}
+
+fn limit_identity(auth: &str) -> &'static str {
+    if auth == "anon" {
+        GITHUB_LIMIT_ANON
+    } else {
+        GITHUB_LIMIT_TOKEN
+    }
+}
+
+fn hold_deadline(hold: RateHold, now: i64) -> Option<i64> {
+    match hold {
+        RateHold::Absolute(Some(at)) if at > now => Some(at),
+        RateHold::After(seconds) if seconds >= 0 => {
+            Some(now.saturating_add(seconds.saturating_mul(1_000)))
+        }
+        _ => None,
+    }
+}
+
+fn later_hold(proposed: Option<i64>, existing: Option<i64>, now: i64) -> Option<i64> {
+    match (
+        proposed.filter(|at| *at > now),
+        existing.filter(|at| *at > now),
+    ) {
+        (Some(proposed), Some(existing)) => Some(proposed.max(existing)),
+        (Some(until), None) | (None, Some(until)) => Some(until),
+        (None, None) => None,
+    }
+}
+
+fn rate_limited_feed<T: serde::de::DeserializeOwned>(cache: &Option<UpstreamRow>) -> Feed<T> {
+    Feed {
+        value: cache
+            .as_ref()
+            .and_then(|row| decode(row.payload_json.as_deref())),
+        fresh: false,
+        error_code: Some("rate_limited"),
+        fetched_at: cache.as_ref().map(|row| row.fetched_at),
+    }
+}
+
+async fn absorb_limits<S: OperationalStore>(
+    store: &S,
+    gate: &mut GithubGate,
+    now: i64,
+) -> Result<(), watchdog_store::StoreError> {
+    for (key, auth) in [(GITHUB_LIMIT_TOKEN, "token"), (GITHUB_LIMIT_ANON, "anon")] {
+        if let Some(until) = store
+            .read_upstream(key)
+            .await?
+            .and_then(|row| row.rate_limited_until)
+            .filter(|at| *at > now)
+        {
+            gate.note_until(auth, until);
+        }
+    }
+    Ok(())
+}
+
+async fn persist_limit<S: OperationalStore>(
+    store: &S,
+    auth: &str,
+    until: Option<i64>,
+    now: i64,
+) -> Result<(), watchdog_store::StoreError> {
+    let Some(until) = until else {
+        return Ok(());
+    };
+    let key = limit_identity(auth);
+    let existing = store.read_upstream(key).await?;
+    let until = later_hold(
+        Some(until),
+        existing.and_then(|row| row.rate_limited_until),
+        now,
+    );
+    store
+        .write_upstream(
+            key,
+            &UpstreamRow {
+                etag: None,
+                payload_json: None,
+                fetched_at: now,
+                rate_limited_until: until,
+            },
+        )
+        .await
+}
+
+async fn apply_limit<S: OperationalStore>(
+    store: &S,
+    gate: &mut GithubGate,
+    auth: &str,
+    hold: RateHold,
+    now: i64,
+) -> Result<(), watchdog_store::StoreError> {
+    gate.close(auth);
+    let until = hold_deadline(hold, now);
+    if let Some(until) = until {
+        gate.note_until(auth, until);
+    }
+    persist_limit(store, auth, until, now).await
+}
+
 async fn load_feed<T, S: OperationalStore, H: HttpClient>(
     store: &S,
     http: &H,
@@ -690,6 +852,7 @@ async fn load_feed<T, S: OperationalStore, H: HttpClient>(
     source: &FeedSource<'_>,
     now: i64,
     parse: fn(&Value) -> Option<T>,
+    gate: &mut GithubGate,
 ) -> Result<Feed<T>, watchdog_store::StoreError>
 where
     T: serde::Serialize + serde::de::DeserializeOwned,
@@ -702,23 +865,23 @@ where
         token,
     } = *source;
     let cache = store.read_upstream(key).await?;
-    if cache
+    let identity = auth_label(token);
+    let own_until = cache
         .as_ref()
         .and_then(|row| row.rate_limited_until)
-        .is_some_and(|until| until > now)
-    {
-        return Ok(Feed {
-            value: cache
-                .as_ref()
-                .and_then(|row| decode(row.payload_json.as_deref())),
-            fresh: false,
-            error_code: Some("rate_limited"),
-            fetched_at: cache.as_ref().map(|row| row.fetched_at),
-        });
+        .filter(|until| *until > now);
+    if own_until.is_some() || gate.blocked(identity, now) {
+        // A hold already recorded for this feed applies to the shared
+        // credential. Sibling feeds must not call GitHub either.
+        if let Some(until) = own_until {
+            gate.note_until(identity, until);
+            persist_limit(store, identity, Some(until), now).await?;
+        }
+        return Ok(rate_limited_feed(&cache));
     }
     let path = format!("/repos/{owner}/{repo}/{query}");
     let page = page_size(&path);
-    let auth = auth_label(token);
+    let auth = identity;
     let conditional = cache.as_ref().and_then(|row| {
         row.etag
             .as_deref()
@@ -732,8 +895,13 @@ where
         conditional.as_deref(),
         settings.timeout_ms,
         http,
+        gate,
+        now,
     )
     .await;
+    if let Some(hold) = fetched.limit {
+        apply_limit(store, gate, fetched.auth, hold, now).await?;
+    }
     match fetched.result {
         Github::NotModified => {
             let value = cache
@@ -766,14 +934,16 @@ where
             })
         }
         Github::RateLimited(hold) => {
-            let existing = cache.as_ref().and_then(|row| row.rate_limited_until);
-            let retry_at = match hold {
-                RateHold::Absolute(Some(at)) if at > now => Some(at),
-                RateHold::After(seconds) if seconds >= 0 => {
-                    Some(now.saturating_add(seconds.saturating_mul(1_000)))
-                }
-                _ => existing.filter(|until| *until > now),
-            };
+            // Anonymous exhaustion after a rejected token is not the token's
+            // rate limit. Retry the configured credential next cycle.
+            if fetched.credential_rejected {
+                return Ok(kept_cache(&cache, "permission_denied"));
+            }
+            let retry_at = later_hold(
+                hold_deadline(hold, now),
+                cache.as_ref().and_then(|row| row.rate_limited_until),
+                now,
+            );
             store
                 .write_upstream(
                     key,
@@ -785,14 +955,7 @@ where
                     },
                 )
                 .await?;
-            Ok(Feed {
-                value: cache
-                    .as_ref()
-                    .and_then(|row| decode(row.payload_json.as_deref())),
-                fresh: false,
-                error_code: Some("rate_limited"),
-                fetched_at: cache.as_ref().map(|row| row.fetched_at),
-            })
+            Ok(rate_limited_feed(&cache))
         }
         Github::PermissionDenied => Ok(kept_cache(&cache, "permission_denied")),
         Github::TooLarge => Ok(kept_cache(&cache, "response_too_large")),
@@ -875,7 +1038,12 @@ enum Github {
 }
 
 fn smaller_page(path: &str) -> Option<String> {
-    for (from, to) in [("per_page=20", "per_page=5"), ("per_page=5", "per_page=1")] {
+    for (from, to) in [
+        ("per_page=30", "per_page=10"),
+        ("per_page=20", "per_page=5"),
+        ("per_page=10", "per_page=5"),
+        ("per_page=5", "per_page=1"),
+    ] {
         if path.contains(from) {
             return Some(path.replace(from, to));
         }
@@ -892,6 +1060,8 @@ struct GithubFetch {
     /// Auth context of the representation in `result`: `token` or `anon`.
     auth: &'static str,
     page: String,
+    /// Set when this response exhausts the caller's shared rate limit.
+    limit: Option<RateHold>,
 }
 
 fn page_size(path: &str) -> String {
@@ -937,6 +1107,11 @@ fn matching_etag<'a>(stored: &'a str, auth: &str, page: &str) -> Option<&'a str>
     }
 }
 
+fn fetch_stop(kind: &Github, limit: Option<RateHold>) -> bool {
+    matches!(kind, Github::RateLimited(_)) || limit.is_some()
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn request_github<H: HttpClient>(
     api_base: &str,
     path: &str,
@@ -944,53 +1119,77 @@ async fn request_github<H: HttpClient>(
     etag: Option<&str>,
     timeout_ms: i64,
     http: &H,
+    gate: &mut GithubGate,
+    now: i64,
 ) -> GithubFetch {
     let mut path = path.to_string();
-    let mut result = request_github_once(api_base, &path, token, etag, timeout_ms, http).await;
-    // A rate limit is not retried anonymously or with a smaller page.
-    if matches!(result, Github::RateLimited(_)) {
+    let mut auth = auth_label(token);
+    let (mut result, mut limit) =
+        request_github_once(api_base, &path, token, etag, timeout_ms, http).await;
+    // A rate limit, including a success that used the last request, is not
+    // retried anonymously or with a smaller page.
+    if fetch_stop(&result, limit) {
         return GithubFetch {
             result,
             credential_rejected: false,
             truncated: false,
-            auth: auth_label(token),
+            auth,
             page: page_size(&path),
+            limit,
         };
     }
     let mut credential_rejected = false;
-    let mut auth = auth_label(token);
     if matches!(result, Github::PermissionDenied) && !token.is_empty() {
         credential_rejected = true;
         auth = "anon";
-        // The public list is a different representation. Do not send the
-        // authenticated etag, and do not treat the public success as the token.
-        result = request_github_once(api_base, &path, "", None, timeout_ms, http).await;
-        if matches!(result, Github::RateLimited(_)) {
+        if gate.blocked("anon", now) {
             return GithubFetch {
                 result,
                 credential_rejected,
                 truncated: false,
                 auth,
                 page: page_size(&path),
+                limit: None,
+            };
+        }
+        // The public list is a different representation. Do not send the
+        // authenticated etag, and do not treat the public success as the token.
+        (result, limit) = request_github_once(api_base, &path, "", None, timeout_ms, http).await;
+        if fetch_stop(&result, limit) {
+            return GithubFetch {
+                result,
+                credential_rejected,
+                truncated: false,
+                auth,
+                page: page_size(&path),
+                limit,
             };
         }
     }
     let mut truncated = false;
     while matches!(result, Github::TooLarge) {
+        if limit.is_some() || gate.blocked(auth, now) {
+            break;
+        }
         let Some(next) = smaller_page(&path) else {
             break;
         };
         path = next;
         truncated = true;
         let caller = if credential_rejected { "" } else { token };
-        result = request_github_once(api_base, &path, caller, None, timeout_ms, http).await;
-        if matches!(result, Github::RateLimited(_)) {
+        (result, limit) =
+            request_github_once(api_base, &path, caller, None, timeout_ms, http).await;
+        if fetch_stop(&result, limit) {
             break;
         }
         if matches!(result, Github::PermissionDenied) && !token.is_empty() && !credential_rejected {
             credential_rejected = true;
             auth = "anon";
-            result = request_github_once(api_base, &path, "", None, timeout_ms, http).await;
+            if gate.blocked("anon", now) {
+                break;
+            }
+            (result, limit) =
+                request_github_once(api_base, &path, "", None, timeout_ms, http).await;
         }
     }
     GithubFetch {
@@ -999,7 +1198,13 @@ async fn request_github<H: HttpClient>(
         truncated,
         auth,
         page: page_size(&path),
+        limit,
     }
+}
+
+struct GithubOnce {
+    kind: Github,
+    limit: Option<RateHold>,
 }
 
 async fn request_github_once<H: HttpClient>(
@@ -1009,7 +1214,19 @@ async fn request_github_once<H: HttpClient>(
     etag: Option<&str>,
     timeout_ms: i64,
     http: &H,
-) -> Github {
+) -> (Github, Option<RateHold>) {
+    let once = request_github_once_inner(api_base, path, token, etag, timeout_ms, http).await;
+    (once.kind, once.limit)
+}
+
+async fn request_github_once_inner<H: HttpClient>(
+    api_base: &str,
+    path: &str,
+    token: &str,
+    etag: Option<&str>,
+    timeout_ms: i64,
+    http: &H,
+) -> GithubOnce {
     let base = if api_base.ends_with('/') {
         api_base.to_string()
     } else {
@@ -1017,11 +1234,17 @@ async fn request_github_once<H: HttpClient>(
     };
     let Ok(url) = url::Url::parse(&base).and_then(|base| base.join(path.trim_start_matches('/')))
     else {
-        return Github::Unavailable;
+        return GithubOnce {
+            kind: Github::Unavailable,
+            limit: None,
+        };
     };
     let host = url.host_str().unwrap_or("");
     if url.scheme() != "https" || (host != "api.github.com" && !host.ends_with(".github.com")) {
-        return Github::Unavailable;
+        return GithubOnce {
+            kind: Github::Unavailable,
+            limit: None,
+        };
     }
     let mut headers = std::collections::HashMap::from([
         (
@@ -1044,20 +1267,39 @@ async fn request_github_once<H: HttpClient>(
             headers,
             body: Vec::new(),
             timeout: Duration::from_millis(timeout_ms as u64),
-            max_bytes: 262_144,
+            max_bytes: GITHUB_LIST_MAX_BYTES,
             allow_private: false,
         })
         .await
     {
         Ok(response) => response,
-        Err(error) => return transport_class(&error),
+        Err(error) => {
+            return GithubOnce {
+                kind: transport_class(&error),
+                limit: None,
+            };
+        }
     };
-    let class = classify_github(response);
+    let limit = response_limit(&response);
+    let mut kind = classify_github(response);
     // A 304 without a matching cached representation is not fresh coverage.
-    if matches!(class, Github::NotModified) && etag.is_none() {
-        return Github::Unavailable;
+    if matches!(kind, Github::NotModified) && etag.is_none() {
+        kind = Github::Unavailable;
     }
-    class
+    GithubOnce { kind, limit }
+}
+
+fn response_limit(response: &ProbeResponse) -> Option<RateHold> {
+    if github_limited(response)
+        || response
+            .headers
+            .get("x-ratelimit-remaining")
+            .is_some_and(|value| value.trim() == "0")
+    {
+        Some(rate_hold(response))
+    } else {
+        None
+    }
 }
 
 fn transport_class(error: &str) -> Github {
@@ -1073,6 +1315,7 @@ fn transport_class(error: &str) -> Github {
 ///
 /// `x-ratelimit-reset` is a Unix second and wins when both headers are
 /// present. `retry-after` is a number of seconds from the check.
+#[derive(Clone, Copy)]
 enum RateHold {
     Absolute(Option<i64>),
     After(i64),
@@ -1108,6 +1351,10 @@ fn github_limited(response: &ProbeResponse) -> bool {
 }
 
 fn classify_github(response: ProbeResponse) -> Github {
+    // A rate-limit body can be large. Do not turn that into another request.
+    if github_limited(&response) {
+        return Github::RateLimited(rate_hold(&response));
+    }
     if response.too_large {
         return Github::TooLarge;
     }
@@ -1116,9 +1363,6 @@ fn classify_github(response: ProbeResponse) -> Github {
     }
     if (300..400).contains(&response.status) {
         return Github::Unavailable;
-    }
-    if github_limited(&response) {
-        return Github::RateLimited(rate_hold(&response));
     }
     if response.status == 401 || response.status == 403 {
         return Github::PermissionDenied;
@@ -1539,6 +1783,16 @@ mod tests {
         let mut huge = reply(200, &[], "[]");
         huge.too_large = true;
         assert!(matches!(classify_github(huge), Github::TooLarge));
+        let mut limited_body = reply(
+            403,
+            &[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "100")],
+            "",
+        );
+        limited_body.too_large = true;
+        assert!(matches!(
+            classify_github(limited_body),
+            Github::RateLimited(RateHold::Absolute(Some(100_000)))
+        ));
         assert_eq!(
             smaller_page("/repos/getAlby/hub/releases?per_page=20").as_deref(),
             Some("/repos/getAlby/hub/releases?per_page=5")
@@ -1583,6 +1837,7 @@ mod tests {
         let http = FallbackHttp {
             calls: std::cell::RefCell::new(Vec::new()),
         };
+        let mut gate = GithubGate::default();
         let result = request_github(
             "https://api.github.com",
             "/repos/getAlby/hub/releases?per_page=20",
@@ -1590,6 +1845,8 @@ mod tests {
             None,
             1_000,
             &http,
+            &mut gate,
+            1_000,
         )
         .await;
         assert!(
@@ -1739,7 +1996,9 @@ mod tests {
         // source may open a new finding; an existing finding survives feed loss.
         for (now, release, advisory, expected_calls, coverage, security) in [
             (1000, 200, 429, 2, "partial", "unknown"),
-            (2000, 304, 200, 1, "partial", "unknown"),
+            // The advisory 429 holds the shared credential, so the release
+            // feed is not requested again until that reset.
+            (2000, 304, 200, 0, "unavailable", "unknown"),
             (101000, 503, 200, 2, "partial", "affected"),
             (102000, 503, 503, 2, "policy_only", "affected"),
             (103000, 304, 304, 2, "complete", "affected"),
@@ -1751,6 +2010,7 @@ mod tests {
                 advisory,
                 requests: RefCell::default(),
             };
+            let mut gate = GithubGate::default();
             let outcome = check_vendor(
                 &store,
                 &settings,
@@ -1759,12 +2019,13 @@ mod tests {
                 &monitor,
                 VendorId::AlbyHub,
                 now,
+                &mut gate,
             )
             .await
             .unwrap();
             let requests = http.requests.into_inner();
-            assert_eq!(requests.len(), expected_calls);
-            if release == 304 {
+            assert_eq!(requests.len(), expected_calls, "at {now}");
+            if release == 304 && !requests.is_empty() {
                 assert_eq!(requests[0].headers["if-none-match"], "fixture-tag");
             }
             assert_eq!(outcome.coverage, coverage, "at {now}");
@@ -2041,6 +2302,7 @@ mod tests {
         };
         let mut previous = None;
         for now in [1_000_i64, 2_000, 3_000] {
+            let mut gate = GithubGate::default();
             let outcome = check_vendor(
                 &store,
                 &settings,
@@ -2049,6 +2311,7 @@ mod tests {
                 &monitor,
                 VendorId::AlbyHub,
                 now,
+                &mut gate,
             )
             .await
             .unwrap();
@@ -2107,6 +2370,7 @@ mod tests {
         }
 
         http.mode.set(FeedMode::Publish);
+        let mut gate = GithubGate::default();
         let published = check_vendor(
             &store,
             &settings,
@@ -2115,6 +2379,7 @@ mod tests {
             &monitor,
             VendorId::AlbyHub,
             4_000,
+            &mut gate,
         )
         .await
         .unwrap();
@@ -2156,6 +2421,7 @@ mod tests {
         assert_eq!(releases.etag, None);
 
         http.mode.set(FeedMode::Poison);
+        let mut gate = GithubGate::default();
         let poisoned = check_vendor(
             &store,
             &settings,
@@ -2164,6 +2430,7 @@ mod tests {
             &monitor,
             VendorId::AlbyHub,
             5_000,
+            &mut gate,
         )
         .await
         .unwrap();
@@ -2283,6 +2550,7 @@ mod tests {
         };
         let settings = load_settings(get);
         let calls = reply.calls.get();
+        let mut gate = GithubGate::default();
         let outcome = check_vendor(
             &store,
             &settings,
@@ -2291,6 +2559,7 @@ mod tests {
             &monitor,
             VendorId::AlbyHub,
             now,
+            &mut gate,
         )
         .await
         .unwrap();
@@ -2519,5 +2788,228 @@ mod tests {
         assert_eq!(held.error.as_deref(), Some("rate_limited"));
         assert_eq!(held.fetched_at, 1_000);
         assert_eq!(held.payload, CACHED_RELEASE);
+    }
+
+    #[test]
+    fn a_truncated_page_is_not_labeled_as_a_stale_cache() {
+        let releases = Feed {
+            value: Some(()),
+            fresh: false,
+            error_code: Some("page_truncated"),
+            fetched_at: Some(1),
+        };
+        let advisories = Feed {
+            value: Some(()),
+            fresh: false,
+            error_code: None,
+            fetched_at: Some(1),
+        };
+        assert_eq!(
+            vendor_error("unavailable", "cached", "cached", &releases, &advisories),
+            Some("page_truncated")
+        );
+    }
+
+    struct LimitProbe {
+        calls: std::cell::Cell<u32>,
+        mode: &'static str,
+    }
+
+    impl HttpClient for LimitProbe {
+        async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            assert!(
+                request.headers.contains_key("authorization"),
+                "a rate limit must not fall back to an anonymous request"
+            );
+            assert_eq!(request.max_bytes, GITHUB_LIST_MAX_BYTES);
+            if self.mode == "shared" {
+                assert_eq!(call, 0, "one rate limit stops the other feeds");
+                return Ok(ProbeResponse {
+                    status: 403,
+                    headers: HashMap::from([
+                        ("retry-after".into(), "30".into()),
+                        ("x-ratelimit-remaining".into(), "0".into()),
+                        ("x-ratelimit-reset".into(), "1700000060".into()),
+                    ]),
+                    body: Vec::new(),
+                    too_large: false,
+                });
+            }
+            if self.mode == "oversized" {
+                assert!(
+                    !request.url.contains("per_page=5"),
+                    "remaining 0 must not request a smaller page"
+                );
+                return Ok(ProbeResponse {
+                    status: 200,
+                    headers: HashMap::from([
+                        ("x-ratelimit-remaining".into(), "0".into()),
+                        ("x-ratelimit-reset".into(), "1700000060".into()),
+                    ]),
+                    body: Vec::new(),
+                    too_large: true,
+                });
+            }
+            let body = if request.url.contains("security-advisories") {
+                b"[]".to_vec()
+            } else {
+                let mut text = r#"[{"tag_name":"v1.2.3","html_url":"https://github.com/getAlby/hub/releases/tag/v1.2.3","prerelease":false,"draft":false,"name":"Hub","body":""#.to_string();
+                text.push_str(&"x".repeat(300_000));
+                text.push_str(r#""}]"#);
+                text.into_bytes()
+            };
+            assert!(body.len() > 262_144 || request.url.contains("security-advisories"));
+            Ok(ProbeResponse {
+                status: 200,
+                headers: HashMap::new(),
+                body,
+                too_large: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn one_credential_rate_limit_applies_to_every_feed() {
+        let store = SqliteStore::memory().unwrap();
+        let http = LimitProbe {
+            calls: std::cell::Cell::new(0),
+            mode: "shared",
+        };
+        let now = 1_700_000_000_000;
+        let get = |key: &str| match key {
+            "ENABLE_SFS_ALBY" | "ENABLE_SFS_BTCPAY" => "true".into(),
+            "GITHUB_TOKEN" => "fixture-github-token".into(),
+            _ => String::new(),
+        };
+        let settings = load_settings(get);
+        let clock = watchdog_core::clock::ManualClock::new(now);
+        run_update_cycle(
+            &Engine {
+                store: &store,
+                settings: &settings,
+                get: &get,
+                notifier: &Silent,
+                clock: &clock,
+            },
+            &http,
+            now,
+            now + 60_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(http.calls.get(), 1);
+        let run = store
+            .snapshot()
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|row| row.name == "updates")
+            .unwrap();
+        assert_eq!(run.error.as_deref(), Some("rate_limited"));
+        for monitor in ["sfs-alby-hub", "sfs-btcpay"] {
+            assert_eq!(
+                store
+                    .read_vendor(monitor)
+                    .unwrap()
+                    .unwrap()
+                    .error_code
+                    .as_deref(),
+                Some("rate_limited"),
+                "{monitor}"
+            );
+        }
+        let shared = store.read_upstream(GITHUB_LIMIT_TOKEN).unwrap().unwrap();
+        // x-ratelimit-reset wins over the shorter retry-after.
+        assert_eq!(shared.rate_limited_until, Some(1_700_000_060_000));
+        assert!(shared.payload_json.is_none());
+        assert_eq!(shared.etag, None);
+        run_update_cycle(
+            &Engine {
+                store: &store,
+                settings: &settings,
+                get: &get,
+                notifier: &Silent,
+                clock: &clock,
+            },
+            &http,
+            now + 1_000,
+            now + 61_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(http.calls.get(), 1, "the reset is still in the future");
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_success_does_not_request_a_smaller_page() {
+        let store = SqliteStore::memory().unwrap();
+        let monitor = watchdog_core::catalog::monitor_by_id("sfs-alby-hub").unwrap();
+        let http = LimitProbe {
+            calls: std::cell::Cell::new(0),
+            mode: "oversized",
+        };
+        let get = |key: &str| match key {
+            "GITHUB_TOKEN" => "fixture-github-token".into(),
+            _ => String::new(),
+        };
+        let settings = load_settings(get);
+        let mut gate = GithubGate::default();
+        let outcome = check_vendor(
+            &store,
+            &settings,
+            &get,
+            &http,
+            &monitor,
+            VendorId::AlbyHub,
+            1_700_000_000_000,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        assert_eq!(http.calls.get(), 1);
+        assert_eq!(outcome.error_code, Some("response_too_large"));
+        assert!(gate.blocked("token", 1_700_000_000_000));
+    }
+
+    #[tokio::test]
+    async fn a_release_page_above_the_old_cap_is_parsed_once() {
+        let store = SqliteStore::memory().unwrap();
+        let monitor = watchdog_core::catalog::monitor_by_id("sfs-alby-hub").unwrap();
+        let http = LimitProbe {
+            calls: std::cell::Cell::new(0),
+            mode: "wide",
+        };
+        let get = |key: &str| match key {
+            "GITHUB_TOKEN" => "fixture-github-token".into(),
+            _ => String::new(),
+        };
+        let settings = load_settings(get);
+        let mut gate = GithubGate::default();
+        let outcome = check_vendor(
+            &store,
+            &settings,
+            &get,
+            &http,
+            &monitor,
+            VendorId::AlbyHub,
+            5_000,
+            &mut gate,
+        )
+        .await
+        .unwrap();
+        assert_eq!(http.calls.get(), 2);
+        assert_eq!(outcome.coverage, "incomplete");
+        assert_eq!(outcome.releases_state, "fresh");
+        let stored = store
+            .read_upstream("releases:getAlby/hub")
+            .unwrap()
+            .unwrap()
+            .payload_json
+            .unwrap_or_default();
+        assert!(stored.contains("v1.2.3"), "{stored}");
+        assert!(stored.len() < 2_000, "{}", stored.len());
+        assert!(!stored.contains(&"x".repeat(100)));
     }
 }
