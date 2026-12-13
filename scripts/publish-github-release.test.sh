@@ -36,6 +36,21 @@ grep -q 'trusted/scripts/release-target.sh' .github/workflows/release.yml
 grep -q 'group: release-image' .github/workflows/release.yml
 grep -q 'cancel-in-progress: false' .github/workflows/release.yml
 grep -q 'watchdog-linux-${ARCH}.digest' .github/workflows/release.yml
+# The build step exports ARCH only for its own shell. The push step runs
+# under set -u and expands ${ARCH} after docker push, so it must set ARCH.
+push_step=$(awk '
+  $0 == "      - name: Push this architecture" { found = 1; start = NR }
+  found { print }
+  found && NR > start && ($0 ~ /^      - name: / || $0 ~ /^      - uses: /) { exit }
+' .github/workflows/release.yml)
+if ! printf '%s\n' "$push_step" | grep -q 'ARCH: ${{ matrix.arch }}'; then
+  echo "the push step leaves ARCH unset under set -u" >&2
+  exit 1
+fi
+if ! printf '%s\n' "$push_step" | grep -q 'set -euo pipefail'; then
+  echo "the push step does not run under set -u" >&2
+  exit 1
+fi
 grep -q 'run${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}' .github/workflows/release.yml
 grep -q 'refusing to push a shared release tag' .github/workflows/release.yml
 grep -q 'scripts/release-guard.sh claim' .github/workflows/release.yml
