@@ -487,7 +487,7 @@ async fn authority_notifier(env: &Env, db: &worker::D1Database) -> Option<Worker
             &secrets,
         )
     };
-    let settings = load_settings(&get);
+    let settings = load_settings(get);
     Some(WorkerNotifier {
         db: env.d1("DB").ok()?,
         vars: loaded.vars,
