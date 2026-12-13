@@ -376,18 +376,10 @@ pub fn resolve_setting(
     overlay: &BTreeMap<String, String>,
     credentials: &HashMap<String, String>,
 ) -> String {
-    // These stay with the process. A published catalog must not replace the
-    // executing revision or a platform credential.
-    if matches!(
-        key,
-        "OPERATOR_TOKEN"
-            | "CATALOG_SEAL_KEY"
-            | "MARMOT_STORAGE_KEY"
-            | "STATUS_READER_TOKEN"
-            | "STATUS_SIGNING_KEY"
-            | "WATCHDOG_STATE_KEY"
-            | "WATCHDOG_REVISION"
-    ) {
+    // The process owns trust, identity, limits, admin authorization, and the
+    // outbound policy. A catalog overlay or an opened credential cannot replace
+    // them.
+    if crate::trust::process_owned(key) {
         return env(key);
     }
     let from_env = env(key);
@@ -402,6 +394,18 @@ pub fn resolve_setting(
     } else {
         overlay.get(key).cloned().unwrap_or(from_env)
     };
+    if crate::trust::url_setting(key) {
+        if raw.contains("nsec1") {
+            return String::new();
+        }
+        if let Some(secret) = credentials.get(key).or_else(|| credentials.get(&raw)) {
+            if crate::trust::opened_url(secret) {
+                return secret.clone();
+            }
+            return String::new();
+        }
+        return raw;
+    }
     if let Some(secret) = credentials.get(key) {
         return secret.clone();
     }
@@ -1106,16 +1110,7 @@ fn name_ok(name: &str) -> bool {
 }
 
 fn reserved_binding(key: &str) -> bool {
-    matches!(
-        key,
-        "OPERATOR_TOKEN"
-            | "CATALOG_SEAL_KEY"
-            | "MARMOT_STORAGE_KEY"
-            | "STATUS_READER_TOKEN"
-            | "STATUS_SIGNING_KEY"
-            | "WATCHDOG_STATE_KEY"
-            | "WATCHDOG_REVISION"
-    )
+    crate::trust::process_owned(key)
 }
 
 fn binding_ok(key: &str) -> bool {

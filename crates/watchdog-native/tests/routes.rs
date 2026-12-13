@@ -1474,48 +1474,155 @@ async fn an_operator_configures_a_project_without_replacing_builtin_monitors() {
 }
 
 #[tokio::test]
-async fn a_hosted_operator_rejects_unsafe_targets_and_pins_a_public_name() {
+async fn a_hosted_process_refuses_self_hosted_publication_on_every_route() {
+    let issued = "cred-sender-orders,cred-enable-orders,cred-target-orders";
     let server = Server::start(&[
         ("CATALOG_SEAL_KEY", SEAL_KEY),
-        ("WATCHDOG_OPERATOR_TRUST", "hosted"),
+        ("HOSTED_INSTANCE", "true"),
+        ("HOSTED_ISSUED_CREDENTIALS", issued),
+        ("WATCHDOG_RUNTIME", "native"),
+        ("OPERATOR_TOKEN", OPERATOR),
     ])
     .await;
     let _restore = RestoreBuiltin;
-    let created = server
+    let policy = watchdog_core::trust::RuntimePolicy::load(
+        |key| match key {
+            "HOSTED_INSTANCE" => "true".to_string(),
+            "HOSTED_ISSUED_CREDENTIALS" => issued.to_string(),
+            "WATCHDOG_RUNTIME" => "native".to_string(),
+            "OPERATOR_TOKEN" => OPERATOR.to_string(),
+            _ => String::new(),
+        },
+        watchdog_core::catalog::Runtime::Native,
+    );
+    assert!(policy.hosted);
+    watchdog_core::catalog::configure_for(None, watchdog_core::catalog::Runtime::Native, &policy)
+        .unwrap();
+    assert!(!watchdog_core::catalog::uses_builtin_catalog());
+    assert!(watchdog_core::catalog::monitors().is_empty());
+    let file = r#"{"version":1,"projects":[{"id":"orders","name":"Orders","senderSecret":"ORDERS_BOT_NSEC"}],"monitors":[{"id":"orders-api","project":"orders","name":"Orders API","kind":"http","enableVar":"ORDERS_ENABLED","severity":"critical","http":{"urlVar":"ORDERS_URL","path":"/ready"}}]}"#;
+    let fallback = watchdog_core::catalog::reload_layered_for(
+        None,
+        Some(file),
+        watchdog_core::catalog::Runtime::Native,
+        &policy,
+    );
+    assert!(fallback.is_err(), "{fallback:?}");
+    assert!(watchdog_core::catalog::monitors().is_empty());
+
+    let binding = r#"{"version":1,"projects":[{"id":"orders","name":"Orders","senderSecret":"ORDERS_BOT_NSEC"}],"monitors":[{"id":"orders-api","project":"orders","name":"Orders API","kind":"http","enableVar":"ORDERS_ENABLED","severity":"critical","http":{"urlVar":"ORDERS_URL","path":"/ready"}}]}"#;
+    let layer = watchdog_core::operator::blank_layer();
+    let hosted = r#"{"version":1,"projects":[{"id":"orders","name":"Orders","senderSecret":"cred-sender-orders"}],"monitors":[{"id":"orders-api","project":"orders","name":"Orders API","kind":"http","enableVar":"cred-enable-orders","severity":"critical","http":{"urlVar":"cred-target-orders","path":"/ready"}}]}"#;
+    let unknown = hosted.replace("cred-target-orders", "cred-target-other");
+
+    let denied = server
+        .post("/v1/catalog", Some(OPERATOR), json!({"document": binding}))
+        .await;
+    assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    let denied = body(denied).await;
+    assert!(
+        denied["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("was not issued"),
+        "{denied}"
+    );
+    assert!(server.store.active_catalog_document().unwrap().is_none());
+
+    let layered = server
+        .post("/v1/catalog", Some(OPERATOR), json!({"document": layer}))
+        .await;
+    assert_eq!(layered.status(), StatusCode::BAD_REQUEST);
+    assert!(body(layered).await["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("operator layer"));
+
+    let imported = server
+        .post(
+            "/v1/operator/catalog/import",
+            Some(OPERATOR),
+            json!({"document": layer}),
+        )
+        .await;
+    assert_eq!(imported.status(), StatusCode::BAD_REQUEST);
+    let project = server
         .post(
             "/v1/operator/projects",
             Some(OPERATOR),
             json!({"id":"orders","name":"Orders"}),
         )
         .await;
-    assert_eq!(created.status(), StatusCode::OK);
-    let revision = body(created).await["revision"].as_u64().unwrap();
-    let metadata = server
+    assert_eq!(project.status(), StatusCode::BAD_REQUEST);
+    for (path, payload) in [
+        (
+            "/v1/operator/credentials/generate",
+            json!({"project":"orders","purpose":"nostr_sender"}),
+        ),
+        (
+            "/v1/operator/credentials/import",
+            json!({"project":"orders","purpose":"probe","sender":"probe-token"}),
+        ),
+        ("/v1/operator/credentials/backup", json!({})),
+        (
+            "/v1/operator/credentials/recover",
+            json!({"credentials":[]}),
+        ),
+    ] {
+        let response = server.post(path, Some(OPERATOR), payload).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        let error = body(response).await;
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("does not issue or recover"),
+            "{path}: {error}"
+        );
+        assert!(!error.to_string().contains("nsec1"));
+    }
+
+    server.store.publish_self_hosted(binding, None, 1).unwrap();
+    let rolled = server
         .post(
-            "/v1/operator/monitors",
+            "/v1/catalog/rollback",
+            Some(OPERATOR),
+            json!({"revision": 1, "expectedRevision": 1}),
+        )
+        .await;
+    assert_eq!(rolled.status(), StatusCode::BAD_REQUEST);
+    assert!(body(rolled).await["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("was not issued"));
+
+    let accepted = server
+        .post(
+            "/v1/catalog",
+            Some(OPERATOR),
+            json!({"document": hosted, "expectedRevision": 1}),
+        )
+        .await;
+    let accepted_status = accepted.status();
+    let accepted_body = body(accepted).await;
+    assert_eq!(accepted_status, StatusCode::OK, "{accepted_body}");
+    let stranger = server
+        .post(
+            "/v1/catalog",
             Some(OPERATOR),
             json!({
-                "id": "orders-meta",
-                "project": "orders",
-                "name": "Metadata",
-                "url": "https://169.254.169.254/",
-                "expectedRevision": revision
+                "document": unknown,
+                "expectedRevision": accepted_body["revision"].as_u64().unwrap()
             }),
         )
         .await;
-    assert_eq!(metadata.status(), StatusCode::BAD_REQUEST);
-    let named = server
-        .post(
-            "/v1/operator/monitors",
-            Some(OPERATOR),
-            json!({
-                "id": "orders-public",
-                "project": "orders",
-                "name": "Orders public",
-                "url": "https://example.com/health",
-                "expectedRevision": revision
-            }),
-        )
-        .await;
-    assert_eq!(named.status(), StatusCode::OK);
+    assert_eq!(stranger.status(), StatusCode::BAD_REQUEST);
+    assert!(body(stranger).await["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("was not issued"));
+    assert!(watchdog_core::catalog::monitors()
+        .iter()
+        .any(|monitor| monitor.enable_var.as_ref() == "cred-enable-orders"));
+    assert!(!watchdog_core::catalog::uses_builtin_catalog());
 }

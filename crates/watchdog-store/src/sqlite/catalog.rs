@@ -6,7 +6,6 @@
 //! ChaCha20-Poly1305 under the caller-supplied key and is not written as text.
 
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
-use watchdog_core::catalog::Runtime;
 use watchdog_core::catalog_book::AuditRow;
 use watchdog_core::catalog_book::{
     CatalogBook, CatalogSnapshot, CredentialRecord, DocumentChange, StoredRevision,
@@ -322,7 +321,28 @@ impl SqliteStore {
         expected_active: Option<u64>,
         at: i64,
     ) -> Result<u64, StoreError> {
-        self.activate_self_hosted(SelfHostedChange::Publish { document }, expected_active, at)
+        self.publish_catalog(
+            document,
+            expected_active,
+            at,
+            &watchdog_core::trust::RuntimePolicy::trusted(watchdog_core::catalog::Runtime::Native),
+        )
+    }
+
+    /// Publishes `document` under the process trust policy.
+    pub fn publish_catalog(
+        &self,
+        document: &str,
+        expected_active: Option<u64>,
+        at: i64,
+        policy: &watchdog_core::trust::RuntimePolicy,
+    ) -> Result<u64, StoreError> {
+        self.activate_self_hosted(
+            SelfHostedChange::Publish { document },
+            expected_active,
+            at,
+            policy,
+        )
     }
 
     /// Publishes a new revision whose document is an older revision's document.
@@ -333,10 +353,27 @@ impl SqliteStore {
         expected_active: Option<u64>,
         at: i64,
     ) -> Result<u64, StoreError> {
+        self.rollback_catalog(
+            revision_id,
+            expected_active,
+            at,
+            &watchdog_core::trust::RuntimePolicy::trusted(watchdog_core::catalog::Runtime::Native),
+        )
+    }
+
+    /// Publishes an older revision again under the process trust policy.
+    pub fn rollback_catalog(
+        &self,
+        revision_id: u64,
+        expected_active: Option<u64>,
+        at: i64,
+        policy: &watchdog_core::trust::RuntimePolicy,
+    ) -> Result<u64, StoreError> {
         self.activate_self_hosted(
             SelfHostedChange::Rollback { revision_id },
             expected_active,
             at,
+            policy,
         )
     }
 
@@ -345,6 +382,7 @@ impl SqliteStore {
         change: SelfHostedChange<'_>,
         expected_active: Option<u64>,
         at: i64,
+        policy: &watchdog_core::trust::RuntimePolicy,
     ) -> Result<u64, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -395,15 +433,9 @@ impl SqliteStore {
             SelfHostedChange::Publish { document } => DocumentChange::Publish { document },
             SelfHostedChange::Rollback { revision_id } => DocumentChange::Rollback { revision_id },
         };
-        let row = CatalogBook::plan_self_hosted(
-            revisions,
-            active,
-            change,
-            expected_active,
-            at,
-            Runtime::Native,
-        )
-        .map_err(StoreError::Database)?;
+        let row =
+            CatalogBook::plan_publication(revisions, active, change, expected_active, at, policy)
+                .map_err(StoreError::Database)?;
         let id = row.id;
         tx.execute(
             "INSERT INTO catalog_revisions (id, document, hash, author, created_at)

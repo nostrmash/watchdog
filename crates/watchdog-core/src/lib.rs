@@ -37,6 +37,7 @@ pub mod settings;
 pub mod status;
 pub mod transition;
 pub mod transport_health;
+pub mod trust;
 pub mod url_policy;
 pub mod webhook;
 

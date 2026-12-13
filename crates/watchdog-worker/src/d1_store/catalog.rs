@@ -1,7 +1,6 @@
 //! The published catalog revision. The document names bindings. It does not
 //! hold a sender secret.
 
-use watchdog_core::catalog::Runtime;
 use watchdog_core::catalog_book::{
     AuditRow, CatalogBook, CatalogSnapshot as BookSnapshot, CredentialRecord, DocumentChange,
     PlannedRevision, StoredRevision,
@@ -19,27 +18,43 @@ pub async fn publish_self_hosted(
     expected_active: Option<u64>,
     at: i64,
 ) -> Result<u64, StoreError> {
+    let policy =
+        watchdog_core::trust::RuntimePolicy::trusted(watchdog_core::catalog::Runtime::Cloudflare);
+    publish_catalog(db, document, expected_active, at, &policy).await
+}
+
+/// Publishes `document` under the process trust policy.
+pub async fn publish_catalog(
+    db: &D1Database,
+    document: &str,
+    expected_active: Option<u64>,
+    at: i64,
+    policy: &watchdog_core::trust::RuntimePolicy,
+) -> Result<u64, StoreError> {
     activate(
         db,
         DocumentChange::Publish { document },
         expected_active,
         at,
+        policy,
     )
     .await
 }
 
-/// Stores a new revision whose text is an older revision. The older row stays.
-pub async fn rollback_self_hosted(
+/// Publishes an older revision again under the process trust policy.
+pub async fn rollback_catalog(
     db: &D1Database,
     revision_id: u64,
     expected_active: Option<u64>,
     at: i64,
+    policy: &watchdog_core::trust::RuntimePolicy,
 ) -> Result<u64, StoreError> {
     activate(
         db,
         DocumentChange::Rollback { revision_id },
         expected_active,
         at,
+        policy,
     )
     .await
 }
@@ -49,8 +64,9 @@ async fn activate(
     change: DocumentChange<'_>,
     expected_active: Option<u64>,
     at: i64,
+    policy: &watchdog_core::trust::RuntimePolicy,
 ) -> Result<u64, StoreError> {
-    let prepared = prepare(db, change, expected_active, at).await?;
+    let prepared = prepare(db, change, expected_active, at, policy).await?;
     commit_plan(db, &prepared).await
 }
 
@@ -223,6 +239,8 @@ pub async fn stale_publisher_drill(
     let snapshot = catalog_snapshot(db).await?;
     let expected = (snapshot.fence.revision_id > 0).then_some(snapshot.fence.revision_id as u64);
     let base = publish_self_hosted(db, &base_doc, expected, at).await?;
+    let trusted =
+        watchdog_core::trust::RuntimePolicy::trusted(watchdog_core::catalog::Runtime::Cloudflare);
     let stale = prepare(
         db,
         DocumentChange::Publish {
@@ -230,6 +248,7 @@ pub async fn stale_publisher_drill(
         },
         Some(base),
         at + 1,
+        &trusted,
     )
     .await?;
     let second = publish_self_hosted(db, &second_doc, Some(base), at + 2).await?;
@@ -240,6 +259,7 @@ pub async fn stale_publisher_drill(
         DocumentChange::Rollback { revision_id: base },
         Some(third),
         at + 4,
+        &trusted,
     )
     .await?;
     let _later = publish_self_hosted(db, &later_doc, Some(third), at + 5).await?;
@@ -581,6 +601,7 @@ async fn prepare(
     change: DocumentChange<'_>,
     expected_active: Option<u64>,
     at: i64,
+    policy: &watchdog_core::trust::RuntimePolicy,
 ) -> Result<PreparedPublish, StoreError> {
     let store = D1Store::new(db);
     let head = store
@@ -614,15 +635,9 @@ async fn prepare(
             document: as_text(&row["document"]),
         });
     }
-    let planned = CatalogBook::plan_self_hosted(
-        revisions,
-        active,
-        change,
-        expected_active,
-        at,
-        Runtime::Cloudflare,
-    )
-    .map_err(StoreError::Database)?;
+    let planned =
+        CatalogBook::plan_publication(revisions, active, change, expected_active, at, policy)
+            .map_err(StoreError::Database)?;
     let seq_row = store
         .first(
             "SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM catalog_audits",

@@ -35,7 +35,7 @@ Caps, checked when the catalog is validated or when a hosted probe runs:
 | Notification recipients | 3 when `HOSTED_INSTANCE=true` |
 | Retention recorded for the instance | 14 days |
 
-`HOSTED_INSTANCE=true` also refuses a private-network probe and does not follow redirects. The production Worker does not set that variable. Private addresses, metadata hosts, and a DNS answer that mixes a public address with a private one stay blocked for every public probe.
+`HOSTED_INSTANCE=true` also refuses a private-network probe and does not follow redirects. The production Worker does not set that variable. The Worker and the native process load it through their configuration lists, and a catalog cannot turn it off. Private addresses, metadata hosts, and a DNS answer that mixes a public address with a private one stay blocked for every public probe. On Cloudflare a hosted probe also rejects a hostname target.
 
 ## Trust
 

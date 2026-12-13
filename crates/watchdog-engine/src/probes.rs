@@ -218,6 +218,9 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
         hosted,
     } = *context;
     let timeout_ms = budget.default_timeout_ms;
+    if hosted && !watchdog_core::hosted::kind_allowed(monitor.kind.as_str()) {
+        return misconfigured("This check kind is outside the hosted limit.", None);
+    }
     match monitor.kind {
         watchdog_core::CheckKind::Tcp
         | watchdog_core::CheckKind::Dns
@@ -618,7 +621,10 @@ async fn run_http<H: HttpClient>(
             None,
         );
     }
-    if hosted && spec.url_var.starts_with("OPERATOR_URL_") && !pins_dns {
+    if url.contains("nsec1") {
+        return misconfigured("The probe would send a credential.", None);
+    }
+    if hosted && !pins_dns {
         let named = url::Url::parse(url)
             .ok()
             .and_then(|parsed| parsed.host_str().map(str::to_string))
@@ -814,6 +820,9 @@ async fn fetch_checked<H: HttpClient>(
         ("accept".to_string(), "application/json".to_string()),
         ("cache-control".to_string(), "no-cache".to_string()),
     ]);
+    if bearer.contains("nsec1") {
+        return misconfigured("The probe would send a credential.", None);
+    }
     if !bearer.is_empty() {
         headers.insert("authorization".to_string(), format!("Bearer {bearer}"));
     }
@@ -2635,6 +2644,171 @@ mod tests {
         assert_eq!(check.status, MonitorStatus::Misconfigured);
         assert!(check.summary.contains("hosted probe"));
         assert_eq!(http.requests.borrow().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_loaded_hosted_policy_reaches_probe_dispatch() {
+        let present = |key: &str| match key {
+            "HOSTED_INSTANCE" => Some("true".to_string()),
+            "CHECK_CONCURRENCY" => Some("6".to_string()),
+            "PRIVATE_NETWORK_PROFILE" => Some("true".to_string()),
+            "WATCHDOG_REVISION" => Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+            "WATCHDOG_RUNTIME" => Some("native".to_string()),
+            "ORDERS_URL" => Some("https://example.com/ready".to_string()),
+            _ => None,
+        };
+        let mut vars = watchdog_core::trust::retain_process_bindings(present);
+        assert!(!vars.contains_key("ORDERS_URL"));
+        watchdog_core::trust::stamp_runtime(&mut vars, watchdog_core::catalog::Runtime::Cloudflare);
+        let mut overlay = std::collections::BTreeMap::new();
+        overlay.insert("HOSTED_INSTANCE".into(), "false".into());
+        overlay.insert("WATCHDOG_RUNTIME".into(), "native".into());
+        overlay.insert("PRIVATE_NETWORK_PROFILE".into(), "true".into());
+        overlay.insert("CHECK_CONCURRENCY".into(), "6".into());
+        overlay.insert(
+            "WATCHDOG_REVISION".into(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        );
+        overlay.insert("ORDERS_URL".into(), "https://example.com/ready".into());
+        let mut credentials = std::collections::HashMap::new();
+        credentials.insert(
+            "cred-sender-orders".into(),
+            "nsec1examplekeymaterial".into(),
+        );
+        overlay.insert("ORDERS_URL".into(), "cred-sender-orders".into());
+        let resolved = |key: &str| {
+            watchdog_core::operator::resolve_setting(
+                key,
+                &|name| vars.get(name).cloned().unwrap_or_default(),
+                &overlay,
+                &credentials,
+            )
+        };
+        let settings = watchdog_core::settings::load_settings(|key: &str| resolved(key));
+        assert!(settings.hosted);
+        assert!(!settings.pins_dns);
+        assert!(!settings.private_network);
+        assert_eq!(
+            settings.concurrency,
+            i64::from(watchdog_core::hosted::LIMITS.max_concurrency)
+        );
+        assert_eq!(
+            settings.build_id,
+            "0123456789abcdef0123456789abcdef01234567"
+        );
+        assert!(resolved("ORDERS_URL").is_empty());
+        assert!(!resolved("ORDERS_URL").contains("nsec1"));
+
+        let mut spec = plain_spec();
+        spec.url_var = "ORDERS_URL".into();
+        spec.bearer_secret = None;
+        spec.expected_path = "/ready".into();
+        let budget = ProbeBudget {
+            default_timeout_ms: 1_000,
+            cycle_remaining_ms: 5_000,
+        };
+        for target in [
+            "https://example.com/ready",
+            "https://127.0.0.1/ready",
+            "https://169.254.169.254/ready",
+            "https://metadata.google.internal/ready",
+            "http://169.254.169.254/latest",
+            "https://orders.example/ready",
+        ] {
+            let http = scripted([]);
+            let check = run_http(
+                &spec,
+                target,
+                settings.private_network,
+                settings.pins_dns,
+                budget,
+                &|_| String::new(),
+                &http,
+                settings.hosted,
+            )
+            .await;
+            assert_eq!(
+                check.status,
+                MonitorStatus::Misconfigured,
+                "{target}: {}",
+                check.summary
+            );
+            assert!(http.requests.borrow().is_empty(), "{target}");
+        }
+
+        let http = scripted([Ok(ProbeResponse {
+            status: 302,
+            headers: HashMap::from([("location".into(), "https://evil.example/ready".into())]),
+            body: Vec::new(),
+            too_large: false,
+        })]);
+        let redirected = run_http(
+            &spec,
+            "https://1.1.1.1/ready",
+            settings.private_network,
+            settings.pins_dns,
+            budget,
+            &|_| String::new(),
+            &http,
+            settings.hosted,
+        )
+        .await;
+        assert_eq!(redirected.status, MonitorStatus::Misconfigured);
+        assert!(redirected.summary.contains("hosted probe"));
+        assert_eq!(http.requests.borrow().len(), 1);
+
+        let mut tcp = monitor_by_id("sfs-blastr").unwrap();
+        tcp.kind = watchdog_core::CheckKind::Tcp;
+        tcp.http = None;
+        tcp.net = Some(watchdog_core::NetCheckSpec::Tcp(
+            watchdog_core::TcpCheckSpec {
+                address_var: "ORDERS_ADDRESS".into(),
+                timeout_ms: None,
+            },
+        ));
+        let http = scripted([]);
+        let blocked = probe_monitor(
+            &tcp,
+            &|_| "example.com:443".into(),
+            &ProbeContext {
+                private_network: settings.private_network,
+                budget,
+                now: 0,
+                stale_seconds: settings.stale_seconds,
+                progress_seconds: settings.progress_seconds,
+                heartbeat: None,
+                dns_resolver: &settings.dns_resolver,
+                pins_dns: settings.pins_dns,
+                hosted: settings.hosted,
+            },
+            &http,
+        )
+        .await;
+        assert_eq!(blocked.status, MonitorStatus::Misconfigured);
+        assert!(http.requests.borrow().is_empty());
+
+        let keys: Vec<_> = (0..4)
+            .map(|_| nostr::prelude::Keys::generate().public_key().to_hex())
+            .collect();
+        let listed = keys
+            .iter()
+            .map(|hex| format!("\"{hex}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let recipients = format!(r#"{{"orders":[{listed}]}}"#);
+        let fanout = crate::nip17::authorized_recipients(
+            &|key| {
+                if key == "PROJECT_RECIPIENTS" {
+                    return recipients.clone();
+                }
+                if watchdog_core::trust::process_owned(key) {
+                    return resolved(key);
+                }
+                String::new()
+            },
+            "orders",
+        );
+        assert_eq!(fanout, Err("recipient_limit"));
     }
 
     #[tokio::test]

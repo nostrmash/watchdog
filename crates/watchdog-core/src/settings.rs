@@ -64,6 +64,11 @@ pub struct Settings {
     pub public_status_page: bool,
     /// The heading of the public status page.
     pub public_status_title: String,
+    /// This process is a hosted customer instance. Loaded from the process
+    /// policy, not from a catalog overlay.
+    pub hosted: bool,
+    /// False on Cloudflare, which cannot pin a DNS answer.
+    pub pins_dns: bool,
 }
 
 /// Answers the JSON form of DNS over HTTPS.
@@ -89,7 +94,7 @@ pub fn load_settings(get: impl Fn(&str) -> String) -> Settings {
     Settings {
         enabled: get("WATCHDOG_ENABLED") != "false",
         alerts_enabled: get("ALERTS_ENABLED") != "false",
-        concurrency: clamp_i64(read_int(&get, "CHECK_CONCURRENCY", 4), 1, 6),
+        concurrency: crate::trust::concurrency_limit(&get),
         timeout_ms: clamp_i64(read_int(&get, "CHECK_TIMEOUT_MS", 5000), 1000, 15000),
         failure_threshold: if failure.is_empty() {
             None
@@ -154,7 +159,7 @@ pub fn load_settings(get: impl Fn(&str) -> String) -> Settings {
                 value
             }
         },
-        private_network: get("PRIVATE_NETWORK_PROFILE") == "true",
+        private_network: !crate::trust::selected(&get) && get("PRIVATE_NETWORK_PROFILE") == "true",
         dns_resolver: {
             let value = get("DNS_RESOLVER_URL");
             if value.is_empty() {
@@ -185,6 +190,8 @@ pub fn load_settings(get: impl Fn(&str) -> String) -> Settings {
         dashboard: get("DASHBOARD_ENABLED") != "false",
         public_status_page: get("PUBLIC_STATUS_PAGE") == "true",
         public_status_title: page_title(&get("PUBLIC_STATUS_TITLE")),
+        hosted: crate::trust::selected(&get),
+        pins_dns: get("WATCHDOG_RUNTIME") != "cloudflare",
     }
 }
 
@@ -240,6 +247,10 @@ pub struct TransportRoute {
 pub const CONFIG_KEYS: &[&str] = &[
     // The deploy uploads this. It is the executing revision, not an operator setting.
     "WATCHDOG_REVISION",
+    "WATCHDOG_RUNTIME",
+    "HOSTED_INSTANCE",
+    "WATCHDOG_OPERATOR_TRUST",
+    "HOSTED_ISSUED_CREDENTIALS",
     "WATCHDOG_ENABLED",
     "ALERTS_ENABLED",
     "ENABLE_MARMOT",
@@ -1154,6 +1165,10 @@ mod tests {
         assert!(CONFIG_KEYS.contains(&"STATUS_READ_TOKEN"));
         assert!(CONFIG_KEYS.contains(&"STATUS_SIGNING_SECRET"));
         assert!(CONFIG_KEYS.contains(&"WATCHDOG_REVISION"));
+        assert!(CONFIG_KEYS.contains(&"HOSTED_INSTANCE"));
+        assert!(CONFIG_KEYS.contains(&"WATCHDOG_OPERATOR_TRUST"));
+        assert!(CONFIG_KEYS.contains(&"HOSTED_ISSUED_CREDENTIALS"));
+        assert!(CONFIG_KEYS.contains(&"WATCHDOG_RUNTIME"));
         let sha = "0123456789abcdef0123456789abcdef01234567";
         assert_eq!(
             load_settings(|key| if key == "WATCHDOG_REVISION" {

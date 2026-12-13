@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 use watchdog_core::clock::SystemClock;
-use watchdog_core::settings::{config_alias, load_settings, marmot_enabled_for, CONFIG_KEYS};
+use watchdog_core::settings::{config_alias, load_settings, marmot_enabled_for};
 use watchdog_engine::{
     handle, page, run_update_cycle, ApiRequest, Engine, Page, PublicStatusCache,
 };
@@ -448,6 +448,7 @@ fn install_catalog(
     revision_id: Option<i64>,
     stored: Option<&str>,
     base: Option<&str>,
+    policy: &watchdog_core::trust::RuntimePolicy,
 ) -> Result<()> {
     let mut cache = catalog_cache()
         .lock()
@@ -463,10 +464,11 @@ fn install_catalog(
             "stored catalog revision is empty".into(),
         ));
     }
-    watchdog_core::catalog::reload_layered(
+    watchdog_core::catalog::reload_layered_for(
         stored,
         base,
         watchdog_core::catalog::Runtime::Cloudflare,
+        policy,
     )
     .map_err(worker::Error::RustError)?;
     *cache = Some(InstalledCatalog {
@@ -498,7 +500,43 @@ async fn authority_notifier(env: &Env, db: &worker::D1Database) -> Option<Worker
     })
 }
 
+fn binding(env: &Env, key: &str) -> Option<String> {
+    if let Ok(secret) = env.secret(key) {
+        return Some(secret.to_string());
+    }
+    if let Ok(value) = env.var(key) {
+        return Some(value.to_string());
+    }
+    None
+}
+
+pub(super) fn process_vars(env: &Env) -> HashMap<String, String> {
+    let mut vars = watchdog_core::trust::retain_process_bindings(|key| binding(env, key));
+    for key in ["STATUS_READER_TOKEN", "STATUS_SIGNING_KEY"] {
+        if let Some(value) = binding(env, key) {
+            if let Some(canonical) = config_alias(key) {
+                vars.entry(canonical.to_string()).or_insert(value);
+            }
+        }
+    }
+    watchdog_core::trust::stamp_runtime(&mut vars, watchdog_core::catalog::Runtime::Cloudflare);
+    vars
+}
+
+pub(super) fn process_policy(env: &Env) -> watchdog_core::trust::RuntimePolicy {
+    let vars = process_vars(env);
+    watchdog_core::trust::RuntimePolicy::load(
+        |key| vars.get(key).cloned().unwrap_or_default(),
+        watchdog_core::catalog::Runtime::Cloudflare,
+    )
+}
+
 async fn read_config(env: &Env) -> Result<RuntimeConfig> {
+    let mut vars = process_vars(env);
+    let policy = watchdog_core::trust::RuntimePolicy::load(
+        |key| vars.get(key).cloned().unwrap_or_default(),
+        watchdog_core::catalog::Runtime::Cloudflare,
+    );
     let environment = environment_catalog(env)?;
     let published = published_revision(env).await?;
     let revision_id = (published.fence.revision_id != 0).then_some(published.fence.revision_id);
@@ -508,11 +546,9 @@ async fn read_config(env: &Env) -> Result<RuntimeConfig> {
         revision_id,
         published.document.as_deref(),
         environment.as_deref(),
+        &policy,
     )?;
-    let mut vars = HashMap::new();
-    let mut keys: std::collections::BTreeSet<String> =
-        CONFIG_KEYS.iter().map(|s| s.to_string()).collect();
-    keys.extend(["STATUS_READER_TOKEN".into(), "STATUS_SIGNING_KEY".into()]);
+    let mut keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if !watchdog_core::catalog::uses_builtin_catalog() {
         for p in watchdog_core::catalog::projects() {
             keys.insert(p.sender_secret.into());
@@ -540,6 +576,9 @@ async fn read_config(env: &Env) -> Result<RuntimeConfig> {
         }
     }
     for key in keys {
+        if watchdog_core::trust::process_owned(&key) {
+            continue;
+        }
         let value = if let Ok(secret) = env.secret(&key) {
             secret.to_string()
         } else if let Ok(value) = env.var(&key) {

@@ -163,9 +163,10 @@ async fn publish_catalog(
             Json(json!({"error":"invalid_catalog_revision"})),
         );
     };
+    let policy = crate::config::runtime_policy(&state.vars);
     match state
         .store
-        .publish_self_hosted(document, expected, now_ms())
+        .publish_catalog(document, expected, now_ms(), &policy)
     {
         Ok(revision) => install_published(&state, revision),
         Err(error) => catalog_failure(error),
@@ -201,9 +202,10 @@ async fn rollback_catalog(
             Json(json!({"error":"invalid_catalog_revision"})),
         );
     };
+    let policy = crate::config::runtime_policy(&state.vars);
     match state
         .store
-        .rollback_self_hosted(revision, expected, now_ms())
+        .rollback_catalog(revision, expected, now_ms(), &policy)
     {
         Ok(revision) => install_published(&state, revision),
         Err(error) => catalog_failure(error),
