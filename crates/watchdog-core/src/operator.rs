@@ -906,6 +906,7 @@ impl LayerMonitor {
             nostr: None,
             blossom: None,
             chain: None,
+            esplora: None,
             version_vendor: None,
             public: false,
         }

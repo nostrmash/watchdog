@@ -88,6 +88,7 @@ fn first_check(kind: IncidentKind, probe: CheckKind) -> &'static str {
             "Check that the Lightning node answers getinfo. This check does not pay."
         }
         (_, CheckKind::Electrum) => "Check that the Electrum server answers server.version.",
+        (_, CheckKind::Esplora) => "Check the Esplora tip height and how old that block is.",
     }
 }
 

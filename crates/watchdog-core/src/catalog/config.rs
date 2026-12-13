@@ -7,8 +7,9 @@ use serde_json::Value;
 
 use crate::{
     BlossomSpec, ChainCheckSpec, CheckKind, DependencyCheck, DnsCheckSpec, DnsRecordType,
-    ElectrumSpec, HttpCheckSpec, JsonPredicate, LightningSpec, LivenessFallback, MonitorDefinition,
-    NetCheckSpec, NostrRelaySpec, ProjectDefinition, Severity, TcpCheckSpec, TlsCheckSpec,
+    ElectrumSpec, EsploraSpec, HttpCheckSpec, JsonPredicate, LightningSpec, LivenessFallback,
+    MonitorDefinition, NetCheckSpec, NostrRelaySpec, ProjectDefinition, Severity, TcpCheckSpec,
+    TlsCheckSpec,
 };
 
 /// Where the catalog will run. Some check kinds need a runtime that can open
@@ -94,6 +95,7 @@ struct Monitor {
     blossom: Option<Blossom>,
     lightning: Option<Lightning>,
     electrum: Option<Electrum>,
+    esplora: Option<Esplora>,
 }
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
@@ -109,6 +111,7 @@ enum Kind {
     Blossom,
     Lightning,
     Electrum,
+    Esplora,
 }
 
 impl Kind {
@@ -124,6 +127,7 @@ impl Kind {
             Self::Blossom => "blossom",
             Self::Lightning => "lightning",
             Self::Electrum => "electrum",
+            Self::Esplora => "esplora",
         }
     }
 }
@@ -220,6 +224,15 @@ struct Lightning {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Electrum {
     address_var: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Esplora {
+    url_var: String,
+    /// A tip older than this many seconds is degraded. Default is 90 minutes.
+    #[serde(default)]
+    max_tip_age_seconds: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -502,6 +515,7 @@ impl Config {
                 (m.blossom.is_some(), m.kind == Kind::Blossom),
                 (m.lightning.is_some(), m.kind == Kind::Lightning),
                 (m.electrum.is_some(), m.kind == Kind::Electrum),
+                (m.esplora.is_some(), m.kind == Kind::Esplora),
             ];
             if sections.iter().any(|(present, wanted)| present != wanted) {
                 return Err(format!(
@@ -654,7 +668,13 @@ impl Config {
                 }) && m
                     .electrum
                     .as_ref()
-                    .is_none_or(|server| target(&server.address_var));
+                    .is_none_or(|server| target(&server.address_var))
+                    && m.esplora.as_ref().is_none_or(|esplora| {
+                        target(&esplora.url_var)
+                            && esplora
+                                .max_tip_age_seconds
+                                .is_none_or(|age| (60..=86_400).contains(&age))
+                    });
             if !valid_net {
                 return Err(format!(
                     "invalid {} settings for monitor {}",
@@ -703,6 +723,9 @@ impl Config {
                 if !relay.identity_var.is_empty() {
                     names.push(relay.identity_var.as_str());
                 }
+            }
+            if let Some(esplora) = &monitor.esplora {
+                names.push(esplora.url_var.as_str());
             }
             if let Some(blob) = &monitor.blossom {
                 names.push(blob.url_var.as_str());
@@ -757,6 +780,7 @@ impl Monitor {
             Kind::Blossom => CheckKind::Blossom,
             Kind::Lightning => CheckKind::Lightning,
             Kind::Electrum => CheckKind::Electrum,
+            Kind::Esplora => CheckKind::Esplora,
         };
         let http = self.http.as_ref().map(|spec| HttpCheckSpec {
             url_var: text(&spec.url_var),
@@ -846,6 +870,10 @@ impl Monitor {
             upload: blob.upload,
             identity_var: text(&blob.identity_var),
         });
+        let esplora = self.esplora.as_ref().map(|esplora| EsploraSpec {
+            url_var: text(&esplora.url_var),
+            max_tip_age_seconds: esplora.max_tip_age_seconds.unwrap_or(5_400),
+        });
         MonitorDefinition {
             id: text(&self.id),
             project_id: text(&self.project),
@@ -866,6 +894,7 @@ impl Monitor {
             nostr,
             blossom,
             chain,
+            esplora,
             version_vendor: None,
             public: self.public,
         }
@@ -1424,6 +1453,31 @@ mod tests {
             Config::parse(&raw, Runtime::Cloudflare).err().unwrap(),
             "monitor shop-check uses tls_expiry, which only the native runtime supports"
         );
+    }
+
+    #[test]
+    fn an_esplora_check_names_the_server_and_limits_the_tip_age() {
+        let tip = definition(
+            "esplora",
+            r#""esplora": {"urlVar": "ESPLORA_URL", "maxTipAgeSeconds": 7200}"#,
+            Runtime::Cloudflare,
+        );
+        assert_eq!(
+            tip.esplora,
+            Some(EsploraSpec {
+                url_var: "ESPLORA_URL".into(),
+                max_tip_age_seconds: 7_200,
+            })
+        );
+        let hurried = catalog(&monitor(
+            "esplora",
+            r#""esplora": {"urlVar": "ESPLORA_URL", "maxTipAgeSeconds": 10}"#,
+        ));
+        let error = match Config::parse(&hurried, Runtime::Native) {
+            Ok(_) => panic!("a tip age under a minute was accepted"),
+            Err(error) => error,
+        };
+        assert!(error.contains("esplora"), "{error}");
     }
 
     #[test]

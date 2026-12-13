@@ -10,11 +10,12 @@ use watchdog_core::classify::{
 use watchdog_core::clock::system_unix_ms;
 use watchdog_core::domain::{
     check_result, misconfigured, network_failure, unknown_result, BlossomSpec, ChainCheckSpec,
-    CheckResult, HttpCheckSpec, MonitorDefinition, MonitorStatus, NetCheckSpec, NostrRelaySpec,
+    CheckResult, EsploraSpec, HttpCheckSpec, MonitorDefinition, MonitorStatus, NetCheckSpec,
+    NostrRelaySpec,
 };
 use watchdog_core::heartbeat::{evaluate_heartbeat, HeartbeatRow};
 use watchdog_core::http_judge::{judge_http, HttpObservation};
-use watchdog_core::protocol::{judge_relay_session, nip11_auth_required};
+use watchdog_core::protocol::{judge_esplora_tip, judge_relay_session, nip11_auth_required};
 use watchdog_core::redact::safe_version;
 use watchdog_core::url_policy::{assert_probe_url, workers_websocket_url, UrlPolicy};
 use watchdog_store::HeartbeatStored;
@@ -391,7 +392,206 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
             };
             run_electrum(&get(&spec.address_var), private_network, timeout_ms, http).await
         }
+        watchdog_core::CheckKind::Esplora => {
+            let Some(spec) = &monitor.esplora else {
+                return unknown_result("This monitor kind is not implemented.", "schema", None);
+            };
+            run_esplora(
+                spec,
+                &get(&spec.url_var),
+                now,
+                private_network,
+                timeout_ms,
+                http,
+            )
+            .await
+        }
     }
+}
+
+/// Reads the Esplora tip and the age of that one block.
+/// The routes are fixed. An address or transaction path is refused before any request.
+async fn run_esplora<H: HttpClient>(
+    spec: &EsploraSpec,
+    url: &str,
+    now_ms: i64,
+    private_network: bool,
+    timeout_ms: i64,
+    http: &H,
+) -> CheckResult {
+    let root = match esplora_root(url, private_network) {
+        Ok(root) => root,
+        Err(result) => return result,
+    };
+    let Ok(height_url) = root.join("blocks/tip/height") else {
+        return misconfigured("The Esplora server URL failed the outbound policy.", None);
+    };
+    let started = system_unix_ms();
+    let height = match esplora_get(http, height_url.as_str(), private_network, timeout_ms, 32).await
+    {
+        Ok(response) => response,
+        Err(error) => return network_failure(&error, "", system_unix_ms().saturating_sub(started)),
+    };
+    let latency = system_unix_ms().saturating_sub(started);
+    let Some(height_text) = esplora_text(&height) else {
+        return esplora_transport(&height, latency);
+    };
+    if tip_number(&height_text).is_none() {
+        return judge_esplora_tip(
+            &height_text,
+            "",
+            b"{}",
+            0,
+            spec.max_tip_age_seconds,
+            latency,
+        );
+    }
+    let Ok(hash_url) = root.join("blocks/tip/hash") else {
+        return misconfigured("The Esplora server URL failed the outbound policy.", None);
+    };
+    let hash = match esplora_get(http, hash_url.as_str(), private_network, timeout_ms, 80).await {
+        Ok(response) => response,
+        Err(error) => return network_failure(&error, "", latency),
+    };
+    let Some(hash_text) = esplora_text(&hash) else {
+        return esplora_transport(&hash, latency);
+    };
+    let hash_id = hash_text.trim().to_ascii_lowercase();
+    if !is_sha256(&hash_id) {
+        return judge_esplora_tip(
+            &height_text,
+            &hash_id,
+            b"{}",
+            0,
+            spec.max_tip_age_seconds,
+            latency,
+        );
+    }
+    let Ok(block_url) = root.join(&format!("block/{hash_id}")) else {
+        return misconfigured("The Esplora server URL failed the outbound policy.", None);
+    };
+    let block = match esplora_get(
+        http,
+        block_url.as_str(),
+        private_network,
+        timeout_ms,
+        65_536,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => return network_failure(&error, "", latency),
+    };
+    let Some(block_body) = esplora_bytes(&block) else {
+        return esplora_transport(&block, latency);
+    };
+    judge_esplora_tip(
+        &height_text,
+        &hash_id,
+        block_body,
+        now_ms / 1000,
+        spec.max_tip_age_seconds,
+        latency,
+    )
+}
+
+fn esplora_root(url: &str, private_network: bool) -> Result<url::Url, CheckResult> {
+    if url.is_empty() {
+        return Err(misconfigured("The Esplora server is not configured.", None));
+    }
+    let Ok(parsed) = probe_target(url, private_network) else {
+        return Err(misconfigured(
+            "The Esplora server URL failed the outbound policy.",
+            None,
+        ));
+    };
+    if parsed.scheme() != "https" {
+        return Err(misconfigured("The Esplora server must use https.", None));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(misconfigured(
+            "The Esplora server URL must not carry a query.",
+            None,
+        ));
+    }
+    for segment in parsed
+        .path()
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+    {
+        let lower = segment.to_ascii_lowercase();
+        if matches!(lower.as_str(), "address" | "tx" | "txs" | "scripthash") || is_sha256(segment) {
+            return Err(misconfigured(
+                "The Esplora check reads the tip. It does not look up an address or a transaction.",
+                None,
+            ));
+        }
+    }
+    let mut root = parsed;
+    let path = root.path().trim_end_matches('/');
+    root.set_path(&format!("{path}/"));
+    Ok(root)
+}
+
+fn tip_number(body: &str) -> Option<&str> {
+    let height = body.trim();
+    if height.is_empty() || height.len() > 10 || !height.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    height.parse::<u64>().ok().filter(|value| *value > 0)?;
+    Some(height)
+}
+
+fn esplora_text(response: &ProbeResponse) -> Option<String> {
+    if response.status != 200 || response.too_large {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&response.body).into_owned())
+}
+
+fn esplora_bytes(response: &ProbeResponse) -> Option<&[u8]> {
+    if response.status != 200 || response.too_large {
+        return None;
+    }
+    Some(&response.body)
+}
+
+fn esplora_transport(response: &ProbeResponse, latency: i64) -> CheckResult {
+    if response.too_large {
+        return check_result(
+            MonitorStatus::Down,
+            Some("response_limit"),
+            "The Esplora response is larger than the check allows.",
+            Some(latency),
+            None,
+        );
+    }
+    check_result(
+        MonitorStatus::Down,
+        Some("http"),
+        "The Esplora tip request did not succeed.",
+        Some(latency),
+        None,
+    )
+}
+
+async fn esplora_get<H: HttpClient>(
+    http: &H,
+    url: &str,
+    private_network: bool,
+    timeout_ms: i64,
+    max_bytes: usize,
+) -> Result<ProbeResponse, String> {
+    http.send(ProbeRequest {
+        method: "GET",
+        url: url.to_string(),
+        headers: HashMap::new(),
+        body: Vec::new(),
+        timeout: Duration::from_millis(timeout_ms.max(1) as u64),
+        max_bytes,
+        allow_private: private_network,
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2624,6 +2824,72 @@ mod tests {
         assert_eq!(requests.len(), 1);
     }
 
+    #[tokio::test]
+    async fn an_esplora_check_reads_only_the_tip_and_stops_when_the_height_is_not_a_number() {
+        let hash = "ab".repeat(32);
+        let block = format!(r#"{{"id":"{hash}","timestamp":1700000000}}"#);
+        let mut monitor = protocol_monitor(watchdog_core::CheckKind::Esplora, None, None);
+        monitor.esplora = Some(EsploraSpec {
+            url_var: "ESPLORA_URL".into(),
+            max_tip_age_seconds: 5_400,
+        });
+        let get = |key: &str| {
+            if key == "ESPLORA_URL" {
+                "https://esplora.example/api".into()
+            } else {
+                String::new()
+            }
+        };
+        let mut context = protocol_context();
+        context.now = 1_700_000_100_000;
+        let http = scripted([
+            response(200, "800000"),
+            response(200, &hash),
+            response(200, &block),
+        ]);
+        let result = probe_monitor(&monitor, &get, &context, &http).await;
+        assert_eq!(result.status, MonitorStatus::Healthy);
+        assert!(result.summary.contains("800000"));
+        assert!(result.summary.contains("1 minute"));
+        assert!(!result.summary.contains(&hash));
+        let urls: Vec<_> = http
+            .requests
+            .borrow()
+            .iter()
+            .map(|request| request.url.clone())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://esplora.example/api/blocks/tip/height".to_string(),
+                "https://esplora.example/api/blocks/tip/hash".to_string(),
+                format!("https://esplora.example/api/block/{hash}"),
+            ]
+        );
+
+        let address = scripted([response(200, "800000")]);
+        let lookup = |_: &str| "https://esplora.example/address/bc1qexample".to_string();
+        let refused = probe_monitor(&monitor, &lookup, &context, &address).await;
+        assert_eq!(refused.status, MonitorStatus::Misconfigured);
+        assert!(refused.summary.contains("does not look up"));
+        assert!(address.requests.borrow().is_empty());
+
+        let broken = scripted([response(200, "nope")]);
+        let early = probe_monitor(&monitor, &get, &context, &broken).await;
+        assert_eq!(early.error_class.as_deref(), Some("protocol"));
+        assert_eq!(broken.requests.borrow().len(), 1);
+
+        let old = format!(r#"{{"id":"{hash}","timestamp":1600000000}}"#);
+        let lagged = scripted([
+            response(200, "800000"),
+            response(200, &hash),
+            response(200, &old),
+        ]);
+        let stale = probe_monitor(&monitor, &get, &context, &lagged).await;
+        assert_eq!(stale.error_class.as_deref(), Some("sync_lag"));
+        assert_eq!(lagged.requests.borrow().len(), 3);
+    }
+
     fn protocol_monitor(
         kind: watchdog_core::CheckKind,
         nostr: Option<NostrRelaySpec>,
@@ -2647,6 +2913,7 @@ mod tests {
             nostr,
             blossom,
             chain: None,
+            esplora: None,
             version_vendor: None,
             public: false,
         }
