@@ -167,6 +167,9 @@ pub(crate) struct ProbeContext<'a> {
     /// False on the Worker, which cannot pin a DNS answer. An operator URL
     /// that is still a name is not fetched there.
     pub pins_dns: bool,
+    /// A dedicated customer instance. Redirects are not followed, and a
+    /// private-network profile is refused.
+    pub hosted: bool,
 }
 
 /// Where an Alby Hub is and how to authenticate to it.
@@ -194,6 +197,7 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
         heartbeat,
         dns_resolver,
         pins_dns,
+        hosted,
     } = *context;
     let timeout_ms = budget.default_timeout_ms;
     match monitor.kind {
@@ -244,6 +248,7 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
                 budget,
                 &get,
                 http,
+                hosted,
             )
             .await
         }
@@ -349,6 +354,7 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_http<H: HttpClient>(
     spec: &HttpCheckSpec,
     url: &str,
@@ -357,9 +363,19 @@ async fn run_http<H: HttpClient>(
     budget: ProbeBudget,
     get: &impl Fn(&str) -> String,
     http: &H,
+    hosted: bool,
 ) -> CheckResult {
     if url.is_empty() {
         return misconfigured("The readiness URL is not configured.", None);
+    }
+    if hosted && private_network {
+        return misconfigured("A hosted instance cannot probe a private network.", None);
+    }
+    if hosted && spec.max_bytes > watchdog_core::hosted::LIMITS.max_response_bytes {
+        return misconfigured(
+            "The response cap is larger than a hosted instance allows.",
+            None,
+        );
     }
     if spec.url_var.starts_with("OPERATOR_URL_") && !pins_dns {
         let named = url::Url::parse(url)
@@ -402,10 +418,11 @@ async fn run_http<H: HttpClient>(
             &bearer,
             http,
             0,
+            hosted,
         )
         .await;
     }
-    run_budgeted(spec, target, private_network, budget, &bearer, http).await
+    run_budgeted(spec, target, private_network, budget, &bearer, http, hosted).await
 }
 
 /// The name summaries use for the service a check watches.
@@ -438,6 +455,7 @@ async fn run_budgeted<H: HttpClient>(
     budget: ProbeBudget,
     bearer: &str,
     http: &H,
+    hosted: bool,
 ) -> CheckResult {
     let subject = Subject(spec.service.as_deref());
     let full_timeout_ms = spec.timeout_ms.unwrap_or(budget.default_timeout_ms);
@@ -466,6 +484,7 @@ async fn run_budgeted<H: HttpClient>(
         bearer,
         http,
         0,
+        hosted,
     )
     .await;
     if matches!(
@@ -529,6 +548,7 @@ async fn run_budgeted<H: HttpClient>(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_checked<H: HttpClient>(
     spec: &HttpCheckSpec,
     target: url::Url,
@@ -537,6 +557,7 @@ async fn fetch_checked<H: HttpClient>(
     bearer: &str,
     http: &H,
     hop: u8,
+    hosted: bool,
 ) -> CheckResult {
     let started = system_unix_ms();
     let remaining_ms = timing
@@ -576,6 +597,12 @@ async fn fetch_checked<H: HttpClient>(
     let latency = watchdog_core::clock::system_unix_ms().saturating_sub(started);
     // A redirect is followed unless the catalog expects that status itself.
     if (300..400).contains(&response.status) && !spec.expected_statuses.contains(&response.status) {
+        if hosted {
+            return misconfigured(
+                "The readiness endpoint redirected. A hosted probe did not follow it.",
+                Some(latency),
+            );
+        }
         if !bearer.is_empty() {
             return misconfigured(
                 "The readiness endpoint redirected. The authenticated probe did not follow it.",
@@ -621,6 +648,7 @@ async fn fetch_checked<H: HttpClient>(
             bearer,
             http,
             hop + 1,
+            hosted,
         ))
         .await;
     }
@@ -1953,12 +1981,43 @@ mod tests {
             },
             &|_| "fixture".into(),
             &http,
+            false,
         )
         .await;
         assert_eq!(check.status, MonitorStatus::Misconfigured);
         let requests = http.requests.borrow();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].headers["authorization"], "Bearer fixture");
+    }
+
+    #[tokio::test]
+    async fn a_hosted_probe_does_not_follow_a_redirect() {
+        let mut spec = plain_spec();
+        spec.bearer_secret = None;
+        spec.expected_statuses = vec![200];
+        let http = scripted([Ok(ProbeResponse {
+            status: 302,
+            headers: HashMap::from([("location".into(), "https://orders.example/other".into())]),
+            body: Vec::new(),
+            too_large: false,
+        })]);
+        let check = run_http(
+            &spec,
+            "https://orders.example/ready",
+            false,
+            true,
+            ProbeBudget {
+                default_timeout_ms: 1_000,
+                cycle_remaining_ms: 5_000,
+            },
+            &|_| String::new(),
+            &http,
+            true,
+        )
+        .await;
+        assert_eq!(check.status, MonitorStatus::Misconfigured);
+        assert!(check.summary.contains("hosted probe"));
+        assert_eq!(http.requests.borrow().len(), 1);
     }
 
     async fn probe_spec(
@@ -1978,6 +2037,7 @@ mod tests {
             },
             &|_| String::new(),
             &http,
+            false,
         )
         .await;
         assert!(http.responses.borrow().is_empty());
@@ -2095,6 +2155,7 @@ mod tests {
                 heartbeat: None,
                 dns_resolver: "",
                 pins_dns: true,
+                hosted: false,
             },
             &http,
         )
@@ -2198,6 +2259,7 @@ mod tests {
                 heartbeat: None,
                 dns_resolver: "",
                 pins_dns: true,
+                hosted: false,
             },
             &http,
         )
@@ -2395,6 +2457,7 @@ mod tests {
             heartbeat: None,
             dns_resolver: "",
             pins_dns: true,
+            hosted: false,
         }
     }
 

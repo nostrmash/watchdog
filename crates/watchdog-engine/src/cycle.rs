@@ -405,6 +405,7 @@ where
             heartbeat: heartbeat.as_ref(),
             dns_resolver: &observation.settings.dns_resolver,
             pins_dns: (observation.get)("WATCHDOG_RUNTIME") != "cloudflare",
+            hosted: (observation.get)("HOSTED_INSTANCE") == "true",
         },
         observation.http,
     )

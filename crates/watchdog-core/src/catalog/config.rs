@@ -486,6 +486,30 @@ impl Config {
                     m.kind.name()
                 ));
             }
+            if matches!(trust, CatalogTrust::Hosted { .. }) {
+                if !crate::hosted::kind_allowed(m.kind.name()) {
+                    return Err(format!(
+                        "monitor {} uses {}, which a hosted instance cannot restrict yet",
+                        m.id,
+                        m.kind.name()
+                    ));
+                }
+                if m.interval_seconds < crate::hosted::LIMITS.min_interval_seconds {
+                    return Err(format!(
+                        "monitor {} is more frequent than a hosted instance allows",
+                        m.id
+                    ));
+                }
+                if m.http.as_ref().is_some_and(|http| {
+                    http.max_bytes
+                        .is_some_and(|limit| limit > crate::hosted::LIMITS.max_response_bytes)
+                }) {
+                    return Err(format!(
+                        "monitor {} asks for a larger response than a hosted instance allows",
+                        m.id
+                    ));
+                }
+            }
             if m.kind == Kind::TlsExpiry && runtime == Runtime::Cloudflare {
                 return Err(format!(
                     "monitor {} uses tls_expiry, which only the native runtime supports",
@@ -601,6 +625,11 @@ impl Config {
                 ));
             }
         }
+        if matches!(trust, CatalogTrust::Hosted { .. })
+            && config.monitors.len() > crate::hosted::LIMITS.max_monitors
+        {
+            return Err("a hosted instance has too many monitors".into());
+        }
         if matches!(trust, CatalogTrust::Hosted { .. }) {
             for reference in config.references() {
                 reject_reference(reference, trust)?;
@@ -658,6 +687,9 @@ pub fn validate_catalog(
     trust: CatalogTrust<'_>,
 ) -> Result<(), String> {
     if crate::operator::is_operator_layer(raw) {
+        if matches!(trust, CatalogTrust::Hosted { .. }) {
+            return Err("a hosted instance does not accept an operator layer".into());
+        }
         return crate::operator::validate_layer(raw, runtime);
     }
     Config::parse_with(raw, runtime, trust).map(|_| ())
