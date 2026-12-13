@@ -1592,7 +1592,7 @@ mod tests {
             .bindings
             .insert("WATCHDOG_REVISION".into(), sha.into());
         assert_eq!(
-            check_layer(&layer, Runtime::Native, &[]).unwrap_err(),
+            check_layer(&layer, Runtime::Native, &[], OperatorTrust::Trusted).unwrap_err(),
             "binding is invalid"
         );
     }
