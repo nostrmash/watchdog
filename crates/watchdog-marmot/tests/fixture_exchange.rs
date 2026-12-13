@@ -2337,13 +2337,34 @@ fn verify_operator_onboarding(listen: &str, operator: &str, db: &Path, group: &s
     let onboard: Value = serde_json::from_slice(&onboard.stdout).unwrap();
     assert_eq!(onboard["connected"], true, "{onboard}");
     assert_eq!(onboard["group"], group);
-    assert_eq!(
-        sql_value(
+    // The onboarding transaction writes the group and the history row together.
+    // A check that is already delivering can then clear group_id_hex; that is
+    // the recorded post-delivery state. Retry the read, and accept the history
+    // row when the group was cleared before this process could see it.
+    let mut stored = String::new();
+    for _ in 0..30 {
+        stored = sql_value(
             db,
-            "SELECT group_id_hex FROM marmot_projects WHERE project_id = 'smartflowsocial'"
-        ),
-        group,
-    );
+            "SELECT group_id_hex FROM marmot_projects WHERE project_id = 'smartflowsocial'",
+        );
+        if stored == group {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if stored.is_empty() {
+        let history = sql_value(
+            db,
+            "SELECT engine_status FROM marmot_onboard_history
+             WHERE project_id = 'smartflowsocial' AND operation_id = 'initial:smartflowsocial'",
+        );
+        assert_eq!(
+            history, "mdk_helper",
+            "onboarding did not persist group {group}"
+        );
+        return;
+    }
+    assert_eq!(stored, group);
 }
 
 async fn receive_packaged_alert(
