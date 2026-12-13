@@ -147,6 +147,9 @@ jobs:
           sha256sum "watchdog-linux-${ARCH}.tar.gz" > "watchdog-linux-${ARCH}.sha256"
       - name: Push this architecture
         env:
+          # The build step's ARCH does not carry into this shell. set -u
+          # expands ${ARCH} for the digest file after the image is pushed.
+          ARCH: ${{ matrix.arch }}
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.qualify.outputs.tag }}
         run: |
