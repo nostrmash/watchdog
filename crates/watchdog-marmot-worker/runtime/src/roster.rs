@@ -77,6 +77,19 @@ fn phase_for(binding: &AccountBinding, group_hex: &str) -> (TransitionPhase, boo
     (phase, on_source)
 }
 
+/// A conversation migration qualifies its candidate before cutover. That
+/// candidate is not the active group yet, and it is not a roster change.
+fn pending_migration_target(binding: &AccountBinding, group_hex: &str) -> bool {
+    let Some(active) = binding.group_id_hex.as_deref() else {
+        return false;
+    };
+    binding.migrations.values().any(|row| {
+        row.pending()
+            && row.source_group.eq_ignore_ascii_case(active)
+            && row.target_group.eq_ignore_ascii_case(group_hex)
+    })
+}
+
 impl Session {
     /// Records an alert on the active roster without encrypting it.
     pub fn intend_chat(
@@ -102,6 +115,9 @@ impl Session {
         let payload = hex::encode(hash_text(text));
         let active = binding.group_id_hex.clone().unwrap_or_default();
         let (phase, on_source) = phase_for(&binding, &group_hex);
+        let migration_target = phase != TransitionPhase::Pending
+            && !on_source
+            && pending_migration_target(&binding, &group_hex);
         if let Some(intent) = binding
             .membership_intents
             .iter()
@@ -115,6 +131,13 @@ impl Session {
             }
             if intent.withheld {
                 return Err(SessionError::MembershipHeld);
+            }
+            if migration_target {
+                return Ok(Admission {
+                    roster: intent.roster,
+                    generation: intent.generation,
+                    devices: intent.devices,
+                });
             }
             let disposition =
                 pending_disposition(false, true, on_source, group_hex == active, phase);
@@ -141,7 +164,7 @@ impl Session {
             });
         }
         let disposition = pending_disposition(false, false, on_source, group_hex == active, phase);
-        if disposition != PendingDisposition::Admit {
+        if disposition != PendingDisposition::Admit && !migration_target {
             return Err(refusal(phase));
         }
         let roster = super::authorized_recipient_hexes(&binding);

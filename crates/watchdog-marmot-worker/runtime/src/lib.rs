@@ -2214,6 +2214,44 @@ mod tests {
         assert_eq!(reopened.send_chat("alert-1", &group, "watchdog alert").await.unwrap(), first);
     }
 
+    #[tokio::test]
+    async fn a_pending_conversation_migration_admits_its_target_and_the_active_group() {
+        let sender = Session::generate().unwrap();
+        let recipient = Session::generate().unwrap();
+        let relay = "wss://relay.example".to_owned();
+        sender.configure("watchdog", &recipient.public_key_hex(), std::slice::from_ref(&relay), false).unwrap();
+        let mut package = recipient.fresh_key_package().await.unwrap();
+        package.source = Some(cgka_traits::KeyPackageSource {
+            event_id: cgka_traits::MessageId::new(vec![0x71; 32]),
+        });
+        let (group, _) = sender.create_group("create-migration", "watchdog", vec![package], vec![relay.clone()]).await.unwrap();
+        let target = cgka_traits::GroupId::new(vec![9u8; 32]);
+        let mut binding = sender.binding().unwrap();
+        binding.migrations.insert("nm-named-v1".into(), mdk_do_storage::ConversationMigration {
+            source_group: hex::encode(group.as_slice()),
+            target_group: hex::encode(target.as_slice()),
+            target_route: "route".into(),
+            welcome_relays: vec![relay],
+            prepared_at_ms: 1,
+            committed: false,
+            cancelled: false,
+        });
+        sender.storage.set_binding(binding, false).unwrap();
+
+        let admitted = sender.prepare_admission("migration-test:nm-named-v1", &target, "migration qualification").unwrap();
+        assert_eq!(admitted.roster, vec![recipient.public_key_hex()]);
+        assert!(admitted.generation >= 1);
+        let again = sender.prepare_admission("migration-test:nm-named-v1", &target, "migration qualification").unwrap();
+        assert_eq!(again.roster, admitted.roster);
+        assert_eq!(again.generation, admitted.generation);
+        sender.prepare_admission("alert-active", &group, "previous conversation").unwrap();
+        let unrelated = cgka_traits::GroupId::new(vec![8u8; 32]);
+        assert!(matches!(
+            sender.prepare_admission("alert-other", &unrelated, "not authorized"),
+            Err(SessionError::TransitionPending)
+        ));
+    }
+
     fn stored_chat(id: &str, event_id: &str) -> mdk_do_storage::PreparedPublication {
         use cgka_traits::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
         mdk_do_storage::PreparedPublication {
