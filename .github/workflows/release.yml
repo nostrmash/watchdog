@@ -66,7 +66,7 @@ jobs:
           test "$decision" = "accept $sha"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "qualified $RELEASE_TAG at $sha"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: tagged-changelog
           path: CHANGELOG.md
@@ -171,7 +171,7 @@ jobs:
           inspect_log=$(mktemp)
           docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE" >"$inspect_log"
           sh trusted/scripts/record-image-digest.sh "$IMAGE" "$push_log" "$inspect_log" "watchdog-linux-${ARCH}.digest"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: watchdog-linux-${{ matrix.arch }}
           path: |
