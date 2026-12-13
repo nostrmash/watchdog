@@ -77,6 +77,9 @@ impl WorkerNotifier {
         }
         serde_json::json!({
             "binding": "authenticated",
+            "projectId": project,
+            "senderPubkey": sender,
+            "recipientPubkey": recipient,
             "accountInitialized": true,
             "groupPersisted": value["groupBound"] == true,
             "welcomeAccepted": value["onboarding"]["welcomeAccepted"] == true,

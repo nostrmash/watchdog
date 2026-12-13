@@ -390,8 +390,26 @@ def live_source(account, token, base, workers):
 
 
 def hex64(value):
+    return hex_id(value, 64, 64)
+
+
+def hex_id(value, minimum=2, maximum=128):
     text = value.lower() if isinstance(value, str) else ""
-    return len(text) == 64 and all(ch in "0123456789abcdef" for ch in text)
+    return (
+        minimum <= len(text) <= maximum
+        and len(text) % 2 == 0
+        and all(ch in "0123456789abcdef" for ch in text)
+    )
+
+
+def text_id(value):
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def same_id(left, right):
+    return left.casefold() == right.casefold()
 
 
 def as_int(value, default=None):
@@ -461,7 +479,6 @@ def project_record(project_id, marmot, health, pending, now_ms):
     else:
         sample = "current"
     marmot = marmot or {}
-    group = marmot.get("group_id_hex") or marmot.get("conversation_id") or ""
     ready = authority.get("conversationReady")
     health_name = channel.get("health")
     if health_name == "disabled":
@@ -494,16 +511,54 @@ def project_record(project_id, marmot, health, pending, now_ms):
         pending_age = None
     capacity = view.get("capacity") if isinstance(view.get("capacity"), dict) else {}
     warning = "storage capacity warning" if capacity.get("warnings") else None
-    named = view.get("projectId") if view else marmot.get("project_id")
+    # Identity is the authenticated authority's own answer. Empty legacy D1
+    # columns are not a conversation, and a hex id is not a roster commitment.
+    authenticated = binding == "authenticated"
+    sender = text_id(authority.get("senderPubkey")) if authenticated else None
+    recipient = text_id(authority.get("recipientPubkey")) if authenticated else None
+    conversation = text_id(authority.get("conversationId")) if authenticated else None
+    roster = authority.get("canonicalMembership") if authenticated else None
+    if roster is not True and roster is not False:
+        roster = None
+    reported_project = text_id(authority.get("projectId")) if authenticated else None
+    legacy_conversations = [
+        item
+        for item in (
+            text_id(marmot.get("group_id_hex")),
+            text_id(marmot.get("conversation_id")),
+        )
+        if item
+    ]
+    legacy_sender = text_id(marmot.get("pubkey"))
+    legacy_recipient = text_id(marmot.get("peer_pubkey"))
+    conflict = False
+    if authenticated:
+        if conversation and any(not same_id(item, conversation) for item in legacy_conversations):
+            conflict = True
+        if len({item.casefold() for item in legacy_conversations}) > 1:
+            conflict = True
+        if sender and legacy_sender and not same_id(sender, legacy_sender):
+            conflict = True
+        if recipient and legacy_recipient and not same_id(recipient, legacy_recipient):
+            conflict = True
+        if reported_project and reported_project != project_id:
+            conflict = True
+    if authenticated:
+        named = reported_project
+    elif view:
+        named = view.get("projectId")
+    else:
+        named = marmot.get("project_id")
     return {
         "id": project_id,
         "accessible": accessible,
         "binding": binding,
         "projectId": named,
-        "conversationId": group or None,
-        "senderPubkey": marmot.get("pubkey") or None,
-        "recipientPubkey": marmot.get("peer_pubkey") or None,
-        "canonicalMembership": ready is True and hex64(group),
+        "conversationId": conversation,
+        "senderPubkey": sender,
+        "recipientPubkey": recipient,
+        "canonicalMembership": roster,
+        "identityConflict": conflict,
         "conversationReady": ready,
         "recipientTokenReady": authority.get("recipientTokenReady"),
         "storageIntegrity": authority.get("storageIntegrity"),
@@ -567,22 +622,32 @@ def classify_project(project):
         if project.get("accessible") is None and not binding:
             return "unknown"
         return "inaccessible"
-    if project.get("projectId") != project.get("id"):
-        return "identity_mismatch"
-    if not all(
-        hex64(project.get(key))
-        for key in ("conversationId", "senderPubkey", "recipientPubkey")
-    ):
-        return "unknown"
     storage = project.get("storageIntegrity")
     if storage in (False, "corrupt", "failed"):
         return "corrupt"
+    # An explicit false is that fact. A missing identity stays unknown.
+    if project.get("conversationReady") is False or project.get("recipientTokenReady") is False:
+        return "unready"
+    if project.get("canonicalMembership") is False:
+        return "roster"
+    if project.get("identityConflict") is True:
+        return "identity_mismatch"
+    reported = project.get("projectId")
+    if reported is None:
+        return "unknown"
+    if reported != project.get("id"):
+        return "identity_mismatch"
+    if not hex_id(project.get("conversationId")) or not all(
+        hex64(project.get(key)) for key in ("senderPubkey", "recipientPubkey")
+    ):
+        return "unknown"
     if storage is not True and storage != "checked":
         return "unknown"
-    crypto = ("canonicalMembership", "conversationReady", "recipientTokenReady")
-    if any(project.get(key) is not True for key in crypto):
-        if any(project.get(key) is False for key in crypto):
-            return "unready"
+    if (
+        project.get("canonicalMembership") is not True
+        or project.get("conversationReady") is not True
+        or project.get("recipientTokenReady") is not True
+    ):
         return "unknown"
     if sample == "stale":
         return "stale"
@@ -603,6 +668,7 @@ def authority_label(state):
         "intentionally_disabled": "intentionally disabled",
         "configured_unverified": "configured but unverified",
         "unready": "authority not ready",
+        "roster": "wrong roster",
         "corrupt": "corrupt storage",
         "inaccessible": "authority inaccessible",
         "identity_mismatch": "identity mismatch",
@@ -614,8 +680,11 @@ def authority_label(state):
 
 # A repeated copy of one of these is an external or already-known condition.
 # It is not evidence that this upload should be replaced.
+# The same condition, already recorded before this upload, is a warning.
+# A different later condition is not excused by that earlier one.
 PREEXISTING = {
     "unready",
+    "roster",
     "corrupt",
     "inaccessible",
     "stale",
@@ -670,13 +739,10 @@ def judge_authority(authority, baseline):
                 notes[-1] = f"authority {project_id}: existing external degradation"
                 warnings.append(f"{project_id} required route was already unavailable")
             else:
-                warnings.append(f"{project_id} required route is unavailable")
+                failures.append(f"{project_id} required route is unavailable")
             continue
         if before == state and state in PREEXISTING:
             warnings.append(f"{project_id} {authority_label(state)} was already the case")
-            continue
-        if before in PREEXISTING and state in PREEXISTING:
-            warnings.append(f"{project_id} {authority_label(state)} follows an existing degradation")
             continue
         failures.append(f"{project_id} {authority_label(state)}")
     return failures, warnings, notes

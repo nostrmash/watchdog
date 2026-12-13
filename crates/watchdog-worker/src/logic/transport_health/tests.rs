@@ -755,6 +755,11 @@ fn the_marmot_view_carries_the_authority_evidence_it_was_judged_on() {
         marmot["authority"],
         json!({
             "binding": "authenticated",
+            "projectId": null,
+            "senderPubkey": null,
+            "recipientPubkey": null,
+            "conversationId": null,
+            "canonicalMembership": null,
             "lastSuccessfulSynchronizationAt": sampler.now - MINUTE,
             "accountInitialized": true,
             "conversationReady": true,
@@ -763,6 +768,29 @@ fn the_marmot_view_carries_the_authority_evidence_it_was_judged_on() {
             "failure": {"code": "recipient_token_unavailable"},
         })
     );
+}
+
+#[test]
+fn the_authority_contract_keeps_identity_and_does_not_treat_a_conversation_id_as_membership() {
+    let mut sampler = Sampler::new(&[("ENABLE_MARMOT", "true")]);
+    let mut authority = ready();
+    let conversation = "ef".repeat(32);
+    authority["projectId"] = json!("smartflowsocial");
+    authority["senderPubkey"] = json!("ab".repeat(32));
+    authority["recipientPubkey"] = json!("cd".repeat(32));
+    authority["conversationId"] = json!(conversation);
+    authority["canonicalMembership"] = json!(false);
+
+    sampler.sample(
+        &json!({"recent": [], "pending": {}, "notices": []}),
+        &authority,
+    );
+
+    let stored = &sampler.transport("marmot")["authority"];
+    assert_eq!(stored["projectId"], "smartflowsocial");
+    assert_eq!(stored["senderPubkey"], "ab".repeat(32));
+    assert_eq!(stored["conversationId"], conversation);
+    assert_eq!(stored["canonicalMembership"], false);
 }
 
 #[test]
