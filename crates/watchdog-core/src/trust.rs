@@ -158,7 +158,7 @@ impl RuntimePolicy {
         }
         match action {
             "project" | "monitor" | "monitor-edit" | "pause" | "resume" | "remove" | "route"
-            | "import" => Some("a hosted instance does not accept an operator layer"),
+            | "import" | "bind-test" => Some("a hosted instance does not accept an operator layer"),
             "generate" | "import-credential" | "rotate" | "recover" | "backup" => {
                 Some("a hosted instance does not issue or recover credentials")
             }

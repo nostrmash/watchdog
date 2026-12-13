@@ -32,9 +32,12 @@ export default tseslint.config(
     languageOptions: {
       sourceType: "script",
       globals: {
+        clearInterval: "readonly",
         document: "readonly",
         fetch: "readonly",
+        location: "readonly",
         sessionStorage: "readonly",
+        URLSearchParams: "readonly",
         setInterval: "readonly",
         setTimeout: "readonly",
       },

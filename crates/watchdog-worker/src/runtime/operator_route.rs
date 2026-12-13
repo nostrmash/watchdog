@@ -78,9 +78,16 @@ pub(super) async fn handle(
     } else {
         OperatorTrust::Trusted
     };
+    if action == "bind-test" {
+        let store = d1_store::D1Store::new(db);
+        if let Err(error) = confirm_setup_test(&store, &request).await {
+            return operator_error(&error);
+        }
+    }
     if action == "resume" {
+        let store = d1_store::D1Store::new(db);
         let notifier = super::authority_notifier(env, db).await;
-        if let Err(error) = guard_resume(&loaded.book, &request, notifier.as_ref()).await {
+        if let Err(error) = guard_resume(&loaded.book, &request, notifier.as_ref(), &store).await {
             return operator_error(&error);
         }
     }
@@ -98,6 +105,8 @@ pub(super) async fn handle(
         };
         let observation = operator::observe_authority(&operator::evidence_from_helper(&evidence));
         value = onboarding(&loaded.book, &request, observation);
+        let store = d1_store::D1Store::new(db);
+        attach_test(&store, project, &mut value).await;
     }
     if !matches!(
         action,
@@ -132,6 +141,8 @@ fn dispatch(
                 join: "not_observed",
                 recipient_token_ready: false,
                 binding: "not_observed",
+                canonical_membership: false,
+                authority_mode: "unknown",
             },
         )),
         "generate" => generate(loaded, request),
@@ -477,10 +488,65 @@ fn onboarding(
     status
 }
 
+async fn attach_test(store: &d1_store::D1Store<'_>, project: &str, status: &mut Value) {
+    let alert_id = status
+        .get("testAlertId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let row = setup_test_row(store, project, alert_id)
+        .await
+        .ok()
+        .flatten();
+    let (message, push, overall) = match &row {
+        Some(row) => (
+            row.message_state.as_deref(),
+            row.push_state.as_deref(),
+            row.state.as_str(),
+        ),
+        None => (None, None, ""),
+    };
+    operator::with_test_evidence(status, message, push, overall);
+}
+
+async fn setup_test_row(
+    store: &d1_store::D1Store<'_>,
+    project: &str,
+    alert_id: &str,
+) -> Result<Option<watchdog_store::OutboxRow>, String> {
+    if alert_id.is_empty() {
+        return Ok(None);
+    }
+    match store.read_alert(alert_id).await {
+        Ok(Some(row))
+            if operator::counts_as_setup_test(
+                project,
+                &row.project_id,
+                &row.monitor_id,
+                row.destination.as_str(),
+                row.alert_class.as_str(),
+            ) =>
+        {
+            Ok(Some(row))
+        }
+        Ok(_) => Ok(None),
+        Err(_) => Err("outbox_unavailable".into()),
+    }
+}
+
+async fn confirm_setup_test(store: &d1_store::D1Store<'_>, request: &Value) -> Result<(), String> {
+    let project = request.get("project").and_then(Value::as_str).unwrap_or("");
+    let alert_id = request.get("alertId").and_then(Value::as_str).unwrap_or("");
+    match setup_test_row(store, project, alert_id).await? {
+        Some(_) => Ok(()),
+        None => Err("test_alert_missing".into()),
+    }
+}
+
 async fn guard_resume(
     book: &watchdog_core::catalog_book::CatalogBook,
     request: &Value,
     notifier: Option<&super::notifier::WorkerNotifier>,
+    store: &d1_store::D1Store<'_>,
 ) -> Result<(), String> {
     let id = request.get("id").and_then(Value::as_str).unwrap_or("");
     let document = book.export_document().unwrap_or("");
@@ -499,11 +565,31 @@ async fn guard_resume(
         Runtime::Cloudflare,
         observation,
     );
-    if operator::ordinary_alerts_ready(&status) {
-        Ok(())
-    } else {
-        Err("alerts_not_ready".into())
-    }
+    let alert_id = status
+        .get("testAlertId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let row = setup_test_row(store, &project, &alert_id).await?;
+    let (message, push, overall) = match &row {
+        Some(row) => (
+            row.message_state.clone(),
+            row.push_state.clone(),
+            row.state.as_str().to_string(),
+        ),
+        None => (None, None, String::new()),
+    };
+    operator::release_decision(
+        &status,
+        message.as_deref(),
+        push.as_deref(),
+        &overall,
+        request
+            .get("overrideAcknowledgement")
+            .and_then(Value::as_str),
+    )
+    .map(|_| ())
+    .map_err(str::to_string)
 }
 
 fn public_credentials(book: &watchdog_core::catalog_book::CatalogBook) -> Vec<Value> {
@@ -612,6 +698,7 @@ fn action_for(req: &Request) -> Option<&'static str> {
         (Method::Post, "/v1/operator/monitors/resume") => Some("resume"),
         (Method::Post, "/v1/operator/monitors/remove") => Some("remove"),
         (Method::Post, "/v1/operator/routes") => Some("route"),
+        (Method::Post, "/v1/operator/setup/test") => Some("bind-test"),
         (Method::Post, "/v1/operator/catalog/import") => Some("import"),
         (Method::Get, "/v1/operator/catalog") => Some("catalog"),
         (Method::Get, "/v1/operator/revisions") => Some("revisions"),

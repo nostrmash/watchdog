@@ -59,6 +59,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/operator/monitors/resume", post(operator_resume))
         .route("/v1/operator/monitors/remove", post(operator_remove))
         .route("/v1/operator/routes", post(operator_route))
+        .route("/v1/operator/setup/test", post(operator_bind_test))
         .route("/v1/operator/catalog", get(operator_catalog))
         .route("/v1/operator/catalog/import", post(operator_import))
         .route("/v1/operator/revisions", get(operator_revisions))
@@ -258,6 +259,14 @@ async fn operator_remove(
     body: Bytes,
 ) -> (StatusCode, Json<Value>) {
     crate::operator::handle(state, headers, body, "remove").await
+}
+
+async fn operator_bind_test(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "bind-test").await
 }
 
 async fn operator_route(

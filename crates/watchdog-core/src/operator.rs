@@ -39,6 +39,23 @@ pub struct AuthorityObservation {
     pub join: &'static str,
     pub recipient_token_ready: bool,
     pub binding: &'static str,
+    pub canonical_membership: bool,
+    /// `group`, `direct`, or `unknown`. A missing mode is not a group.
+    pub authority_mode: &'static str,
+}
+
+/// The operator must send this exact acknowledgement to enable monitoring
+/// before a test alert has been accepted. The page shows a warning first.
+pub const ENABLE_WITHOUT_ACCEPTED_TEST: &str = "enable-without-accepted-test";
+
+fn unseen(binding: &'static str) -> AuthorityObservation {
+    AuthorityObservation {
+        join: "not_observed",
+        recipient_token_ready: false,
+        binding,
+        canonical_membership: false,
+        authority_mode: "unknown",
+    }
 }
 
 /// Whether a stored catalog document is the operator layer rather than a
@@ -132,16 +149,19 @@ pub fn set_project_sender(
     trust: OperatorTrust,
 ) -> Result<String, String> {
     let mut layer = parse(raw)?;
-    let project = layer
-        .projects
-        .iter_mut()
-        .find(|project| project.id == project_id)
-        .ok_or_else(|| "project is missing".to_string())?;
-    if project.sender_credential == credential_id {
-        return finish(layer, runtime, trust);
+    {
+        let project = layer
+            .projects
+            .iter_mut()
+            .find(|project| project.id == project_id)
+            .ok_or_else(|| "project is missing".to_string())?;
+        if project.sender_credential == credential_id {
+            return finish(layer, runtime, trust);
+        }
+        require_credential(known, credential_id, project_id, "nostr_sender")?;
+        project.sender_credential = credential_id.to_string();
     }
-    require_credential(known, credential_id, project_id, "nostr_sender")?;
-    project.sender_credential = credential_id.to_string();
+    layer.trials.remove(project_id);
     finish(layer, runtime, trust)
 }
 
@@ -159,6 +179,10 @@ pub fn add_monitor(
             && existing.url == draft.url
             && existing.predicate == draft.predicate
             && existing.predicate_equals == draft.predicate_equals
+            && existing.interval_seconds == draft.interval_seconds
+            && existing.failure_threshold == draft.failure_threshold
+            && existing.recovery_threshold == draft.recovery_threshold
+            && existing.thresholds_set == draft.thresholds_set
         {
             return finish(layer, runtime, trust);
         }
@@ -308,8 +332,62 @@ pub fn set_route(
         return Err("project is missing".into());
     }
     let stored = route.into_route(project_id, known, runtime, trust)?;
+    let previous = layer.routes.get(project_id).cloned();
+    if previous.as_ref().is_some_and(|old| {
+        old.recipient != stored.recipient
+            || old.conversation != stored.conversation
+            || old.group_name != stored.group_name
+    }) {
+        layer.trials.remove(project_id);
+    }
     layer.routes.insert(project_id.to_string(), stored);
     check_layer(&layer, runtime, known, trust)?;
+    finish(layer, runtime, trust)
+}
+
+/// Records which sender, recipient, and conversation a test alert belongs to.
+/// A later change of any of those drops the record inside the edit itself.
+pub fn bind_test(
+    raw: &str,
+    project_id: &str,
+    alert_id: &str,
+    runtime: Runtime,
+    trust: OperatorTrust,
+) -> Result<String, String> {
+    if !alert_id_ok(alert_id) || !id_ok(project_id) {
+        return Err("test alert is invalid".into());
+    }
+    let mut layer = parse(raw)?;
+    let sender = layer
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .map(|project| project.sender_credential.clone())
+        .ok_or_else(|| "project is missing".to_string())?;
+    if sender.is_empty() {
+        return Err("sender is missing".into());
+    }
+    let route = layer
+        .routes
+        .get(project_id)
+        .ok_or_else(|| "recipient is missing".to_string())?;
+    if route.recipient.is_empty() {
+        return Err("recipient is missing".into());
+    }
+    let trial = SetupTrial {
+        sender_credential: sender,
+        recipient: route.recipient.clone(),
+        conversation: if route.conversation == "group" {
+            "group".to_string()
+        } else {
+            "direct".to_string()
+        },
+        alert_id: alert_id.to_string(),
+    };
+    if layer.trials.get(project_id) == Some(&trial) {
+        return finish(layer, runtime, trust);
+    }
+    layer.trials.insert(project_id.to_string(), trial);
     finish(layer, runtime, trust)
 }
 
@@ -458,6 +536,13 @@ pub fn apply_change(
         "pause" => pause_monitor(&current, field(body, "id")?, base, runtime, trust),
         "resume" => resume_monitor(&current, field(body, "id")?, base, runtime, trust),
         "remove" => remove_monitor(&current, field(body, "id")?, base, runtime, trust),
+        "bind-test" => bind_test(
+            &current,
+            field(body, "project")?,
+            field(body, "alertId")?,
+            runtime,
+            trust,
+        ),
         "route" => {
             let recipients = string_list(body, "emailRecipients")?;
             set_route(
@@ -493,6 +578,10 @@ pub fn operator_monitor_project(raw: &str, monitor_id: &str) -> Option<String> {
         .map(|monitor| monitor.project.clone())
 }
 
+fn alert_id_ok(id: &str) -> bool {
+    id.starts_with("alt_") && operation_id_ok(id)
+}
+
 pub fn operation_id_ok(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 96
@@ -509,25 +598,24 @@ pub fn observe_authority(evidence: &Value) -> AuthorityObservation {
         .and_then(Value::as_str)
         .unwrap_or("not_observed");
     if binding != "authenticated" {
-        return AuthorityObservation {
-            join: "not_observed",
-            recipient_token_ready: false,
-            binding: match binding {
-                "unauthorized" => "unauthorized",
-                "unavailable" => "unavailable",
-                "identity_mismatch" => "identity_mismatch",
-                "helper_unconfigured" => "helper_unconfigured",
-                "helper_unavailable" => "helper_unavailable",
-                _ => "not_observed",
-            },
-        };
+        return unseen(match binding {
+            "unauthorized" => "unauthorized",
+            "unavailable" => "unavailable",
+            "identity_mismatch" => "identity_mismatch",
+            "helper_unconfigured" => "helper_unconfigured",
+            "helper_unavailable" => "helper_unavailable",
+            _ => "not_observed",
+        });
     }
     let tokens = evidence.get("recipientTokenReady") == Some(&Value::Bool(true));
+    let mode = authority_mode(evidence);
     if invitation_cancelled(evidence) {
         return AuthorityObservation {
             join: "invitation_cancelled",
             recipient_token_ready: tokens,
             binding: "authenticated",
+            canonical_membership: evidence.get("canonicalMembership") == Some(&Value::Bool(true)),
+            authority_mode: mode,
         };
     }
     let ready = evidence.get("conversationReady") == Some(&Value::Bool(true));
@@ -545,6 +633,48 @@ pub fn observe_authority(evidence: &Value) -> AuthorityObservation {
         join,
         recipient_token_ready: tokens,
         binding: "authenticated",
+        canonical_membership: evidence.get("canonicalMembership") == Some(&Value::Bool(true)),
+        authority_mode: mode,
+    }
+}
+
+fn authority_mode(evidence: &Value) -> &'static str {
+    match evidence
+        .get("configuredConversationMode")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            evidence
+                .get("activeConversationMode")
+                .and_then(Value::as_str)
+        }) {
+        Some("group") => "group",
+        Some("direct") => "direct",
+        _ => "unknown",
+    }
+}
+
+/// A saved group name is not a conversation. Group mode is established only
+/// when the authority reports canonical membership for a group. Direct mode
+/// is established when that same authority has a direct conversation.
+pub fn conversation_place(mode: &str, observation: &AuthorityObservation) -> &'static str {
+    if observation.binding != "authenticated" {
+        return "not_observed";
+    }
+    if observation.join == "invitation_cancelled" {
+        return "cancelled";
+    }
+    if mode == "group" {
+        if observation.canonical_membership && observation.authority_mode == "group" {
+            "established"
+        } else {
+            "local_only"
+        }
+    } else if observation.authority_mode == "group" {
+        "not_established"
+    } else if matches!(observation.join, "joined" | "tokens_missing" | "invited") {
+        "established"
+    } else {
+        "not_established"
     }
 }
 
@@ -581,6 +711,8 @@ pub fn evidence_from_helper(value: &Value) -> Value {
         "binding": "authenticated",
         "conversationReady": value.get("conversationReady").cloned().unwrap_or(Value::Bool(false)),
         "canonicalMembership": value.get("canonicalMembership").cloned().unwrap_or(Value::Bool(false)),
+        "configuredConversationMode": value.get("configuredConversationMode").cloned().unwrap_or(Value::Null),
+        "activeConversationMode": value.get("activeConversationMode").cloned().unwrap_or(Value::Null),
         "recipientTokenReady": tokens,
         "welcomeAccepted": value.get("welcomeAccepted").cloned().unwrap_or(Value::Bool(false)),
         "invitationCancelled": invitation_cancelled(value),
@@ -600,6 +732,133 @@ pub fn ordinary_alerts_ready(status: &Value) -> bool {
         && status.get("recipientTokenReady") == Some(&Value::Bool(true))
 }
 
+/// Whether one stored outbox row is the setup test for this project.
+pub fn counts_as_setup_test(
+    project: &str,
+    project_id: &str,
+    monitor_id: &str,
+    destination: &str,
+    class: &str,
+) -> bool {
+    project_id == project
+        && monitor_id == format!("test-{project}")
+        && destination == "marmot"
+        && class == "test"
+}
+
+/// A relay or push phase, as a word the setup page can show.
+pub fn acceptance_word(specific: Option<&str>, overall: &str) -> &'static str {
+    if matches!(
+        specific,
+        Some(
+            "relay_accepted"
+                | "push_trigger_accepted"
+                | "accepted"
+                | "message_accepted"
+                | "published"
+        )
+    ) {
+        return "accepted";
+    }
+    if overall == "failed" || matches!(specific, Some("failed" | "terminal_failure" | "rejected")) {
+        return "failed";
+    }
+    if specific.is_some_and(|value| !value.is_empty())
+        || matches!(overall, "queued" | "retrying" | "relay_accepted")
+    {
+        return "waiting";
+    }
+    "not_sent"
+}
+
+/// Adds the test-alert words. Phone delivery is never inferred from them.
+pub fn with_test_evidence(
+    status: &mut Value,
+    message_state: Option<&str>,
+    push_state: Option<&str>,
+    overall: &str,
+) {
+    let bound = status
+        .get("testAlertId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty());
+    let (relay, push) = if bound {
+        (
+            acceptance_word(message_state, overall),
+            acceptance_word(push_state, overall),
+        )
+    } else {
+        ("not_sent", "not_sent")
+    };
+    if let Some(object) = status.as_object_mut() {
+        object.insert(
+            "test".into(),
+            json!({
+                "relay": relay,
+                "push": push,
+                "phone": "not_observed",
+            }),
+        );
+    }
+}
+
+fn trial_matches(status: &Value) -> bool {
+    let sender = status
+        .get("senderCredential")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let recipient = status
+        .get("recipientKey")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let conversation = status
+        .get("conversation")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let alert = status
+        .get("testAlertId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    !sender.is_empty()
+        && !recipient.is_empty()
+        && !alert.is_empty()
+        && status.get("trialSender").and_then(Value::as_str) == Some(sender)
+        && status.get("trialRecipient").and_then(Value::as_str) == Some(recipient)
+        && status.get("trialConversation").and_then(Value::as_str) == Some(conversation)
+}
+
+/// Monitoring stays paused until the authority conversation is established,
+/// the recipient has joined, a push token is ready, and the bound test alert
+/// was accepted by a relay and a push trigger. The override phrase skips only
+/// the test. It does not skip the authority, the join, or the push token.
+pub fn release_decision(
+    status: &Value,
+    message_state: Option<&str>,
+    push_state: Option<&str>,
+    overall: &str,
+    override_ack: Option<&str>,
+) -> Result<&'static str, &'static str> {
+    if !ordinary_alerts_ready(status)
+        || status.get("conversationAuthority").and_then(Value::as_str) != Some("established")
+    {
+        return Err(if ordinary_alerts_ready(status) {
+            "conversation_not_established"
+        } else {
+            "alerts_not_ready"
+        });
+    }
+    let accepted = trial_matches(status)
+        && acceptance_word(message_state, overall) == "accepted"
+        && acceptance_word(push_state, overall) == "accepted";
+    if accepted {
+        return Ok("accepted-test");
+    }
+    if override_ack == Some(ENABLE_WITHOUT_ACCEPTED_TEST) {
+        return Ok("override");
+    }
+    Err("test_not_accepted")
+}
+
 fn monitor_draft(body: &Value) -> Result<MonitorDraft<'_>, String> {
     Ok(MonitorDraft {
         id: field(body, "id")?,
@@ -608,7 +867,19 @@ fn monitor_draft(body: &Value) -> Result<MonitorDraft<'_>, String> {
         url: field(body, "url")?,
         predicate: field(body, "predicate").unwrap_or(""),
         predicate_equals: field(body, "predicateEquals").unwrap_or(""),
+        interval_seconds: optional_i64(body, "intervalSeconds", 60)?,
+        failure_threshold: optional_i64(body, "failureThreshold", 2)?,
+        recovery_threshold: optional_i64(body, "recoveryThreshold", 2)?,
+        thresholds_set: body.get("thresholdsSet") == Some(&Value::Bool(true)),
     })
+}
+
+fn optional_i64(body: &Value, key: &str, default: i64) -> Result<i64, String> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(number)) => number.as_i64().ok_or_else(|| format!("{key} is invalid")),
+        Some(_) => Err(format!("{key} is invalid")),
+    }
 }
 
 fn field<'a>(body: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -647,10 +918,14 @@ pub fn onboarding(
         .projects
         .iter()
         .find(|project| project.id == project_id);
-    let monitor = layer
+    let saved = layer
         .monitors
         .iter()
-        .any(|monitor| monitor.project == project_id);
+        .find(|monitor| monitor.project == project_id);
+    let monitor = saved.is_some();
+    let sender_credential = project
+        .map(|project| project.sender_credential.as_str())
+        .unwrap_or("");
     let sender = project.is_some_and(|project| {
         known.iter().any(|credential| {
             credential.usable
@@ -659,7 +934,8 @@ pub fn onboarding(
         })
     });
     let route = layer.routes.get(project_id);
-    let recipient = route.is_some_and(|route| !route.recipient.is_empty());
+    let recipient_key = route.map(|route| route.recipient.as_str()).unwrap_or("");
+    let recipient = !recipient_key.is_empty();
     let conversation = route
         .map(|route| {
             if route.conversation == "group" {
@@ -669,6 +945,8 @@ pub fn onboarding(
             }
         })
         .unwrap_or("direct");
+    let trial = layer.trials.get(project_id);
+    let paused = saved.is_none_or(|monitor| layer.paused.iter().any(|id| id == &monitor.id));
     let dns_pinning = if runtime == Runtime::Cloudflare {
         "unavailable"
     } else {
@@ -676,14 +954,32 @@ pub fn onboarding(
     };
     let mut status = json!({
         "project": project.is_some(),
+        "projectName": project.map(|project| project.name.as_str()).unwrap_or(""),
+        "monitorId": saved.map(|monitor| monitor.id.as_str()).unwrap_or(""),
+        "monitorName": saved.map(|monitor| monitor.name.as_str()).unwrap_or(""),
+        "url": saved.map(|monitor| monitor.url.as_str()).unwrap_or(""),
         "target": monitor,
         "check": monitor,
+        "thresholdsSet": saved.is_some_and(|monitor| monitor.thresholds_set),
+        "intervalSeconds": saved.map(|monitor| monitor.interval_seconds).unwrap_or(60),
+        "failureThreshold": saved.map(|monitor| monitor.failure_threshold).unwrap_or(2),
+        "recoveryThreshold": saved.map(|monitor| monitor.recovery_threshold).unwrap_or(2),
         "sender": sender,
+        "senderCredential": sender_credential,
         "recipient": recipient,
+        "recipientKey": recipient_key,
+        "groupName": route.map(|route| route.group_name.as_str()).unwrap_or(""),
         "conversation": conversation,
+        "conversationAuthority": conversation_place(conversation, &observation),
         "join": observation.join,
         "recipientTokenReady": observation.recipient_token_ready,
         "authority": observation.binding,
+        "paused": paused,
+        "monitoring": if monitor && !paused { "enabled" } else { "paused" },
+        "testAlertId": trial.map(|trial| trial.alert_id.as_str()).unwrap_or(""),
+        "trialSender": trial.map(|trial| trial.sender_credential.as_str()).unwrap_or(""),
+        "trialRecipient": trial.map(|trial| trial.recipient.as_str()).unwrap_or(""),
+        "trialConversation": trial.map(|trial| trial.conversation.as_str()).unwrap_or(""),
         "notifications": if sender && recipient { "configured" } else { "incomplete" },
         "dnsPinning": dns_pinning,
     });
@@ -740,11 +1036,31 @@ pub fn readiness_summary(status: &Value) -> String {
     if status.get("dnsPinning").and_then(Value::as_str) == Some("unavailable") {
         lines.push(CLOUDFLARE_DNS_LIMIT.to_string());
     }
-    if status.get("alerts").and_then(Value::as_str) == Some("ready") {
-        lines.push("Ordinary alerts can run.".to_string());
+    lines.push(match status.get("conversationAuthority").and_then(Value::as_str) {
+        Some("established") => "The conversation is established on the authority.".to_string(),
+        Some("local_only") => {
+            "A group is saved only on this server. The authority has not established it, so it is not ready.".to_string()
+        }
+        Some("cancelled") => {
+            "The invitation was cancelled. Setup does not open another conversation.".to_string()
+        }
+        Some("not_established") => "The authority has not established the conversation.".to_string(),
+        _ => "The conversation authority could not be read. This is not treated as established.".to_string(),
+    });
+    if status.get("monitoring").and_then(Value::as_str) == Some("enabled") {
+        lines.push("Monitoring is enabled. Ordinary alerts can run.".to_string());
+    } else if status.get("alerts").and_then(Value::as_str) == Some("ready") {
+        lines.push(
+            "The recipient has joined and a push token is ready. Ordinary alerts stay paused until you enable monitoring after the test alert is accepted."
+                .to_string(),
+        );
     } else {
         lines.push("Ordinary alerts stay paused.".to_string());
     }
+    lines.push(
+        "Physical phone delivery is separate. Relay acceptance and push-trigger acceptance do not show it."
+            .to_string(),
+    );
     lines.join(" ")
 }
 
@@ -758,6 +1074,10 @@ pub struct MonitorDraft<'a> {
     pub url: &'a str,
     pub predicate: &'a str,
     pub predicate_equals: &'a str,
+    pub interval_seconds: i64,
+    pub failure_threshold: i64,
+    pub recovery_threshold: i64,
+    pub thresholds_set: bool,
 }
 
 pub struct RouteDraft<'a> {
@@ -776,6 +1096,12 @@ impl MonitorDraft<'_> {
         if !id_ok(self.id) || !name_ok(self.name) || !id_ok(self.project) {
             return Err("monitor is invalid".into());
         }
+        if !(60..=86_400).contains(&self.interval_seconds)
+            || !(1..=10).contains(&self.failure_threshold)
+            || !(1..=10).contains(&self.recovery_threshold)
+        {
+            return Err("check thresholds are invalid".into());
+        }
         accept_operator_target(self.url, runtime, trust)?;
         let kind = if self.predicate.is_empty() {
             "http".to_string()
@@ -792,6 +1118,10 @@ impl MonitorDraft<'_> {
             url: self.url.to_string(),
             predicate: self.predicate.to_string(),
             predicate_equals: self.predicate_equals.to_string(),
+            interval_seconds: self.interval_seconds,
+            failure_threshold: self.failure_threshold,
+            recovery_threshold: self.recovery_threshold,
+            thresholds_set: self.thresholds_set,
         })
     }
 }
@@ -984,6 +1314,12 @@ fn check_layer(
             return Err("check_kind_disabled".into());
         }
         accept_operator_target(&monitor.url, runtime, trust)?;
+        if !(60..=86_400).contains(&monitor.interval_seconds)
+            || !(1..=10).contains(&monitor.failure_threshold)
+            || !(1..=10).contains(&monitor.recovery_threshold)
+        {
+            return Err("check thresholds are invalid".into());
+        }
         if monitor.kind == "http_json"
             && (!monitor.predicate.starts_with('/') || monitor.predicate_equals.is_empty())
         {
@@ -1014,6 +1350,16 @@ fn check_layer(
             } else {
                 require_credential(known, credential, project, purpose)?;
             }
+        }
+    }
+    for (project, trial) in &layer.trials {
+        if !id_ok(project)
+            || (!trial.alert_id.is_empty() && !alert_id_ok(&trial.alert_id))
+            || trial.alert_id.contains("nsec1")
+            || trial.recipient.contains("nsec1")
+            || trial.sender_credential.contains("nsec1")
+        {
+            return Err("test alert is invalid".into());
         }
     }
     for (key, value) in &layer.bindings {
@@ -1176,9 +1522,9 @@ impl LayerMonitor {
             kind,
             display_name: self.name.clone().into(),
             enable_var: on_key(&self.id).into(),
-            interval_seconds: 60,
-            failure_threshold: 2,
-            recovery_threshold: 2,
+            interval_seconds: self.interval_seconds,
+            failure_threshold: self.failure_threshold,
+            recovery_threshold: self.recovery_threshold,
             unknown_threshold: 2,
             severity: Severity::Critical,
             incident_on_degraded: false,
@@ -1226,6 +1572,8 @@ struct Layer {
     bindings: BTreeMap<String, String>,
     #[serde(default)]
     routes: BTreeMap<String, LayerRoute>,
+    #[serde(default)]
+    trials: BTreeMap<String, SetupTrial>,
 }
 
 impl Default for Layer {
@@ -1239,6 +1587,7 @@ impl Default for Layer {
             removed_monitors: Vec::new(),
             bindings: BTreeMap::new(),
             routes: BTreeMap::new(),
+            trials: BTreeMap::new(),
         }
     }
 }
@@ -1264,6 +1613,39 @@ struct LayerMonitor {
     predicate: String,
     #[serde(default)]
     predicate_equals: String,
+    #[serde(default = "default_interval")]
+    interval_seconds: i64,
+    #[serde(default = "default_failure")]
+    failure_threshold: i64,
+    #[serde(default = "default_recovery")]
+    recovery_threshold: i64,
+    #[serde(default)]
+    thresholds_set: bool,
+}
+
+fn default_interval() -> i64 {
+    60
+}
+
+fn default_failure() -> i64 {
+    2
+}
+
+fn default_recovery() -> i64 {
+    2
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetupTrial {
+    #[serde(default)]
+    sender_credential: String,
+    #[serde(default)]
+    recipient: String,
+    #[serde(default)]
+    conversation: String,
+    #[serde(default)]
+    alert_id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1318,6 +1700,10 @@ mod tests {
                 url: "https://1.1.1.1/health",
                 predicate: "",
                 predicate_equals: "",
+                interval_seconds: 60,
+                failure_threshold: 2,
+                recovery_threshold: 2,
+                thresholds_set: false,
             },
             &index(),
             Runtime::Cloudflare,
@@ -1363,6 +1749,10 @@ mod tests {
                     url,
                     predicate: "",
                     predicate_equals: "",
+                    interval_seconds: 60,
+                    failure_threshold: 2,
+                    recovery_threshold: 2,
+                    thresholds_set: false,
                 },
                 &index(),
                 Runtime::Native,
@@ -1380,6 +1770,10 @@ mod tests {
                 url: "https://example.com/health",
                 predicate: "",
                 predicate_equals: "",
+                interval_seconds: 60,
+                failure_threshold: 2,
+                recovery_threshold: 2,
+                thresholds_set: false,
             },
             &index(),
             Runtime::Cloudflare,
@@ -1395,6 +1789,10 @@ mod tests {
                 url: "https://example.com/health",
                 predicate: "",
                 predicate_equals: "",
+                interval_seconds: 60,
+                failure_threshold: 2,
+                recovery_threshold: 2,
+                thresholds_set: false,
             },
             &index(),
             Runtime::Cloudflare,
@@ -1413,6 +1811,10 @@ mod tests {
                 url: "https://example.com/health",
                 predicate: "",
                 predicate_equals: "",
+                interval_seconds: 60,
+                failure_threshold: 2,
+                recovery_threshold: 2,
+                thresholds_set: false,
             },
             &index(),
             Runtime::Native,
@@ -1428,6 +1830,10 @@ mod tests {
                 url: "https://169.254.169.254/",
                 predicate: "",
                 predicate_equals: "",
+                interval_seconds: 60,
+                failure_threshold: 2,
+                recovery_threshold: 2,
+                thresholds_set: false,
             },
             &index(),
             Runtime::Native,
@@ -1454,6 +1860,10 @@ mod tests {
                 project: "orders",
                 name: "Relay",
                 url: "https://1.1.1.1/",
+                interval_seconds: 60,
+                failure_threshold: 2,
+                recovery_threshold: 2,
+                thresholds_set: false,
                 predicate: "nostr_relay",
                 predicate_equals: "",
             },
@@ -1485,6 +1895,10 @@ mod tests {
                 url: "https://1.1.1.1/health",
                 predicate: "",
                 predicate_equals: "",
+                interval_seconds: 60,
+                failure_threshold: 2,
+                recovery_threshold: 2,
+                thresholds_set: false,
             },
             &index(),
             Runtime::Native,
@@ -1669,11 +2083,7 @@ mod tests {
                 .map(String::as_str),
             Some("direct")
         );
-        let missing = AuthorityObservation {
-            join: "not_observed",
-            recipient_token_ready: false,
-            binding: "not_observed",
-        };
+        let missing = unseen("not_observed");
         let status = onboarding(&updated, "orders", &[], Runtime::Cloudflare, missing);
         assert_eq!(status["conversation"], "direct");
         assert_eq!(status["join"], "not_observed");
@@ -1711,5 +2121,245 @@ mod tests {
             observe_authority(&json!({"binding": "unavailable"})).join,
             "not_observed"
         );
+    }
+
+    fn draft<'a>(id: &'a str, url: &'a str) -> MonitorDraft<'a> {
+        MonitorDraft {
+            id,
+            project: "orders",
+            name: "Orders API",
+            url,
+            predicate: "",
+            predicate_equals: "",
+            interval_seconds: 90,
+            failure_threshold: 3,
+            recovery_threshold: 2,
+            thresholds_set: true,
+        }
+    }
+
+    #[test]
+    fn thresholds_are_saved_and_a_local_group_is_not_established() {
+        let created = create_project(
+            blank_layer().as_str(),
+            "orders",
+            "Orders",
+            &index(),
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
+        let added = add_monitor(
+            &created,
+            draft("orders-api", "https://1.1.1.1/health"),
+            &index(),
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
+        let merged = merge(Vec::new(), Vec::new(), &added, Runtime::Native).unwrap();
+        let monitor = merged
+            .monitors
+            .iter()
+            .find(|monitor| monitor.id.as_ref() == "orders-api")
+            .unwrap();
+        assert_eq!(monitor.interval_seconds, 90);
+        assert_eq!(monitor.failure_threshold, 3);
+        assert_eq!(monitor.recovery_threshold, 2);
+        let grouped = set_route(
+            &added,
+            "orders",
+            RouteDraft {
+                recipient: "ab".repeat(32).as_str(),
+                conversation: "group",
+                group_name: "Alerts",
+                webhook_url: "",
+                email_credential: "",
+                email_recipients: &[],
+                telegram_credential: "",
+                telegram_chat: "",
+            },
+            &index(),
+            &[],
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
+        let local = observe_authority(&json!({
+            "binding": "authenticated",
+            "conversationReady": true,
+            "canonicalMembership": false,
+            "recipientTokenReady": true,
+            "welcomeAccepted": true,
+        }));
+        let status = onboarding(&grouped, "orders", &[], Runtime::Native, local);
+        assert_eq!(status["conversation"], "group");
+        assert_eq!(status["conversationAuthority"], "local_only");
+        assert_eq!(
+            release_decision(
+                &status,
+                Some("relay_accepted"),
+                Some("relay_accepted"),
+                "relay_accepted",
+                Some(ENABLE_WITHOUT_ACCEPTED_TEST)
+            ),
+            Err("alerts_not_ready")
+        );
+        let authority = observe_authority(&json!({
+            "binding": "authenticated",
+            "conversationReady": true,
+            "canonicalMembership": true,
+            "configuredConversationMode": "group",
+            "recipientTokenReady": true,
+            "welcomeAccepted": true,
+        }));
+        assert_eq!(conversation_place("group", &authority), "established");
+    }
+
+    #[test]
+    fn ordinary_alerts_wait_for_an_accepted_test_or_an_explicit_override() {
+        let known = [KnownCredential {
+            id: "cred-sender-aaaaaaaaaaaaaaaa".into(),
+            project_id: "orders".into(),
+            purpose: "nostr_sender".into(),
+            usable: true,
+        }];
+        let created = create_project(
+            blank_layer().as_str(),
+            "orders",
+            "Orders",
+            &index(),
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
+        let with_sender = set_project_sender(
+            &created,
+            "orders",
+            "cred-sender-aaaaaaaaaaaaaaaa",
+            &known,
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
+        let added = add_monitor(
+            &with_sender,
+            draft("orders-api", "https://1.1.1.1/health"),
+            &index(),
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
+        let routed = set_route(
+            &added,
+            "orders",
+            RouteDraft {
+                recipient: "cd".repeat(32).as_str(),
+                conversation: "direct",
+                group_name: "",
+                webhook_url: "",
+                email_credential: "",
+                email_recipients: &[],
+                telegram_credential: "",
+                telegram_chat: "",
+            },
+            &index(),
+            &known,
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
+        let joined = observe_authority(&json!({
+            "binding": "authenticated",
+            "conversationReady": true,
+            "canonicalMembership": true,
+            "configuredConversationMode": "direct",
+            "recipientTokenReady": true,
+            "welcomeAccepted": true,
+        }));
+        let before = onboarding(&routed, "orders", &known, Runtime::Native, joined);
+        assert_eq!(before["alerts"], "ready");
+        assert_eq!(before["conversationAuthority"], "established");
+        assert_eq!(before["monitoring"], "paused");
+        assert_eq!(
+            release_decision(&before, None, None, "", None),
+            Err("test_not_accepted")
+        );
+        assert_eq!(
+            release_decision(&before, None, None, "", Some("enable anyway")),
+            Err("test_not_accepted")
+        );
+        assert_eq!(
+            release_decision(&before, None, None, "", Some(ENABLE_WITHOUT_ACCEPTED_TEST)),
+            Ok("override")
+        );
+        let bound = bind_test(
+            &routed,
+            "orders",
+            "alt_0123456789abcdef0123456789abcdef",
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
+        let changed = set_route(
+            &bound,
+            "orders",
+            RouteDraft {
+                recipient: "ef".repeat(32).as_str(),
+                conversation: "direct",
+                group_name: "",
+                webhook_url: "",
+                email_credential: "",
+                email_recipients: &[],
+                telegram_credential: "",
+                telegram_chat: "",
+            },
+            &index(),
+            &known,
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
+        let cleared = onboarding(&changed, "orders", &known, Runtime::Native, joined);
+        assert_eq!(cleared["testAlertId"], "");
+        let rebound = bind_test(
+            &changed,
+            "orders",
+            "alt_0123456789abcdef0123456789abcdef",
+            Runtime::Native,
+            OperatorTrust::Trusted,
+        )
+        .unwrap();
+        let ready = onboarding(&rebound, "orders", &known, Runtime::Native, joined);
+        assert_eq!(
+            release_decision(
+                &ready,
+                Some("relay_accepted"),
+                Some("pending"),
+                "relay_accepted",
+                None
+            ),
+            Err("test_not_accepted")
+        );
+        assert_eq!(
+            release_decision(
+                &ready,
+                Some("relay_accepted"),
+                Some("relay_accepted"),
+                "relay_accepted",
+                None
+            ),
+            Ok("accepted-test")
+        );
+        let mut evidenced = ready.clone();
+        with_test_evidence(
+            &mut evidenced,
+            Some("relay_accepted"),
+            Some("relay_accepted"),
+            "relay_accepted",
+        );
+        assert_eq!(evidenced["test"]["phone"], "not_observed");
+        assert_eq!(evidenced["test"]["relay"], "accepted");
+        assert_eq!(evidenced["test"]["push"], "accepted");
     }
 }
