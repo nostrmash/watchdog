@@ -59,11 +59,11 @@
     "@eslint/js": "^10.0.1",
     "eslint": "^10.16.0",
     "husky": "^9.1.7",
-    "lint-staged": "^17.6.3",
+    "lint-staged": "^17.7.0",
     "nostr-tools": "^2.26.1",
     "prettier": "^3.10.2",
     "typescript": "~6.0.3",
-    "typescript-eslint": "^8.74.0",
-    "wrangler": "^4.170.0"
+    "typescript-eslint": "^8.75.0",
+    "wrangler": "^4.173.0"
   }
 }
