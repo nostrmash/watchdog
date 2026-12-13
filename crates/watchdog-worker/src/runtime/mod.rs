@@ -476,6 +476,28 @@ fn install_catalog(
     Ok(())
 }
 
+async fn authority_notifier(env: &Env, db: &worker::D1Database) -> Option<WorkerNotifier> {
+    let loaded = read_config(env).await.ok()?;
+    let secrets = operator_route::opened_secrets(env, db).await;
+    let get = |key: &str| {
+        watchdog_core::operator::resolve_setting(
+            key,
+            &|name| loaded.vars.get(name).cloned().unwrap_or_default(),
+            &watchdog_core::catalog::overlay_map(),
+            &secrets,
+        )
+    };
+    let settings = load_settings(&get);
+    Some(WorkerNotifier {
+        db: env.d1("DB").ok()?,
+        vars: loaded.vars,
+        secrets,
+        timeout_ms: settings.timeout_ms as u64,
+        deadline_ms: Cell::new(i64::MAX),
+        marmot: env.durable_object("MARMOT_SENDER").ok(),
+    })
+}
+
 async fn read_config(env: &Env) -> Result<RuntimeConfig> {
     let environment = environment_catalog(env)?;
     let published = published_revision(env).await?;

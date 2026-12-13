@@ -1284,6 +1284,17 @@ async fn an_operator_configures_a_project_without_replacing_builtin_monitors() {
         .await;
     assert_eq!(created.status(), StatusCode::OK);
     let revision = body(created).await["revision"].as_u64().unwrap();
+    let repeated = server
+        .post(
+            "/v1/operator/projects",
+            Some(OPERATOR),
+            json!({"id":"orders","name":"Orders","expectedRevision": revision}),
+        )
+        .await;
+    assert_eq!(repeated.status(), StatusCode::OK);
+    let repeated = body(repeated).await;
+    assert_eq!(repeated["unchanged"], true);
+    assert_eq!(repeated["revision"], revision);
     let added = server
         .post(
             "/v1/operator/monitors",
@@ -1313,6 +1324,22 @@ async fn an_operator_configures_a_project_without_replacing_builtin_monitors() {
         )
         .await;
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let named = server
+        .post(
+            "/v1/operator/monitors",
+            Some(OPERATOR),
+            json!({
+                "id": "orders-public",
+                "project": "orders",
+                "name": "Orders public",
+                "url": "https://example.com/health",
+                "expectedRevision": revision
+            }),
+        )
+        .await;
+    assert_eq!(named.status(), StatusCode::OK, "{}", body(named).await);
+    let revision = server.get("/v1/operator/catalog", Some(OPERATOR)).await;
+    let revision = body(revision).await["revision"].as_u64().unwrap();
     let generated = server
         .post(
             "/v1/operator/credentials/generate",
@@ -1347,6 +1374,68 @@ async fn an_operator_configures_a_project_without_replacing_builtin_monitors() {
         watchdog_core::catalog::overlay_value("OPERATOR_ON_ORDERS_API").as_deref(),
         Some("false")
     );
+    let resumed = server
+        .post(
+            "/v1/operator/monitors/resume",
+            Some(OPERATOR),
+            json!({"id":"orders-api","expectedRevision": generated["revision"].as_u64().unwrap()}),
+        )
+        .await;
+    assert_eq!(resumed.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body(resumed).await["error"], "alerts_not_ready");
+    assert_eq!(
+        watchdog_core::catalog::overlay_value("OPERATOR_ON_ORDERS_API").as_deref(),
+        Some("false")
+    );
+    let again = server
+        .post(
+            "/v1/operator/credentials/generate",
+            Some(OPERATOR),
+            json!({
+                "project":"orders",
+                "purpose":"nostr_sender",
+                "operationId":"setup:orders:sender",
+                "attach":true,
+                "expectedRevision": generated["revision"].as_u64().unwrap()
+            }),
+        )
+        .await;
+    assert_eq!(again.status(), StatusCode::OK);
+    let again = body(again).await;
+    assert_eq!(again["id"], generated["id"]);
+    assert_eq!(again["reused"], true);
+    assert!(!again.to_string().contains("nsec1"));
+    let third = server
+        .post(
+            "/v1/operator/credentials/generate",
+            Some(OPERATOR),
+            json!({
+                "project":"orders",
+                "purpose":"nostr_sender",
+                "operationId":"setup:orders:sender",
+                "attach":true,
+                "expectedRevision": again["revision"].as_u64().unwrap()
+            }),
+        )
+        .await;
+    let status = third.status();
+    let third = body(third).await;
+    assert_eq!(status, StatusCode::OK, "{third}");
+    assert_eq!(third["id"], generated["id"]);
+    assert_eq!(third["reused"], true);
+    assert!(!third.to_string().contains("nsec1"));
+    let ready = server
+        .get("/v1/operator/onboarding?project=orders", Some(OPERATOR))
+        .await;
+    assert_eq!(ready.status(), StatusCode::OK);
+    let ready = body(ready).await;
+    assert_eq!(ready["join"], "not_observed");
+    assert_ne!(ready["join"], "not_joined");
+    assert_eq!(ready["alerts"], "paused");
+    assert!(ready["summary"]
+        .as_str()
+        .unwrap()
+        .contains("could not be read"));
     let backup = server
         .post("/v1/operator/credentials/backup", Some(OPERATOR), json!({}))
         .await;
@@ -1380,4 +1469,53 @@ async fn an_operator_configures_a_project_without_replacing_builtin_monitors() {
     let html = setup.text().await.unwrap();
     assert!(html.contains("data-view=\"setup\""));
     assert!(html.contains("does not send a test alert"));
+    assert!(html.contains("Technical detail"));
+    assert!(!html.contains("https://"));
+}
+
+#[tokio::test]
+async fn a_hosted_operator_rejects_unsafe_targets_and_pins_a_public_name() {
+    let server = Server::start(&[
+        ("CATALOG_SEAL_KEY", SEAL_KEY),
+        ("WATCHDOG_OPERATOR_TRUST", "hosted"),
+    ])
+    .await;
+    let _restore = RestoreBuiltin;
+    let created = server
+        .post(
+            "/v1/operator/projects",
+            Some(OPERATOR),
+            json!({"id":"orders","name":"Orders"}),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let revision = body(created).await["revision"].as_u64().unwrap();
+    let metadata = server
+        .post(
+            "/v1/operator/monitors",
+            Some(OPERATOR),
+            json!({
+                "id": "orders-meta",
+                "project": "orders",
+                "name": "Metadata",
+                "url": "https://169.254.169.254/",
+                "expectedRevision": revision
+            }),
+        )
+        .await;
+    assert_eq!(metadata.status(), StatusCode::BAD_REQUEST);
+    let named = server
+        .post(
+            "/v1/operator/monitors",
+            Some(OPERATOR),
+            json!({
+                "id": "orders-public",
+                "project": "orders",
+                "name": "Orders public",
+                "url": "https://example.com/health",
+                "expectedRevision": revision
+            }),
+        )
+        .await;
+    assert_eq!(named.status(), StatusCode::OK);
 }

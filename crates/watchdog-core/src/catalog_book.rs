@@ -96,6 +96,33 @@ pub struct CredentialMeta {
     pub usable: bool,
 }
 
+fn audit_operation_ok(operation: &str) -> bool {
+    if matches!(
+        operation,
+        "issue"
+            | "rotate"
+            | "revoke"
+            | "publish"
+            | "rollback"
+            | "import"
+            | "delete"
+            | "recover"
+            | "backup"
+    ) {
+        return true;
+    }
+    // A repeated setup names the attempt. The suffix is an operation identity,
+    // not a second copy of the secret.
+    let Some(identity) = operation.strip_prefix("import:") else {
+        return false;
+    };
+    !identity.is_empty()
+        && identity.len() <= 96
+        && identity
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':'))
+}
+
 fn purpose_tag(purpose: &str) -> Option<&'static str> {
     match purpose {
         "nostr_sender" => Some("sender"),
@@ -221,6 +248,83 @@ impl CatalogBook {
         at: i64,
     ) -> Result<String, String> {
         self.store_material(project_id, purpose, material, entropy, at, "import")
+    }
+
+    /// The credential a previous attempt stored for this operation, if any.
+    /// A repeat uses that id and does not store a second secret.
+    pub fn credential_for_operation(&self, operation_id: &str) -> Option<CredentialMeta> {
+        let marker = format!("import:{operation_id}");
+        let id = self
+            .audits
+            .iter()
+            .rev()
+            .find(|row| row.operation == marker)
+            .and_then(|row| row.credential_id.clone())?;
+        self.credential_meta().into_iter().find(|row| row.id == id)
+    }
+
+    /// One usable credential of this purpose already attached to the project.
+    pub fn usable_project_credential(
+        &self,
+        project_id: &str,
+        purpose: &str,
+    ) -> Option<CredentialMeta> {
+        self.credential_meta()
+            .into_iter()
+            .find(|row| row.usable && row.project_id == project_id && row.purpose == purpose)
+    }
+
+    /// Records an operation against a credential that already exists.
+    pub fn bind_operation(
+        &mut self,
+        operation_id: &str,
+        credential_id: &str,
+        at: i64,
+    ) -> Result<(), String> {
+        if let Some(existing) = self.credential_for_operation(operation_id) {
+            if existing.id != credential_id {
+                return Err("operation_identity_mismatch".into());
+            }
+            return Ok(());
+        }
+        if !self.credentials.iter().any(|row| row.id == credential_id) {
+            return Err("unknown credential".into());
+        }
+        self.audits.push(AuditRow {
+            operation: format!("import:{operation_id}"),
+            credential_id: Some(credential_id.to_string()),
+            previous_credential_id: None,
+            revision_id: self.active,
+            at,
+        });
+        Ok(())
+    }
+
+    /// Stores material for an operation the book has not seen. The same
+    /// operation returns the original id and drops the new material.
+    pub fn import_operation(
+        &mut self,
+        project_id: &str,
+        purpose: &str,
+        material: &str,
+        entropy: &[u8; 32],
+        at: i64,
+        operation_id: &str,
+    ) -> Result<String, String> {
+        if let Some(existing) = self.credential_for_operation(operation_id) {
+            if existing.project_id != project_id || existing.purpose != purpose {
+                return Err("operation_identity_mismatch".into());
+            }
+            return Ok(existing.id);
+        }
+        self.store_material(
+            project_id,
+            purpose,
+            material,
+            entropy,
+            at,
+            &format!("import:{operation_id}"),
+        )
     }
 
     /// Generates nothing itself. The caller supplies the new material and the
@@ -640,18 +744,7 @@ impl CatalogBook {
             }
         }
         for row in &snapshot.audits {
-            if !matches!(
-                row.operation.as_str(),
-                "issue"
-                    | "rotate"
-                    | "revoke"
-                    | "publish"
-                    | "rollback"
-                    | "import"
-                    | "delete"
-                    | "recover"
-                    | "backup"
-            ) {
+            if !audit_operation_ok(&row.operation) {
                 return Err("catalog snapshot is invalid".into());
             }
             if row
@@ -862,6 +955,45 @@ mod tests {
         assert!(error.contains("credential secret"), "{error}");
         assert!(book.active_id().is_none());
         assert!(!error.contains(&secret), "{error}");
+    }
+
+    #[test]
+    fn a_repeated_operation_keeps_the_first_credential_and_restores() {
+        let mut book = CatalogBook::default();
+        let id = book
+            .import_operation(
+                "orders",
+                "nostr_sender",
+                "nsec1examplekey",
+                &[4u8; 32],
+                1,
+                "setup:orders:sender",
+            )
+            .unwrap();
+        let again = book
+            .import_operation(
+                "orders",
+                "nostr_sender",
+                "nsec1otherkey",
+                &[5u8; 32],
+                2,
+                "setup:orders:sender",
+            )
+            .unwrap();
+        assert_eq!(again, id);
+        assert_eq!(book.credentials.len(), 1);
+        assert!(book.resolve(&id).unwrap().starts_with("nsec1example"));
+        let restored = CatalogBook::restore(book.snapshot()).unwrap();
+        assert_eq!(
+            restored
+                .credential_for_operation("setup:orders:sender")
+                .unwrap()
+                .id,
+            id
+        );
+        let mut bad = book.snapshot();
+        bad.audits[0].operation = "import:has space".into();
+        assert!(CatalogBook::restore(bad).is_err());
     }
 
     #[test]

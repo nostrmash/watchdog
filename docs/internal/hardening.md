@@ -29,7 +29,7 @@ The HMAC string is unchanged: `timestamp\nnonce\nMETHOD\npath\nsha256(body)`. Cl
 
 Native HTTP and relay sockets share one deadline across DNS, connect, TLS, and the response body. DNS pinning and the public-destination check are unchanged. Private addresses are allowed only for an explicitly authorized monitor target. Discovered relay URLs use the public profile. Telegram uses `no_proxy`, pins `api.telegram.org`, caps the response at 64 KiB, and returns `telegram_failed` without the bot token.
 
-The Worker cannot pin DNS. Its URL policy rejects literal private hosts, credentials, and non-default ports before `fetch`. That is not the same protection as the native pin. WebSocket close ends the session immediately. Frame, message, session-byte, and event caps are unchanged.
+The Worker cannot pin DNS. Its URL policy rejects literal private hosts, credentials, and non-default ports before `fetch`. Checking the URL string does not prevent DNS rebinding. A trusted operator may monitor a public hostname and accepts that residual risk. A hosted customer on Cloudflare cannot use a hostname target. That is not the same protection as the native pin. WebSocket close ends the session immediately. Frame, message, session-byte, and event caps are unchanged.
 
 ## Migrations and rollback
 
