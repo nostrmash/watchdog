@@ -1,0 +1,76 @@
+# Hosted recovery
+
+This is the dry-run recovery boundary for one dedicated instance. It does not create a Worker, a D1 database, or a Marmot namespace. It does not set `HOSTED_INSTANCE` on the production Worker, invite a customer, send an alert, or bill anyone.
+
+The functions live in `crates/watchdog-core/src/hosted.rs`. They return data to the caller. They do not open a database and they do not call Cloudflare.
+
+## What a backup keeps
+
+`prepare_backup` takes a customer catalog, a check-history count, and the schema ids already applied. It also accepts a Marmot conversation and a cryptographic snapshot so a caller can hand over everything it still holds. Those two values are not fields of the result. `backup_document` is the JSON that may be stored:
+
+- `catalog`, the customer document, with issued credential ids only
+- `checkHistoryCount`
+- `schema`, migration ids such as `0001_init`
+- `excluded`, the fixed list: `nsec`, probe tokens, a Marmot conversation, MLS state, and a cryptographic snapshot
+
+The history count has to fit the hosted cap: 20 monitors, a 60-second interval, and 14 days, which is 403,200 rows. A larger count is refused.
+
+The catalog has to validate for that customer. Another customer's ids, a self-hosted binding, an operator layer, and key material are refused. If the catalog text contains the conversation body or the snapshot body, the backup is refused instead of stored. The error text does not include that body.
+
+A hosted process still refuses the operator routes that back up or recover credential material (`backup` and `recover`). This document is not those routes. It does not contain an `nsec`, a probe token, or sealed ciphertext.
+
+## What a restore accepts
+
+`restore_backup` reads that JSON and returns the catalog and the history count. `wrote_database` is false. `restored_conversation` and `restored_cryptographic_snapshot` are false.
+
+The document may contain only `catalog`, `checkHistoryCount`, `schema`, and `excluded`. A conversation, MLS state, a cryptographic snapshot, an `nsec`, a probe token, credentials, or ciphertext is refused, including when the key is nested inside the catalog. The refusal does not echo the payload. `restore_conversation` and `restore_cryptographic_snapshot` stay refusals. Recovery of a conversation is a new onboarding.
+
+The backup schema has to be a non-empty prefix of the binary's migration list. Pending ids are reported and are not applied. A gap, a duplicate, or an unknown id is `schema_unsupported`, and the catalog is not returned.
+
+## Upgrade
+
+`check_upgrade` is the same prefix rule, with a few extra refusals: an empty migration id, a duplicate id in either list, and an id that is not shaped like `0001_init`. An empty applied list is a new database and returns every id the binary lists. The check does not apply SQL. `applies` is false. `restores_cryptographic_state` is false. Passing `restore_snapshot: true` is refused before any id is compared. A stale snapshot is not copied onto a live object, including during an upgrade.
+
+`plan_upgrade` remains the prefix comparison. `check_upgrade` is the one a hosted restore uses.
+
+## Catalog and credentials
+
+The catalog document can move to another database of the same customer because it names issued ids, not key material. Importing it is the normal catalog publish path, after `restore_backup` has accepted the document. This dry run does not publish it.
+
+That portability is the catalog only. It is not a Marmot conversation, and it does not reattach a sender's MLS state.
+
+Credential ids in the catalog are references. The backup does not carry the sender secret, a probe token, or a platform token. A customer who receives the backup receives the catalog and the history count. They do not receive key material from this path.
+
+Sender recovery is a new issued sender and a new conversation. Do not paste a previous `nsec` into the replacement. The backup does not have one, and the hosted credential routes do not recover one.
+
+## Durable Object loss and re-onboarding
+
+Losing the Marmot namespace loses the conversation. The replacement is a new onboarding with the recipient. Exporting or restoring the catalog does not rebuild it. Do not copy the Durable Object's storage, an MLS snapshot, or a cryptographic backup onto the new object or onto the live object.
+
+## Compromise
+
+Treat the issued sender and any platform token for that instance as exposed. Do not copy a snapshot taken before the compromise onto the live object or onto a replacement. Plan the replacement with `plan_provision`. That names a new Worker, database, and namespace and does not create them. Re-onboard the conversation as a new conversation. `plan_offboard` names the old Worker, database, and namespace and records 14 days of retention. `execute_offboard` does not delete them.
+
+## Retention
+
+The customer plan records 14 days. A backup does not extend that window. Offboarding records the same 14 days. The trusted install's 7-day check prune and 400-day rollups are unchanged.
+
+## Quotas
+
+`estimate_quota` takes a fixture: monitor count, interval, fanout, and any samples the caller recorded for one instance. Samples scale by five, the customer cap. These dimensions stay unmeasured when the fixture omits them:
+
+- Worker invocations
+- CPU milliseconds
+- D1 reads and D1 writes
+- index bytes
+- Durable Object requests
+- Marmot sync
+- sealed snapshot bytes
+- log events
+- account limits
+
+The check count, the notification upper bound, and the retention row count are the cap formula from `local_cost`, not a Cloudflare reading. Five monitors at 60 seconds are 7,200 checks a day and 100,800 retention rows. Five instances at that shape are 36,000 checks and 504,000 rows. The estimate's source is `fixture` and `invoice` is false. Support time is still unmeasured.
+
+## Still not done
+
+No Worker, database, or namespace is created. Production `HOSTED_INSTANCE` stays unset. No customer is invited. No alert is sent. A measured Cloudflare bill, WhiteNoise acceptance, and a dead-man drill are still required before an external person uses an instance.
