@@ -238,6 +238,8 @@ pub struct TransportRoute {
 /// environment names remain supported. The two historical Worker typos
 /// are accepted only as aliases of the canonical names.
 pub const CONFIG_KEYS: &[&str] = &[
+    // The deploy uploads this. It is the executing revision, not an operator setting.
+    "WATCHDOG_REVISION",
     "WATCHDOG_ENABLED",
     "ALERTS_ENABLED",
     "ENABLE_MARMOT",
@@ -1150,5 +1152,16 @@ mod tests {
         }
         assert!(CONFIG_KEYS.contains(&"STATUS_READ_TOKEN"));
         assert!(CONFIG_KEYS.contains(&"STATUS_SIGNING_SECRET"));
+        assert!(CONFIG_KEYS.contains(&"WATCHDOG_REVISION"));
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            load_settings(|key| if key == "WATCHDOG_REVISION" {
+                sha.to_string()
+            } else {
+                String::new()
+            })
+            .build_id,
+            sha
+        );
     }
 }

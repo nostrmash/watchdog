@@ -8,7 +8,8 @@
 # `--fixture DIR` reads files instead of production. The files are:
 #   expected_sha, deployment_sha, healthz.json, readyz.json,
 #   schedules.json, bindings.json, baseline.json, after.json,
-#   dead_letters.json, canonical.txt, workers_dev.txt, scheduler.json
+#   dead_letters.json, canonical.txt, workers_dev.txt, scheduler.json,
+#   authority.json, and optionally baseline-authority.json
 set -eu
 
 fixture=
@@ -75,9 +76,15 @@ elif ready.get("configuration") != "ok":
     raise SystemExit("configuration did not load")
 PY
 
-python3 - "$fixture/schedules.json" "$fixture/bindings.json" "$fixture/scheduler.json" "$fixture/dead_letters.json" "$fixture/baseline.json" "$fixture/after.json" "$fixture/canonical.txt" "$fixture/workers_dev.txt" <<'PY' || fail=1
-import json, pathlib, sys
+script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+python3 - "$fixture/schedules.json" "$fixture/bindings.json" "$fixture/scheduler.json" "$fixture/dead_letters.json" "$fixture/baseline.json" "$fixture/after.json" "$fixture/canonical.txt" "$fixture/workers_dev.txt" "$script_dir" <<'PY' || fail=1
+import importlib.util, json, pathlib, sys
 fixture = pathlib.Path(sys.argv[1]).parent
+evidence = importlib.util.spec_from_file_location(
+    "production_evidence", pathlib.Path(sys.argv[9]) / "production_evidence.py"
+)
+production_evidence = importlib.util.module_from_spec(evidence)
+evidence.loader.exec_module(production_evidence)
 schedules = json.loads(pathlib.Path(sys.argv[1]).read_text())
 bindings = json.loads(pathlib.Path(sys.argv[2]).read_text())
 scheduler = json.loads(pathlib.Path(sys.argv[3]).read_text())
@@ -111,18 +118,19 @@ if not authority_path.exists():
     raise SystemExit("authority evidence is unavailable")
 authority = json.loads(authority_path.read_text())
 expected_sha = (fixture / "expected_sha").read_text().strip()
-if authority.get("available") is not True:
-    raise SystemExit("authority evidence is unavailable")
-if not authority.get("databaseId") or authority.get("durableObject") != "MARMOT_SENDER":
-    raise SystemExit("a required binding is missing")
 if authority.get("revision") != expected_sha:
     raise SystemExit("authority revision does not match the upload")
-for key in ("conversationReady", "recipientTokenReady", "storageIntegrity", "pendingAgeMs"):
-    if key not in authority or authority.get(key) is None:
-        raise SystemExit("authority evidence is unavailable")
-capacity = authority.get("capacityWarning")
-if capacity:
-    print(f"operational warning: {capacity}")
+baseline_authority = None
+baseline_path = fixture / "baseline-authority.json"
+if baseline_path.exists():
+    baseline_authority = json.loads(baseline_path.read_text())
+failures, warnings, notes = production_evidence.judge_authority(authority, baseline_authority)
+for line in notes:
+    print(line)
+for line in warnings:
+    print(f"operational warning: {line}")
+if failures:
+    raise SystemExit(failures[0])
 checks = scheduler.get("checks") if isinstance(scheduler.get("checks"), dict) else scheduler
 if checks.get("available") is False:
     raise SystemExit("scheduler evidence is unavailable")

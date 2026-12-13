@@ -28,6 +28,7 @@ new_sqlite_classes = ["ProbeLocation"]
 
 [vars]
 ENVIRONMENT = "test"
+WATCHDOG_REVISION = "0123456789abcdef0123456789abcdef01234567"
 WATCHDOG_ENABLED = "true"
 ALERTS_ENABLED = "true"
 ENABLE_SFS_WEB = "true"
