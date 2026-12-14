@@ -1494,7 +1494,7 @@ async fn an_operator_configures_a_project_without_replacing_builtin_monitors() {
 
 #[tokio::test]
 async fn a_hosted_process_refuses_self_hosted_publication_on_every_route() {
-    let issued = "cred-sender-orders,cred-enable-orders,cred-target-orders";
+    let issued = "cred-sender-orders=sender@orders,cred-enable-orders=enable@orders,cred-target-orders=target@orders";
     let server = Server::start(&[
         ("CATALOG_SEAL_KEY", SEAL_KEY),
         ("HOSTED_INSTANCE", "true"),
@@ -1655,5 +1655,27 @@ async fn a_hosted_process_refuses_self_hosted_publication_on_every_route() {
     assert!(watchdog_core::catalog::monitors()
         .iter()
         .any(|monitor| monitor.enable_var.as_ref() == "cred-enable-orders"));
+    let swapped = hosted.replace("cred-target-orders", "cred-sender-orders");
+    let crossed = server
+        .post(
+            "/v1/catalog",
+            Some(OPERATOR),
+            json!({
+                "document": swapped,
+                "expectedRevision": accepted_body["revision"].as_u64().unwrap()
+            }),
+        )
+        .await;
+    assert_eq!(crossed.status(), StatusCode::BAD_REQUEST);
+    assert!(body(crossed).await["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("credential_purpose_mismatch"));
+    assert!(watchdog_core::catalog::monitors().iter().any(|monitor| {
+        monitor
+            .http
+            .as_ref()
+            .is_some_and(|http| http.url_var.as_ref() == "cred-target-orders")
+    }));
     assert!(!watchdog_core::catalog::uses_builtin_catalog());
 }

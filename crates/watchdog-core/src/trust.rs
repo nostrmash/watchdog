@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use crate::catalog::{CatalogTrust, Runtime};
-use crate::hosted::LIMITS;
+use crate::hosted::{CredentialPurpose, IssuedGrant, LIMITS};
 use crate::settings::{build_id, config_alias, CONFIG_KEYS};
 
 /// Settings a catalog, an overlay, or a credential reference must not replace.
@@ -110,7 +110,7 @@ pub struct RuntimePolicy {
     pub private_network: bool,
     pub revision: String,
     pub max_concurrency: u32,
-    pub issued: Vec<String>,
+    pub issued: Vec<IssuedGrant>,
 }
 
 impl RuntimePolicy {
@@ -127,7 +127,7 @@ impl RuntimePolicy {
             revision: build_id(&process("WATCHDOG_REVISION")),
             max_concurrency,
             issued: if hosted {
-                issued_allowlist(&process("HOSTED_ISSUED_CREDENTIALS"))
+                issued_grants(&process("HOSTED_ISSUED_CREDENTIALS"))
             } else {
                 Vec::new()
             },
@@ -142,9 +142,10 @@ impl RuntimePolicy {
     /// Validates `document` with this policy's trust. A hosted process never
     /// accepts an operator layer or a self-hosted binding.
     pub fn admit_document(&self, document: &str) -> Result<(), String> {
-        let refs = issued_refs(&self.issued);
         let trust = if self.hosted {
-            CatalogTrust::Hosted { issued: &refs }
+            CatalogTrust::Hosted {
+                grants: &self.issued,
+            }
         } else {
             CatalogTrust::SelfHosted
         };
@@ -167,23 +168,46 @@ impl RuntimePolicy {
     }
 }
 
-fn issued_refs(ids: &[String]) -> Vec<&str> {
-    ids.iter().map(String::as_str).collect()
-}
-
-fn issued_allowlist(raw: &str) -> Vec<String> {
-    let mut ids = Vec::new();
+/// `id=purpose`, `id=purpose@project`, or `id=purpose@project!` when revoked.
+/// A bare id is not a grant. One purpose does not authorize the others.
+fn issued_grants(raw: &str) -> Vec<IssuedGrant> {
+    let mut grants = Vec::new();
     for item in raw.split(',') {
-        let id = item.trim();
-        if !reference_id(id) || ids.iter().any(|existing: &String| existing == id) {
+        let item = item.trim();
+        if item.is_empty() {
             continue;
         }
-        if ids.len() == 64 {
+        let (body, usable) = match item.strip_suffix('!') {
+            Some(rest) => (rest, false),
+            None => (item, true),
+        };
+        let Some((id, rest)) = body.split_once('=') else {
+            continue;
+        };
+        let (purpose, project_id) = match rest.split_once('@') {
+            Some((purpose, project)) => (purpose, project),
+            None => (rest, ""),
+        };
+        let Some(purpose) = CredentialPurpose::parse(purpose) else {
+            continue;
+        };
+        if !reference_id(id) || (!project_id.is_empty() && !reference_id(project_id)) {
+            continue;
+        }
+        if grants.iter().any(|grant: &IssuedGrant| grant.id == id) {
+            continue;
+        }
+        if grants.len() == 64 {
             break;
         }
-        ids.push(id.to_string());
+        grants.push(IssuedGrant {
+            id: id.to_string(),
+            purpose,
+            project_id: project_id.to_string(),
+            usable,
+        });
     }
-    ids
+    grants
 }
 
 fn reference_id(id: &str) -> bool {
@@ -234,7 +258,7 @@ mod tests {
         let present = |key: &str| match key {
             "HOSTED_INSTANCE" => Some("true".to_string()),
             "HOSTED_ISSUED_CREDENTIALS" => {
-                Some("cred-sender-orders,MARMOT_STORAGE_KEY".to_string())
+                Some("cred-sender-orders=sender@orders,MARMOT_STORAGE_KEY".to_string())
             }
             "WATCHDOG_REVISION" => Some("0123456789abcdef0123456789abcdef01234567".to_string()),
             "CHECK_CONCURRENCY" => Some("6".to_string()),
@@ -260,7 +284,15 @@ mod tests {
         assert_eq!(policy.max_concurrency, LIMITS.max_concurrency);
         assert_eq!(policy.runtime, Runtime::Cloudflare);
         assert_eq!(policy.revision, "0123456789abcdef0123456789abcdef01234567");
-        assert_eq!(policy.issued, vec!["cred-sender-orders".to_string()]);
+        assert_eq!(
+            policy.issued,
+            vec![IssuedGrant {
+                id: "cred-sender-orders".into(),
+                purpose: CredentialPurpose::Sender,
+                project_id: "orders".into(),
+                usable: true,
+            }]
+        );
         assert_eq!(
             vars.get("WATCHDOG_RUNTIME").map(String::as_str),
             Some("cloudflare")

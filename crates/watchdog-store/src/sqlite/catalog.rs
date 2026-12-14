@@ -508,15 +508,14 @@ mod tests {
         expected: Option<u64>,
         at: i64,
     ) -> Result<u64, String> {
-        let ids = book.issued_ids();
-        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let grants = book.hosted_grants();
         book.publish(
             document,
             expected,
             "op-1",
             at,
             Runtime::Native,
-            CatalogTrust::Hosted { issued: &refs },
+            CatalogTrust::Hosted { grants: &grants },
         )
     }
 
@@ -557,26 +556,35 @@ mod tests {
         let old_secret = session.book.resolve(&old_id).unwrap().to_string();
         let new_id = session.book.rotate(&old_id, &[9u8; 32], 2).unwrap();
         let new_secret = session.book.resolve(&new_id).unwrap().to_string();
-        let enable = session.book.issue_sender("orders", &[5u8; 32], 3).unwrap();
-        let url = session.book.issue_sender("orders", &[6u8; 32], 4).unwrap();
-        session.book.revoke(&old_id, 5).unwrap();
-        let first_doc = http_catalog(&old_id, &enable, &url);
-        let second_doc = http_catalog(&new_id, &enable, &url);
-        let first = publish_hosted(&mut session.book, &first_doc, None, 6).unwrap();
-        let second = publish_hosted(&mut session.book, &second_doc, Some(first), 7).unwrap();
-        let ids = session.book.issued_ids();
-        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-        session
+        let enable = session
             .book
-            .rollback(
-                first,
-                Some(second),
-                "op-1",
-                8,
-                Runtime::Native,
-                CatalogTrust::Hosted { issued: &refs },
+            .import_material("orders", "enable", "enable-material", &[5u8; 32], 3)
+            .unwrap();
+        let url = session
+            .book
+            .import_material(
+                "orders",
+                "target",
+                "https://orders.example/ready",
+                &[6u8; 32],
+                4,
             )
             .unwrap();
+        let first_doc = http_catalog(&old_id, &enable, &url);
+        let first = publish_hosted(&mut session.book, &first_doc, None, 5).unwrap();
+        session.book.revoke(&old_id, 6).unwrap();
+        let second_doc = http_catalog(&new_id, &enable, &url);
+        let second = publish_hosted(&mut session.book, &second_doc, Some(first), 7).unwrap();
+        let grants = session.book.hosted_grants();
+        let refused = session.book.rollback(
+            first,
+            Some(second),
+            "op-1",
+            8,
+            Runtime::Native,
+            CatalogTrust::Hosted { grants: &grants },
+        );
+        assert!(refused.unwrap_err().contains("not usable"));
         store.commit_catalog(&key, &session).unwrap();
 
         let dump = text_dump(&store);
@@ -590,7 +598,8 @@ mod tests {
             store.active_catalog_document().unwrap().as_deref(),
             Some(export)
         );
-        assert!(export.contains(&old_id));
+        assert!(export.contains(&new_id));
+        assert!(!export.contains(&old_id));
         assert!(!export.contains(&old_secret));
         assert!(loaded
             .book
@@ -602,7 +611,7 @@ mod tests {
             .book
             .audits()
             .iter()
-            .any(|row| row.operation == "rollback"));
+            .all(|row| row.operation != "rollback"));
         assert!(store.open_catalog(&[1u8; 32]).is_err());
     }
 

@@ -129,6 +129,8 @@ fn purpose_tag(purpose: &str) -> Option<&'static str> {
         "probe" => Some("probe"),
         "email" => Some("email"),
         "telegram" => Some("telegram"),
+        "enable" => Some("enable"),
+        "target" => Some("target"),
         _ => None,
     }
 }
@@ -154,6 +156,10 @@ fn purpose_of<'a>(secret: &'a str, id: &str) -> &'a str {
         "email"
     } else if id.starts_with("cred-telegram-") {
         "telegram"
+    } else if id.starts_with("cred-enable-") {
+        "enable"
+    } else if id.starts_with("cred-target-") {
+        "target"
     } else {
         "nostr_sender"
     }
@@ -598,9 +604,10 @@ impl CatalogBook {
             credentials: Vec::new(),
             audits: Vec::new(),
         })?;
-        let refs = policy.issued.iter().map(String::as_str).collect::<Vec<_>>();
         let trust = if policy.hosted {
-            CatalogTrust::Hosted { issued: &refs }
+            CatalogTrust::Hosted {
+                grants: &policy.issued,
+            }
         } else {
             CatalogTrust::SelfHosted
         };
@@ -676,6 +683,24 @@ impl CatalogBook {
 
     pub fn issued_ids(&self) -> Vec<String> {
         self.credentials.iter().map(|row| row.id.clone()).collect()
+    }
+
+    /// Grants for hosted publication. A revoked credential stays in the list
+    /// with `usable` false, so rollback cannot treat it as missing and guess.
+    pub fn hosted_grants(&self) -> Vec<crate::hosted::IssuedGrant> {
+        self.credentials
+            .iter()
+            .filter_map(|row| {
+                let purpose =
+                    crate::hosted::CredentialPurpose::parse(purpose_of(&row.secret, &row.id))?;
+                Some(crate::hosted::IssuedGrant {
+                    id: row.id.clone(),
+                    purpose,
+                    project_id: row.project_id.clone(),
+                    usable: row.usable,
+                })
+            })
+            .collect()
     }
 
     pub fn audits(&self) -> &[AuditRow] {
@@ -868,15 +893,14 @@ mod tests {
         expected: Option<u64>,
         at: i64,
     ) -> Result<u64, String> {
-        let ids = book.issued_ids();
-        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let grants = book.hosted_grants();
         book.publish(
             document,
             expected,
             "op-1",
             at,
             Runtime::Native,
-            CatalogTrust::Hosted { issued: &refs },
+            CatalogTrust::Hosted { grants: &grants },
         )
     }
 
@@ -886,16 +910,20 @@ mod tests {
         expected: Option<u64>,
         at: i64,
     ) -> Result<u64, String> {
-        let ids = book.issued_ids();
-        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let grants = book.hosted_grants();
         book.rollback(
             revision_id,
             expected,
             "op-1",
             at,
             Runtime::Native,
-            CatalogTrust::Hosted { issued: &refs },
+            CatalogTrust::Hosted { grants: &grants },
         )
+    }
+
+    fn slot(book: &mut CatalogBook, purpose: &str, entropy: &[u8; 32], at: i64) -> String {
+        book.import_material("orders", purpose, "slot-material", entropy, at)
+            .unwrap()
     }
 
     #[test]
@@ -909,7 +937,7 @@ mod tests {
         let error = validate_catalog(
             &document,
             Runtime::Native,
-            CatalogTrust::Hosted { issued: &[] },
+            CatalogTrust::Hosted { grants: &[] },
         )
         .unwrap_err();
         assert!(error.contains("was not issued"), "{error}");
@@ -923,28 +951,30 @@ mod tests {
         let old_secret = book.resolve(&old_id).unwrap().to_string();
         let new_id = book.rotate(&old_id, &[9u8; 32], 2).unwrap();
         let new_secret = book.resolve(&new_id).unwrap().to_string();
-        let enable = book.issue_sender("orders", &[5u8; 32], 3).unwrap();
-        let url = book.issue_sender("orders", &[6u8; 32], 4).unwrap();
-        book.revoke(&old_id, 5).unwrap();
+        let enable = slot(&mut book, "enable", &[5u8; 32], 3);
+        let url = slot(&mut book, "target", &[6u8; 32], 4);
+        let first_doc = http_catalog(&old_id, &enable, &url);
+        let first = publish_hosted(&mut book, &first_doc, None, 5).unwrap();
+        book.revoke(&old_id, 6).unwrap();
         assert!(book.resolve(&old_id).is_none());
 
-        let first_doc = http_catalog(&old_id, &enable, &url);
         let second_doc = http_catalog(&new_id, &enable, &url);
-        let first = publish_hosted(&mut book, &first_doc, None, 6).unwrap();
         let second = publish_hosted(&mut book, &second_doc, Some(first), 7).unwrap();
-        let conflict = publish_hosted(&mut book, &first_doc, Some(first), 8).unwrap_err();
+        let conflict = publish_hosted(&mut book, &second_doc, Some(first), 8).unwrap_err();
         assert!(conflict.contains("conflict"), "{conflict}");
         assert_eq!(book.active_id(), Some(second));
 
-        let rolled = rollback_hosted(&mut book, first, Some(second), 9).unwrap();
-        assert_ne!(rolled, first);
-        let original = book.revision(first).unwrap();
-        let restored = book.revision(rolled).unwrap();
-        assert_eq!(original.hash, restored.hash);
-        assert_eq!(restored.author, "op-1");
-        assert_eq!(restored.at, 9);
+        let refused = rollback_hosted(&mut book, first, Some(second), 9).unwrap_err();
+        assert!(refused.contains("not usable"), "{refused}");
+        assert_eq!(book.active_id(), Some(second));
         let export = book.export_document().unwrap();
-        assert!(export.contains(&old_id), "{export}");
+        assert!(!export.contains(&old_id), "{export}");
+        assert!(export.contains(&new_id), "{export}");
+        assert!(book
+            .snapshot()
+            .revisions
+            .iter()
+            .any(|row| row.id == first && row.document.contains(&old_id)));
         assert!(!export.contains(&old_secret), "{export}");
         assert!(!export.contains(&new_secret), "{export}");
         assert!(book.resolve(&old_id).is_none());
@@ -954,7 +984,7 @@ mod tests {
         assert!(!audit.contains(&new_secret), "{audit}");
         assert!(book.audits().iter().any(|row| row.operation == "revoke"
             && row.credential_id.as_deref() == Some(old_id.as_str())));
-        assert!(book.audits().iter().any(|row| row.operation == "rollback"));
+        assert!(book.audits().iter().all(|row| row.operation != "rollback"));
     }
 
     #[test]
@@ -1027,8 +1057,10 @@ mod tests {
         let mut book = CatalogBook::default();
         let id = book.issue_sender("orders", &[8u8; 32], 1).unwrap();
         let secret = book.resolve(&id).unwrap().to_string();
-        let document = http_catalog(&id, &id, &id);
-        publish_hosted(&mut book, &document, None, 2).unwrap();
+        let enable = slot(&mut book, "enable", &[1u8; 32], 2);
+        let url = slot(&mut book, "target", &[2u8; 32], 3);
+        let document = http_catalog(&id, &enable, &url);
+        publish_hosted(&mut book, &document, None, 4).unwrap();
         let restored = CatalogBook::restore(book.snapshot()).unwrap();
         assert_eq!(restored.resolve(&id), Some(secret.as_str()));
         assert_eq!(restored.export_document(), book.export_document());
@@ -1082,5 +1114,40 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("already"), "{error}");
         assert!(book.resolve(&id).is_none());
+    }
+
+    #[test]
+    fn a_sender_cannot_fill_another_slot_or_another_project() {
+        let mut book = CatalogBook::default();
+        let sender = book.issue_sender("orders", &[7u8; 32], 1).unwrap();
+        let enable = slot(&mut book, "enable", &[5u8; 32], 2);
+        let url = slot(&mut book, "target", &[6u8; 32], 3);
+        let other = book
+            .import_material("billing", "target", "other-target", &[8u8; 32], 4)
+            .unwrap();
+        let swapped = http_catalog(&sender, &enable, &sender);
+        let error = publish_hosted(&mut book, &swapped, None, 5).unwrap_err();
+        assert!(error.contains("credential_purpose_mismatch"), "{error}");
+        assert!(book.active_id().is_none());
+        let foreign = http_catalog(&sender, &enable, &other);
+        let error = publish_hosted(&mut book, &foreign, None, 6).unwrap_err();
+        assert!(error.contains("credential_project_mismatch"), "{error}");
+        assert!(book.active_id().is_none());
+        let probe = book
+            .import_material("orders", "probe", "probe-token", &[9u8; 32], 7)
+            .unwrap();
+        let bearer = format!(
+            r#"{{"version":1,"projects":[{{"id":"orders","name":"Orders","senderSecret":"{sender}"}}],"monitors":[{{"id":"orders-api","project":"orders","name":"Orders API","kind":"http","enableVar":"{enable}","severity":"critical","http":{{"urlVar":"{url}","path":"/ready","bearerSecret":"{sender}"}}}}]}}"#
+        );
+        let error = publish_hosted(&mut book, &bearer, None, 8).unwrap_err();
+        assert!(error.contains("credential_purpose_mismatch"), "{error}");
+        let accepted = format!(
+            r#"{{"version":1,"projects":[{{"id":"orders","name":"Orders","senderSecret":"{sender}"}}],"monitors":[{{"id":"orders-api","project":"orders","name":"Orders API","kind":"http","enableVar":"{enable}","severity":"critical","http":{{"urlVar":"{url}","path":"/ready","bearerSecret":"{probe}"}}}}]}}"#
+        );
+        publish_hosted(&mut book, &accepted, None, 9).unwrap();
+        book.revoke(&probe, 10).unwrap();
+        let current = book.active_id();
+        let again = publish_hosted(&mut book, &accepted, current, 11).unwrap_err();
+        assert!(again.contains("not usable"), "{again}");
     }
 }

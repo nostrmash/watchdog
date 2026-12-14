@@ -66,6 +66,32 @@ pub enum CredentialPurpose {
     Enable,
 }
 
+impl CredentialPurpose {
+    /// `nostr_sender` is the catalog-book name for a sender.
+    pub fn parse(label: &str) -> Option<Self> {
+        Some(match label {
+            "sender" | "nostr_sender" => Self::Sender,
+            "probe" => Self::Probe,
+            "email" => Self::Email,
+            "telegram" => Self::Telegram,
+            "target" => Self::Target,
+            "enable" => Self::Enable,
+            _ => return None,
+        })
+    }
+}
+
+/// One issued credential. An id in this list is not permission to use it for
+/// a different purpose or project. An empty project means any project on this
+/// instance. `usable` is false after revocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuedGrant {
+    pub id: String,
+    pub purpose: CredentialPurpose,
+    pub project_id: String,
+    pub usable: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssuedCredential {
     pub id: String,
@@ -155,15 +181,20 @@ pub fn validate_customer_catalog(plan: &ProvisionPlan, document: &str) -> Result
     if is_operator_layer(document) {
         return Err("a hosted instance does not accept an operator layer".into());
     }
-    let issued: Vec<&str> = plan
+    let grants: Vec<IssuedGrant> = plan
         .credentials
         .iter()
-        .map(|item| item.id.as_str())
+        .map(|item| IssuedGrant {
+            id: item.id.clone(),
+            purpose: item.purpose,
+            project_id: String::new(),
+            usable: true,
+        })
         .collect();
     validate_catalog(
         document,
         Runtime::Cloudflare,
-        CatalogTrust::Hosted { issued: &issued },
+        CatalogTrust::Hosted { grants: &grants },
     )?;
     let value: serde_json::Value =
         serde_json::from_str(document).map_err(|_| "customer catalog is not JSON".to_string())?;
@@ -1436,12 +1467,12 @@ mod tests {
         let swapped = document.replace(&probe.id, sender);
         let error = validate_customer_catalog(&plan, &swapped).unwrap_err();
         assert!(
-            error.contains("HTTP contract") || error.contains("probe"),
+            error.contains("credential_purpose_mismatch") || error.contains("probe"),
             "{error}"
         );
         let mistyped = document.replace(&probe.id, enable);
         let error = validate_customer_catalog(&plan, &mistyped).unwrap_err();
-        assert!(error.contains("probe"), "{error}");
+        assert!(error.contains("credential_purpose_mismatch"), "{error}");
 
         let harmless = catalog(&plan, "http", "").replace(target, "shop-ready");
         let error = validate_customer_catalog(&plan, &harmless).unwrap_err();
