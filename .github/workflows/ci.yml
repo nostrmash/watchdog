@@ -326,6 +326,21 @@ jobs:
           cargo test --release --locked --manifest-path crates/watchdog-marmot/Cargo.toml \
             --test fixture_exchange whitenoise_script_onboards_and_reuses_the_conversation -- --ignored --exact
 
+      - name: Install Chrome
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+
+      - name: Setup page sends one alert to an independent recipient
+        if: ${{ !cancelled() && steps.watchdog.outcome == 'success' }}
+        env:
+          WATCHDOG_TEST_BINARY: ${{ github.workspace }}/target/release/nostr-watchdog
+          CHROME: ${{ steps.chrome.outputs.chrome-path }}
+        run: |
+          cargo test --release --locked --manifest-path crates/watchdog-marmot/Cargo.toml \
+            --test fixture_exchange browser_setup_sends_one_alert_to_an_independent_recipient -- --ignored --exact --test-threads=1
+
   cloudflare-marmot:
     runs-on: ubuntu-latest
     timeout-minutes: 45
