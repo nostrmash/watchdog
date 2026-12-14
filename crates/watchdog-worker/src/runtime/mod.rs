@@ -31,7 +31,9 @@ use api::{api_request, exact_response, operator_authorized, runtime_fence, schem
 use cycle::{drive_marmot_lifecycle, observe_transport_health, run_operational_cycle};
 use http::{encode_body, WorkerHttp};
 use locations::HintedLocations;
-use marmot_routes::{cloudflare_migrate, cloudflare_onboard, inspect_marmot_operation};
+use marmot_routes::{
+    cloudflare_migrate, cloudflare_onboard, cloudflare_roster, inspect_marmot_operation,
+};
 use notifier::WorkerNotifier;
 
 /// The last public status answer of this isolate.
@@ -299,6 +301,9 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
             if let Ok(value) = serde_json::from_slice::<Value>(body) {
                 if value.get("migration").is_some() {
                     return cloudflare_migrate(&notifier, &value).await;
+                }
+                if value.get("rosterTransition").is_some() {
+                    return cloudflare_roster(&notifier, &value).await;
                 }
             }
         }

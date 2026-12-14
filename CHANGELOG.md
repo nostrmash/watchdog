@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The catalog page can prepare, qualify, commit, or cancel a Marmot roster transition. The helper or the sender authority still applies the cryptographic rules. A direct conversation is refused. The answer omits secrets, welcomes, and message bodies. The previous conversation stays active until commit.
 - A hosted probe grant names the one target it may be sent to. A repeated grant rejects the allowlist, and an instance-wide grant has to say `*` explicitly.
 - A NIP-17 operation is sealed with the sender configured when it is queued. A later sender does not encrypt a row that has no gift wrap, and a stored gift wrap keeps the sender that sealed it.
 - A hosted stack can be applied, inspected, upgraded, restored, and destroyed through an account the caller supplies. The dry run still writes nothing. A name or id of the production Worker, D1 database, or Marmot namespace is refused before any create or delete. Restore writes only the caller's isolated target, and a conversation or a stale cryptographic snapshot is still refused. A hosted install keeps check history for 14 days. A trusted install still keeps it for 7.

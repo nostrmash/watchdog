@@ -1443,6 +1443,67 @@
     return result;
   }
 
+  function rosterKeys() {
+    return (state.manage.draft.roster || "")
+      .split(/\s+/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+
+  function rosterNote(action, data) {
+    const phase = (data && data.phase) || "";
+    if (action === "prepare" && phase === "pending") {
+      return "A new conversation is prepared. The current conversation stays active. Send the qualification message before commit.";
+    }
+    if (action === "test" && phase === "qualified") {
+      return "The qualification message was sent to the new roster. The current conversation stays active.";
+    }
+    if (action === "commit" && phase === "committed") {
+      return "The new conversation is active. The previous conversation and its messages stay. A removed account keeps messages it already decrypted.";
+    }
+    if (action === "cancel" && phase === "cancelled") {
+      return "The transition was cancelled. The current conversation stays active.";
+    }
+    if (data && data.error === "recipient_device_absent") {
+      return "The authority has no device package for that roster. No conversation was opened.";
+    }
+    return (data && data.error) || "The roster transition was refused.";
+  }
+
+  async function changeRoster(action) {
+    if (state.acting) return;
+    state.acting = true;
+    state.manage.note = "";
+    render();
+    try {
+      const result = await api("/v1/diagnostics/marmot/onboard", {
+        method: "POST",
+        body: {
+          projectId: (state.manage.draft.routeProject || "").trim(),
+          operationId: (state.manage.draft.rosterOperation || "").trim(),
+          rosterTransition: action,
+          roster: rosterKeys(),
+          targetGroup: state.manage.rosterTarget || "",
+        },
+      });
+      const data = result.data || {};
+      if (result.status === 401) state.manage.note = "That action needs the operator token.";
+      else if (!result.ok) state.manage.note = rosterNote(action, data);
+      else {
+        const target = data.targetGroup || data.groupIdHex || "";
+        if (target) state.manage.rosterTarget = target;
+        if (Array.isArray(data.targetRoster) && data.targetRoster.length > 0) {
+          state.manage.draft.roster = data.targetRoster.join("\n");
+        }
+        state.manage.note = rosterNote(action, data);
+      }
+    } catch {
+      state.manage.note = "The server could not be reached. The conversation was not changed.";
+    }
+    state.acting = false;
+    render();
+  }
+
   async function manageChange(path, body, done) {
     if (state.acting) return;
     state.acting = true;
@@ -1673,6 +1734,54 @@
               },
               "Notification route saved. Direct conversation is the default.",
             ),
+        }),
+      ),
+      el("h3", { text: "Group roster" }),
+      el("p", {
+        class: "small",
+        text: "Prepare opens a new conversation for the whole roster. The current conversation stays active until you commit. A direct conversation is refused. A removed account keeps messages it already decrypted. Saving the notification route does not change the conversation.",
+      }),
+      el(
+        "label",
+        { class: "small" },
+        "Roster, one public key per line",
+        el("textarea", {
+          "data-key": "manage:roster",
+          rows: "4",
+          autocomplete: "off",
+          value: state.manage.draft.roster || "",
+          oninput: (event) => {
+            state.manage.draft.roster = event.target.value;
+          },
+        }),
+      ),
+      manageField("rosterOperation", "Transition id"),
+      el(
+        "div",
+        { class: "row" },
+        el("button", {
+          type: "button",
+          text: "Prepare",
+          disabled: state.acting,
+          onclick: () => changeRoster("prepare"),
+        }),
+        el("button", {
+          type: "button",
+          text: "Send qualification",
+          disabled: state.acting,
+          onclick: () => changeRoster("test"),
+        }),
+        el("button", {
+          type: "button",
+          text: "Commit",
+          disabled: state.acting,
+          onclick: () => changeRoster("commit"),
+        }),
+        el("button", {
+          type: "button",
+          text: "Cancel",
+          disabled: state.acting,
+          onclick: () => changeRoster("cancel"),
         }),
       ),
       el("h3", { text: "Revisions" }),

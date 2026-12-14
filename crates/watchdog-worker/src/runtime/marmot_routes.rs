@@ -156,6 +156,113 @@ pub(super) async fn cloudflare_migrate(
     .with_status(status))
 }
 
+pub(super) async fn cloudflare_roster(
+    notifier: &WorkerNotifier,
+    request: &Value,
+) -> Result<Response> {
+    let action = request
+        .get("rosterTransition")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let project = request
+        .get("projectId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let operation = request
+        .get("operationId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let conversation = match notifier.conversation_config(project) {
+        Ok(config) => config,
+        Err(error) => return roster_error(error, 409),
+    };
+    let mode = match conversation.mode {
+        watchdog_core::marmot_conversation::MarmotConversationMode::Group => "group",
+        watchdog_core::marmot_conversation::MarmotConversationMode::Direct => "direct",
+    };
+    let relays = notifier
+        .vars
+        .get("MARMOT_BOOTSTRAP_RELAYS")
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| notifier.vars.get("BOOTSTRAP_RELAYS"))
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut roster = Vec::new();
+    if let Some(items) = request.get("roster").and_then(Value::as_array) {
+        for item in items {
+            let Some(text) = item.as_str() else {
+                return roster_error("recipient_invalid", 409);
+            };
+            match watchdog_notify::recipient_pubkey(text) {
+                Ok(account) => roster.push(account),
+                Err(_) => return roster_error("recipient_invalid", 409),
+            }
+        }
+    }
+    let (_, sender, _) = match notifier.marmot_identity(project) {
+        Ok(identity) => identity,
+        Err(error) => return roster_error(error, 409),
+    };
+    let command =
+        match crate::logic::marmot::roster_transition_request(crate::logic::marmot::RosterCommand {
+            action,
+            mode,
+            project,
+            operation,
+            roster: &roster,
+            name: &conversation.name,
+            relays: &relays,
+            sender: &sender,
+        }) {
+            Ok(command) => command,
+            Err(error) => return roster_error(error, 409),
+        };
+    let Some(url) = watchdog_core::delivery::marmot_sender_url(project) else {
+        return roster_error("invalid_project", 400);
+    };
+    let (Some(namespace), Some(token)) = (&notifier.marmot, notifier.marmot_token()) else {
+        return roster_error("marmot_engine_unavailable", 503);
+    };
+    let outcome = post_marmot(
+        namespace,
+        token,
+        &url,
+        command.to_string(),
+        notifier.timeout_ms,
+    )
+    .await;
+    if let MarmotCall::Response(status, value) = &outcome {
+        if (200..300).contains(status) {
+            return match crate::logic::marmot::roster_transition_view(action, operation, value) {
+                Ok(view) => Response::from_json(&view),
+                Err(error) => roster_error(error, 409),
+            };
+        }
+    }
+    roster_error("roster_transition_failed", 503)
+}
+
+fn roster_error(error: &str, status: u16) -> Result<Response> {
+    let code = if !error.is_empty()
+        && error.len() <= 64
+        && error
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        error
+    } else {
+        "roster_transition_failed"
+    };
+    Ok(Response::from_json(&serde_json::json!({"error": code}))?.with_status(status))
+}
+
 pub(super) async fn cloudflare_onboard(
     store: &D1Store<'_>,
     notifier: &WorkerNotifier,

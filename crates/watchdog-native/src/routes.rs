@@ -649,6 +649,58 @@ async fn onboard(
                 Err(error) => (StatusCode::CONFLICT, Json(json!({"error": error}))),
             };
         }
+        if request.get("rosterTransition").is_some() {
+            if !operator_authorized(&state, &headers) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error": "unauthorized"})),
+                );
+            }
+            let Some(action @ ("prepare" | "test" | "commit" | "cancel")) =
+                request.get("rosterTransition").and_then(Value::as_str)
+            else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "invalid_roster_action"})),
+                );
+            };
+            let roster = request
+                .get("roster")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            return match marmot::operator_roster(
+                &state.store,
+                &state.vars,
+                marmot::RosterRequest {
+                    project: request
+                        .get("projectId")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    operation: request
+                        .get("operationId")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    action,
+                    roster: &roster,
+                    target_group: request
+                        .get("targetGroup")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                },
+            )
+            .await
+            {
+                Ok(value) => (StatusCode::OK, Json(value)),
+                Err(error) => (StatusCode::CONFLICT, Json(json!({"error": error}))),
+            };
+        }
     }
     let response = dispatch(
         &state,
