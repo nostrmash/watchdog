@@ -122,12 +122,12 @@ Redeploy the Worker and follow the WhiteNoise acceptance procedure with your Wor
 
 This section covers the repository's existing production deployment. Fresh installations use the [Cloudflare install guide](#cloudflare-install).
 
-| Component             | Production configuration                                                                                                                                                   |
-| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Worker                | `watchdog`, managed by `wrangler.production.toml`. It answers `https://watchdog.nostrmash.com` and `https://watchdog.birwix.workers.dev`                                   |
-| Operational storage   | The existing D1 database `nostr-watchdog` (`fbb00d08-4cd1-40a3-a4c5-437a439c1a09`) through `DB`. The database keeps its name.                                              |
-| Scheduled jobs        | Checks and dispatch each minute, vendor updates each hour. Only `watchdog` may hold these triggers.                                                                        |
-| Cryptographic storage | The existing SQLite-backed `MarmotSender` namespace (`b47d426a56c1400394b9006a7225c355`) through `MARMOT_SENDER`                                                           |
+| Component             | Production configuration                                                                                                                 |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Worker                | `watchdog`, managed by `wrangler.production.toml`. It answers `https://watchdog.nostrmash.com` and `https://watchdog.birwix.workers.dev` |
+| Operational storage   | The existing D1 database `nostr-watchdog` (`fbb00d08-4cd1-40a3-a4c5-437a439c1a09`) through `DB`. The database keeps its name.            |
+| Scheduled jobs        | Checks and dispatch each minute, vendor updates each hour. Only `watchdog` may hold these triggers.                                      |
+| Cryptographic storage | The existing SQLite-backed `MarmotSender` namespace (`b47d426a56c1400394b9006a7225c355`) through `MARMOT_SENDER`                         |
 
 `wrangler.production.toml` deploys the existing production data as `watchdog`. It is not a fresh install. Its migration tag `marmot-transfer-v1` moved `MarmotSender` from the previous Worker onto `watchdog`. Wrangler applies that tag once. Leave it in the manifest so a later deploy does not create a second namespace. Do not add `deleted_classes` for `MarmotSender`. A new installation uses [the install guide](#cloudflare-install) and `new_sqlite_classes` instead of this transfer.
 
@@ -137,7 +137,7 @@ The production entry point forwards HTTP and cron events to the monitoring modul
 
 ### Build and deploy
 
-Production uploads go through `.github/workflows/deploy-production.yml`. The workflow runs after CI and the secret scan have succeeded for one commit on `main`. It checks out that commit, not whatever `main` points at when a later step starts. Deploys queue on the `watchdog-production` concurrency group. A failed or cancelled check does not upload. An older queued success does not upload once `main` has moved, and it does not upload over a live revision that is not its ancestor. Wrangler packages the two compiled modules into one Worker and records that commit on the Worker version.
+Production uploads go through `.github/workflows/deploy-production.yml`. The workflow runs after CI and the secret scan have succeeded for one commit on `main`. It checks out that commit, not whatever `main` points at when a later step starts. Deploys queue on the `watchdog-production` concurrency group. A failed or cancelled check does not upload. An older queued success does not upload once `main` has moved, and it does not upload over a live revision that is not its ancestor. Wrangler packages the two compiled modules into one Worker and records that commit on the Worker version. A later secret or variable change creates a version with no `workers/message`. The source revision is the newest older annotated version whose script etag, D1 database, and Marmot namespace match the version that is serving traffic. `WATCHDOG_REVISION` and the checks scheduler are compared with that result and are not accepted on their own. The active version is read again immediately before a migration and again immediately before the upload. A different version, etag, or resource id stops the job, as do two versions taking traffic or an etag with no matching annotated upload.
 
 After the upload, the job reads the live revision, bindings, cron ownership, the checks scheduler, and dead letters through the Cloudflare API. It also reads `/healthz` and `/readyz` on the public name and, when that name answers with a Cloudflare challenge, on `workers.dev`. It tries twelve times, about twenty seconds apart, so a minute cron and a slow answer are still inside the window. A challenge means the runner was not allowed to read the page. It does not by itself fail the deploy when the revision matches and the checks scheduler has succeeded since the upload. A fetched document that is not live, a connection failure, or any HTTP error that is not a challenge still fails the job. A Worker `503` is that last kind of error, not a challenge.
 

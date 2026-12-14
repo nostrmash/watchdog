@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A configuration-only Worker version keeps the source revision of the annotated upload with the same script etag, D1 database, and Marmot namespace. A revision variable is not that proof. A different etag, a split deployment, a missing etag, or a version change while a deploy is being prepared stops the upload.
 - Transport-health notices use the same recipient-bound NIP-17 key as incidents, vendor notices, and test alerts. Each authorized recipient gets its own operation. A missing, invalid, or oversized list is not queued as an unbound `nostr` key. Security notices bind Telegram, email, and webhook targets by fingerprint. Historical rows that never recorded a recipient stay `recipient_unbound` and are not guessed.
 
 ## 0.4.0 - 2026-12-14

@@ -247,7 +247,7 @@ def live_source(account, token, base, workers):
     """Read production. Tokens stay in the request header and are not logged."""
 
     cache = {}
-    resolved = {"host": workers}
+    resolved = {"host": workers, "deployment_sha": None, "deployment_error": None}
 
     def fetch(url):
         if url not in cache:
@@ -263,28 +263,29 @@ def live_source(account, token, base, workers):
         def read(self, name):
             if name == "deployment.json":
                 import subprocess
-                import tempfile
 
-                raw = subprocess.check_output(
-                    [
-                        "pnpm",
-                        "exec",
-                        "wrangler",
-                        "deployments",
-                        "status",
-                        "--config",
-                        "wrangler.production.toml",
-                        "--json",
-                    ],
-                    text=True,
-                )
-                path = Path(tempfile.mkstemp()[1])
-                path.write_text(raw)
-                sha = subprocess.check_output(
-                    ["python3", "scripts/live-revision.py", str(path)], text=True
-                ).strip()
-                path.unlink(missing_ok=True)
-                return {"sha": sha}
+                if resolved["deployment_error"] is not None:
+                    raise Unavailable("deployment sha")
+                if resolved["deployment_sha"] is None:
+                    try:
+                        sha = subprocess.check_output(
+                            [
+                                "python3",
+                                "scripts/live-revision.py",
+                                "--collect",
+                                "wrangler.production.toml",
+                            ],
+                            text=True,
+                            stderr=subprocess.DEVNULL,
+                        ).strip()
+                    except Exception as error:
+                        resolved["deployment_error"] = error
+                        raise Unavailable("deployment sha") from error
+                    if not sha:
+                        resolved["deployment_error"] = Unavailable("deployment sha")
+                        raise Unavailable("deployment sha")
+                    resolved["deployment_sha"] = sha
+                return {"sha": resolved["deployment_sha"]}
             if name == "schedules.json":
                 body = api(account, token, "/workers/scripts/watchdog/schedules")
                 crons = [

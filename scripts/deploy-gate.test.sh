@@ -166,4 +166,6 @@ sh scripts/release-guard.test.sh
 sh scripts/confirm-published-release.test.sh
 sh scripts/finish-pinned-draft.test.sh
 
+python3 scripts/live-revision.test.py
+
 echo "deploy gate ok"
