@@ -24,7 +24,10 @@ async fn main() {
         .get("DATABASE_PATH")
         .cloned()
         .unwrap_or_else(|| "data/watchdog.sqlite".to_string());
-    let store = SqliteStore::open(PathBuf::from(&database).as_path()).expect("open sqlite");
+    let mut store = SqliteStore::open(PathBuf::from(&database).as_path()).expect("open sqlite");
+    if watchdog_core::trust::selected(&|key| vars.get(key).cloned().unwrap_or_default()) {
+        store.retain_hosted_checks();
+    }
     if let Some(document) = store
         .active_catalog_document()
         .expect("read the stored catalog")

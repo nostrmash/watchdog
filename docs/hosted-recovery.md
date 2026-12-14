@@ -1,6 +1,6 @@
 # Hosted recovery
 
-This is the dry-run recovery boundary for one dedicated instance. It does not create a Worker, a D1 database, or a Marmot namespace. It does not set `HOSTED_INSTANCE` on the production Worker, invite a customer, send an alert, or bill anyone.
+This is the recovery boundary for one dedicated instance. It does not create a Cloudflare Worker, a D1 database, or a Marmot namespace. It does not set `HOSTED_INSTANCE` on the production Worker, invite a customer, send an alert, or bill anyone.
 
 The functions live in `crates/watchdog-core/src/hosted.rs`. They return data to the caller. They do not open a database and they do not call Cloudflare.
 
@@ -8,6 +8,7 @@ The functions live in `crates/watchdog-core/src/hosted.rs`. They return data to 
 
 `prepare_backup` takes a customer catalog, a check-history count, and the schema ids already applied. It also accepts a Marmot conversation and a cryptographic snapshot so a caller can hand over everything it still holds. Those two values are not fields of the result. `backup_document` is the JSON that may be stored:
 
+- `version`, which is 1
 - `catalog`, the customer document, with issued credential ids only
 - `checkHistoryCount`
 - `schema`, migration ids such as `0001_init`
@@ -21,9 +22,9 @@ A hosted process still refuses the operator routes that back up or recover crede
 
 ## What a restore accepts
 
-`restore_backup` reads that JSON and returns the catalog and the history count. `wrote_database` is false. `restored_conversation` and `restored_cryptographic_snapshot` are false.
+`restore_backup` reads that JSON and returns the catalog and the history count. `wrote_database` is false. `restored_conversation` and `restored_cryptographic_snapshot` are false. The document's `version` has to be 1. `restore_isolated` performs the same checks and then writes the catalog and the pending migration ids to the target the caller supplies. That target is not the production database. A stack record that carries the production database id or the production Marmot namespace id is refused before the target is touched.
 
-The document may contain only `catalog`, `checkHistoryCount`, `schema`, and `excluded`. A conversation, MLS state, a cryptographic snapshot, an `nsec`, a probe token, credentials, or ciphertext is refused, including when the key is nested inside the catalog. The refusal does not echo the payload. `restore_conversation` and `restore_cryptographic_snapshot` stay refusals. Recovery of a conversation is a new onboarding.
+The document may contain only `version`, `catalog`, `checkHistoryCount`, `schema`, and `excluded`. `version` must be 1. A conversation, MLS state, a cryptographic snapshot, an `nsec`, a probe token, credentials, or ciphertext is refused, including when the key is nested inside the catalog. The refusal does not echo the payload. `restore_conversation` and `restore_cryptographic_snapshot` stay refusals. Recovery of a conversation is a new onboarding.
 
 The backup schema has to be a non-empty prefix of the binary's migration list. Pending ids are reported and are not applied. A gap, a duplicate, or an unknown id is `schema_unsupported`, and the catalog is not returned.
 
@@ -49,11 +50,11 @@ Losing the Marmot namespace loses the conversation. The replacement is a new onb
 
 ## Compromise
 
-Treat the issued sender and any platform token for that instance as exposed. Do not copy a snapshot taken before the compromise onto the live object or onto a replacement. Plan the replacement with `plan_provision`. That names a new Worker, database, and namespace and does not create them. Re-onboard the conversation as a new conversation. `plan_offboard` names the old Worker, database, and namespace and records 14 days of retention. `execute_offboard` does not delete them.
+Treat the issued sender and any platform token for that instance as exposed. Do not copy a snapshot taken before the compromise onto the live object or onto a replacement. Plan the replacement with `plan_provision`. That names a new Worker, database, and namespace and does not create them. Re-onboard the conversation as a new conversation. `plan_offboard` names the old Worker, database, and namespace and records 14 days of retention. `execute_offboard` deletes them only when the caller confirms the recorded customer stack. It does not delete the production installation.
 
 ## Retention
 
-The customer plan records 14 days. A backup does not extend that window. Offboarding records the same 14 days. The trusted install's 7-day check prune and 400-day rollups are unchanged.
+The customer plan records 14 days, and a hosted process prunes check history on that window. A backup does not extend it. Offboarding records the same 14 days. The trusted install's 7-day check prune and 400-day rollups are unchanged.
 
 ## Quotas
 

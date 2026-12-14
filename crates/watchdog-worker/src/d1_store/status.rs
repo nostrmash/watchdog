@@ -13,7 +13,7 @@ use super::{as_i64, as_opt_i64, as_text, number, D1Store};
 impl D1Store<'_> {
     pub(crate) async fn prune(&self, now: i64) -> Result<(), StoreError> {
         let mut statements = Vec::new();
-        for (statement, binds) in sql::prune_plan(now) {
+        for (statement, binds) in sql::prune_plan_for(now, self.check_history_ms) {
             let binds: Vec<JsValue> = binds.into_iter().map(number).collect();
             statements.push(self.prepare(statement, &binds)?);
         }

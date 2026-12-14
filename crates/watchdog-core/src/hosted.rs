@@ -1,9 +1,11 @@
-//! Dry-run plans for a dedicated hosted instance.
+//! Plans and execution for a dedicated hosted instance.
 //!
-//! Nothing here creates a Worker, a D1 database, a Marmot namespace, or a
-//! secret. A plan names resources and issued credential ids. Applying it, or
-//! deleting them, is refused. A Marmot conversation is not portable, and a
-//! stale cryptographic snapshot is not restored.
+//! A plan names resources and issued credential ids. It does not contain key
+//! material. `apply_provision` is the dry run and creates nothing. Execution
+//! goes through an account the caller supplies. A name or id of the internal
+//! production installation is refused before a create or a delete. A Marmot
+//! conversation is not portable, and a stale cryptographic snapshot is not
+//! restored.
 
 use crate::catalog::{validate_catalog, CatalogTrust, Runtime};
 use crate::operator::is_operator_layer;
@@ -485,6 +487,7 @@ pub fn prepare_backup(
 
 pub fn backup_document(backup: &OperationalBackup) -> String {
     serde_json::json!({
+        "version": 1,
         "catalog": backup.catalog,
         "checkHistoryCount": backup.check_history_count,
         "schema": backup.schema,
@@ -526,6 +529,9 @@ pub fn restore_backup(
         if !BACKUP_KEYS.contains(&key.as_str()) {
             return Err("backup contains a field the restore does not accept".into());
         }
+    }
+    if object.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
+        return Err("backup version is not accepted".into());
     }
     let catalog = object
         .get("catalog")
@@ -578,7 +584,13 @@ pub fn restore_backup(
     })
 }
 
-const BACKUP_KEYS: &[&str] = &["catalog", "checkHistoryCount", "schema", "excluded"];
+const BACKUP_KEYS: &[&str] = &[
+    "version",
+    "catalog",
+    "checkHistoryCount",
+    "schema",
+    "excluded",
+];
 
 fn smuggled(catalog: &str, payload: Option<&str>) -> bool {
     payload.is_some_and(|body| body.len() >= 16 && catalog.contains(body))
@@ -704,9 +716,561 @@ pub fn plan_offboard(plan: &ProvisionPlan, catalog: &str) -> Result<OffboardPlan
     })
 }
 
-pub fn execute_offboard(plan: &OffboardPlan) -> Result<(), String> {
-    let _ = plan;
-    Err("dry run does not delete Cloudflare resources".into())
+/// The internal production installation. Customer plans may share its
+/// Cloudflare account. They may not name these resources.
+const PRODUCTION_WORKERS: &[&str] = &["watchdog", "nostr-watchdog", "nostr-watchdog-marmot"];
+const PRODUCTION_DATABASE_NAMES: &[&str] = &["nostr-watchdog"];
+const PRODUCTION_DATABASE_ID: &str = "fbb00d08-4cd1-40a3-a4c5-437a439c1a09";
+const PRODUCTION_NAMESPACE_ID: &str = "b47d426a56c1400394b9006a7225c355";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ResourceKind {
+    Worker,
+    Database,
+    Namespace,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CloudResource {
+    pub kind: ResourceKind,
+    pub name: String,
+    pub id: String,
+    pub present: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StackRecord {
+    pub customer_id: String,
+    pub resources: Vec<CloudResource>,
+    #[serde(default)]
+    pub schema: Vec<String>,
+    pub applied: bool,
+}
+
+/// Lookup is read-only. Create and delete are the only mutations.
+pub trait HostedAccount {
+    fn lookup(&self, kind: ResourceKind, name: &str) -> Result<Option<CloudResource>, String>;
+    fn create(&mut self, kind: ResourceKind, name: &str) -> Result<CloudResource, String>;
+    fn delete(&mut self, resource: &CloudResource) -> Result<(), String>;
+}
+
+/// An account that lives in the caller's ledger. It does not call Cloudflare.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct MemoryAccount {
+    #[serde(default)]
+    resources: Vec<CloudResource>,
+    #[serde(default)]
+    next: u64,
+    #[serde(skip)]
+    fail_create: Option<ResourceKind>,
+    #[serde(skip)]
+    pub creates: u32,
+    #[serde(skip)]
+    pub deletes: u32,
+}
+
+impl MemoryAccount {
+    pub fn fail_next_create(&mut self, kind: ResourceKind) {
+        self.fail_create = Some(kind);
+    }
+
+    pub fn resource_count(&self) -> usize {
+        self.resources.len()
+    }
+}
+
+impl HostedAccount for MemoryAccount {
+    fn lookup(&self, kind: ResourceKind, name: &str) -> Result<Option<CloudResource>, String> {
+        Ok(self
+            .resources
+            .iter()
+            .find(|item| item.kind == kind && item.name == name)
+            .cloned())
+    }
+
+    fn create(&mut self, kind: ResourceKind, name: &str) -> Result<CloudResource, String> {
+        if self.fail_create == Some(kind) {
+            self.fail_create = None;
+            return Err(format!("create failed for {name}"));
+        }
+        if self.lookup(kind, name)?.is_some() {
+            return Err("the resource already exists".into());
+        }
+        self.next = self.next.saturating_add(1);
+        let id = format!("local-{}-{}", kind_label(kind), self.next);
+        let resource = CloudResource {
+            kind,
+            name: name.to_string(),
+            id,
+            present: true,
+        };
+        fence_resource(&resource)?;
+        self.resources.push(resource.clone());
+        self.creates = self.creates.saturating_add(1);
+        Ok(resource)
+    }
+
+    fn delete(&mut self, resource: &CloudResource) -> Result<(), String> {
+        fence_resource(resource)?;
+        let before = self.resources.len();
+        self.resources
+            .retain(|item| !(item.kind == resource.kind && item.id == resource.id));
+        if self.resources.len() == before {
+            return Err("the resource is not in this account".into());
+        }
+        self.deletes = self.deletes.saturating_add(1);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct HostedLedger {
+    #[serde(default)]
+    pub account: MemoryAccount,
+    #[serde(default)]
+    stacks: Vec<StackRecord>,
+}
+
+impl HostedLedger {
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        if text.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_str(text).map_err(|_| "hosted ledger is not JSON".to_string())
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn execute(&mut self, plan: &ProvisionPlan) -> Result<StackRecord, String> {
+        let record = execute_provision(plan, &mut self.account)?;
+        self.remember(record.clone());
+        Ok(record)
+    }
+
+    pub fn status(&self, plan: &ProvisionPlan) -> Result<StackRecord, String> {
+        let mut account = self.account.clone();
+        status_provision(plan, &mut account)
+    }
+
+    pub fn destroy(&mut self, plan: &ProvisionPlan, confirm: bool) -> Result<(), String> {
+        let record = self
+            .stacks
+            .iter()
+            .find(|item| item.customer_id == plan.customer_id)
+            .cloned()
+            .ok_or_else(|| "the stack is not in this ledger".to_string())?;
+        destroy_provision(plan, &record, &mut self.account, confirm)?;
+        self.stacks
+            .retain(|item| item.customer_id != plan.customer_id);
+        Ok(())
+    }
+
+    pub fn upgrade(
+        &mut self,
+        plan: &ProvisionPlan,
+        binary: &[&str],
+        restore_snapshot: bool,
+    ) -> Result<UpgradeCheck, String> {
+        let record = self
+            .stacks
+            .iter_mut()
+            .find(|item| item.customer_id == plan.customer_id)
+            .ok_or_else(|| "the stack is not in this ledger".to_string())?;
+        execute_upgrade(plan, record, binary, restore_snapshot)
+    }
+
+    fn remember(&mut self, record: StackRecord) {
+        if let Some(existing) = self
+            .stacks
+            .iter_mut()
+            .find(|item| item.customer_id == record.customer_id)
+        {
+            let schema = std::mem::take(&mut existing.schema);
+            *existing = record;
+            if existing.schema.is_empty() {
+                existing.schema = schema;
+            }
+        } else {
+            self.stacks.push(record);
+        }
+    }
+}
+
+pub fn status_provision(
+    plan: &ProvisionPlan,
+    account: &mut dyn HostedAccount,
+) -> Result<StackRecord, String> {
+    reconcile(plan, account, false)
+}
+
+pub fn execute_provision(
+    plan: &ProvisionPlan,
+    account: &mut dyn HostedAccount,
+) -> Result<StackRecord, String> {
+    reconcile(plan, account, true)
+}
+
+fn reconcile(
+    plan: &ProvisionPlan,
+    account: &mut dyn HostedAccount,
+    apply: bool,
+) -> Result<StackRecord, String> {
+    fence_plan(plan)?;
+    let wanted = [
+        (ResourceKind::Worker, plan.worker_name.clone()),
+        (ResourceKind::Database, plan.d1_name.clone()),
+        (ResourceKind::Namespace, plan.marmot_namespace.clone()),
+    ];
+    let mut resources = Vec::with_capacity(wanted.len());
+    for (kind, name) in wanted {
+        if let Some(found) = account.lookup(kind, &name)? {
+            if found.kind != kind || found.name != name || !found.present || found.id.is_empty() {
+                return Err("the account returned a resource this plan does not own".into());
+            }
+            fence_resource(&found)?;
+            resources.push(found);
+            continue;
+        }
+        if !apply {
+            resources.push(CloudResource {
+                kind,
+                name,
+                id: String::new(),
+                present: false,
+            });
+            continue;
+        }
+        let created = account.create(kind, &name)?;
+        if created.kind != kind || created.name != name || !created.present || created.id.is_empty()
+        {
+            return Err("the account created a resource this plan does not own".into());
+        }
+        fence_resource(&created)?;
+        resources.push(created);
+    }
+    let applied = resources.iter().all(|item| item.present);
+    Ok(StackRecord {
+        customer_id: plan.customer_id.clone(),
+        resources,
+        schema: Vec::new(),
+        applied,
+    })
+}
+
+pub fn destroy_provision(
+    plan: &ProvisionPlan,
+    record: &StackRecord,
+    account: &mut dyn HostedAccount,
+    confirm: bool,
+) -> Result<(), String> {
+    fence_plan(plan)?;
+    if record.customer_id != plan.customer_id {
+        return Err("the stack belongs to a different customer".into());
+    }
+    if !confirm {
+        return Err("dry run does not delete Cloudflare resources".into());
+    }
+    let owned = owned_resources(plan, record)?;
+    let mut found = Vec::with_capacity(owned.len());
+    for resource in &owned {
+        fence_resource(resource)?;
+        match account.lookup(resource.kind, &resource.name)? {
+            Some(current) if current.id == resource.id && current.present => {
+                fence_resource(&current)?;
+                found.push(current);
+            }
+            Some(_) => return Err("the account id does not match the stack record".into()),
+            None => {
+                return Err("the stack record names a resource the account does not have".into())
+            }
+        }
+    }
+    for resource in &found {
+        account.delete(resource)?;
+    }
+    Ok(())
+}
+
+pub fn execute_offboard(
+    plan: &OffboardPlan,
+    record: &StackRecord,
+    account: &mut dyn HostedAccount,
+    confirm: bool,
+) -> Result<OffboardPlan, String> {
+    if plan.executed {
+        return Err("offboarding already ran".into());
+    }
+    if plan.export_catalog.contains("nsec1") {
+        return Err("offboarding export still contains key material".into());
+    }
+    let provision = plan_from_offboard(plan)?;
+    destroy_provision(&provision, record, account, confirm)?;
+    let mut done = plan.clone();
+    done.executed = true;
+    Ok(done)
+}
+
+pub fn execute_upgrade(
+    plan: &ProvisionPlan,
+    record: &mut StackRecord,
+    binary: &[&str],
+    restore_snapshot: bool,
+) -> Result<UpgradeCheck, String> {
+    fence_plan(plan)?;
+    if record.customer_id != plan.customer_id {
+        return Err("the stack belongs to a different customer".into());
+    }
+    if !record.applied {
+        return Err("the stack is not applied".into());
+    }
+    for resource in &record.resources {
+        fence_resource(resource)?;
+    }
+    let applied: Vec<&str> = record.schema.iter().map(String::as_str).collect();
+    let mut check = check_upgrade(&applied, binary, restore_snapshot)?;
+    if check.pending.is_empty() {
+        return Ok(check);
+    }
+    record.schema.extend(check.pending.iter().cloned());
+    check.applies = true;
+    check.restores_cryptographic_state = false;
+    Ok(check)
+}
+
+pub trait RestoreTarget {
+    fn replace_catalog(&mut self, catalog: &str) -> Result<(), String>;
+    fn apply_pending(&mut self, pending: &[String]) -> Result<(), String>;
+}
+
+pub fn restore_isolated(
+    plan: &ProvisionPlan,
+    record: &StackRecord,
+    document: &str,
+    binary_schema: &[&str],
+    target: &mut dyn RestoreTarget,
+) -> Result<RestoredOperations, String> {
+    fence_plan(plan)?;
+    if record.customer_id != plan.customer_id || !record.applied {
+        return Err("restore requires the customer's applied stack".into());
+    }
+    for resource in &record.resources {
+        fence_resource(resource)?;
+    }
+    let mut restored = restore_backup(plan, document, binary_schema)?;
+    target.replace_catalog(&restored.catalog)?;
+    target.apply_pending(&restored.pending_migrations)?;
+    restored.wrote_database = true;
+    restored.restored_conversation = false;
+    restored.restored_cryptographic_snapshot = false;
+    Ok(restored)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountCall {
+    pub method: &'static str,
+    pub path: String,
+    pub body: Option<String>,
+}
+
+pub fn cloudflare_d1_create(account_id: &str, database_name: &str) -> Result<AccountCall, String> {
+    if !account_id_ok(account_id) || production_database_name(database_name) {
+        return Err(production_refusal());
+    }
+    guard_call(AccountCall {
+        method: "POST",
+        path: format!("/accounts/{account_id}/d1/database"),
+        body: Some(serde_json::json!({ "name": database_name }).to_string()),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WranglerCommand {
+    pub args: Vec<String>,
+}
+
+/// The D1 create Wrangler would run for this plan. The production config is
+/// not an argument. Nothing is spawned here.
+pub fn wrangler_d1_create(plan: &ProvisionPlan) -> Result<WranglerCommand, String> {
+    fence_plan(plan)?;
+    let command = WranglerCommand {
+        args: vec![
+            "d1".to_string(),
+            "create".to_string(),
+            plan.d1_name.clone(),
+            "--update-config=false".to_string(),
+        ],
+    };
+    if command.args.iter().any(|arg| production_marker(arg)) {
+        return Err(production_refusal());
+    }
+    Ok(command)
+}
+
+pub fn run_wrangler(
+    command: &WranglerCommand,
+    execute: bool,
+    run: &mut dyn FnMut(&[String]) -> Result<(), String>,
+) -> Result<(), String> {
+    if command.args.iter().any(|arg| production_marker(arg)) {
+        return Err(production_refusal());
+    }
+    if !execute {
+        return Ok(());
+    }
+    run(&command.args)
+}
+
+/// A customer Wrangler file. It does not copy production secrets, cron, the
+/// production database id, or the Marmot namespace transfer.
+pub fn customer_wrangler_toml(
+    plan: &ProvisionPlan,
+    account_id: &str,
+    database_id: &str,
+) -> Result<String, String> {
+    fence_plan(plan)?;
+    if !account_id_ok(account_id)
+        || !database_id_ok(database_id)
+        || production_database_id(database_id)
+    {
+        return Err(production_refusal());
+    }
+    Ok(format!(
+        "name = \"{}\"\naccount_id = \"{account_id}\"\nmain = \"crates/watchdog-worker/production.mjs\"\n\n[[d1_databases]]\nbinding = \"DB\"\ndatabase_name = \"{}\"\ndatabase_id = \"{database_id}\"\n",
+        plan.worker_name, plan.d1_name
+    ))
+}
+
+fn plan_from_offboard(plan: &OffboardPlan) -> Result<ProvisionPlan, String> {
+    if plan.delete.len() != 3 {
+        return Err("offboarding does not name the customer's three resources".into());
+    }
+    let provision = plan_provision(&plan.customer_id, "Offboard")?;
+    if provision.worker_name != plan.delete[0]
+        || provision.d1_name != plan.delete[1]
+        || provision.marmot_namespace != plan.delete[2]
+    {
+        return Err(production_refusal());
+    }
+    Ok(provision)
+}
+
+fn owned_resources(
+    plan: &ProvisionPlan,
+    record: &StackRecord,
+) -> Result<Vec<CloudResource>, String> {
+    let wanted = [
+        (ResourceKind::Worker, plan.worker_name.as_str()),
+        (ResourceKind::Database, plan.d1_name.as_str()),
+        (ResourceKind::Namespace, plan.marmot_namespace.as_str()),
+    ];
+    if record.resources.len() != wanted.len() {
+        return Err("the stack record does not match the plan".into());
+    }
+    let mut owned = Vec::with_capacity(wanted.len());
+    for (kind, name) in wanted {
+        let resource = record
+            .resources
+            .iter()
+            .find(|item| {
+                item.kind == kind && item.name == name && item.present && !item.id.is_empty()
+            })
+            .ok_or_else(|| "the stack record does not match the plan".to_string())?;
+        owned.push(resource.clone());
+    }
+    Ok(owned)
+}
+
+fn fence_plan(plan: &ProvisionPlan) -> Result<(), String> {
+    if production_worker(&plan.worker_name)
+        || production_database_name(&plan.d1_name)
+        || production_worker(&plan.marmot_namespace)
+        || plan.customer_id == "watchdog"
+        || plan.customer_id == "nostr-watchdog"
+    {
+        Err(production_refusal())
+    } else {
+        Ok(())
+    }
+}
+
+fn fence_resource(resource: &CloudResource) -> Result<(), String> {
+    let blocked = match resource.kind {
+        ResourceKind::Worker => production_worker(&resource.name),
+        ResourceKind::Database => {
+            production_database_name(&resource.name) || production_database_id(&resource.id)
+        }
+        ResourceKind::Namespace => {
+            production_namespace_id(&resource.id) || production_worker(&resource.name)
+        }
+    };
+    if blocked {
+        Err(production_refusal())
+    } else {
+        Ok(())
+    }
+}
+
+fn production_worker(name: &str) -> bool {
+    PRODUCTION_WORKERS.contains(&name)
+}
+
+fn production_database_name(name: &str) -> bool {
+    PRODUCTION_DATABASE_NAMES.contains(&name)
+}
+
+fn production_database_id(id: &str) -> bool {
+    id == PRODUCTION_DATABASE_ID
+}
+
+fn production_namespace_id(id: &str) -> bool {
+    id == PRODUCTION_NAMESPACE_ID
+}
+
+fn production_marker(text: &str) -> bool {
+    production_worker(text)
+        || production_database_name(text)
+        || production_database_id(text)
+        || production_namespace_id(text)
+        || text.contains(PRODUCTION_DATABASE_ID)
+        || text.contains(PRODUCTION_NAMESPACE_ID)
+}
+
+fn production_refusal() -> String {
+    "this operation cannot target the internal production installation".to_string()
+}
+
+fn account_id_ok(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn database_id_ok(id: &str) -> bool {
+    (32..=36).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+}
+
+fn kind_label(kind: ResourceKind) -> &'static str {
+    match kind {
+        ResourceKind::Worker => "worker",
+        ResourceKind::Database => "database",
+        ResourceKind::Namespace => "namespace",
+    }
+}
+
+fn guard_call(call: AccountCall) -> Result<AccountCall, String> {
+    if production_marker(&call.path) || call.body.as_deref().is_some_and(production_marker) {
+        return Err(production_refusal());
+    }
+    if let Some(script) = call.path.split("/workers/scripts/").nth(1) {
+        let name = script.split(['/', '?']).next().unwrap_or(script);
+        if production_worker(name) {
+            return Err(production_refusal());
+        }
+    }
+    Ok(call)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1032,9 +1596,12 @@ mod tests {
         assert_eq!(offboard.retention_days, 14);
         assert_eq!(offboard.delete.len(), 3);
         assert!(!offboard.export_catalog.contains("nsec1"));
-        assert!(execute_offboard(&offboard)
-            .unwrap_err()
-            .contains("does not delete"));
+        let record = status_provision(&plan, &mut MemoryAccount::default()).unwrap();
+        assert!(
+            execute_offboard(&offboard, &record, &mut MemoryAccount::default(), false)
+                .unwrap_err()
+                .contains("does not delete")
+        );
         let note = "probe failed authorization: Bearer nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
         let report = diagnostic(&plan, 1, note).unwrap();
         assert_eq!(report.customer_id, "ada");
@@ -1296,5 +1863,208 @@ mod tests {
         .unwrap();
         assert_eq!(saturated.measured[0].five_instances, u64::MAX);
         assert!(!saturated.invoice);
+    }
+
+    struct Isolated {
+        catalog: String,
+        pending: Vec<String>,
+        writes: u32,
+    }
+
+    impl RestoreTarget for Isolated {
+        fn replace_catalog(&mut self, catalog: &str) -> Result<(), String> {
+            self.catalog = catalog.to_string();
+            self.writes += 1;
+            Ok(())
+        }
+
+        fn apply_pending(&mut self, pending: &[String]) -> Result<(), String> {
+            self.pending = pending.to_vec();
+            self.writes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn execution_creates_only_the_customer_stack_and_can_resume() {
+        let plan = plan_provision("ada", "Ada").unwrap();
+        let mut account = MemoryAccount::default();
+        let inspected = status_provision(&plan, &mut account).unwrap();
+        assert!(!inspected.applied);
+        assert_eq!(account.creates, 0);
+        assert_eq!(account.resource_count(), 0);
+
+        account.fail_next_create(ResourceKind::Namespace);
+        let error = execute_provision(&plan, &mut account).unwrap_err();
+        assert!(error.contains("watchdog-ada-marmot"), "{error}");
+        assert_eq!(account.creates, 2);
+        assert_eq!(account.deletes, 0);
+
+        let record = execute_provision(&plan, &mut account).unwrap();
+        assert!(record.applied);
+        assert_eq!(account.creates, 3);
+        assert_eq!(account.resource_count(), 3);
+        let again = execute_provision(&plan, &mut account).unwrap();
+        assert_eq!(account.creates, 3);
+        assert_eq!(again.resources, record.resources);
+
+        let mut production = plan.clone();
+        production.worker_name = "watchdog".to_string();
+        let error = execute_provision(&production, &mut account).unwrap_err();
+        assert!(error.contains("internal production"), "{error}");
+        assert_eq!(account.creates, 3);
+        assert_eq!(account.deletes, 0);
+
+        production.worker_name = plan.worker_name.clone();
+        production.d1_name = "nostr-watchdog".to_string();
+        assert!(execute_provision(&production, &mut account).is_err());
+        assert_eq!(account.creates, 3);
+
+        account.resources[1].id = "fbb00d08-4cd1-40a3-a4c5-437a439c1a09".to_string();
+        let error = execute_provision(&plan, &mut account).unwrap_err();
+        assert!(error.contains("internal production"), "{error}");
+        assert_eq!(account.deletes, 0);
+        account.resources[1].id = record.resources[1].id.clone();
+
+        let mut other = record.clone();
+        other.customer_id = "bea".to_string();
+        assert!(destroy_provision(&plan, &other, &mut account, true).is_err());
+        assert_eq!(account.deletes, 0);
+        assert!(destroy_provision(&plan, &record, &mut account, false).is_err());
+        assert_eq!(account.deletes, 0);
+        destroy_provision(&plan, &record, &mut account, true).unwrap();
+        assert_eq!(account.deletes, 3);
+        assert_eq!(account.resource_count(), 0);
+    }
+
+    #[test]
+    fn upgrade_and_restore_run_on_the_customer_stack_only() {
+        let plan = plan_provision("ada", "Ada").unwrap();
+        let mut account = MemoryAccount::default();
+        let mut record = execute_provision(&plan, &mut account).unwrap();
+        let binary = ["0001_init", "0002_hardening"];
+        let applied = execute_upgrade(&plan, &mut record, &binary, false).unwrap();
+        assert!(applied.applies);
+        assert_eq!(record.schema, vec!["0001_init", "0002_hardening"]);
+        assert!(
+            !execute_upgrade(&plan, &mut record, &binary, false)
+                .unwrap()
+                .applies
+        );
+        assert!(execute_upgrade(&plan, &mut record, &binary, true).is_err());
+        assert_eq!(record.schema.len(), 2);
+
+        let document = catalog(&plan, "http", "");
+        let backup = prepare_backup(
+            &plan,
+            BackupParts {
+                catalog: &document,
+                check_history_count: 4,
+                schema: &["0001_init"],
+                conversation: Some(CONVERSATION),
+                cryptographic_snapshot: Some(SNAPSHOT),
+            },
+        )
+        .unwrap();
+        let stored = backup_document(&backup);
+        assert!(stored.contains("\"version\":1"));
+        assert!(!stored.contains(CONVERSATION));
+        let mut isolated = Isolated {
+            catalog: String::new(),
+            pending: Vec::new(),
+            writes: 0,
+        };
+        let restored = restore_isolated(&plan, &record, &stored, &binary, &mut isolated).unwrap();
+        assert!(restored.wrote_database);
+        assert!(!restored.restored_conversation);
+        assert!(!restored.restored_cryptographic_snapshot);
+        assert_eq!(isolated.catalog, document);
+        assert_eq!(isolated.pending, vec!["0002_hardening".to_string()]);
+        assert_eq!(isolated.writes, 2);
+
+        let mut poisoned = isolated.writes;
+        let with_snapshot = stored.replace(
+            "\"excluded\"",
+            &format!("\"cryptographicSnapshot\":\"{SNAPSHOT}\",\"excluded\""),
+        );
+        assert!(restore_isolated(&plan, &record, &with_snapshot, &binary, &mut isolated).is_err());
+        assert_eq!(isolated.writes, poisoned);
+        poisoned = isolated.writes;
+        let mut foreign = record.clone();
+        foreign.resources[2].id = "b47d426a56c1400394b9006a7225c355".to_string();
+        assert!(restore_isolated(&plan, &foreign, &stored, &binary, &mut isolated).is_err());
+        assert_eq!(isolated.writes, poisoned);
+
+        let stale = stored.replace("\"version\":1", "\"version\":2");
+        let error = restore_backup(&plan, &stale, &binary).unwrap_err();
+        assert_eq!(error, "backup version is not accepted");
+    }
+
+    #[test]
+    fn wrangler_and_cloudflare_calls_omit_the_production_installation() {
+        let plan = plan_provision("ada", "Ada").unwrap();
+        let command = wrangler_d1_create(&plan).unwrap();
+        assert_eq!(command.args[2], "watchdog-ada-db");
+        let mut ran = false;
+        run_wrangler(&command, false, &mut |_| {
+            ran = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!ran);
+        run_wrangler(&command, true, &mut |args| {
+            ran = args[2] == "watchdog-ada-db";
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran);
+        let mut blocked = plan.clone();
+        blocked.d1_name = "nostr-watchdog".to_string();
+        assert!(wrangler_d1_create(&blocked).is_err());
+        let mut calls = 0;
+        let blocked_command = WranglerCommand {
+            args: vec!["d1".into(), "create".into(), "nostr-watchdog".into()],
+        };
+        assert!(run_wrangler(&blocked_command, true, &mut |_| {
+            calls += 1;
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(calls, 0);
+
+        let account = "9f65435f3bc2df9dee3cb9aeb02da2f4";
+        let call = cloudflare_d1_create(account, &plan.d1_name).unwrap();
+        assert_eq!(call.method, "POST");
+        assert!(call.path.contains(account));
+        assert_eq!(call.body.as_deref(), Some("{\"name\":\"watchdog-ada-db\"}"));
+        assert!(cloudflare_d1_create(account, "nostr-watchdog").is_err());
+        let toml =
+            customer_wrangler_toml(&plan, account, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        assert!(toml.contains("name = \"watchdog-ada\""));
+        assert!(toml.contains("database_name = \"watchdog-ada-db\""));
+        assert!(!toml.contains("fbb00d08-4cd1-40a3-a4c5-437a439c1a09"));
+        assert!(!toml.contains("b47d426a56c1400394b9006a7225c355"));
+        assert!(!toml.contains("transferred_classes"));
+        assert!(!toml.contains("OPERATOR_TOKEN"));
+        assert!(
+            customer_wrangler_toml(&plan, account, "fbb00d08-4cd1-40a3-a4c5-437a439c1a09",)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn offboarding_deletes_the_recorded_customer_stack() {
+        let plan = plan_provision("ada", "Ada").unwrap();
+        let document = catalog(&plan, "http", "");
+        let offboard = plan_offboard(&plan, &document).unwrap();
+        let mut ledger = HostedLedger::default();
+        let record = ledger.execute(&plan).unwrap();
+        assert!(record.applied);
+        let done = execute_offboard(&offboard, &record, &mut ledger.account, true).unwrap();
+        assert!(done.executed);
+        assert_eq!(ledger.account.resource_count(), 0);
+        assert_eq!(ledger.account.deletes, 3);
+        let repeated = execute_offboard(&done, &record, &mut ledger.account, true).unwrap_err();
+        assert!(repeated.contains("already ran"), "{repeated}");
     }
 }

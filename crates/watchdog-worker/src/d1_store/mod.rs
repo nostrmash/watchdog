@@ -41,11 +41,20 @@ pub use schema::schema_ready;
 
 pub struct D1Store<'a> {
     db: &'a D1Database,
+    check_history_ms: i64,
 }
 
 impl<'a> D1Store<'a> {
     pub fn new(db: &'a D1Database) -> Self {
-        Self { db }
+        Self {
+            db,
+            check_history_ms: watchdog_store::sql::retention::CHECK_HISTORY_MS,
+        }
+    }
+
+    /// Keeps individual checks for the hosted window.
+    pub fn retain_hosted_checks(&mut self) {
+        self.check_history_ms = watchdog_store::sql::retention::CHECK_HISTORY_HOSTED_MS;
     }
 
     fn prepare(&self, sql: &str, binds: &[JsValue]) -> Result<D1PreparedStatement, StoreError> {
