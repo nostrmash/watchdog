@@ -6,49 +6,7 @@ cd "$(dirname "$0")/.."
 
 bin=$(mktemp -d)
 log=$(mktemp)
-cat >"$bin/docker" <<'EOF'
-#!/bin/sh
-set -eu
-printf '%s\n' "$*" >> "$DOCKER_LOG"
-if [ "$1" = "buildx" ] && [ "$2" = "imagetools" ] && [ "$3" = "inspect" ]; then
-  ref=$4
-  case "$ref" in
-    *@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)
-      if [ "${WRONG_REVISION:-}" = "1" ]; then
-        printf '%s\n' "Platform: linux/amd64" "org.opencontainers.image.revision: 0000000000000000000000000000000000000000"
-      else
-        printf '%s\n' "Platform: linux/amd64" "org.opencontainers.image.revision: ${EXPECTED_SHA}"
-      fi
-      ;;
-    *@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)
-      printf '%s\n' "Platform: linux/arm64" "org.opencontainers.image.revision: ${EXPECTED_SHA}"
-      ;;
-    ghcr.io/nostrmash/watchdog:0.4.0|ghcr.io/nostrmash/watchdog:v0.4.0)
-      if [ "${TAG_DIFFERENT:-}" = "1" ]; then
-        printf '%s\n' "ghcr.io/nostrmash/watchdog@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-        exit 0
-      fi
-      if [ "${TAG_PRESENT:-}" != "1" ] && ! grep -q 'imagetools create' "$DOCKER_LOG"; then
-        echo "manifest unknown" >&2
-        exit 1
-      fi
-      printf '%s\n' \
-        "ghcr.io/nostrmash/watchdog@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
-        "ghcr.io/nostrmash/watchdog@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-      ;;
-    *)
-      echo "unexpected inspect $ref" >&2
-      exit 1
-      ;;
-  esac
-  exit 0
-fi
-if [ "$1" = "buildx" ] && [ "$2" = "imagetools" ] && [ "$3" = "create" ]; then
-  exit 0
-fi
-echo "unexpected docker $*" >&2
-exit 1
-EOF
+cp scripts/test-fixtures/release-docker.sh "$bin/docker"
 chmod +x "$bin/docker"
 
 sha=974d7f7d870c33dbe9df5cdcbc0eda4d2f092f0d
@@ -105,10 +63,18 @@ if sh scripts/assemble-release-manifest.sh \
 fi
 
 printf '%s\n' 'ghcr.io/nostrmash/watchdog@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' >"$arm"
-if WRONG_REVISION=1 sh scripts/assemble-release-manifest.sh \
+if IMAGE_REVISION="${sha}extra" sh scripts/assemble-release-manifest.sh \
   ghcr.io/nostrmash/watchdog 0.4.0 v0.4.0 "$sha" "$amd" "$arm" "$out" >/tmp/assemble-revision.txt 2>&1; then
   echo "the wrong image revision was accepted" >&2
   exit 1
 fi
+grep -q 'image revision is not the qualified commit' /tmp/assemble-revision.txt
+
+if ARM_ARCHITECTURE=amd64 sh scripts/assemble-release-manifest.sh \
+  ghcr.io/nostrmash/watchdog 0.4.0 v0.4.0 "$sha" "$amd" "$arm" "$out" >/tmp/assemble-platform.txt 2>&1; then
+  echo "the wrong image architecture was accepted" >&2
+  exit 1
+fi
+grep -q 'image is not linux/arm64' /tmp/assemble-platform.txt
 
 echo "assemble manifest ok"
