@@ -1408,6 +1408,213 @@ fn endpoints_of(relays: &[String]) -> Vec<cgka_traits::TransportEndpoint> {
 }
 
 #[test]
+#[ignore = "opens /setup in Chrome and an independent recipient decrypts the one test alert"]
+fn browser_setup_sends_one_alert_to_an_independent_recipient() {
+    run_exchange(browser_setup_exchange);
+}
+
+async fn browser_setup_exchange() {
+    let _guard = exclusive_fixture();
+    let relay = start_relay();
+    let recipient = Keys::generate();
+    let recipient_hex = recipient.public_key().to_hex();
+    let seal = Keys::generate().public_key().to_hex();
+    let operator = "positive-browser-operator-token";
+    let recipient_root = temp_root("positive-recipient");
+    let root = temp_root("positive-browser");
+    let marmot = root.join("marmot");
+    let db = root.join("db").join("watchdog.sqlite");
+    let socket = marmot.join("watchdog.sock");
+    let log = root.join("watchdog.log");
+    std::fs::create_dir_all(&marmot).expect("marmot dir");
+    std::fs::create_dir_all(db.parent().unwrap()).expect("db dir");
+    let config = isolated_recipient_config(&relay.url);
+    let app = MarmotApp::with_relays_and_config(&recipient_root, vec![relay.url.clone()], config);
+    let runtime = app.runtime();
+    let relay_endpoints = endpoints(&relay.url);
+    runtime
+        .create_or_import_account(AccountSetupRequest {
+            import_nsec: Some(Zeroizing::new(
+                recipient
+                    .secret_key()
+                    .to_bech32()
+                    .expect("recipient bech32"),
+            )),
+            default_relays: relay_endpoints.clone(),
+            bootstrap_relays: relay_endpoints.clone(),
+            inbox_relays: relay_endpoints,
+            publish_missing_relay_lists: true,
+            publish_initial_key_package: true,
+            ..AccountSetupRequest::default()
+        })
+        .await
+        .expect("recipient account");
+
+    let helper_bin = PathBuf::from(env!("CARGO_BIN_EXE_watchdog-marmot"));
+    let watchdog_bin = watchdog_binary();
+    let mut helper = start_helper(&helper_bin, &marmot, &socket, &relay.url);
+    wait_health(&marmot.join("health.sock"));
+    let listen = format!("127.0.0.1:{}", free_port());
+    let mut watchdog = start_positive_watchdog(
+        &watchdog_bin,
+        &listen,
+        &db,
+        &marmot,
+        &socket,
+        &helper_bin,
+        &relay.url,
+        &seal,
+        operator,
+        &log,
+    );
+    wait_http(&format!("http://{listen}/healthz"), &log);
+
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/setup-browser-positive.mjs");
+    let browser_out = root.join("browser.out");
+    let browser_err = root.join("browser.err");
+    let mut browser = KillOnDrop(
+        Command::new("node")
+            .arg(&script)
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+            )
+            .env(
+                "HOME",
+                std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()),
+            )
+            .env(
+                "TMPDIR",
+                std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into()),
+            )
+            .env("BASE_URL", format!("http://{listen}"))
+            .env("OPERATOR_TOKEN", operator)
+            .env("RECIPIENT", &recipient_hex)
+            .env("CHROME", chrome_binary())
+            .stdout(std::fs::File::create(&browser_out).expect("browser stdout"))
+            .stderr(std::fs::File::create(&browser_err).expect("browser stderr"))
+            .spawn()
+            .expect("setup browser"),
+    );
+
+    let started = std::time::Instant::now();
+    let mut group_hex = String::new();
+    let mut welcomed = false;
+    let mut token_ready = false;
+    let status = loop {
+        if started.elapsed() > Duration::from_secs(240) {
+            panic!(
+                "the setup browser did not finish\n{}",
+                positive_failure(&browser_err, &log, &seal, operator)
+            );
+        }
+        if let Some(status) = browser.0.try_wait().expect("browser status") {
+            break status;
+        }
+        let row = sql_value(
+            &db,
+            "SELECT pubkey || '|' || ifnull(peer_pubkey,'') || '|' || ifnull(group_id_hex,'')
+             FROM marmot_projects WHERE project_id = 'positive-orders'",
+        );
+        let mut parts = row.split('|');
+        let account = parts.next().unwrap_or("");
+        let peer = parts.next().unwrap_or("");
+        let group = parts.next().unwrap_or("");
+        if !account.is_empty() && !group.is_empty() && peer.eq_ignore_ascii_case(&recipient_hex) {
+            group_hex = group.to_string();
+            if !welcomed {
+                sync_recipient(&runtime).await;
+                if let Ok(bytes) = hex::decode(group) {
+                    if runtime
+                        .group_members(&recipient_hex, &GroupId::new(bytes))
+                        .await
+                        .is_ok()
+                    {
+                        runtime
+                            .set_native_push_enabled(&recipient_hex, true)
+                            .await
+                            .expect("native push");
+                        runtime
+                            .upsert_push_registration(
+                                &recipient_hex,
+                                PushPlatform::Fcm,
+                                "positive-browser-token",
+                                &Keys::generate().public_key().to_hex(),
+                                Some(relay.url.clone()),
+                            )
+                            .await
+                            .expect("push registration");
+                        welcomed = true;
+                    }
+                }
+            }
+            if welcomed && !token_ready {
+                sync_recipient(&runtime).await;
+                let _ = helper_ipc(&socket, json!({"op": "sync"}));
+                let readiness = helper_ipc(
+                    &socket,
+                    json!({
+                        "op": "readiness",
+                        "account": account,
+                        "recipient": recipient_hex,
+                        "group": group
+                    }),
+                );
+                if readiness
+                    .get("active_recipient_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    >= 1
+                {
+                    token_ready = true;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    };
+    let stdout = std::fs::read_to_string(&browser_out).unwrap_or_default();
+    assert!(
+        status.success(),
+        "setup browser failed: {}",
+        positive_failure(&browser_err, &log, &seal, operator)
+    );
+    let sent: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|_| {
+        panic!(
+            "the browser did not print an alert id: {}",
+            positive_failure(&browser_err, &log, &seal, operator)
+        )
+    });
+    let alert = sent["alertId"].as_str().expect("alert id");
+    assert!(alert.starts_with("alt_"), "{alert}");
+    assert!(
+        !group_hex.is_empty(),
+        "the browser send had no conversation"
+    );
+    wait_outbox_settled(&db, alert).await;
+    let text = sql_value(
+        &db,
+        &format!(
+            "SELECT payload_text FROM alert_outbox WHERE id = '{}'",
+            sql_id(alert)
+        ),
+    );
+    assert!(!text.is_empty(), "the test alert has no text");
+    assert!(
+        receive_packaged_alert(&runtime, &recipient_hex, &group_hex, &text).await,
+        "the independent recipient did not decrypt the browser test alert"
+    );
+    let _ = runtime.shutdown_and_close().await;
+    watchdog.stop();
+    helper.stop();
+    if !std::thread::panicking() {
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&recipient_root);
+    }
+}
+
+#[test]
 #[ignore = "runs the owner acceptance script against a controlled recipient and relay"]
 fn whitenoise_script_onboards_and_reuses_the_conversation() {
     run_exchange(acceptance_script_exchange);
@@ -2433,6 +2640,17 @@ fn free_port() -> u16 {
     listener.local_addr().expect("port").port()
 }
 
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 struct OwnedProc(Child);
 
 impl OwnedProc {
@@ -2716,6 +2934,100 @@ fn start_watchdog(
         .spawn()
         .expect("watchdog");
     OwnedProc(child)
+}
+
+fn start_positive_watchdog(
+    binary: &Path,
+    listen: &str,
+    db: &Path,
+    root: &Path,
+    socket: &Path,
+    helper: &Path,
+    relay: &str,
+    seal: &str,
+    operator: &str,
+    log: &Path,
+) -> OwnedProc {
+    if let Some(parent) = log.parent() {
+        std::fs::create_dir_all(parent).expect("log dir");
+    }
+    let log_file = std::fs::File::create(log).expect("log");
+    let err = log_file.try_clone().expect("log");
+    let db_path = db.to_str().expect("db path");
+    let root_path = root.to_str().expect("marmot path");
+    let socket_path = socket.to_str().expect("socket path");
+    let helper_path = helper.to_str().expect("helper path");
+    let vars = [
+        ("OPERATOR_TOKEN", operator),
+        ("CATALOG_SEAL_KEY", seal),
+        ("DATABASE_PATH", db_path),
+        ("LISTEN_ADDR", listen),
+        ("MARMOT_ROOT", root_path),
+        ("MARMOT_SOCKET", socket_path),
+        ("MARMOT_HELPER", helper_path),
+        ("ENABLE_MARMOT", "true"),
+        ("ENABLE_NIP17", "false"),
+        ("ALERTS_ENABLED", "true"),
+        ("WATCHDOG_ENABLED", "false"),
+        ("ENVIRONMENT", "test"),
+        ("PRIVATE_NETWORK_PROFILE", "true"),
+        ("BOOTSTRAP_RELAYS", relay),
+        ("RUST_LOG", "error"),
+    ];
+    let mut command = Command::new(binary);
+    command
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+        )
+        .env(
+            "HOME",
+            std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()),
+        )
+        .env(
+            "TMPDIR",
+            std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into()),
+        )
+        .envs(vars)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(err));
+    OwnedProc(command.spawn().expect("watchdog"))
+}
+
+fn chrome_binary() -> PathBuf {
+    if let Some(path) = std::env::var_os("CHROME") {
+        let path = PathBuf::from(path);
+        assert!(path.is_file(), "CHROME is not a browser binary");
+        return path;
+    }
+    for candidate in [
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ] {
+        let path = Path::new(candidate);
+        if path.is_file() {
+            return path.to_path_buf();
+        }
+    }
+    panic!("Chrome was not found. Set CHROME to the browser binary.");
+}
+
+fn positive_failure(browser_err: &Path, watchdog_log: &Path, seal: &str, operator: &str) -> String {
+    let browser = std::fs::read_to_string(browser_err).unwrap_or_default();
+    let watchdog = std::fs::read_to_string(watchdog_log).unwrap_or_default();
+    let tail: String = watchdog.chars().rev().take(2000).collect();
+    let tail: String = tail.chars().rev().collect();
+    redact_positive(&format!("{browser}\n{tail}"), seal, operator)
+}
+
+fn redact_positive(text: &str, seal: &str, operator: &str) -> String {
+    text.replace(seal, "[redacted]")
+        .replace(operator, "[redacted]")
 }
 
 fn wait_health(path: &Path) {
