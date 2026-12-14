@@ -4,6 +4,13 @@ use watchdog_core::settings::load_settings;
 
 use super::*;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod delivery;
+
+fn recipient_hex() -> String {
+    nostr::prelude::Keys::generate().public_key().to_hex()
+}
+
 const NOW: i64 = 1_700_000_000_000;
 const MINUTE: i64 = 60_000;
 
@@ -405,28 +412,45 @@ fn a_stored_view_is_current_for_three_minutes() {
 
 /// Samples one project repeatedly, feeding each result into the next sample
 /// the way the Worker's cache does.
-struct Sampler<'a> {
-    vars: Vars<'a>,
+struct Sampler {
+    vars: Vec<(String, String)>,
     previous: Value,
     now: i64,
     issued: usize,
 }
 
-impl<'a> Sampler<'a> {
-    fn new(vars: Vars<'a>) -> Self {
+impl Sampler {
+    fn new(vars: &[(&str, &str)]) -> Self {
         Self {
-            vars,
+            vars: vars
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect(),
             previous: Value::Null,
             now: NOW,
             issued: 0,
         }
     }
 
+    fn set(&mut self, key: &str, value: &str) {
+        if let Some(slot) = self.vars.iter_mut().find(|(name, _)| name == key) {
+            slot.1 = value.to_string();
+        } else {
+            self.vars.push((key.to_string(), value.to_string()));
+        }
+    }
+
     /// One sample a minute after the last. Returns the notices it queued.
     fn sample(&mut self, observations: &Value, authority: &Value) -> Vec<Value> {
         self.now += MINUTE;
-        let get = reader(self.vars);
-        let settings = load_settings(&get);
+        let vars = &self.vars;
+        let get = |key: &str| {
+            vars.iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default()
+        };
+        let settings = load_settings(get);
         let subjects = subjects(&settings, &get, "smartflowsocial", true);
         let issued = &mut self.issued;
         let project = project();
@@ -687,6 +711,11 @@ fn full_marmot_storage_warns_first_and_turns_critical_on_its_own_threshold() {
         ("TRANSPORT_HEALTH_FAILURE_THRESHOLD", "1"),
     ];
     let mut sampler = Sampler::new(&vars);
+    let recipient = recipient_hex();
+    sampler.set(
+        "PROJECT_RECIPIENTS",
+        &format!(r#"{{"smartflowsocial":"{recipient}"}}"#),
+    );
     let authority = |used: u64| {
         let mut authority = ready();
         authority["storageCapacity"] = json!({"groups": {"used": used, "limit": 100}});
@@ -715,10 +744,9 @@ fn full_marmot_storage_warns_first_and_turns_critical_on_its_own_threshold() {
     let critical = sampler.sample(&observations, &authority(95));
     assert_eq!(critical.len(), 1, "{critical:?}");
     assert_eq!(critical[0]["severity"], "critical");
-    assert!(critical[0]["dedupeKey"]
-        .as_str()
-        .unwrap()
-        .ends_with(":critical"));
+    let critical_key = critical[0]["dedupeKey"].as_str().unwrap();
+    assert!(critical_key.contains(":critical:nostr:"), "{critical_key}");
+    assert!(critical_key.ends_with(&recipient), "{critical_key}");
     assert!(critical[0]["text"]
         .as_str()
         .unwrap()
@@ -791,6 +819,108 @@ fn the_authority_contract_keeps_identity_and_does_not_treat_a_conversation_id_as
     assert_eq!(stored["senderPubkey"], "ab".repeat(32));
     assert_eq!(stored["conversationId"], conversation);
     assert_eq!(stored["canonicalMembership"], false);
+}
+
+#[test]
+fn a_capacity_notice_waits_for_a_real_recipient_and_then_binds_each_one() {
+    let mut sampler = Sampler::new(&[
+        ("ENABLE_MARMOT", "true"),
+        ("TRANSPORT_HEALTH_FAILURE_THRESHOLD", "1"),
+    ]);
+    let authority = {
+        let mut authority = ready();
+        authority["storageCapacity"] = json!({"groups": {"used": 80, "limit": 100}});
+        authority
+    };
+    let observations = nostr_confirmed(NOW + 10);
+    assert!(sampler.sample(&observations, &authority).is_empty());
+    assert_eq!(
+        sampler.previous["view"]["capacity"]["notificationBind"],
+        "recipient_missing"
+    );
+    assert_eq!(sampler.previous["episodes"]["capacity"]["opened"], false);
+
+    sampler.set("ADMIN_NPUB", "not-a-key");
+    assert!(sampler.sample(&observations, &authority).is_empty());
+    assert_eq!(
+        sampler.previous["view"]["capacity"]["notificationBind"],
+        "recipient_invalid"
+    );
+
+    let first = recipient_hex();
+    let second = recipient_hex();
+    sampler.set(
+        "PROJECT_RECIPIENTS",
+        &format!(r#"{{"smartflowsocial":["{first}","{second}"]}}"#),
+    );
+    let warned = sampler.sample(&observations, &authority);
+    assert_eq!(warned.len(), 2, "{warned:?}");
+    let keys: Vec<_> = warned
+        .iter()
+        .map(|notice| notice["dedupeKey"].as_str().unwrap().to_string())
+        .collect();
+    assert!(keys
+        .iter()
+        .any(|key| key.ends_with(&format!(":nostr:{first}"))));
+    assert!(keys
+        .iter()
+        .any(|key| key.ends_with(&format!(":nostr:{second}"))));
+    assert!(keys.iter().all(|key| !key.ends_with(":nostr")));
+    assert_eq!(
+        watchdog_core::settings::logical_notification_key(&keys[0]),
+        watchdog_core::settings::logical_notification_key(&keys[1])
+    );
+    assert!(!watchdog_core::settings::fallback_wanted(
+        &load_settings(|key: &str| {
+            sampler
+                .vars
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default()
+        }),
+        &|_| String::new(),
+        "smartflowsocial",
+        Destination::Nostr,
+        Severity::Warning,
+        watchdog_core::AlertClass::TransportHealth,
+    ));
+    assert!(sampler.sample(&observations, &authority).is_empty());
+}
+
+#[test]
+fn hosted_fanout_above_the_limit_is_not_queued() {
+    let keys = (0..4).map(|_| recipient_hex()).collect::<Vec<_>>();
+    let listed = keys
+        .iter()
+        .map(|hex| format!("\"{hex}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut sampler = Sampler::new(&[
+        ("ENABLE_MARMOT", "true"),
+        ("TRANSPORT_HEALTH_FAILURE_THRESHOLD", "1"),
+        ("HOSTED_INSTANCE", "true"),
+    ]);
+    sampler.set(
+        "PROJECT_RECIPIENTS",
+        &format!(r#"{{"smartflowsocial":[{listed}]}}"#),
+    );
+    let mut authority = ready();
+    authority["storageCapacity"] = json!({"groups": {"used": 80, "limit": 100}});
+    let notices = sampler.sample(&nostr_confirmed(NOW + 10), &authority);
+    assert!(notices.is_empty(), "{notices:?}");
+    assert_eq!(
+        sampler.previous["view"]["capacity"]["notificationBind"],
+        "recipient_limit"
+    );
+}
+
+#[test]
+fn transport_health_failures_are_excluded_from_the_next_sample() {
+    let worker = include_str!("../../d1_store/transport.rs");
+    let native = include_str!("../../../../watchdog-store/src/sqlite/outbox.rs");
+    assert!(worker.matches("alert_class != 'transport_health'").count() >= 2);
+    assert!(native.contains("alert_class <> 'transport_health'"));
 }
 
 #[test]
