@@ -1494,7 +1494,7 @@ async fn an_operator_configures_a_project_without_replacing_builtin_monitors() {
 
 #[tokio::test]
 async fn a_hosted_process_refuses_self_hosted_publication_on_every_route() {
-    let issued = "cred-sender-orders,cred-enable-orders,cred-target-orders";
+    let issued = "cred-sender-orders=sender@orders,cred-enable-orders=enable@orders,cred-target-orders=target@orders,cred-target-other=target@orders,cred-probe-orders=probe@orders>cred-target-orders";
     let server = Server::start(&[
         ("CATALOG_SEAL_KEY", SEAL_KEY),
         ("HOSTED_INSTANCE", "true"),
@@ -1532,7 +1532,7 @@ async fn a_hosted_process_refuses_self_hosted_publication_on_every_route() {
     let binding = r#"{"version":1,"projects":[{"id":"orders","name":"Orders","senderSecret":"ORDERS_BOT_NSEC"}],"monitors":[{"id":"orders-api","project":"orders","name":"Orders API","kind":"http","enableVar":"ORDERS_ENABLED","severity":"critical","http":{"urlVar":"ORDERS_URL","path":"/ready"}}]}"#;
     let layer = watchdog_core::operator::blank_layer();
     let hosted = r#"{"version":1,"projects":[{"id":"orders","name":"Orders","senderSecret":"cred-sender-orders"}],"monitors":[{"id":"orders-api","project":"orders","name":"Orders API","kind":"http","enableVar":"cred-enable-orders","severity":"critical","http":{"urlVar":"cred-target-orders","path":"/ready"}}]}"#;
-    let unknown = hosted.replace("cred-target-orders", "cred-target-other");
+    let unknown = hosted.replace("cred-target-orders", "cred-target-stranger");
 
     let denied = server
         .post("/v1/catalog", Some(OPERATOR), json!({"document": binding}))
@@ -1655,5 +1655,68 @@ async fn a_hosted_process_refuses_self_hosted_publication_on_every_route() {
     assert!(watchdog_core::catalog::monitors()
         .iter()
         .any(|monitor| monitor.enable_var.as_ref() == "cred-enable-orders"));
+    let swapped = hosted.replace("cred-target-orders", "cred-sender-orders");
+    let crossed = server
+        .post(
+            "/v1/catalog",
+            Some(OPERATOR),
+            json!({
+                "document": swapped,
+                "expectedRevision": accepted_body["revision"].as_u64().unwrap()
+            }),
+        )
+        .await;
+    assert_eq!(crossed.status(), StatusCode::BAD_REQUEST);
+    assert!(body(crossed).await["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("credential_purpose_mismatch"));
+    assert!(watchdog_core::catalog::monitors().iter().any(|monitor| {
+        monitor
+            .http
+            .as_ref()
+            .is_some_and(|http| http.url_var.as_ref() == "cred-target-orders")
+    }));
+    let probed = r#"{"version":1,"projects":[{"id":"orders","name":"Orders","senderSecret":"cred-sender-orders"}],"monitors":[{"id":"orders-api","project":"orders","name":"Orders API","kind":"http","enableVar":"cred-enable-orders","severity":"critical","http":{"urlVar":"cred-target-other","path":"/ready","bearerSecret":"cred-probe-orders"}}]}"#;
+    let misdirected = server
+        .post(
+            "/v1/catalog",
+            Some(OPERATOR),
+            json!({
+                "document": probed,
+                "expectedRevision": accepted_body["revision"].as_u64().unwrap()
+            }),
+        )
+        .await;
+    assert_eq!(misdirected.status(), StatusCode::BAD_REQUEST);
+    assert!(body(misdirected).await["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("credential_destination_mismatch"));
+    assert!(watchdog_core::catalog::monitors().iter().any(|monitor| {
+        monitor.http.as_ref().is_some_and(|http| {
+            http.url_var.as_ref() == "cred-target-orders" && http.bearer_secret.is_none()
+        })
+    }));
+    let aimed = probed.replace("cred-target-other", "cred-target-orders");
+    let allowed = server
+        .post(
+            "/v1/catalog",
+            Some(OPERATOR),
+            json!({
+                "document": aimed,
+                "expectedRevision": accepted_body["revision"].as_u64().unwrap()
+            }),
+        )
+        .await;
+    let allowed_status = allowed.status();
+    let allowed_body = body(allowed).await;
+    assert_eq!(allowed_status, StatusCode::OK, "{allowed_body}");
+    assert!(watchdog_core::catalog::monitors().iter().any(|monitor| {
+        monitor.http.as_ref().is_some_and(|http| {
+            http.url_var.as_ref() == "cred-target-orders"
+                && http.bearer_secret.as_deref() == Some("cred-probe-orders")
+        })
+    }));
     assert!(!watchdog_core::catalog::uses_builtin_catalog());
 }

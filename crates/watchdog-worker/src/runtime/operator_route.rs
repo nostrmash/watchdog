@@ -189,9 +189,10 @@ fn publish_change(
         return Ok(json!({"revision": loaded.book.active_id(), "unchanged": true}));
     }
     policy.admit_document(&document)?;
-    let refs = policy.issued.iter().map(String::as_str).collect::<Vec<_>>();
     let catalog_trust = if policy.hosted {
-        CatalogTrust::Hosted { issued: &refs }
+        CatalogTrust::Hosted {
+            grants: &policy.issued,
+        }
     } else {
         CatalogTrust::SelfHosted
     };

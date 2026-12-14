@@ -66,6 +66,83 @@ pub enum CredentialPurpose {
     Enable,
 }
 
+impl CredentialPurpose {
+    /// `nostr_sender` is the catalog-book name for a sender.
+    pub fn parse(label: &str) -> Option<Self> {
+        Some(match label {
+            "sender" | "nostr_sender" => Self::Sender,
+            "probe" => Self::Probe,
+            "email" => Self::Email,
+            "telegram" => Self::Telegram,
+            "target" => Self::Target,
+            "enable" => Self::Enable,
+            _ => return None,
+        })
+    }
+}
+
+/// One issued credential. An id in this list is not permission to use it for
+/// a different purpose, project, or destination. `project_id` is one project
+/// or `*` when the instance scope was written explicitly. A probe grant's
+/// `destination` is the target id it may be sent to. `usable` is false after
+/// revocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuedGrant {
+    pub id: String,
+    pub purpose: CredentialPurpose,
+    pub project_id: String,
+    pub destination: String,
+    pub usable: bool,
+}
+
+impl IssuedGrant {
+    /// Whether this grant may be used for `purpose` on `project`.
+    ///
+    /// A probe grant matches only `destination`, which is the target id the
+    /// token is allowed to accompany. An empty project is not instance-wide.
+    pub fn allows(
+        &self,
+        purpose: CredentialPurpose,
+        project: &str,
+        destination: Option<&str>,
+    ) -> Result<(), &'static str> {
+        if !self.usable {
+            return Err("credential is not usable");
+        }
+        if self.purpose != purpose {
+            return Err("credential_purpose_mismatch");
+        }
+        if self.project_id.is_empty() {
+            return Err("credential_scope_unbounded");
+        }
+        if self.project_id != "*" && self.project_id != project {
+            return Err("credential_project_mismatch");
+        }
+        if self.purpose == CredentialPurpose::Probe {
+            self.destination_ok(destination)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Purpose, revocation, and destination. The caller already checked the project.
+    pub fn destination_ok(&self, destination: Option<&str>) -> Result<(), &'static str> {
+        if !self.usable {
+            return Err("credential is not usable");
+        }
+        if self.purpose != CredentialPurpose::Probe {
+            return Err("credential_purpose_mismatch");
+        }
+        if self.destination.is_empty() {
+            return Err("credential_destination_missing");
+        }
+        match destination {
+            Some(destination) if destination == self.destination => Ok(()),
+            _ => Err("credential_destination_mismatch"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssuedCredential {
     pub id: String,
@@ -155,15 +232,32 @@ pub fn validate_customer_catalog(plan: &ProvisionPlan, document: &str) -> Result
     if is_operator_layer(document) {
         return Err("a hosted instance does not accept an operator layer".into());
     }
-    let issued: Vec<&str> = plan
+    let target = plan
         .credentials
         .iter()
-        .map(|item| item.id.as_str())
+        .find(|item| item.purpose == CredentialPurpose::Target)
+        .map(|item| item.id.clone())
+        .unwrap_or_default();
+    let grants: Vec<IssuedGrant> = plan
+        .credentials
+        .iter()
+        .map(|item| IssuedGrant {
+            id: item.id.clone(),
+            purpose: item.purpose,
+            // The plan names slots for one instance. `*` is that scope.
+            project_id: "*".to_string(),
+            destination: if item.purpose == CredentialPurpose::Probe {
+                target.clone()
+            } else {
+                String::new()
+            },
+            usable: true,
+        })
         .collect();
     validate_catalog(
         document,
         Runtime::Cloudflare,
-        CatalogTrust::Hosted { issued: &issued },
+        CatalogTrust::Hosted { grants: &grants },
     )?;
     let value: serde_json::Value =
         serde_json::from_str(document).map_err(|_| "customer catalog is not JSON".to_string())?;
@@ -1436,12 +1530,12 @@ mod tests {
         let swapped = document.replace(&probe.id, sender);
         let error = validate_customer_catalog(&plan, &swapped).unwrap_err();
         assert!(
-            error.contains("HTTP contract") || error.contains("probe"),
+            error.contains("credential_purpose_mismatch") || error.contains("probe"),
             "{error}"
         );
         let mistyped = document.replace(&probe.id, enable);
         let error = validate_customer_catalog(&plan, &mistyped).unwrap_err();
-        assert!(error.contains("probe"), "{error}");
+        assert!(error.contains("credential_purpose_mismatch"), "{error}");
 
         let harmless = catalog(&plan, "http", "").replace(target, "shop-ready");
         let error = validate_customer_catalog(&plan, &harmless).unwrap_err();

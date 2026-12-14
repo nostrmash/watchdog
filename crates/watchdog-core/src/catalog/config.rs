@@ -360,7 +360,9 @@ impl Http {
 #[derive(Clone, Copy, Debug)]
 pub enum CatalogTrust<'a> {
     SelfHosted,
-    Hosted { issued: &'a [&'a str] },
+    Hosted {
+        grants: &'a [crate::hosted::IssuedGrant],
+    },
 }
 
 const HOSTED_REFERENCE: &str =
@@ -397,37 +399,67 @@ fn valid_probe_secret(key: &str) -> bool {
 // The value of a target setting is sent to a resolver or opened as a
 // connection. It must not be a setting the watchdog itself reads, which may
 // hold a credential.
-fn issued_credential(value: &str, issued: &[&str]) -> bool {
-    valid_id(value) && issued.contains(&value)
-}
-
-fn accept_binding(value: &str, trust: CatalogTrust<'_>) -> bool {
-    match trust {
-        CatalogTrust::SelfHosted => valid_binding(value),
-        CatalogTrust::Hosted { issued } => issued_credential(value, issued),
+fn accept_grant(
+    value: &str,
+    purpose: crate::hosted::CredentialPurpose,
+    project: &str,
+    destination: Option<&str>,
+    grants: &[crate::hosted::IssuedGrant],
+) -> Result<(), String> {
+    if !valid_id(value) {
+        return Err(HOSTED_REFERENCE.into());
     }
+    let Some(grant) = grants.iter().find(|grant| grant.id == value) else {
+        return Err(HOSTED_REFERENCE.into());
+    };
+    grant
+        .allows(purpose, project, destination)
+        .map_err(str::to_string)
 }
 
-fn accept_probe(value: &str, trust: CatalogTrust<'_>) -> bool {
-    match trust {
-        CatalogTrust::SelfHosted => valid_probe_secret(value),
-        CatalogTrust::Hosted { .. } => accept_binding(value, trust),
-    }
-}
-
-fn accept_target(value: &str, trust: CatalogTrust<'_>) -> bool {
-    match trust {
-        CatalogTrust::SelfHosted => valid_target_binding(value),
-        CatalogTrust::Hosted { .. } => accept_binding(value, trust),
-    }
-}
-
-fn reject_reference(value: &str, trust: CatalogTrust<'_>) -> Result<(), String> {
+fn accept_binding_slot(
+    value: &str,
+    purpose: crate::hosted::CredentialPurpose,
+    project: &str,
+    trust: CatalogTrust<'_>,
+) -> Result<(), String> {
     match trust {
         CatalogTrust::SelfHosted if valid_binding(value) => Ok(()),
         CatalogTrust::SelfHosted => Err("invalid catalog binding".into()),
-        CatalogTrust::Hosted { issued } if issued_credential(value, issued) => Ok(()),
-        CatalogTrust::Hosted { .. } => Err(HOSTED_REFERENCE.into()),
+        CatalogTrust::Hosted { grants } => accept_grant(value, purpose, project, None, grants),
+    }
+}
+
+fn accept_probe_slot(
+    value: &str,
+    project: &str,
+    destination: &str,
+    trust: CatalogTrust<'_>,
+) -> Result<(), String> {
+    match trust {
+        CatalogTrust::SelfHosted if valid_probe_secret(value) => Ok(()),
+        CatalogTrust::SelfHosted => Err("invalid catalog binding".into()),
+        CatalogTrust::Hosted { grants } => accept_grant(
+            value,
+            crate::hosted::CredentialPurpose::Probe,
+            project,
+            Some(destination),
+            grants,
+        ),
+    }
+}
+
+fn accept_target_slot(value: &str, project: &str, trust: CatalogTrust<'_>) -> Result<(), String> {
+    match trust {
+        CatalogTrust::SelfHosted if valid_target_binding(value) => Ok(()),
+        CatalogTrust::SelfHosted => Err("invalid catalog binding".into()),
+        CatalogTrust::Hosted { grants } => accept_grant(
+            value,
+            crate::hosted::CredentialPurpose::Target,
+            project,
+            None,
+            grants,
+        ),
     }
 }
 
@@ -487,7 +519,12 @@ impl Config {
             {
                 return Err("invalid or duplicate project ID, name or sender binding".into());
             }
-            reject_reference(&p.sender_secret, trust)?;
+            accept_binding_slot(
+                &p.sender_secret,
+                crate::hosted::CredentialPurpose::Sender,
+                &p.id,
+                trust,
+            )?;
         }
         let mut monitors = HashSet::new();
         for m in &config.monitors {
@@ -502,7 +539,12 @@ impl Config {
             {
                 return Err("invalid monitor ID, project, name, binding, interval, threshold or runbook path".into());
             }
-            reject_reference(&m.enable_var, trust)?;
+            accept_binding_slot(
+                &m.enable_var,
+                crate::hosted::CredentialPurpose::Enable,
+                &m.project,
+                trust,
+            )?;
             let sections = [
                 (
                     m.http.is_some(),
@@ -601,10 +643,20 @@ impl Config {
                 }
             }
             if let Some(h) = &m.http {
+                accept_binding_slot(
+                    &h.url_var,
+                    crate::hosted::CredentialPurpose::Target,
+                    &m.project,
+                    trust,
+                )?;
+                if let Some(bearer) = &h.bearer_secret {
+                    accept_probe_slot(bearer, &m.project, &h.url_var, trust)?;
+                }
                 if !valid_path(&h.path)
-                    || h.bearer_secret
-                        .as_ref()
-                        .is_some_and(|s| !accept_probe(s, trust) || senders.contains(s))
+                    || h.bearer_secret.as_ref().is_some_and(|secret| {
+                        accept_probe_slot(secret, &m.project, &h.url_var, trust).is_err()
+                            || senders.contains(secret)
+                    })
                     || (m.kind == Kind::HttpJson && h.predicates.is_empty())
                     || h.predicates.iter().any(|p| {
                         !p.pointer.starts_with('/') || p.pointer.chars().any(char::is_control)
@@ -614,15 +666,11 @@ impl Config {
                 {
                     return Err(format!("invalid HTTP contract for monitor {}", m.id));
                 }
-                reject_reference(&h.url_var, trust)?;
-                if let Some(bearer) = &h.bearer_secret {
-                    if matches!(trust, CatalogTrust::Hosted { .. }) {
-                        reject_reference(bearer, trust)?;
-                    }
-                }
             }
-            let target =
-                |binding: &String| accept_target(binding, trust) && !senders.contains(binding);
+            let project = m.project.as_str();
+            let target = |binding: &String| {
+                accept_target_slot(binding, project, trust).is_ok() && !senders.contains(binding)
+            };
             let valid_net =
                 m.tcp.as_ref().is_none_or(|tcp| {
                     target(&tcp.address_var)
@@ -643,7 +691,8 @@ impl Config {
                             .max_latency_ms
                             .is_none_or(|limit| (1..=60_000).contains(&limit))
                         && if relay.active {
-                            accept_probe(&relay.identity_var, trust)
+                            accept_probe_slot(&relay.identity_var, project, &relay.url_var, trust)
+                                .is_ok()
                                 && !senders.contains(&relay.identity_var)
                         } else {
                             relay.identity_var.is_empty()
@@ -655,7 +704,13 @@ impl Config {
                             .is_none_or(|limit| (1_024..=1_048_576).contains(&limit))
                         && if blob.upload {
                             blob.sha256_var.is_empty()
-                                && accept_probe(&blob.identity_var, trust)
+                                && accept_probe_slot(
+                                    &blob.identity_var,
+                                    project,
+                                    &blob.url_var,
+                                    trust,
+                                )
+                                .is_ok()
                                 && !senders.contains(&blob.identity_var)
                         } else {
                             blob.identity_var.is_empty() && target(&blob.sha256_var)
@@ -663,7 +718,13 @@ impl Config {
                 }) && m.lightning.as_ref().is_none_or(|node| {
                     target(&node.url_var)
                         && (node.macaroon_var.is_empty()
-                            || (accept_probe(&node.macaroon_var, trust)
+                            || (accept_probe_slot(
+                                &node.macaroon_var,
+                                project,
+                                &node.url_var,
+                                trust,
+                            )
+                            .is_ok()
                                 && !senders.contains(&node.macaroon_var)))
                 }) && m
                     .electrum
@@ -688,65 +749,7 @@ impl Config {
         {
             return Err("a hosted instance has too many monitors".into());
         }
-        if matches!(trust, CatalogTrust::Hosted { .. }) {
-            for reference in config.references() {
-                reject_reference(reference, trust)?;
-            }
-        }
         Ok(config)
-    }
-
-    fn references(&self) -> Vec<&str> {
-        let mut names = Vec::new();
-        for project in &self.projects {
-            names.push(project.sender_secret.as_str());
-        }
-        for monitor in &self.monitors {
-            names.push(monitor.enable_var.as_str());
-            if let Some(http) = &monitor.http {
-                names.push(http.url_var.as_str());
-                if let Some(bearer) = &http.bearer_secret {
-                    names.push(bearer.as_str());
-                }
-            }
-            if let Some(tcp) = &monitor.tcp {
-                names.push(tcp.address_var.as_str());
-            }
-            if let Some(dns) = &monitor.dns {
-                names.push(dns.name_var.as_str());
-            }
-            if let Some(tls) = &monitor.tls {
-                names.push(tls.address_var.as_str());
-            }
-            if let Some(relay) = &monitor.relay {
-                names.push(relay.url_var.as_str());
-                if !relay.identity_var.is_empty() {
-                    names.push(relay.identity_var.as_str());
-                }
-            }
-            if let Some(esplora) = &monitor.esplora {
-                names.push(esplora.url_var.as_str());
-            }
-            if let Some(blob) = &monitor.blossom {
-                names.push(blob.url_var.as_str());
-                if !blob.sha256_var.is_empty() {
-                    names.push(blob.sha256_var.as_str());
-                }
-                if !blob.identity_var.is_empty() {
-                    names.push(blob.identity_var.as_str());
-                }
-            }
-            if let Some(node) = &monitor.lightning {
-                names.push(node.url_var.as_str());
-                if !node.macaroon_var.is_empty() {
-                    names.push(node.macaroon_var.as_str());
-                }
-            }
-            if let Some(server) = &monitor.electrum {
-                names.push(server.address_var.as_str());
-            }
-        }
-        names
     }
 }
 
@@ -913,9 +916,14 @@ fn snapshot_for(
     if policy.hosted {
         policy.admit_document(raw)?;
     }
-    let refs = policy.issued.iter().map(String::as_str).collect::<Vec<_>>();
     let config = if policy.hosted {
-        Config::parse_with(raw, runtime, CatalogTrust::Hosted { issued: &refs })?
+        Config::parse_with(
+            raw,
+            runtime,
+            CatalogTrust::Hosted {
+                grants: &policy.issued,
+            },
+        )?
     } else {
         Config::parse(raw, runtime)?
     };

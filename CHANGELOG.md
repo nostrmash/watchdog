@@ -2,11 +2,13 @@
 
 ## Unreleased
 
+- A hosted probe grant names the one target it may be sent to. A repeated grant rejects the allowlist, and an instance-wide grant has to say `*` explicitly.
 - A NIP-17 operation is sealed with the sender configured when it is queued. A later sender does not encrypt a row that has no gift wrap, and a stored gift wrap keeps the sender that sealed it.
 - A hosted stack can be applied, inspected, upgraded, restored, and destroyed through an account the caller supplies. The dry run still writes nothing. A name or id of the production Worker, D1 database, or Marmot namespace is refused before any create or delete. Restore writes only the caller's isolated target, and a conversation or a stale cryptographic snapshot is still refused. A hosted install keeps check history for 14 days. A trusted install still keeps it for 7.
 - The Marmot lockfiles resolve `ecdsa` 0.17.1. That release corrects P-521 prehash signing in 0.17.0, which reused an RFC 6979 nonce and could disclose the private key. These lockfiles do not link `p521`.
 - A configuration-only Worker version keeps the source revision of the annotated upload with the same script etag, D1 database, and Marmot namespace. A revision variable is not that proof. A different etag, a split deployment, a missing etag, or a version change while a deploy is being prepared stops the upload.
 - Transport-health notices use the same recipient-bound NIP-17 key as incidents, vendor notices, and test alerts. Each authorized recipient gets its own operation. A missing, invalid, or oversized list is not queued as an unbound `nostr` key. Security notices bind Telegram, email, and webhook targets by fingerprint. Historical rows that never recorded a recipient stay `recipient_unbound` and are not guessed.
+- A hosted credential grant names one purpose and, when set, one project. A sender id cannot be a target, a probe, or an enable binding. A revoked grant cannot become the active catalog through rollback. A bare id in `HOSTED_ISSUED_CREDENTIALS` is not a grant.
 
 ## 0.4.0 - 2026-12-14
 
