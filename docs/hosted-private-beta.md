@@ -43,11 +43,11 @@ A hosted instance shares the Cloudflare account. The operator can see monitoring
 
 ## Recovery and offboarding
 
-A backup lists the catalog document and check-history counts. It does not include an `nsec`, a probe token, a Marmot conversation, MLS state, or a cryptographic snapshot.
+`prepare_backup` keeps the catalog document, a check-history count, and the schema ids. It drops a Marmot conversation and a cryptographic snapshot even when the caller still has both. The document does not include an `nsec`, a probe token, or MLS state. `restore_backup` reads that document and writes nothing. A document that still carries a conversation or a snapshot is refused, and the refusal does not echo the payload. The procedure is [hosted-recovery.md](hosted-recovery.md).
 
-An upgrade applies only migrations the binary lists, and only when the applied list is a prefix of that list. An unknown applied id is `schema_unsupported`.
+`check_upgrade` returns pending migration ids when the applied list is a prefix of the binary's list. It does not apply SQL. A gap, a duplicate, an empty id, or an id the binary does not list is `schema_unsupported`. Asking the check to restore a snapshot is refused.
 
-Restoring a Marmot conversation is refused. Recovery is a new onboarding. A stale cryptographic snapshot is not copied onto a live object.
+Restoring a Marmot conversation is refused. Recovery is a new onboarding. A stale cryptographic snapshot is not copied onto a live object. The hosted process still refuses the credential backup and recovery routes.
 
 Offboarding sanitizes the catalog, names the Worker, database, and namespace to delete, and records 14 days of retention. `execute_offboard` does not delete anything.
 
@@ -58,6 +58,8 @@ Diagnostics for one customer name that customer's worker and a redacted note. Th
 This is not a Cloudflare invoice, and a free tier is not the cost of five customers.
 
 Five monitors at a 60-second interval are 7,200 checks a day. Five customers at that shape are 36,000 checks a day. That is a lower bound for the shared account, because the account is still shared and the count does not include Durable Object requests, Marmot sync, logs, or support time. If every check also sent one notification, the notification upper bound is the same number of deliveries. The current check-history prune on a trusted install is 7 days. The customer plan records 14 days and does not change that trusted prune. Rollups kept for 400 days on a trusted install are not the customer cap.
+
+`estimate_quota` multiplies samples the caller records. A dimension left out of the fixture stays unmeasured, including Worker CPU, D1 reads and writes, index bytes, Durable Object requests, Marmot sync, sealed snapshot bytes, log events, and account limits. The check count and the retention row count still come from the formula above. The result's source is `fixture`. It is not an invoice and it is not a reading from the production account.
 
 Support time is written down during a real beta. This document does not invent it.
 
