@@ -111,6 +111,8 @@ pub struct RuntimePolicy {
     pub revision: String,
     pub max_concurrency: u32,
     pub issued: Vec<IssuedGrant>,
+    /// Set when the allowlist cannot be read. An unreadable list authorizes nothing.
+    pub grant_error: Option<&'static str>,
 }
 
 impl RuntimePolicy {
@@ -119,6 +121,14 @@ impl RuntimePolicy {
         let hosted = selected(&process);
         let private_network = !hosted && process("PRIVATE_NETWORK_PROFILE") == "true";
         let max_concurrency = u32::try_from(concurrency_limit(&process)).unwrap_or(1);
+        let (issued, grant_error) = if hosted {
+            match issued_grants(&process("HOSTED_ISSUED_CREDENTIALS")) {
+                Ok(grants) => (grants, None),
+                Err(error) => (Vec::new(), Some(error)),
+            }
+        } else {
+            (Vec::new(), None)
+        };
         Self {
             hosted,
             runtime,
@@ -126,11 +136,8 @@ impl RuntimePolicy {
             private_network,
             revision: build_id(&process("WATCHDOG_REVISION")),
             max_concurrency,
-            issued: if hosted {
-                issued_grants(&process("HOSTED_ISSUED_CREDENTIALS"))
-            } else {
-                Vec::new()
-            },
+            issued,
+            grant_error,
         }
     }
 
@@ -142,6 +149,9 @@ impl RuntimePolicy {
     /// Validates `document` with this policy's trust. A hosted process never
     /// accepts an operator layer or a self-hosted binding.
     pub fn admit_document(&self, document: &str) -> Result<(), String> {
+        if let Some(error) = self.grant_error {
+            return Err(error.into());
+        }
         let trust = if self.hosted {
             CatalogTrust::Hosted {
                 grants: &self.issued,
@@ -168,9 +178,10 @@ impl RuntimePolicy {
     }
 }
 
-/// `id=purpose`, `id=purpose@project`, or `id=purpose@project!` when revoked.
-/// A bare id is not a grant. One purpose does not authorize the others.
-fn issued_grants(raw: &str) -> Vec<IssuedGrant> {
+/// `id=purpose@project`, `id=purpose@*`, or `id=purpose@project>destination`.
+/// A trailing `!` revokes the grant. A bare id is not a grant. A repeated id
+/// rejects the whole list. A probe grant must name the target it may accompany.
+pub fn issued_grants(raw: &str) -> Result<Vec<IssuedGrant>, &'static str> {
     let mut grants = Vec::new();
     for item in raw.split(',') {
         let item = item.trim();
@@ -184,30 +195,43 @@ fn issued_grants(raw: &str) -> Vec<IssuedGrant> {
         let Some((id, rest)) = body.split_once('=') else {
             continue;
         };
-        let (purpose, project_id) = match rest.split_once('@') {
-            Some((purpose, project)) => (purpose, project),
+        if !reference_id(id) {
+            return Err("credential_grant_invalid");
+        }
+        let (scope, destination) = match rest.split_once('>') {
+            Some((scope, destination)) => (scope, destination),
             None => (rest, ""),
         };
-        let Some(purpose) = CredentialPurpose::parse(purpose) else {
-            continue;
+        let Some((purpose, project_id)) = scope.split_once('@') else {
+            return Err("credential_scope_unbounded");
         };
-        if !reference_id(id) || (!project_id.is_empty() && !reference_id(project_id)) {
-            continue;
+        let Some(purpose) = CredentialPurpose::parse(purpose) else {
+            return Err("credential_purpose_invalid");
+        };
+        if project_id != "*" && !reference_id(project_id) {
+            return Err("credential_grant_invalid");
+        }
+        if !destination.is_empty() && !reference_id(destination) {
+            return Err("credential_grant_invalid");
         }
         if grants.iter().any(|grant: &IssuedGrant| grant.id == id) {
-            continue;
+            return Err("credential_grant_conflict");
+        }
+        if purpose == CredentialPurpose::Probe && usable && destination.is_empty() {
+            return Err("credential_destination_missing");
         }
         if grants.len() == 64 {
-            break;
+            return Err("credential_grant_limit");
         }
         grants.push(IssuedGrant {
             id: id.to_string(),
             purpose,
             project_id: project_id.to_string(),
+            destination: destination.to_string(),
             usable,
         });
     }
-    grants
+    Ok(grants)
 }
 
 fn reference_id(id: &str) -> bool {
@@ -290,6 +314,7 @@ mod tests {
                 id: "cred-sender-orders".into(),
                 purpose: CredentialPurpose::Sender,
                 project_id: "orders".into(),
+                destination: String::new(),
                 usable: true,
             }]
         );
@@ -313,5 +338,82 @@ mod tests {
         assert!(policy.private_network);
         assert_eq!(policy.max_concurrency, 5);
         assert!(policy.issued.is_empty());
+    }
+
+    #[test]
+    fn a_probe_grant_names_one_destination_and_a_repeat_rejects_the_list() {
+        let grants = issued_grants(
+            "cred-probe-orders=probe@orders>cred-target-orders,cred-probe-other=probe@*>cred-target-other",
+        )
+        .unwrap();
+        assert!(grants[0]
+            .allows(
+                CredentialPurpose::Probe,
+                "orders",
+                Some("cred-target-orders"),
+            )
+            .is_ok());
+        assert_eq!(
+            grants[0]
+                .allows(
+                    CredentialPurpose::Probe,
+                    "orders",
+                    Some("cred-target-other"),
+                )
+                .unwrap_err(),
+            "credential_destination_mismatch"
+        );
+        assert_eq!(
+            grants[0]
+                .allows(CredentialPurpose::Sender, "orders", None)
+                .unwrap_err(),
+            "credential_purpose_mismatch"
+        );
+        assert_eq!(
+            grants[0]
+                .allows(
+                    CredentialPurpose::Probe,
+                    "billing",
+                    Some("cred-target-orders"),
+                )
+                .unwrap_err(),
+            "credential_project_mismatch"
+        );
+        assert!(grants[1]
+            .allows(
+                CredentialPurpose::Probe,
+                "billing",
+                Some("cred-target-other"),
+            )
+            .is_ok());
+        assert_eq!(
+            issued_grants("cred-probe-orders=probe@orders").unwrap_err(),
+            "credential_destination_missing"
+        );
+        assert_eq!(
+            issued_grants("cred-sender-orders=sender").unwrap_err(),
+            "credential_scope_unbounded"
+        );
+        let conflict = issued_grants(
+            "cred-probe-orders=probe@orders>cred-target-orders,cred-probe-orders=probe@orders>cred-target-orders!",
+        )
+        .unwrap_err();
+        assert_eq!(conflict, "credential_grant_conflict");
+        let policy = RuntimePolicy::load(
+            process(&[
+                ("HOSTED_INSTANCE", "true"),
+                (
+                    "HOSTED_ISSUED_CREDENTIALS",
+                    "cred-probe-orders=probe@orders>cred-target-orders,cred-probe-orders=probe@orders!",
+                ),
+            ]),
+            Runtime::Cloudflare,
+        );
+        assert!(policy.issued.is_empty());
+        assert_eq!(policy.grant_error, Some("credential_grant_conflict"));
+        assert_eq!(
+            policy.admit_document(r#"{"version":1}"#).unwrap_err(),
+            "credential_grant_conflict"
+        );
     }
 }

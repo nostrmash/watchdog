@@ -257,6 +257,26 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
                 return unknown_result("This monitor kind is not implemented.", "schema", None);
             };
             if let Some(secret) = spec.bearer_secret.as_deref() {
+                if hosted {
+                    let grants =
+                        watchdog_core::trust::issued_grants(&get("HOSTED_ISSUED_CREDENTIALS"));
+                    let allowed = grants.and_then(|grants| {
+                        grants
+                            .iter()
+                            .find(|grant| grant.id == secret)
+                            .ok_or("credential was not issued")
+                            .and_then(|grant| {
+                                grant.allows(
+                                    watchdog_core::hosted::CredentialPurpose::Probe,
+                                    &monitor.project_id,
+                                    Some(spec.url_var.as_ref()),
+                                )
+                            })
+                    });
+                    if let Err(error) = allowed {
+                        return misconfigured(error, None);
+                    }
+                }
                 if get(secret).is_empty() {
                     return misconfigured("The health probe token is not configured.", None);
                 }
@@ -623,6 +643,21 @@ async fn run_http<H: HttpClient>(
     }
     if url.contains("nsec1") {
         return misconfigured("The probe would send a credential.", None);
+    }
+    if hosted {
+        if let Some(secret) = spec.bearer_secret.as_deref() {
+            let allowed = watchdog_core::trust::issued_grants(&get("HOSTED_ISSUED_CREDENTIALS"))
+                .and_then(|grants| {
+                    grants
+                        .iter()
+                        .find(|grant| grant.id == secret)
+                        .ok_or("credential was not issued")
+                        .and_then(|grant| grant.destination_ok(Some(spec.url_var.as_ref())))
+                });
+            if let Err(error) = allowed {
+                return misconfigured(error, None);
+            }
+        }
     }
     if hosted && !pins_dns {
         let named = url::Url::parse(url)
@@ -2644,6 +2679,72 @@ mod tests {
         assert_eq!(check.status, MonitorStatus::Misconfigured);
         assert!(check.summary.contains("hosted probe"));
         assert_eq!(http.requests.borrow().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_probe_token_is_not_sent_to_an_unrelated_target() {
+        let mut spec = plain_spec();
+        spec.bearer_secret = Some("cred-probe-orders".into());
+        spec.expected_path = "/ready".into();
+        spec.expected_statuses = vec![200];
+        let budget = ProbeBudget {
+            default_timeout_ms: 1_000,
+            cycle_remaining_ms: 5_000,
+        };
+        let issued = "cred-probe-orders=probe@orders>cred-target-orders";
+        let get = |key: &str| match key {
+            "HOSTED_ISSUED_CREDENTIALS" => issued.to_string(),
+            "cred-probe-orders" => "secret-token".to_string(),
+            _ => String::new(),
+        };
+        spec.url_var = "cred-target-other".into();
+        let http = scripted([Ok(ProbeResponse {
+            status: 200,
+            headers: HashMap::new(),
+            body: Vec::new(),
+            too_large: false,
+        })]);
+        let refused = run_http(
+            &spec,
+            "https://1.1.1.1/ready",
+            false,
+            true,
+            budget,
+            &get,
+            &http,
+            true,
+        )
+        .await;
+        assert_eq!(refused.status, MonitorStatus::Misconfigured);
+        assert!(refused.summary.contains("credential_destination_mismatch"));
+        assert!(http.requests.borrow().is_empty());
+
+        spec.url_var = "cred-target-orders".into();
+        let http = scripted([Ok(ProbeResponse {
+            status: 200,
+            headers: HashMap::new(),
+            body: Vec::new(),
+            too_large: false,
+        })]);
+        let allowed = run_http(
+            &spec,
+            "https://1.1.1.1/ready",
+            false,
+            true,
+            budget,
+            &get,
+            &http,
+            true,
+        )
+        .await;
+        assert!(
+            !allowed.summary.contains("credential_destination"),
+            "{}",
+            allowed.summary
+        );
+        let requests = http.requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].headers["authorization"], "Bearer secret-token");
     }
 
     #[tokio::test]

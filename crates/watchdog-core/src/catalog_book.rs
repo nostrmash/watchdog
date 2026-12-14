@@ -140,10 +140,23 @@ fn pack(purpose: &str, material: &str) -> String {
 }
 
 fn material_of(secret: &str) -> &str {
-    secret
-        .split_once('\u{1e}')
-        .map(|(_, material)| material)
-        .unwrap_or(secret)
+    let Some((_, rest)) = secret.split_once('\u{1e}') else {
+        return secret;
+    };
+    match rest.split_once('\u{1e}') {
+        Some((_, material)) => material,
+        None => rest,
+    }
+}
+
+fn destination_of(secret: &str) -> &str {
+    let Some((_, rest)) = secret.split_once('\u{1e}') else {
+        return "";
+    };
+    match rest.split_once('\u{1e}') {
+        Some((destination, _)) => destination,
+        None => "",
+    }
 }
 
 fn purpose_of<'a>(secret: &'a str, id: &str) -> &'a str {
@@ -254,6 +267,28 @@ impl CatalogBook {
         at: i64,
     ) -> Result<String, String> {
         self.store_material(project_id, purpose, material, entropy, at, "import")
+    }
+
+    /// Names the one target a stored probe token may be sent with.
+    /// The destination stays inside the sealed secret. It is not a new column.
+    pub fn bind_probe_destination(&mut self, id: &str, destination: &str) -> Result<(), String> {
+        if !id_ok(destination) {
+            return Err("credential destination is invalid".into());
+        }
+        let Some(row) = self
+            .credentials
+            .iter_mut()
+            .find(|row| row.id == id && row.usable)
+        else {
+            return Err("credential is not active".into());
+        };
+        if purpose_of(&row.secret, &row.id) != "probe" {
+            return Err("credential_purpose_mismatch".into());
+        }
+        let purpose = purpose_of(&row.secret, &row.id).to_string();
+        let material = material_of(&row.secret).to_string();
+        row.secret = format!("{purpose}\u{1e}{destination}\u{1e}{material}");
+        Ok(())
     }
 
     /// The credential a previous attempt stored for this operation, if any.
@@ -697,6 +732,7 @@ impl CatalogBook {
                     id: row.id.clone(),
                     purpose,
                     project_id: row.project_id.clone(),
+                    destination: destination_of(&row.secret).to_string(),
                     usable: row.usable,
                 })
             })
@@ -1144,7 +1180,16 @@ mod tests {
         let accepted = format!(
             r#"{{"version":1,"projects":[{{"id":"orders","name":"Orders","senderSecret":"{sender}"}}],"monitors":[{{"id":"orders-api","project":"orders","name":"Orders API","kind":"http","enableVar":"{enable}","severity":"critical","http":{{"urlVar":"{url}","path":"/ready","bearerSecret":"{probe}"}}}}]}}"#
         );
-        publish_hosted(&mut book, &accepted, None, 9).unwrap();
+        let error = publish_hosted(&mut book, &accepted, None, 9).unwrap_err();
+        assert!(error.contains("credential_destination_missing"), "{error}");
+        assert!(book.active_id().is_none());
+        book.bind_probe_destination(&probe, &other).unwrap();
+        let error = publish_hosted(&mut book, &accepted, None, 10).unwrap_err();
+        assert!(error.contains("credential_destination_mismatch"), "{error}");
+        assert!(book.active_id().is_none());
+        book.bind_probe_destination(&probe, &url).unwrap();
+        assert_eq!(book.resolve(&probe), Some("probe-token"));
+        publish_hosted(&mut book, &accepted, None, 11).unwrap();
         book.revoke(&probe, 10).unwrap();
         let current = book.active_id();
         let again = publish_hosted(&mut book, &accepted, current, 11).unwrap_err();

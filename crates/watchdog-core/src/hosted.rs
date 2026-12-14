@@ -82,14 +82,65 @@ impl CredentialPurpose {
 }
 
 /// One issued credential. An id in this list is not permission to use it for
-/// a different purpose or project. An empty project means any project on this
-/// instance. `usable` is false after revocation.
+/// a different purpose, project, or destination. `project_id` is one project
+/// or `*` when the instance scope was written explicitly. A probe grant's
+/// `destination` is the target id it may be sent to. `usable` is false after
+/// revocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssuedGrant {
     pub id: String,
     pub purpose: CredentialPurpose,
     pub project_id: String,
+    pub destination: String,
     pub usable: bool,
+}
+
+impl IssuedGrant {
+    /// Whether this grant may be used for `purpose` on `project`.
+    ///
+    /// A probe grant matches only `destination`, which is the target id the
+    /// token is allowed to accompany. An empty project is not instance-wide.
+    pub fn allows(
+        &self,
+        purpose: CredentialPurpose,
+        project: &str,
+        destination: Option<&str>,
+    ) -> Result<(), &'static str> {
+        if !self.usable {
+            return Err("credential is not usable");
+        }
+        if self.purpose != purpose {
+            return Err("credential_purpose_mismatch");
+        }
+        if self.project_id.is_empty() {
+            return Err("credential_scope_unbounded");
+        }
+        if self.project_id != "*" && self.project_id != project {
+            return Err("credential_project_mismatch");
+        }
+        if self.purpose == CredentialPurpose::Probe {
+            self.destination_ok(destination)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Purpose, revocation, and destination. The caller already checked the project.
+    pub fn destination_ok(&self, destination: Option<&str>) -> Result<(), &'static str> {
+        if !self.usable {
+            return Err("credential is not usable");
+        }
+        if self.purpose != CredentialPurpose::Probe {
+            return Err("credential_purpose_mismatch");
+        }
+        if self.destination.is_empty() {
+            return Err("credential_destination_missing");
+        }
+        match destination {
+            Some(destination) if destination == self.destination => Ok(()),
+            _ => Err("credential_destination_mismatch"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,13 +232,25 @@ pub fn validate_customer_catalog(plan: &ProvisionPlan, document: &str) -> Result
     if is_operator_layer(document) {
         return Err("a hosted instance does not accept an operator layer".into());
     }
+    let target = plan
+        .credentials
+        .iter()
+        .find(|item| item.purpose == CredentialPurpose::Target)
+        .map(|item| item.id.clone())
+        .unwrap_or_default();
     let grants: Vec<IssuedGrant> = plan
         .credentials
         .iter()
         .map(|item| IssuedGrant {
             id: item.id.clone(),
             purpose: item.purpose,
-            project_id: String::new(),
+            // The plan names slots for one instance. `*` is that scope.
+            project_id: "*".to_string(),
+            destination: if item.purpose == CredentialPurpose::Probe {
+                target.clone()
+            } else {
+                String::new()
+            },
             usable: true,
         })
         .collect();

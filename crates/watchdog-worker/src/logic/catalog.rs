@@ -96,6 +96,42 @@ mod tests {
     }
 
     #[test]
+    fn the_worker_publication_gate_rejects_a_probe_aimed_at_another_target() {
+        // `POST /v1/catalog` calls this before it writes. A rejection does not
+        // install the document and does not send the probe.
+        let issued = "cred-sender-orders=sender@orders,cred-enable-orders=enable@orders,cred-target-orders=target@orders,cred-target-other=target@orders,cred-probe-orders=probe@orders>cred-target-orders";
+        let policy = watchdog_core::trust::RuntimePolicy::load(
+            |key| match key {
+                "HOSTED_INSTANCE" => "true".to_string(),
+                "HOSTED_ISSUED_CREDENTIALS" => issued.to_string(),
+                _ => String::new(),
+            },
+            watchdog_core::catalog::Runtime::Cloudflare,
+        );
+        let aimed = r#"{"version":1,"projects":[{"id":"orders","name":"Orders","senderSecret":"cred-sender-orders"}],"monitors":[{"id":"orders-api","project":"orders","name":"Orders API","kind":"http","enableVar":"cred-enable-orders","severity":"critical","http":{"urlVar":"cred-target-orders","path":"/ready","bearerSecret":"cred-probe-orders"}}]}"#;
+        policy.admit_document(aimed).unwrap();
+        let misdirected = aimed.replace("cred-target-orders", "cred-target-other");
+        let error = policy.admit_document(&misdirected).unwrap_err();
+        assert!(error.contains("credential_destination_mismatch"), "{error}");
+        let conflict = watchdog_core::trust::RuntimePolicy::load(
+            |key| {
+                match key {
+                "HOSTED_INSTANCE" => "true".to_string(),
+                "HOSTED_ISSUED_CREDENTIALS" => {
+                    "cred-probe-orders=probe@orders>cred-target-orders,cred-probe-orders=probe@orders>cred-target-other".to_string()
+                }
+                _ => String::new(),
+            }
+            },
+            watchdog_core::catalog::Runtime::Cloudflare,
+        );
+        assert_eq!(
+            conflict.admit_document(aimed).unwrap_err(),
+            "credential_grant_conflict"
+        );
+    }
+
+    #[test]
     fn no_published_revision_uses_the_environment_or_the_built_in_catalog() {
         assert_eq!(
             preferred_catalog(None, Some("{\"version\":1}")).unwrap(),

@@ -403,6 +403,7 @@ fn accept_grant(
     value: &str,
     purpose: crate::hosted::CredentialPurpose,
     project: &str,
+    destination: Option<&str>,
     grants: &[crate::hosted::IssuedGrant],
 ) -> Result<(), String> {
     if !valid_id(value) {
@@ -411,16 +412,9 @@ fn accept_grant(
     let Some(grant) = grants.iter().find(|grant| grant.id == value) else {
         return Err(HOSTED_REFERENCE.into());
     };
-    if !grant.usable {
-        return Err("credential is not usable".into());
-    }
-    if grant.purpose != purpose {
-        return Err("credential_purpose_mismatch".into());
-    }
-    if !grant.project_id.is_empty() && grant.project_id != project {
-        return Err("credential_project_mismatch".into());
-    }
-    Ok(())
+    grant
+        .allows(purpose, project, destination)
+        .map_err(str::to_string)
 }
 
 fn accept_binding_slot(
@@ -432,11 +426,16 @@ fn accept_binding_slot(
     match trust {
         CatalogTrust::SelfHosted if valid_binding(value) => Ok(()),
         CatalogTrust::SelfHosted => Err("invalid catalog binding".into()),
-        CatalogTrust::Hosted { grants } => accept_grant(value, purpose, project, grants),
+        CatalogTrust::Hosted { grants } => accept_grant(value, purpose, project, None, grants),
     }
 }
 
-fn accept_probe_slot(value: &str, project: &str, trust: CatalogTrust<'_>) -> Result<(), String> {
+fn accept_probe_slot(
+    value: &str,
+    project: &str,
+    destination: &str,
+    trust: CatalogTrust<'_>,
+) -> Result<(), String> {
     match trust {
         CatalogTrust::SelfHosted if valid_probe_secret(value) => Ok(()),
         CatalogTrust::SelfHosted => Err("invalid catalog binding".into()),
@@ -444,6 +443,7 @@ fn accept_probe_slot(value: &str, project: &str, trust: CatalogTrust<'_>) -> Res
             value,
             crate::hosted::CredentialPurpose::Probe,
             project,
+            Some(destination),
             grants,
         ),
     }
@@ -457,6 +457,7 @@ fn accept_target_slot(value: &str, project: &str, trust: CatalogTrust<'_>) -> Re
             value,
             crate::hosted::CredentialPurpose::Target,
             project,
+            None,
             grants,
         ),
     }
@@ -649,18 +650,11 @@ impl Config {
                     trust,
                 )?;
                 if let Some(bearer) = &h.bearer_secret {
-                    if let CatalogTrust::Hosted { grants } = trust {
-                        accept_grant(
-                            bearer,
-                            crate::hosted::CredentialPurpose::Probe,
-                            &m.project,
-                            grants,
-                        )?;
-                    }
+                    accept_probe_slot(bearer, &m.project, &h.url_var, trust)?;
                 }
                 if !valid_path(&h.path)
                     || h.bearer_secret.as_ref().is_some_and(|secret| {
-                        accept_probe_slot(secret, &m.project, trust).is_err()
+                        accept_probe_slot(secret, &m.project, &h.url_var, trust).is_err()
                             || senders.contains(secret)
                     })
                     || (m.kind == Kind::HttpJson && h.predicates.is_empty())
@@ -697,7 +691,8 @@ impl Config {
                             .max_latency_ms
                             .is_none_or(|limit| (1..=60_000).contains(&limit))
                         && if relay.active {
-                            accept_probe_slot(&relay.identity_var, project, trust).is_ok()
+                            accept_probe_slot(&relay.identity_var, project, &relay.url_var, trust)
+                                .is_ok()
                                 && !senders.contains(&relay.identity_var)
                         } else {
                             relay.identity_var.is_empty()
@@ -709,7 +704,13 @@ impl Config {
                             .is_none_or(|limit| (1_024..=1_048_576).contains(&limit))
                         && if blob.upload {
                             blob.sha256_var.is_empty()
-                                && accept_probe_slot(&blob.identity_var, project, trust).is_ok()
+                                && accept_probe_slot(
+                                    &blob.identity_var,
+                                    project,
+                                    &blob.url_var,
+                                    trust,
+                                )
+                                .is_ok()
                                 && !senders.contains(&blob.identity_var)
                         } else {
                             blob.identity_var.is_empty() && target(&blob.sha256_var)
@@ -717,7 +718,13 @@ impl Config {
                 }) && m.lightning.as_ref().is_none_or(|node| {
                     target(&node.url_var)
                         && (node.macaroon_var.is_empty()
-                            || (accept_probe_slot(&node.macaroon_var, project, trust).is_ok()
+                            || (accept_probe_slot(
+                                &node.macaroon_var,
+                                project,
+                                &node.url_var,
+                                trust,
+                            )
+                            .is_ok()
                                 && !senders.contains(&node.macaroon_var)))
                 }) && m
                     .electrum
