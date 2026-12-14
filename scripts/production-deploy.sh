@@ -21,15 +21,27 @@ strip_ids() {
   printf '%s\n' "$1" | sed '/^$/d; /^#/d' | paste -sd, -
 }
 
-status_file=$(mktemp)
-if ! pnpm exec wrangler deployments status --config "$config" --json >"$status_file"; then
-  echo "cannot read the live deployment" >&2
-  exit 1
-fi
-if ! live=$(python3 scripts/live-revision.py "$status_file"); then
+identity=$(mktemp)
+if ! live=$(LIVE_IDENTITY_OUT="$identity" python3 scripts/live-revision.py --collect "$config"); then
   echo "the live deployment identity cannot be read" >&2
   exit 1
 fi
+
+confirm_identity() {
+  current=$(mktemp)
+  if ! again=$(LIVE_IDENTITY_OUT="$current" python3 scripts/live-revision.py --recheck "$identity" "$config"); then
+    echo "the live deployment identity cannot be read" >&2
+    exit 1
+  fi
+  if ! python3 scripts/live-revision.py --compare "$identity" "$current"; then
+    echo "configuration changed during deployment preparation" >&2
+    exit 1
+  fi
+  if [ "$again" != "$live" ]; then
+    echo "configuration changed during deployment preparation" >&2
+    exit 1
+  fi
+}
 
 case $message in
   emergency\ *) ;;
@@ -74,6 +86,7 @@ if [ "$decision" != "deploy" ]; then
   exit 1
 fi
 
+confirm_identity
 live_dir=$(mktemp -d)
 if [ -n "$live" ] && git cat-file -e "$live^{commit}" 2>/dev/null; then
   live_forward=$(strip_ids "$(git show "$live:schema/forward-compatible.txt" 2>/dev/null || true)")
@@ -137,10 +150,14 @@ if [ "$plan_status" -ne 0 ]; then
 fi
 if printf '%s\n' "$plan" | grep -q '^APPLY '; then
   # Every pending id was authorized above. Wrangler applies the ledger's
-  # pending set, which is that same list and nothing else.
+  # pending set, which is that same list and nothing else. Read the active
+  # version again so a secret change during planning does not migrate the
+  # wrong source.
+  confirm_identity
   pnpm exec wrangler d1 migrations apply DB --remote --config "$config"
 fi
 
+confirm_identity
 pnpm exec wrangler deploy --config "$config" --message "$message" --var "WATCHDOG_REVISION:$sha"
 if [ -n "${DEPLOY_MARKER:-}" ]; then
   printf 'upload\n' >"$DEPLOY_MARKER"
