@@ -187,12 +187,20 @@ async fn the_link_is_absent_until_a_base_and_a_secret_are_configured() {
     .is_none());
 }
 
+fn route_recipient() -> &'static str {
+    use std::sync::OnceLock;
+    static KEY: OnceLock<String> = OnceLock::new();
+    KEY.get_or_init(|| nostr::prelude::Keys::generate().public_key().to_hex())
+        .as_str()
+}
+
 fn route_get(key: &str) -> String {
     match key {
         "ENABLE_SFS_WEB" => "true".into(),
         "SFS_WEB_READY_URL" => "https://sfs.example/healthcheck".into(),
         "ENABLE_MARMOT" => "true".into(),
         "ENABLE_NIP17" => "true".into(),
+        "ADMIN_NPUB" => route_recipient().into(),
         "ACK_LINK_BASE" => "https://watchdog.example".into(),
         "ACK_LINK_SECRET" => SECRET.into(),
         "TELEGRAM_CHAT_IDS" => r#"{"smartflowsocial":"4242"}"#.into(),

@@ -22,10 +22,7 @@ use watchdog_core::security_feed::{
     assess_security, official_github_url, AdvisoryRef, SecurityStatus,
 };
 use watchdog_core::semver::{latest_stable, update_available, ReleaseRef};
-use watchdog_core::settings::{
-    bound_route_suffix, email_route_fingerprint, route_for, telegram_route_fingerprint,
-    webhook_route_fingerprint, Settings, TelegramMode,
-};
+use watchdog_core::settings::{route_for, Settings, TelegramMode};
 use watchdog_core::status::VendorView;
 use watchdog_store::{CatalogFence, OperationalStore, UpstreamRow, VendorCommit, VersionRow};
 
@@ -1547,8 +1544,13 @@ fn routed_drafts(
 ) -> Vec<AlertDraft> {
     let route = route_for(settings, get, &monitor.project_id, severity);
     let mut drafts = Vec::new();
-    if route.nip17 {
-        crate::nip17::append_nostr_alerts(get, &monitor.project_id, |tail| {
+    let mut enqueue = |destination: Destination| {
+        let Ok(suffixes) =
+            crate::nip17::notification_suffixes(settings, get, &monitor.project_id, destination)
+        else {
+            return;
+        };
+        for suffix in suffixes {
             let id = format!("alt_{}", Uuid::new_v4());
             drafts.push(AlertDraft {
                 id: id.clone(),
@@ -1556,62 +1558,30 @@ fn routed_drafts(
                 incident_id: None,
                 monitor_id: monitor.id.to_string(),
                 project_id: monitor.project_id.to_string(),
-                dedupe_key: format!("{logical_key}:{tail}"),
-                destination: Destination::Nostr,
+                dedupe_key: format!("{logical_key}:{suffix}"),
+                destination,
                 severity,
-                text: text_for(Destination::Nostr, &id),
+                text: text_for(destination, &id),
             });
-        });
-    }
-    let mut push = |destination: Destination, suffix: String| {
-        let id = format!("alt_{}", Uuid::new_v4());
-        drafts.push(AlertDraft {
-            id: id.clone(),
-            alert_class: class,
-            incident_id: None,
-            monitor_id: monitor.id.to_string(),
-            project_id: monitor.project_id.to_string(),
-            dedupe_key: format!("{logical_key}:{suffix}"),
-            destination,
-            severity,
-            text: text_for(destination, &id),
-        });
+        }
     };
+    if route.nip17 {
+        enqueue(Destination::Nostr);
+    }
     if route.marmot {
-        push(Destination::Marmot, "marmot".to_string());
+        enqueue(Destination::Marmot);
     }
     if route.telegram
         && settings.telegram_mode == TelegramMode::Dual
         && telegram_chat(&get("TELEGRAM_CHAT_IDS"), &monitor.project_id).is_some()
     {
-        if let Some(suffix) = bound_route_suffix(
-            "telegram",
-            telegram_route_fingerprint(&get("TELEGRAM_CHAT_IDS"), &monitor.project_id).as_deref(),
-        ) {
-            push(Destination::Telegram, suffix);
-        }
+        enqueue(Destination::Telegram);
     }
     if crate::email::email_wanted(settings, get, &monitor.project_id, severity) {
-        if let Some(suffix) = bound_route_suffix(
-            "email",
-            email_route_fingerprint(
-                &get("EMAIL_RECIPIENTS"),
-                &get("EMAIL_SUBMIT_URL"),
-                &monitor.project_id,
-                settings.private_network,
-            )
-            .as_deref(),
-        ) {
-            push(Destination::Email, suffix);
-        }
+        enqueue(Destination::Email);
     }
     if crate::webhook::webhook_wanted(settings, get, &monitor.project_id, severity) {
-        if let Some(suffix) = bound_route_suffix(
-            "webhook",
-            webhook_route_fingerprint(&get("WEBHOOKS"), &monitor.project_id).as_deref(),
-        ) {
-            push(Destination::Webhook, suffix);
-        }
+        enqueue(Destination::Webhook);
     }
     drafts
 }
@@ -1644,20 +1614,29 @@ fn security_alerts(
     let label = security_label(status, reminder);
     let route = route_for(settings, get, &monitor.project_id, severity);
     let mut drafts = Vec::new();
-    if route.nip17 {
-        crate::nip17::append_nostr_alerts(get, &monitor.project_id, |tail| {
+    let mut push = |destination: Destination| {
+        let Ok(tails) =
+            crate::nip17::notification_suffixes(settings, get, &monitor.project_id, destination)
+        else {
+            return;
+        };
+        for tail in tails {
             let id = format!("alt_{}", Uuid::new_v4());
-            let text = format_security_message(&SecurityMessage {
-                project_name: &project,
-                display_name: &monitor.display_name,
-                status,
-                installed,
-                summary,
-                url,
-                occurred_at: now,
-                reminder,
-                alert_id: &id,
-            });
+            let text = if destination == Destination::Telegram {
+                format_compact_notice(label, &monitor.display_name, &project, &id)
+            } else {
+                format_security_message(&SecurityMessage {
+                    project_name: &project,
+                    display_name: &monitor.display_name,
+                    status,
+                    installed,
+                    summary,
+                    url,
+                    occurred_at: now,
+                    reminder,
+                    alert_id: &id,
+                })
+            };
             drafts.push(AlertDraft {
                 id,
                 alert_class: class,
@@ -1665,45 +1644,15 @@ fn security_alerts(
                 monitor_id: monitor.id.to_string(),
                 project_id: monitor.project_id.to_string(),
                 dedupe_key: format!("security:{}:{fingerprint}:{suffix}{tail}", monitor.id),
-                destination: Destination::Nostr,
+                destination,
                 severity,
                 text,
             });
-        });
-    }
-    let mut push = |destination: Destination| {
-        let id = format!("alt_{}", Uuid::new_v4());
-        let text = if destination == Destination::Telegram {
-            format_compact_notice(label, &monitor.display_name, &project, &id)
-        } else {
-            format_security_message(&SecurityMessage {
-                project_name: &project,
-                display_name: &monitor.display_name,
-                status,
-                installed,
-                summary,
-                url,
-                occurred_at: now,
-                reminder,
-                alert_id: &id,
-            })
-        };
-        drafts.push(AlertDraft {
-            id,
-            alert_class: class,
-            incident_id: None,
-            monitor_id: monitor.id.to_string(),
-            project_id: monitor.project_id.to_string(),
-            dedupe_key: format!(
-                "security:{}:{fingerprint}:{suffix}{}",
-                monitor.id,
-                destination.as_str()
-            ),
-            destination,
-            severity,
-            text,
-        });
+        }
     };
+    if route.nip17 {
+        push(Destination::Nostr);
+    }
     if route.marmot {
         push(Destination::Marmot);
     }
@@ -1725,6 +1674,96 @@ fn security_alerts(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
+    use watchdog_core::settings::logical_notification_key;
+
+    fn fixture_recipient() -> String {
+        use std::sync::OnceLock;
+        static KEY: OnceLock<String> = OnceLock::new();
+        KEY.get_or_init(|| nostr::prelude::Keys::generate().public_key().to_hex())
+            .clone()
+    }
+
+    #[test]
+    fn security_routes_bind_each_recipient_and_each_target() {
+        let monitor = watchdog_core::catalog::monitor_by_id("sfs-web").expect("builtin monitor");
+        let first = nostr::prelude::Keys::generate().public_key().to_hex();
+        let second = nostr::prelude::Keys::generate().public_key().to_hex();
+        let recipients = format!(r#"{{"smartflowsocial":["{first}","{second}"]}}"#);
+        let get = |key: &str| {
+            match key {
+            "PROJECT_RECIPIENTS" => recipients.clone(),
+            "ENABLE_MARMOT" => "true".into(),
+            "TELEGRAM_CHAT_IDS" => r#"{"smartflowsocial":"-1001"}"#.into(),
+            "EMAIL_PROVIDER" => "resend".into(),
+            "EMAIL_FROM" => "watchdog@example.com".into(),
+            "EMAIL_SUBMIT_URL" => "https://api.resend.com/emails".into(),
+            "EMAIL_SUBMIT_TOKEN" => "fixture-token".into(),
+            "EMAIL_RECIPIENTS" => r#"{"smartflowsocial":["ops@example.com"]}"#.into(),
+            "NOTIFY_SMARTFLOWSOCIAL_EMAIL" => "all".into(),
+            "WEBHOOKS" => {
+                r#"{"smartflowsocial":{"url":"https://hooks.slack.com/services/T/B/first","format":"slack"}}"#
+                    .into()
+            }
+            _ => String::new(),
+        }
+        };
+        let settings = watchdog_core::settings::load_settings(get);
+        let finding = SecurityFinding {
+            status: SecurityStatus::Affected,
+            fingerprint: "advisory",
+            installed: Some("1.2.3"),
+            summary: "example",
+            url: None,
+        };
+        let drafts = security_alerts(
+            &settings,
+            &get,
+            &monitor,
+            &finding,
+            1_700_000_000_000,
+            "",
+            AlertClass::Security,
+        );
+        let nostr: Vec<_> = drafts
+            .iter()
+            .filter(|draft| draft.destination == Destination::Nostr)
+            .collect();
+        assert_eq!(nostr.len(), 2, "{drafts:?}");
+        assert!(nostr
+            .iter()
+            .any(|draft| draft.dedupe_key.ends_with(&format!(":nostr:{first}"))));
+        assert!(nostr
+            .iter()
+            .any(|draft| draft.dedupe_key.ends_with(&format!(":nostr:{second}"))));
+        assert_eq!(
+            logical_notification_key(&nostr[0].dedupe_key),
+            logical_notification_key(&nostr[1].dedupe_key)
+        );
+        for draft in &drafts {
+            assert!(
+                !draft.dedupe_key.ends_with(":nostr"),
+                "unbound key {}",
+                draft.dedupe_key
+            );
+        }
+        for (destination, kind) in [
+            (Destination::Telegram, "telegram"),
+            (Destination::Email, "email"),
+            (Destination::Webhook, "webhook"),
+        ] {
+            let row = drafts
+                .iter()
+                .find(|draft| draft.destination == destination)
+                .unwrap_or_else(|| panic!("{kind} missing: {drafts:?}"));
+            let (head, tail) = row.dedupe_key.rsplit_once(':').unwrap();
+            assert!(head.ends_with(&format!(":{kind}")), "{}", row.dedupe_key);
+            assert_eq!(tail.len(), 64, "{}", row.dedupe_key);
+        }
+        assert!(drafts.iter().any(|draft| {
+            draft.destination == Destination::Marmot && draft.dedupe_key.ends_with(":marmot")
+        }));
+    }
 
     #[test]
     fn github_replies_keep_their_status_class() {
@@ -1984,12 +2023,10 @@ mod tests {
                 catalog: CatalogFence::NONE,
             })
             .unwrap();
-        let get = |key: &str| {
-            if key == "CRITICAL_REMINDER_SECONDS" {
-                "10".into()
-            } else {
-                String::new()
-            }
+        let get = |key: &str| match key {
+            "CRITICAL_REMINDER_SECONDS" => "10".into(),
+            "ADMIN_NPUB" => fixture_recipient(),
+            _ => String::new(),
         };
         let settings = load_settings(get);
         // Release and advisory coverage can recover independently. Only a fresh
@@ -2288,12 +2325,10 @@ mod tests {
                 catalog: CatalogFence::NONE,
             })
             .unwrap();
-        let get = |key: &str| {
-            if key == "GITHUB_TOKEN" {
-                VENDOR_TOKEN.to_string()
-            } else {
-                String::new()
-            }
+        let get = |key: &str| match key {
+            "GITHUB_TOKEN" => VENDOR_TOKEN.to_string(),
+            "ADMIN_NPUB" => fixture_recipient(),
+            _ => String::new(),
         };
         let settings = load_settings(get);
         let http = SecretFeeds {

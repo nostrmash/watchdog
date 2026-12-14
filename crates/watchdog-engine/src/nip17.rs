@@ -6,8 +6,12 @@
 
 use watchdog_core::catalog::{project_by_id, project_recipient_values, RecipientListError};
 use watchdog_core::clock::Clock;
-use watchdog_core::settings::load_settings;
+use watchdog_core::settings::{
+    bound_route_suffix, email_route_fingerprint, load_settings, telegram_route_fingerprint,
+    webhook_route_fingerprint, Settings,
+};
 use watchdog_core::url_policy::assert_wss_url;
+use watchdog_core::Destination;
 pub use watchdog_notify::InboxFrames;
 use watchdog_notify::{
     build_gift_wrap, definitive_negative, discovery_relays, event_json, fold_discovery,
@@ -69,21 +73,51 @@ pub(crate) fn nostr_dedupe_suffixes(recipients: &[String]) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn append_nostr_alerts(
+/// Dedupe suffixes for one destination.
+///
+/// NIP-17 returns one `nostr:{hex}` per authorized recipient. Telegram, email,
+/// and webhooks return one fingerprint suffix. Marmot returns `marmot`; the
+/// conversation, not this key, binds its membership. An unsuffixed `nostr` key
+/// is never produced: a missing, invalid, or oversized recipient list is an
+/// error, and delivery still rejects a historical unbound row.
+pub fn notification_suffixes(
+    settings: &Settings,
     get: &impl Fn(&str) -> String,
     project_id: &str,
-    mut push: impl FnMut(&str),
-) {
-    match authorized_recipients(get, project_id) {
-        Ok(recipients) => {
-            for suffix in nostr_dedupe_suffixes(&recipients) {
-                push(&suffix);
-            }
-        }
-        // A missing or rejected list still queues one row. Delivery records
-        // the configuration error instead of dropping the alert.
-        Err(_) => push("nostr"),
+    destination: Destination,
+) -> Result<Vec<String>, &'static str> {
+    match destination {
+        Destination::Nostr => Ok(nostr_dedupe_suffixes(&authorized_recipients(
+            get, project_id,
+        )?)),
+        Destination::Marmot => Ok(vec!["marmot".to_string()]),
+        Destination::Telegram => one_suffix(bound_route_suffix(
+            "telegram",
+            telegram_route_fingerprint(&get("TELEGRAM_CHAT_IDS"), project_id).as_deref(),
+        )),
+        Destination::Email => one_suffix(bound_route_suffix(
+            "email",
+            email_route_fingerprint(
+                &get("EMAIL_RECIPIENTS"),
+                &get("EMAIL_SUBMIT_URL"),
+                project_id,
+                settings.private_network,
+            )
+            .as_deref(),
+        )),
+        Destination::Webhook => one_suffix(bound_route_suffix(
+            "webhook",
+            webhook_route_fingerprint(&get("WEBHOOKS"), project_id).as_deref(),
+        )),
+        Destination::SecondaryWebhook => one_suffix(bound_route_suffix(
+            "secondary_webhook",
+            webhook_route_fingerprint(&get("SECONDARY_WEBHOOKS"), project_id).as_deref(),
+        )),
     }
+}
+
+fn one_suffix(suffix: Option<String>) -> Result<Vec<String>, &'static str> {
+    suffix.map(|suffix| vec![suffix]).ok_or("route_unbound")
 }
 
 fn list_error(error: RecipientListError) -> &'static str {
@@ -768,11 +802,12 @@ mod tests {
             recipient_for_row("incident:inc_1:open:nostr", &[first.public_key().to_hex()]),
             Err("recipient_unbound")
         );
-        let mut suffixes = Vec::new();
-        append_nostr_alerts(&|_| String::new(), "smartflowsocial", |tail| {
-            suffixes.push(tail.to_string());
-        });
-        assert_eq!(suffixes, ["nostr"]);
+        let missing = |_: &str| String::new();
+        let settings = watchdog_core::settings::load_settings(missing);
+        assert_eq!(
+            notification_suffixes(&settings, &missing, "smartflowsocial", Destination::Nostr),
+            Err("recipient_missing")
+        );
     }
 
     #[tokio::test]

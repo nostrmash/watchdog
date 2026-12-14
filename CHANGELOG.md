@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Transport-health notices use the same recipient-bound NIP-17 key as incidents, vendor notices, and test alerts. Each authorized recipient gets its own operation. A missing, invalid, or oversized list is not queued as an unbound `nostr` key. Security notices bind Telegram, email, and webhook targets by fingerprint. Historical rows that never recorded a recipient stay `recipient_unbound` and are not guessed.
+
+## 0.4.0 - 2026-12-14
+
+Published from `67b7a1e3f83e6107ef780c6eccd31eff411a3598`. The tag was moved from `974d7f7d870c33dbe9df5cdcbc0eda4d2f092f0d` onto that commit before publication. The release build and the tagged source agree. The tag, image digests, archives, and checksums are not republished.
+
 - Optional email can use Resend's send-email API. The body is `from`, `to`, `subject`, and `text`, the alert id is the idempotency key, and acceptance is HTTP 200 with an email id. That id is API acceptance, not mailbox delivery. The generic JSON submission stays available. A list of more than eight addresses still configures nothing, and a rejected submission is retried. No production email is sent.
 - A Worker cannot read a peer certificate from its TCP socket, so `tls_expiry` stays a native check and a Cloudflare catalog that names it is rejected. Cloudflare cron triggers are not finer than one minute, and a Durable Object alarm is not added beside that cron.
 - A dedicated hosted instance can be planned without creating a Worker, a database, or a Marmot namespace. The plan names separate resources, issued credential ids, and caps. Applying or deleting the stack is refused. A customer catalog is an allowlist of those ids, and TCP, DNS, certificate expiry, relay, and Blossom checks stay off. A hosted probe does not follow redirects. A Marmot conversation and a stale cryptographic snapshot are not restored. There is no billing and no invitation.
@@ -25,11 +31,11 @@
 - An Alby Hub that cannot be reached is `hub_unreachable`. A hub that answered, with a node that cannot be reached, is `node_unreachable` and is not reported down. BTCPay reports `sync_lag` when the server info names a block gap. A `lightning` check is `GET /v1/getinfo` only. An `electrum` check sends `server.version` only and runs on the native runtime. Neither pays, broadcasts, or restores vendor coverage.
 - A project may list up to eight NIP-17 recipients. Each receives its own gift wrap, retry, and inbox lookup. Marmot direct conversation still accepts one recipient. An explicit group uses that same list, invites each account, and does not rewrite a stored operation when the list changes.
 - An explicit Marmot group can add or remove recipient accounts by opening a new conversation for the whole new roster. That conversation becomes active only after its device leaves match the roster and a test message was encrypted for that roster. The previous group and its ciphertext stay. A direct conversation does not change membership. An alert that was recorded but not encrypted is withheld. A new alert is not published to a removed account. Removing an account does not revoke a message that account already decrypted. A pending conversation migration still admits its qualification message on the candidate conversation and continues to admit alerts on the previous conversation. No production group is created and no production alert is sent.
-- Pass the release smoke-test operator token into the container. The published v0.4.0 tag stays on `974d7f7`.
+- Pass the release smoke-test operator token into the container.
 
-## 0.4.0 - 2026-12-12
+### Earlier draft, included in the published source
 
-A catalog publish no longer deletes a revision that lost the race, and a check cycle keeps the catalog snapshot it started with. The published v0.3.0 image is unchanged.
+These items were written for `974d7f7` and are included in the published `67b7a1e` source. The published v0.3.0 image is unchanged.
 
 - A D1 catalog publish stores its revision only while the catalog head is still the one the caller read. A publisher that loses that race writes nothing and does not delete or replace another revision.
 - A check cycle commits under the catalog generation and revision captured with the configuration it is evaluating. A publication after that read does not make the stale result count.

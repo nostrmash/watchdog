@@ -6,9 +6,7 @@ use watchdog_core::catalog::telegram_chat;
 use watchdog_core::format::{
     capacity_reading, format_elapsed, format_minute, format_notice, NoticeMessage,
 };
-use watchdog_core::settings::{
-    bound_route_suffix, route_for, telegram_route_fingerprint, Settings,
-};
+use watchdog_core::settings::{route_for, Settings};
 use watchdog_core::transport_health::{
     Capacity, CapacityLevel, Episode, Health, Notice, Observation,
 };
@@ -204,23 +202,22 @@ fn classify_channel(
     }
 }
 
-fn notice_key(
+/// One dedupe key per bound delivery. NIP-17 fans out. An unbound key is not
+/// queued: delivery would reject it as `recipient_unbound` or would have to
+/// guess a later recipient.
+fn bound_notice_keys(
+    settings: &Settings,
     get: &impl Fn(&str) -> String,
     project: &str,
     destination: Destination,
     base: &str,
-) -> Option<String> {
-    match destination {
-        Destination::Telegram => {
-            let suffix = bound_route_suffix(
-                "telegram",
-                telegram_route_fingerprint(&get("TELEGRAM_CHAT_IDS"), project).as_deref(),
-            )?;
-            Some(format!("{base}:{suffix}"))
-        }
-        Destination::Nostr | Destination::Marmot => Some(base.to_string()),
-        Destination::Email | Destination::Webhook | Destination::SecondaryWebhook => None,
-    }
+) -> Result<Vec<String>, &'static str> {
+    Ok(
+        watchdog_engine::notification_suffixes(settings, get, project, destination)?
+            .into_iter()
+            .map(|suffix| format!("{base}:{suffix}"))
+            .collect(),
+    )
 }
 
 fn display(destination: Destination) -> &'static str {
@@ -464,6 +461,7 @@ pub(crate) fn assess(
                 Severity::Critical
             };
         let route = fallback(&channels, settings, get, &project.id, excluded, severity);
+        let mut bind_error = None;
         if let (Some(notice), Some(destination)) = (notice, route) {
             if settings.enabled
                 && settings.alerts_enabled
@@ -485,34 +483,43 @@ pub(crate) fn assess(
                 } else {
                     display(excluded.unwrap())
                 };
-                let id = next_id();
-                let text = transport_notice(&TransportNotice {
-                    notice,
-                    capacity_subject: key == "capacity",
-                    label,
-                    subject,
-                    project: &project.display_name,
-                    now,
-                    alert_id: &id,
-                    via: display(destination),
-                    reading,
-                    capacity: &capacity,
-                    episode: &episode,
-                });
                 let base = format!(
                     "transport-health:{}:{key}:{}:{phase}",
                     project.id,
                     episode.started_at.unwrap_or(now)
                 );
-                if let Some(dedupe_key) = notice_key(get, &project.id, destination, &base) {
-                    notices.push(json!({
-                        "id": id,
-                        "monitorId": monitor, "projectId": project.id,
-                        "dedupeKey": dedupe_key,
-                        "destination": destination.as_str(), "severity": severity.as_str(),
-                        "text": text,
-                    }));
-                    episode.record_notice(notice);
+                match bound_notice_keys(settings, get, &project.id, destination, &base) {
+                    Ok(keys) => {
+                        for dedupe_key in keys {
+                            let id = next_id();
+                            let text = transport_notice(&TransportNotice {
+                                notice,
+                                capacity_subject: key == "capacity",
+                                label,
+                                subject,
+                                project: &project.display_name,
+                                now,
+                                alert_id: &id,
+                                via: display(destination),
+                                reading,
+                                capacity: &capacity,
+                                episode: &episode,
+                            });
+                            notices.push(json!({
+                                "id": id,
+                                "monitorId": monitor, "projectId": project.id,
+                                "dedupeKey": dedupe_key,
+                                "destination": destination.as_str(), "severity": severity.as_str(),
+                                "text": text,
+                            }));
+                        }
+                        // One episode covers every recipient of this sample.
+                        // A bind error leaves it unnotified so a later valid
+                        // recipient list can still send, without queueing an
+                        // unbound row on each sample.
+                        episode.record_notice(notice);
+                    }
+                    Err(error) => bind_error = Some(error),
                 }
             }
         }
@@ -522,6 +529,10 @@ pub(crate) fn assess(
             channels.get_mut(key).expect("known transport")
         };
         reading["independentChannel"] = json!(route.map(display));
+        reading["notificationBind"] = match bind_error {
+            Some(error) => json!(error),
+            None => Value::Null,
+        };
         reading["noIndependentHealthyChannel"] = json!(health.is_failure() && route.is_none());
         reading["incidentOpen"] = json!(
             episode.opened || (health.is_failure() && episode.failing_samples >= threshold as u32)

@@ -10,10 +10,7 @@ use watchdog_core::crypto::{
 use watchdog_core::domain::{AlertClass, AlertDraft, DeliveryState, Destination, Severity};
 use watchdog_core::format::format_test_message;
 use watchdog_core::heartbeat::parse_heartbeat;
-use watchdog_core::settings::{
-    bound_route_suffix, email_route_fingerprint, route_for, telegram_route_fingerprint,
-    webhook_route_fingerprint, Settings, TelegramMode,
-};
+use watchdog_core::settings::{route_for, Settings, TelegramMode};
 use watchdog_core::status::{derive_operational_status, DestinationFlags};
 use watchdog_notify::marmot_blocker;
 use watchdog_store::{HeartbeatReport, OperationalStore};
@@ -600,21 +597,12 @@ where
     let Some(project) = project_by_id(project_id) else {
         return json_response(400, json!({"error": "bad_request"}));
     };
-    let recipients = if destination == Destination::Nostr {
-        match crate::nip17::authorized_recipients(get, project_id) {
-            Ok(recipients) => recipients,
-            Err(error) => {
-                return json_response(409, json!({"error": error}));
-            }
-        }
-    } else {
-        Vec::new()
+    let suffixes = match crate::nip17::notification_suffixes(settings, get, project_id, destination)
+    {
+        Ok(suffixes) => suffixes,
+        Err(error) => return json_response(409, json!({"error": error})),
     };
-    let fanout = if destination == Destination::Nostr {
-        recipients.len()
-    } else {
-        1
-    };
+    let fanout = suffixes.len();
     let prefix = format!("test:{project_id}:");
     let since = now - 3_600_000;
     let recent = match store.count_recent(&prefix, since).await {
@@ -631,51 +619,7 @@ where
     }
     let batch = Uuid::new_v4();
     let mut alerts = Vec::with_capacity(fanout);
-    if destination == Destination::Nostr {
-        for recipient in &recipients {
-            let id = format!("alt_{}", Uuid::new_v4());
-            alerts.push(AlertDraft {
-                id: id.clone(),
-                alert_class: AlertClass::Test,
-                incident_id: None,
-                monitor_id: format!("test-{project_id}"),
-                project_id: project_id.to_string(),
-                dedupe_key: format!("test:{project_id}:{batch}:nostr:{recipient}"),
-                destination,
-                severity: Severity::Info,
-                text: format_test_message(&project.display_name, now, &id),
-            });
-        }
-    } else {
-        let tail = match destination {
-            Destination::Marmot => Some("marmot".to_string()),
-            Destination::Telegram => bound_route_suffix(
-                "telegram",
-                telegram_route_fingerprint(&get("TELEGRAM_CHAT_IDS"), project_id).as_deref(),
-            ),
-            Destination::Email => bound_route_suffix(
-                "email",
-                email_route_fingerprint(
-                    &get("EMAIL_RECIPIENTS"),
-                    &get("EMAIL_SUBMIT_URL"),
-                    project_id,
-                    settings.private_network,
-                )
-                .as_deref(),
-            ),
-            Destination::Webhook => bound_route_suffix(
-                "webhook",
-                webhook_route_fingerprint(&get("WEBHOOKS"), project_id).as_deref(),
-            ),
-            Destination::SecondaryWebhook => bound_route_suffix(
-                "secondary_webhook",
-                webhook_route_fingerprint(&get("SECONDARY_WEBHOOKS"), project_id).as_deref(),
-            ),
-            Destination::Nostr => None,
-        };
-        let Some(tail) = tail else {
-            return json_response(409, json!({"error": "route_unbound"}));
-        };
+    for tail in &suffixes {
         let id = format!("alt_{}", Uuid::new_v4());
         alerts.push(AlertDraft {
             id: id.clone(),

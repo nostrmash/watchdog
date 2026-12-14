@@ -12,10 +12,7 @@ use watchdog_core::domain::{
     AlertClass, AlertDraft, CheckResult, Destination, MonitorDefinition, Notice, NoticeEvent,
 };
 use watchdog_core::format::{format_incident_message, format_telegram_incident, IncidentMessage};
-use watchdog_core::settings::{
-    bound_route_suffix, email_route_fingerprint, route_for, telegram_route_fingerprint,
-    webhook_route_fingerprint, Settings, TelegramMode,
-};
+use watchdog_core::settings::{route_for, Settings, TelegramMode};
 use watchdog_core::transition::{transition, TransitionInput};
 use watchdog_notify::marmot_blocker;
 use watchdog_store::{CatalogFence, CheckCommit, LoadedMemory, OperationalStore};
@@ -645,10 +642,15 @@ fn incident_alerts(
         event => event.as_str().to_string(),
     };
     let secondary = || {
-        let tail = bound_route_suffix(
-            "secondary_webhook",
-            webhook_route_fingerprint(&get("SECONDARY_WEBHOOKS"), &monitor.project_id).as_deref(),
-        )?;
+        let tail = crate::nip17::notification_suffixes(
+            settings,
+            get,
+            &monitor.project_id,
+            Destination::SecondaryWebhook,
+        )
+        .ok()?
+        .into_iter()
+        .next()?;
         Some(draft(
             monitor,
             notice,
@@ -674,25 +676,27 @@ fn incident_alerts(
             drafts.push(alert);
         }
     }
-    if route.nip17 {
-        crate::nip17::append_nostr_alerts(get, &monitor.project_id, |tail| {
+    let mut enqueue = |destination: Destination, body: &str| {
+        let Ok(tails) =
+            crate::nip17::notification_suffixes(settings, get, &monitor.project_id, destination)
+        else {
+            return;
+        };
+        for tail in tails {
             drafts.push(draft(
                 monitor,
                 notice,
-                Destination::Nostr,
+                destination,
                 &format!("{suffix}:{tail}"),
-                &text,
+                body,
             ));
-        });
+        }
+    };
+    if route.nip17 {
+        enqueue(Destination::Nostr, &text);
     }
     if route.marmot {
-        drafts.push(draft(
-            monitor,
-            notice,
-            Destination::Marmot,
-            &format!("{suffix}:marmot"),
-            &text,
-        ));
+        enqueue(Destination::Marmot, &text);
     }
     if route.telegram
         && settings.telegram_mode == TelegramMode::Dual
@@ -708,52 +712,13 @@ fn incident_alerts(
             compact.push('\n');
             compact.push_str(&format!("Acknowledge · {url}"));
         }
-        if let Some(tail) = bound_route_suffix(
-            "telegram",
-            telegram_route_fingerprint(&get("TELEGRAM_CHAT_IDS"), &monitor.project_id).as_deref(),
-        ) {
-            drafts.push(draft(
-                monitor,
-                notice,
-                Destination::Telegram,
-                &format!("{suffix}:{tail}"),
-                &compact,
-            ));
-        }
+        enqueue(Destination::Telegram, &compact);
     }
     if crate::email::email_wanted(settings, get, &monitor.project_id, notice.severity) {
-        if let Some(tail) = bound_route_suffix(
-            "email",
-            email_route_fingerprint(
-                &get("EMAIL_RECIPIENTS"),
-                &get("EMAIL_SUBMIT_URL"),
-                &monitor.project_id,
-                settings.private_network,
-            )
-            .as_deref(),
-        ) {
-            drafts.push(draft(
-                monitor,
-                notice,
-                Destination::Email,
-                &format!("{suffix}:{tail}"),
-                &text,
-            ));
-        }
+        enqueue(Destination::Email, &text);
     }
     if crate::webhook::webhook_wanted(settings, get, &monitor.project_id, notice.severity) {
-        if let Some(tail) = bound_route_suffix(
-            "webhook",
-            webhook_route_fingerprint(&get("WEBHOOKS"), &monitor.project_id).as_deref(),
-        ) {
-            drafts.push(draft(
-                monitor,
-                notice,
-                Destination::Webhook,
-                &format!("{suffix}:{tail}"),
-                &text,
-            ));
-        }
+        enqueue(Destination::Webhook, &text);
     }
     let _ = marmot_blocker();
 
