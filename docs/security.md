@@ -45,6 +45,16 @@ CI runs `cargo deny` and `cargo audit` across the operational workspace and both
 
 The upstream MDK, binding, and SQLCipher notices are in `LICENSES/` and installed in the native image.
 
+## Catalog seal key
+
+`CATALOG_SEAL_KEY` opens the sealed credential rows. It is 64 hexadecimal characters, 32 bytes. The running copy is the Worker secret or the native environment variable. Keep another copy in the operator's existing secret store, separate from database backups. A backup of the database without this key cannot be opened. Replacing the key does not open ciphertext that was sealed with the previous value. Do not generate a second production key, and do not overwrite the current one to try this procedure.
+
+Confirm the name is present without printing the value. `wrangler secret list` shows secret names. A missing or malformed key makes the credential routes answer `seal_unconfigured`. The native process also refuses the key when its value is the same as `MARMOT_STORAGE_KEY`, `OPERATOR_TOKEN`, `STATUS_READER_TOKEN`, or `STATUS_SIGNING_KEY`.
+
+`POST /v1/operator/credentials/backup` requires the operator token and returns the stored ciphertext, nonce, and audit rows. It does not return plaintext. Keep that JSON apart from the key. `POST /v1/operator/credentials/recover` on an instance that still has the same key opens those rows. A credential the backup marks unusable, or one revoked or deleted on that instance, stays unusable. Recovery does not restore a Marmot conversation or its ciphertext.
+
+A hosted instance refuses both routes. This procedure is for a trusted install, including the existing production key. Do not print the key in a log, a ticket, or this repository.
+
 ## Cloudflare production
 
 The production Worker invokes `MarmotSender` through an internal Durable Object binding authenticated by `MARMOT_OPERATOR_TOKEN`. The cryptographic object receives `MARMOT_STORAGE_KEY` through its environment. The Worker disables global environment imports and omits the storage key from the bindings passed to HTTP and scheduled monitoring handlers. The monitoring and cryptographic modules now share one Cloudflare deployment and trust boundary. Keep the existing storage key in secure recovery custody. See [deployment.md](deployment.md#cloudflare-production) for cutover and recovery.
