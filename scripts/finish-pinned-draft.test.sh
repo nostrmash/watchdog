@@ -70,40 +70,9 @@ fi
 echo "unexpected gh $*" >&2
 exit 1
 EOF
-cat >"$bin/docker" <<'EOF'
-#!/bin/sh
-set -eu
-printf '%s\n' "$*" >> "$DOCKER_LOG"
-if [ "$1" = "buildx" ] && [ "$2" = "imagetools" ] && [ "$3" = "create" ]; then
-  echo "a pinned draft created a tag" >&2
-  exit 1
-fi
-if [ "$1" = "buildx" ] && [ "$2" = "imagetools" ] && [ "$3" = "inspect" ]; then
-  ref=$4
-  case "$ref" in
-    *@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)
-      printf '%s\n' "Platform: linux/amd64" "org.opencontainers.image.revision: ${EXPECTED_SHA}"
-      ;;
-    *@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)
-      printf '%s\n' "Platform: linux/arm64" "org.opencontainers.image.revision: ${EXPECTED_SHA}"
-      ;;
-    ghcr.io/nostrmash/watchdog:0.4.0|ghcr.io/nostrmash/watchdog:v0.4.0)
-      printf '%s\n' \
-        "ghcr.io/nostrmash/watchdog@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
-        "ghcr.io/nostrmash/watchdog@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-      ;;
-    *)
-      echo "unexpected inspect $ref" >&2
-      exit 1
-      ;;
-  esac
-  exit 0
-fi
-echo "unexpected docker $*" >&2
-exit 1
-EOF
+cp scripts/test-fixtures/release-docker.sh "$bin/docker"
 chmod +x "$bin/gh" "$bin/docker"
-export GH_LOG="$log" DOCKER_LOG="$log" PATH="$bin:$PATH" EXPECTED_SHA="$sha" GITHUB_REPOSITORY=nostrmash/watchdog
+export GH_LOG="$log" DOCKER_LOG="$log" PATH="$bin:$PATH" EXPECTED_SHA="$sha" TAG_PRESENT=1 GITHUB_REPOSITORY=nostrmash/watchdog
 
 : >"$log"
 GH_API_BODY="$bin/draft.json" sh scripts/finish-pinned-draft.sh \
