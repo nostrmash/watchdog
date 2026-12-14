@@ -38,6 +38,8 @@ impl D1Store<'_> {
                 text(watchdog_core::settings::logical_notification_key(
                     &alert.dedupe_key,
                 )),
+                optional_text(alert.envelope_json.as_deref()),
+                optional_text(alert.bind_error.as_deref()),
             ],
         )
         .await?;
@@ -73,6 +75,8 @@ impl D1Store<'_> {
                     text(watchdog_core::settings::logical_notification_key(
                         &alert.dedupe_key,
                     )),
+                    optional_text(alert.envelope_json.as_deref()),
+                    optional_text(alert.bind_error.as_deref()),
                 ],
             )
             .await?;

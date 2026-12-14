@@ -47,9 +47,10 @@ WHERE id = ?2 AND status = 'open'
     /// (`?14 = 2`) only when [`PAGE_SECONDARY`] recorded it.
     ENQUEUE = "INSERT OR IGNORE INTO alert_outbox (
    id, alert_class, incident_id, monitor_id, project_id, dedupe_key, destination, severity,
-   state, payload_text, attempt_count, next_attempt_at, created_at, updated_at, logical_id
+   state, payload_text, attempt_count, next_attempt_at, created_at, updated_at, logical_id,
+   envelope_json, last_error
 )
-SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, 0, ?10, ?10, ?10, ?11
+SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CASE WHEN ?19 IS NULL THEN 'queued' ELSE 'failed' END, ?9, 0, ?10, ?10, ?10, ?11, ?18, ?19
 FROM monitor_state WHERE monitor_id = ?4 AND generation = ?12 AND commit_token = ?13
   AND (
     ?14 = 0

@@ -240,6 +240,8 @@ impl D1Store<'_> {
                     )),
                     number(vendor_generation + 1),
                     text(&token),
+                    optional_text(alert.envelope_json.as_deref()),
+                    optional_text(alert.bind_error.as_deref()),
                 ],
             )?);
         }

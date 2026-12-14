@@ -620,6 +620,11 @@ pub struct AlertDraft {
     pub destination: Destination,
     pub severity: Severity,
     pub text: String,
+    /// Gift wrap sealed with the sender that was current when the row was queued.
+    /// Absent for transports other than NIP-17. A NIP-17 row without it is not encrypted later.
+    pub envelope_json: Option<String>,
+    /// Set when the row is stored failed instead of queued. Delivery does not claim it.
+    pub bind_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

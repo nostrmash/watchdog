@@ -135,6 +135,8 @@ fn two_failures_open_one_incident_and_a_lost_generation_does_not_duplicate_it() 
                 destination: Destination::Nostr,
                 severity: notice.severity,
                 text: "alert".to_string(),
+                envelope_json: None,
+                bind_error: None,
             })
             .collect::<Vec<_>>();
         let outcome = store
@@ -189,6 +191,8 @@ fn claim_fence_rejects_a_stale_token_and_heartbeat_nonce_replays() {
                 destination: Destination::Nostr,
                 severity: Severity::Info,
                 text: "hello".to_string(),
+                envelope_json: None,
+                bind_error: None,
             },
             10,
         )
@@ -478,6 +482,8 @@ fn an_expired_claim_cannot_be_renewed_by_the_same_token() {
                 destination: Destination::Nostr,
                 severity: Severity::Critical,
                 text: "down".to_string(),
+                envelope_json: None,
+                bind_error: None,
             },
             1_000,
         )
@@ -514,6 +520,8 @@ fn draft(id: &str, destination: Destination, dedupe: &str) -> AlertDraft {
         destination,
         severity: Severity::Critical,
         text: "down".to_string(),
+        envelope_json: None,
+        bind_error: None,
     }
 }
 
@@ -977,6 +985,8 @@ fn an_acknowledged_incident_does_not_accept_a_stale_reminder() {
                 destination: Destination::Nostr,
                 severity: notice.severity,
                 text: "down".to_string(),
+                envelope_json: None,
+                bind_error: None,
             })
             .collect::<Vec<_>>();
         assert!(
@@ -1022,6 +1032,8 @@ fn an_acknowledged_incident_does_not_accept_a_stale_reminder() {
         destination: Destination::Nostr,
         severity: Severity::Critical,
         text: "still down".to_string(),
+        envelope_json: None,
+        bind_error: None,
     };
     let result = check_result(
         MonitorStatus::Down,
@@ -1080,6 +1092,8 @@ fn reminder_after_ack(store: &SqliteStore, loaded: &LoadedMemory, incident_id: &
         destination: Destination::Nostr,
         severity: Severity::Critical,
         text: "stale".to_string(),
+        envelope_json: None,
+        bind_error: None,
     };
     let result = check_result(
         MonitorStatus::Down,

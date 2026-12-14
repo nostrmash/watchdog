@@ -154,6 +154,8 @@ fn claimed_alert() -> (SqliteStore, OutboxRow, String) {
                 destination: Destination::Marmot,
                 severity: Severity::Info,
                 text: "The service is down.".to_string(),
+                envelope_json: None,
+                bind_error: None,
             },
             now,
         )

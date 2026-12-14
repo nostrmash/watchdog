@@ -202,17 +202,19 @@ WHERE id = ?2 AND claim_token = ?3";
     /// Queues an alert. An alert with a known id or dedupe key is ignored.
     INSERT = "INSERT OR IGNORE INTO alert_outbox (
     id, alert_class, incident_id, monitor_id, project_id, dedupe_key, destination, severity,
-    state, payload_text, attempt_count, next_attempt_at, created_at, updated_at, logical_id
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, 0, ?10, ?10, ?10, ?11)";
+    state, payload_text, attempt_count, next_attempt_at, created_at, updated_at, logical_id,
+    envelope_json, last_error
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CASE WHEN ?13 IS NULL THEN 'queued' ELSE 'failed' END, ?9, 0, ?10, ?10, ?10, ?11, ?12, ?13)";
 
     /// Queues an alert unless `?13` or more alerts whose dedupe key matches `?11` were queued since
     /// `?12`. The count and the insert are one statement, so two requests cannot both pass the
     /// limit.
     INSERT_IF_ALLOWED = "INSERT INTO alert_outbox (
     id, alert_class, incident_id, monitor_id, project_id, dedupe_key, destination, severity,
-    state, payload_text, attempt_count, next_attempt_at, created_at, updated_at, logical_id
+    state, payload_text, attempt_count, next_attempt_at, created_at, updated_at, logical_id,
+    envelope_json, last_error
 )
-SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, 0, ?10, ?10, ?10, ?14
+SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CASE WHEN ?16 IS NULL THEN 'queued' ELSE 'failed' END, ?9, 0, ?10, ?10, ?10, ?14, ?15, ?16
 WHERE (
     SELECT COUNT(*) FROM alert_outbox WHERE dedupe_key LIKE ?11 AND created_at >= ?12
 ) < ?13";

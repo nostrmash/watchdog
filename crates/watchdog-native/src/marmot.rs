@@ -1154,6 +1154,8 @@ mod tests {
                     destination: Destination::Marmot,
                     severity: Severity::Info,
                     text: "claim".to_string(),
+                    envelope_json: None,
+                    bind_error: None,
                 },
                 now,
             )

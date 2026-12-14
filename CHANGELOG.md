@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A NIP-17 operation is sealed with the sender configured when it is queued. A later sender does not encrypt a row that has no gift wrap, and a stored gift wrap keeps the sender that sealed it.
 - A hosted stack can be applied, inspected, upgraded, restored, and destroyed through an account the caller supplies. The dry run still writes nothing. A name or id of the production Worker, D1 database, or Marmot namespace is refused before any create or delete. Restore writes only the caller's isolated target, and a conversation or a stale cryptographic snapshot is still refused. A hosted install keeps check history for 14 days. A trusted install still keeps it for 7.
 - The Marmot lockfiles resolve `ecdsa` 0.17.1. That release corrects P-521 prehash signing in 0.17.0, which reused an RFC 6979 nonce and could disclose the private key. These lockfiles do not link `p521`.
 - A configuration-only Worker version keeps the source revision of the annotated upload with the same script etag, D1 database, and Marmot namespace. A revision variable is not that proof. A different etag, a split deployment, a missing etag, or a version change while a deploy is being prepared stops the upload.

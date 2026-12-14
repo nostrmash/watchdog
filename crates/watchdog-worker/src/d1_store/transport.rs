@@ -80,11 +80,13 @@ impl D1Store<'_> {
         let queue = self.prepare(
             "INSERT OR IGNORE INTO alert_outbox (
                 id, alert_class, monitor_id, project_id, dedupe_key, destination, severity,
-                state, payload_text, attempt_count, next_attempt_at, created_at, updated_at
+                state, payload_text, attempt_count, next_attempt_at, created_at, updated_at,
+                envelope_json
              ) SELECT json_extract(value, '$.id'), 'transport_health', json_extract(value, '$.monitorId'),
                       json_extract(value, '$.projectId'), json_extract(value, '$.dedupeKey'),
                       json_extract(value, '$.destination'), json_extract(value, '$.severity'),
-                      'queued', json_extract(value, '$.text'), 0, ?3, ?3, ?3
+                      'queued', json_extract(value, '$.text'), 0, ?3, ?3, ?3,
+                      json_extract(value, '$.envelope')
                FROM json_each(?4)
                WHERE EXISTS (SELECT 1 FROM upstream_cache WHERE source_key = ?1 AND etag = ?2)",
             &[text(key), text(&fence), number(now), text(&Value::Array(notices.to_vec()).to_string())],

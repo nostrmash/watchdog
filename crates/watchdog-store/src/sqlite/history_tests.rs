@@ -670,6 +670,8 @@ fn a_stale_catalog_revision_writes_nothing_and_the_current_one_is_recorded() {
         destination: Destination::Marmot,
         severity: Severity::Critical,
         text: "down".into(),
+        envelope_json: None,
+        bind_error: None,
     };
     let stale = store
         .commit_check(&CheckCommit {

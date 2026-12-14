@@ -848,6 +848,8 @@ fn fallback_draft(
             &row.id,
             &row.payload_text,
         ),
+        envelope_json: None,
+        bind_error: None,
     })
 }
 

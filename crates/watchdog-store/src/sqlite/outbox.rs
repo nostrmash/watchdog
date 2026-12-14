@@ -59,6 +59,8 @@ impl SqliteStore {
                 alert.text,
                 now,
                 logical_notification_id(&alert.dedupe_key),
+                alert.envelope_json.as_deref(),
+                alert.bind_error.as_deref(),
             ],
         )?;
         Ok(())
@@ -91,6 +93,8 @@ impl SqliteStore {
                 since,
                 limit,
                 logical_notification_id(&alert.dedupe_key),
+                alert.envelope_json.as_deref(),
+                alert.bind_error.as_deref(),
             ],
         )?;
         Ok(changed > 0)

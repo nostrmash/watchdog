@@ -677,19 +677,38 @@ fn incident_alerts(
         }
     }
     let mut enqueue = |destination: Destination, body: &str| {
-        let Ok(tails) =
-            crate::nip17::notification_suffixes(settings, get, &monitor.project_id, destination)
-        else {
-            return;
+        let tails = match crate::nip17::notification_suffixes(
+            settings,
+            get,
+            &monitor.project_id,
+            destination,
+        ) {
+            Ok(tails) => tails,
+            // An empty recipient list means this destination was not configured.
+            Err("recipient_missing") => return,
+            Err(error) => {
+                let mut alert = draft(
+                    monitor,
+                    notice,
+                    destination,
+                    &format!("{suffix}:withheld:{error}"),
+                    body,
+                );
+                alert.bind_error = Some(error.to_string());
+                drafts.push(alert);
+                return;
+            }
         };
         for tail in tails {
-            drafts.push(draft(
+            let mut alert = draft(
                 monitor,
                 notice,
                 destination,
                 &format!("{suffix}:{tail}"),
                 body,
-            ));
+            );
+            crate::nip17::queue_with_sender(get, &mut alert, now);
+            drafts.push(alert);
         }
     };
     if route.nip17 {
@@ -749,6 +768,8 @@ fn draft(
         destination,
         severity: notice.severity,
         text: text.to_string(),
+        envelope_json: None,
+        bind_error: None,
     }
 }
 

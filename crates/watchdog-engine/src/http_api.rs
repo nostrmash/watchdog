@@ -621,7 +621,7 @@ where
     let mut alerts = Vec::with_capacity(fanout);
     for tail in &suffixes {
         let id = format!("alt_{}", Uuid::new_v4());
-        alerts.push(AlertDraft {
+        let mut alert = AlertDraft {
             id: id.clone(),
             alert_class: AlertClass::Test,
             incident_id: None,
@@ -631,7 +631,16 @@ where
             destination,
             severity: Severity::Info,
             text: format_test_message(&project.display_name, now, &id),
-        });
+            envelope_json: None,
+            bind_error: None,
+        };
+        if destination == Destination::Nostr {
+            match crate::nip17::seal_queued_envelope(get, &alert, now) {
+                Ok(json) => alert.envelope_json = Some(json),
+                Err(error) => return json_response(409, json!({"error": error})),
+            }
+        }
+        alerts.push(alert);
     }
     for alert in &alerts {
         match store
