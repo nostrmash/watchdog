@@ -14,8 +14,9 @@ use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use watchdog_core::catalog::project_by_id;
+use watchdog_core::group_auth::canonical_roster;
 use watchdog_core::marmot_conversation::{
-    configured_marmot_accounts, configured_recipient, ConversationConfig,
+    configured_marmot_accounts, configured_recipient, ConversationConfig, MarmotConversationMode,
 };
 use watchdog_core::settings::load_settings;
 use watchdog_engine::DeliveryOutcome;
@@ -1083,6 +1084,255 @@ pub async fn operator_migrate(
         return Err("migration_projection_pending".into());
     }
     Ok(response)
+}
+
+pub struct RosterRequest<'a> {
+    pub project: &'a str,
+    pub operation: &'a str,
+    pub action: &'a str,
+    pub roster: &'a [String],
+    pub target_group: &'a str,
+}
+
+/// Asks the helper to prepare, qualify, commit, or cancel a roster transition.
+/// The helper keeps the cryptographic rules. This returns no key material.
+pub async fn operator_roster(
+    store: &SqliteStore,
+    vars: &HashMap<String, String>,
+    request: RosterRequest<'_>,
+) -> Result<Value, String> {
+    if !transition_id_ok(request.operation) {
+        return Err("roster_transition_id_invalid".into());
+    }
+    if !matches!(request.action, "prepare" | "test" | "commit" | "cancel") {
+        return Err("invalid_roster_action".into());
+    }
+    let conversation = conversation_config(store, vars, request.project)?;
+    if conversation.mode != MarmotConversationMode::Group {
+        return Err("direct_conversation_roster_fixed".into());
+    }
+    let config = project_by_id(request.project).ok_or("project_invalid")?;
+    let secrets = crate::operator::opened_secrets(store, vars);
+    let get = |key: &str| crate::operator::resolve(vars, &secrets, key);
+    let account = public_key_hex(&get(&config.sender_secret)).map_err(|_| "sender_key_invalid")?;
+    let row = store
+        .marmot_project(request.project)
+        .map_err(|_| "marmot_binding_unavailable")?
+        .ok_or("marmot_binding_unavailable")?;
+    if row.pubkey.as_deref() != Some(account.as_str()) {
+        return Err("operation_identity_mismatch".into());
+    }
+    let socket = socket_path(vars).ok_or("marmot_helper_unconfigured")?;
+    ensure_helper(vars, &socket).await?;
+    let peer = row.peer_pubkey.clone().unwrap_or_default();
+    let source = stored_or_ready_group(
+        &socket,
+        &account,
+        &peer,
+        row.group_id_hex.as_deref().unwrap_or(""),
+        &conversation,
+    )
+    .await?;
+    let roster = if request.action == "prepare" || request.action == "test" {
+        canonical_roster(
+            &request
+                .roster
+                .iter()
+                .map(|item| recipient_pubkey(item).map_err(|_| "recipient_invalid"))
+                .collect::<Result<Vec<_>, _>>()?,
+        )
+        .map_err(|error| error.to_string())?
+    } else {
+        Vec::new()
+    };
+    let response = match request.action {
+        "test" => {
+            if request.target_group.is_empty() {
+                return Err("roster_transition_absent".into());
+            }
+            call(
+                &socket,
+                json!({
+                    "op": "send",
+                    "alert": format!("roster-test:{}", request.operation),
+                    "project": request.project,
+                    "account": account,
+                    "group": request.target_group,
+                    "text": format!(
+                        "Watchdog {} roster transition test ({}).",
+                        request.project, request.operation
+                    ),
+                    "allow": roster,
+                }),
+                Duration::from_secs(90),
+            )
+            .await?
+        }
+        action => {
+            call(
+                &socket,
+                json!({
+                    "op": "roster",
+                    "action": action,
+                    "operation_id": request.operation,
+                    "account": account,
+                    "group": source,
+                    "name": conversation.name,
+                    "roster": roster,
+                }),
+                Duration::from_secs(90),
+            )
+            .await?
+        }
+    };
+    if response.get("ok") != Some(&Value::Bool(true)) {
+        return Err(public_code(
+            response.get("error").and_then(Value::as_str).unwrap_or(""),
+        ));
+    }
+    let mut view = if request.action == "test" {
+        json!({
+            "ok": true,
+            "operationId": request.operation,
+            "phase": "qualified",
+            "targetGroup": request.target_group,
+            "removalRevokesDecryptedMessages": false,
+        })
+    } else {
+        public_roster(request.operation, &response)?
+    };
+    if request.action == "commit" && view["phase"] == "committed" {
+        let source = view["sourceGroup"].as_str().unwrap_or("");
+        let target = view["targetGroup"].as_str().unwrap_or("");
+        if !group_token(target) {
+            return Err("roster_transition_failed".into());
+        }
+        if !store
+            .switch_marmot_conversation(request.project, &account, &peer, source, target, now_ms())
+            .map_err(|_| "roster_projection_pending")?
+        {
+            return Err("roster_projection_pending".into());
+        }
+    }
+    if let Some(object) = view.as_object_mut() {
+        object.insert(
+            "removalRevokesDecryptedMessages".to_string(),
+            Value::Bool(false),
+        );
+    }
+    Ok(view)
+}
+
+async fn stored_or_ready_group(
+    socket: &Path,
+    account: &str,
+    peer: &str,
+    stored: &str,
+    conversation: &ConversationConfig,
+) -> Result<String, String> {
+    if !stored.is_empty() {
+        return Ok(stored.to_string());
+    }
+    let ready = call(
+        socket,
+        json!({
+            "op": "conversation_readiness",
+            "account": account,
+            "recipient": peer,
+            "group": "",
+            "conversation": conversation,
+        }),
+        Duration::from_secs(15),
+    )
+    .await?;
+    match ready.get("conversationId").and_then(Value::as_str) {
+        Some(group) if group_token(group) => Ok(group.to_string()),
+        _ => Err("marmot_group_missing".into()),
+    }
+}
+
+fn public_roster(operation: &str, value: &Value) -> Result<Value, String> {
+    let reported = value
+        .get("operationId")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("operation_id").and_then(Value::as_str));
+    if reported != Some(operation) {
+        return Err("operation_identity_mismatch".into());
+    }
+    let phase = match value.get("phase").and_then(Value::as_str) {
+        Some("pending") => "pending",
+        Some("committed") => "committed",
+        Some("cancelled") => "cancelled",
+        _ => return Err("roster_transition_failed".into()),
+    };
+    let source = value
+        .get("sourceGroup")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let target = value
+        .get("targetGroup")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if (!source.is_empty() && !group_token(source)) || (!target.is_empty() && !group_token(target))
+    {
+        return Err("operation_identity_mismatch".into());
+    }
+    Ok(json!({
+        "ok": true,
+        "operationId": operation,
+        "phase": phase,
+        "sourceGroup": source,
+        "targetGroup": target,
+        "sourceRoster": hex_list(value.get("sourceRoster")),
+        "targetRoster": hex_list(value.get("targetRoster")),
+        "membershipGeneration": value.get("membershipGeneration").and_then(Value::as_u64),
+        "removalRevokesDecryptedMessages": false,
+    }))
+}
+
+fn hex_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|item| {
+                    item.len() == 64 && item.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+                .map(|item| item.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn group_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn transition_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '-' || character == '_'
+        })
+}
+
+fn public_code(value: &str) -> String {
+    if !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        value.to_string()
+    } else {
+        "roster_transition_failed".into()
+    }
 }
 
 fn now_ms() -> i64 {

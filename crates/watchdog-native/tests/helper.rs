@@ -643,3 +643,125 @@ async fn a_committed_migration_switches_the_stored_conversation() {
     let saved = store.marmot_project(PROJECT).unwrap().expect("binding");
     assert_eq!(saved.group_id_hex.as_deref(), Some("group-2"));
 }
+
+#[tokio::test]
+async fn a_roster_transition_uses_the_helper_and_keeps_the_secret_off_the_page() {
+    let other =
+        public_key_hex("0000000000000000000000000000000000000000000000000000000000000003").unwrap();
+    let helper = Helper::start(Arc::new({
+        let other = other.clone();
+        move |request| {
+            Reply::Json(match request["op"].as_str().unwrap_or_default() {
+                "onboard_status" => json!({
+                    "ok": true, "operation_id": request["operation_id"], "phase": "absent"
+                }),
+                "onboard" => onboarded(request),
+                "deliver" => delivered(),
+                "conversation_readiness" => json!({"ok": true, "conversationId": GROUP}),
+                "roster" => json!({
+                    "ok": true,
+                    "operationId": request["operation_id"],
+                    "phase": if request["action"] == "commit" { "committed" } else { "pending" },
+                    "sourceGroup": GROUP,
+                    "targetGroup": "group-2",
+                    "sourceRoster": [recipient()],
+                    "targetRoster": [recipient(), other],
+                    "membershipGeneration": 2,
+                    "nsec": SENDER_SECRET,
+                    "welcomes": [{"content": "ciphertext"}],
+                }),
+                "send" => json!({"ok": true, "nsec": SENDER_SECRET, "message": "hidden"}),
+                other => json!({"ok": false, "error": format!("unexpected_{other}")}),
+            })
+        }
+    }));
+    let (store, row, token) = claimed_alert();
+    let direct = marmot::operator_roster(
+        &store,
+        &helper.vars(),
+        marmot::RosterRequest {
+            project: PROJECT,
+            operation: "roster-1",
+            action: "prepare",
+            roster: &[recipient(), other.clone()],
+            target_group: "",
+        },
+    )
+    .await;
+    assert_eq!(direct, Err("direct_conversation_roster_fixed".to_string()));
+    assert!(helper.operations().is_empty());
+
+    assert!(
+        marmot::deliver(&store, &helper.vars(), &row, &token)
+            .await
+            .accepted
+    );
+    let mut vars = helper.vars();
+    vars.insert(
+        "MARMOT_SMARTFLOWSOCIAL_CONVERSATION_MODE".into(),
+        "group".into(),
+    );
+    vars.insert("MARMOT_SMARTFLOWSOCIAL_GROUP_NAME".into(), "Alerts".into());
+    let prepared = marmot::operator_roster(
+        &store,
+        &vars,
+        marmot::RosterRequest {
+            project: PROJECT,
+            operation: "roster-1",
+            action: "prepare",
+            roster: &[other.clone(), recipient()],
+            target_group: "",
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(prepared["phase"], "pending");
+    assert_eq!(prepared["targetGroup"], "group-2");
+    assert_eq!(prepared["removalRevokesDecryptedMessages"], false);
+    assert!(prepared.get("nsec").is_none());
+    assert!(prepared.get("welcomes").is_none());
+    let prepare = helper.request("roster");
+    assert_eq!(prepare["action"], "prepare");
+    assert_eq!(prepare["group"], GROUP);
+    assert_eq!(prepare["name"], "Alerts");
+    assert!(prepare.get("nsec").is_none());
+    assert!(!prepare.to_string().contains(SENDER_SECRET));
+
+    let qualified = marmot::operator_roster(
+        &store,
+        &vars,
+        marmot::RosterRequest {
+            project: PROJECT,
+            operation: "roster-1",
+            action: "test",
+            roster: &[recipient(), other],
+            target_group: "group-2",
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(qualified["phase"], "qualified");
+    assert!(qualified.get("nsec").is_none());
+    let sent = helper.request("send");
+    assert_eq!(sent["alert"], "roster-test:roster-1");
+    assert_eq!(sent["group"], "group-2");
+    assert!(sent.get("nsec").is_none());
+
+    let committed = marmot::operator_roster(
+        &store,
+        &vars,
+        marmot::RosterRequest {
+            project: PROJECT,
+            operation: "roster-1",
+            action: "commit",
+            roster: &[],
+            target_group: "",
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(committed["phase"], "committed");
+    let saved = store.marmot_project(PROJECT).unwrap().expect("binding");
+    assert_eq!(saved.group_id_hex.as_deref(), Some("group-2"));
+    assert_eq!(saved.pubkey.as_deref(), Some(sender().as_str()));
+}

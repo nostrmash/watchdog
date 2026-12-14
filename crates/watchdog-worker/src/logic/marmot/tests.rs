@@ -362,3 +362,57 @@ fn an_onboarding_that_did_not_connect_says_so_and_keeps_the_operation_id() {
     );
     assert_eq!(plain.body, json!("invalid"));
 }
+
+#[test]
+fn a_roster_transition_command_carries_no_secret_and_the_view_drops_welcomes() {
+    let sender = "ab".repeat(32);
+    let first = "11".repeat(32);
+    let second = "22".repeat(32);
+    let relays = ["wss://relay.example".to_string()];
+    let roster = [first.clone(), second.clone()];
+    assert_eq!(
+        roster_transition_request(RosterCommand {
+            action: "prepare",
+            mode: "direct",
+            project: "orders",
+            operation: "roster-1",
+            roster: &roster,
+            name: "Alerts",
+            relays: &relays,
+            sender: &sender,
+        }),
+        Err("direct_conversation_roster_fixed")
+    );
+    let swapped = [second.clone(), first.clone()];
+    let command = roster_transition_request(RosterCommand {
+        action: "prepare",
+        mode: "group",
+        project: "orders",
+        operation: "roster-1",
+        roster: &swapped,
+        name: "Alerts",
+        relays: &relays,
+        sender: &sender,
+    })
+    .unwrap();
+    assert_eq!(command["op"], "roster_prepare");
+    assert_eq!(command["senderPubkey"], sender);
+    assert!(command.get("senderSecretHex").is_none());
+    assert!(command.get("nsec").is_none());
+    assert_eq!(command["roster"], json!([first, second]));
+    let leaked = json!({
+        "ok": true,
+        "operationId": "roster-test:roster-1",
+        "groupIdHex": "abcd",
+        "welcomes": [{"content": "ciphertext"}],
+        "message": "secret body",
+        "senderSecretHex": "nope",
+    });
+    let view = roster_transition_view("test", "roster-1", &leaked).unwrap();
+    assert_eq!(view["phase"], "qualified");
+    assert_eq!(view["targetGroup"], "abcd");
+    assert!(view.get("welcomes").is_none());
+    assert!(view.get("message").is_none());
+    assert!(view.get("senderSecretHex").is_none());
+    assert_eq!(view["removalRevokesDecryptedMessages"], false);
+}

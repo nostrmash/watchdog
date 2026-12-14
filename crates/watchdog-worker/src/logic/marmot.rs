@@ -178,5 +178,134 @@ pub(crate) fn onboard_note(mut response: ApiResponse, error: &str, connected: bo
     response
 }
 
+pub(crate) struct RosterCommand<'a> {
+    pub action: &'a str,
+    pub mode: &'a str,
+    pub project: &'a str,
+    pub operation: &'a str,
+    pub roster: &'a [String],
+    pub name: &'a str,
+    pub relays: &'a [String],
+    pub sender: &'a str,
+}
+
+/// The durable-object command for one roster transition. Device packages stay
+/// with the authority: this request does not carry a sender secret or a welcome.
+pub(crate) fn roster_transition_request(command: RosterCommand<'_>) -> Result<Value, &'static str> {
+    if command.mode != "group" {
+        return Err("direct_conversation_roster_fixed");
+    }
+    if !roster_operation_id(command.operation) {
+        return Err("roster_transition_id_invalid");
+    }
+    if command.sender.len() != 64 || !command.sender.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("sender_key_invalid");
+    }
+    let op = match command.action {
+        "prepare" => "roster_prepare",
+        "test" => "roster_test",
+        "commit" => "roster_commit",
+        "cancel" => "roster_cancel",
+        _ => return Err("invalid_roster_action"),
+    };
+    let mut body = serde_json::json!({
+        "op": op,
+        "projectId": command.project,
+        "operationId": command.operation,
+        "senderPubkey": command.sender.to_ascii_lowercase(),
+    });
+    if command.action == "prepare" {
+        let canonical = watchdog_core::group_auth::canonical_roster(command.roster)?;
+        let label = if command.name.is_empty() {
+            "watchdog"
+        } else {
+            command.name
+        };
+        body["roster"] = serde_json::json!(canonical);
+        body["name"] = serde_json::json!(label);
+        body["relays"] = serde_json::json!(command.relays);
+    }
+    Ok(body)
+}
+
+/// Fields the dashboard may show. Welcomes, secrets, and message bodies stay out.
+pub(crate) fn roster_transition_view(
+    action: &str,
+    operation: &str,
+    value: &Value,
+) -> Result<Value, &'static str> {
+    if value.get("ok") != Some(&Value::Bool(true)) {
+        return Err("roster_transition_failed");
+    }
+    let reported = value
+        .get("operationId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if reported != operation && reported != format!("roster-test:{operation}") {
+        return Err("operation_identity_mismatch");
+    }
+    let phase = match value.get("phase").and_then(Value::as_str) {
+        Some("pending") => "pending",
+        Some("committed") => "committed",
+        Some("cancelled") => "cancelled",
+        _ => match action {
+            "prepare" => "pending",
+            "test" => "qualified",
+            "commit" => "committed",
+            "cancel" => "cancelled",
+            _ => return Err("invalid_roster_action"),
+        },
+    };
+    let target = value
+        .get("targetGroup")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("groupIdHex").and_then(Value::as_str))
+        .unwrap_or("");
+    if !target.is_empty() && !roster_group_token(target) {
+        return Err("operation_identity_mismatch");
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "operationId": operation,
+        "phase": phase,
+        "targetGroup": target,
+        "targetRoster": roster_hex_list(value.get("targetRoster").or_else(|| value.get("recipients"))),
+        "membershipGeneration": value.get("membershipGeneration").and_then(Value::as_u64),
+        "removalRevokesDecryptedMessages": false,
+    }))
+}
+
+fn roster_operation_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '-' || character == '_'
+        })
+}
+
+fn roster_group_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn roster_hex_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|item| {
+                    item.len() == 64 && item.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+                .map(|item| item.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests;
