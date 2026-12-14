@@ -288,6 +288,10 @@ async fn dispatch(session: &Session, request: Value) -> Value {
         "conversation_readiness" => session.conversation_readiness(
             &text(&request, "account"), &text(&request, "recipient"), &text(&request, "group"), &conversation,
         ).await,
+        "roster" => session.roster(
+            &text(&request, "action"), &text(&request, "operation_id"), &text(&request, "account"),
+            &text(&request, "group"), &text(&request, "name"), &strings(request.get("roster")),
+        ).await,
         "migrate" => session.migrate(
             &text(&request, "action"), &text(&request, "project"), &text(&request, "operation_id"),
             &text(&request, "account"), &text(&request, "recipient"), &text(&request, "group"), &conversation,

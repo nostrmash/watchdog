@@ -183,6 +183,8 @@ struct Command {
     #[serde(default)]
     members: Vec<MemberPackage>,
     #[serde(default)]
+    roster: Vec<String>,
+    #[serde(default)]
     message: Option<Value>,
     #[serde(default)]
     welcome: Option<Value>,

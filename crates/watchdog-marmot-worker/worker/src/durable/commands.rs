@@ -26,6 +26,10 @@ pub(super) async fn dispatch(
         "ingest" => op_ingest(session, command).await,
         "migrate_cancel" => op_migrate_cancel(session, command),
         "migrate_commit" => op_migrate_commit(session, command),
+        "roster_prepare" => op_roster_prepare(session, allow_loopback, command, operation_id).await,
+        "roster_commit" => op_roster_commit(session, operation_id),
+        "roster_cancel" => op_roster_cancel(session, operation_id),
+        "roster_test" => op_roster_test(session, command, operation_id).await,
         "send" | "deliver" | "migrate_test" => op_send(session, project, command, operation_id).await,
         "self_update" => op_self_update(session, command, operation_id).await,
         "ack" | "confirm" => op_acknowledge_synthetic(session, allow_loopback, command, operation_id).await,
@@ -169,6 +173,9 @@ fn op_migrate_commit(session: &Session, command: &Command) -> std::result::Resul
     if !saved.pending() {
         return Ok(migration_view(id, &saved));
     }
+    if id.starts_with("roster:") {
+        return Err("roster transition is committed separately".into());
+    }
     if binding.group_id_hex.as_deref() != Some(saved.source_group.as_str()) {
         return Err("active conversation changed".into());
     }
@@ -204,6 +211,69 @@ fn op_migrate_commit(session: &Session, command: &Command) -> std::result::Resul
     binding.migrations.insert(id.to_owned(), saved.clone());
     session.storage().set_binding(binding, false).map_err(|error| error.to_string())?;
     Ok(migration_view(id, &saved))
+}
+
+async fn op_roster_prepare(
+    session: &Session,
+    allow_loopback: bool,
+    command: &Command,
+    operation_id: Option<String>,
+) -> std::result::Result<Value, String> {
+    let operation = operation_id.ok_or("operationId is required")?;
+    relay::validate_relays(&command.relays, allow_loopback)?;
+    if command.roster.is_empty() {
+        return Err("roster is required".into());
+    }
+    let members = decode_members(&command.members)?;
+    let name = command.name.clone().unwrap_or_else(|| "watchdog".into());
+    let (group_id, welcomes) = session
+        .prepare_roster_transition(&operation, &name, &command.roster, members, command.relays.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(json!({
+        "ok": true,
+        "operationId": operation,
+        "groupIdHex": hex::encode(group_id.as_slice()),
+        "welcomes": welcomes,
+        "removalRevokesDecryptedMessages": false
+    }))
+}
+
+fn op_roster_commit(session: &Session, operation_id: Option<String>) -> std::result::Result<Value, String> {
+    let operation = operation_id.ok_or("operationId is required")?;
+    session.commit_roster_transition(&operation).map_err(|error| error.to_string())?;
+    let binding = session.binding().map_err(|error| error.to_string())?;
+    Ok(json!({
+        "ok": true,
+        "operationId": operation,
+        "groupIdHex": binding.group_id_hex,
+        "membershipGeneration": binding.membership_generation,
+        "recipients": std::iter::once(binding.recipient_hex.clone())
+            .chain(binding.extra_recipients.iter().cloned())
+            .collect::<Vec<_>>(),
+        "removalRevokesDecryptedMessages": false
+    }))
+}
+
+fn op_roster_cancel(session: &Session, operation_id: Option<String>) -> std::result::Result<Value, String> {
+    let operation = operation_id.ok_or("operationId is required")?;
+    session.cancel_roster_transition(&operation).map_err(|error| error.to_string())?;
+    Ok(json!({"ok": true, "operationId": operation, "cancelled": true}))
+}
+
+async fn op_roster_test(
+    session: &Session,
+    command: &Command,
+    operation_id: Option<String>,
+) -> std::result::Result<Value, String> {
+    let operation = operation_id.ok_or("operationId is required")?;
+    let text = command.text.clone().unwrap_or_else(|| format!("Watchdog roster transition test ({operation})."));
+    let message = session.send_roster_test(&operation, &text).await.map_err(|error| error.to_string())?;
+    Ok(json!({
+        "ok": true,
+        "operationId": format!("roster-test:{operation}"),
+        "message": message
+    }))
 }
 
 /// Prepares a chat message: a direct send, a routed delivery, or a migration test.

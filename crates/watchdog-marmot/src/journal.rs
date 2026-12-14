@@ -78,6 +78,18 @@ impl Journal {
             .map(str::to_string)
     }
 
+    /// Recorded sends for this group that MDK has not been asked to treat as terminal.
+    pub fn submitting_for_group(&self, group: &str) -> Vec<(String, Value)> {
+        self.records
+            .iter()
+            .filter(|(_, record)| {
+                record["group"].as_str() == Some(group)
+                    && record["disposition"].as_str() == Some("submitting")
+            })
+            .map(|(id, record)| (id.clone(), record.clone()))
+            .collect()
+    }
+
     pub fn group_has_pending_sends(&self, group: &str) -> bool {
         self.poisoned || self.records.values().any(|record| {
             record["group"] == group && !matches!(

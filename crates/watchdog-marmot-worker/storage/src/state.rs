@@ -19,9 +19,7 @@ use cgka_traits::storage::{
 };
 use cgka_traits::transport::TransportMessage;
 use cgka_traits::welcome::PendingWelcome;
-use cgka_traits::{
-    CapabilityRequirement, EpochId, GroupId, MemberId, MessageId, Timestamp,
-};
+use cgka_traits::{CapabilityRequirement, EpochId, GroupId, MemberId, MessageId, Timestamp};
 use openmls_memory_storage::MemoryStorage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -243,9 +241,7 @@ impl State {
         if self.groups.contains_key(id) || self.groups.len() < MAX_GROUPS {
             Ok(())
         } else {
-            Err(StorageError::Capacity(
-                "account group limit reached".into(),
-            ))
+            Err(StorageError::Capacity("account group limit reached".into()))
         }
     }
 
@@ -270,7 +266,8 @@ impl State {
         self.disband_candidates
             .retain(|candidate| &candidate.group_id != id);
         self.welcomes.retain(|welcome| &welcome.group_id != id);
-        self.pending_events.retain(|event| event_group(event) != Some(id));
+        self.pending_events
+            .retain(|event| event_group(event) != Some(id));
         self.authorities.retain(|item| &item.group_id != id);
         self.processed.retain(|_, group| group != id);
         self.obligations.retain(|item| &item.group_id != id);
@@ -284,11 +281,7 @@ impl State {
     }
 
     pub(crate) fn put_message(&mut self, record: &MessageRecord) -> StorageResult<()> {
-        if let Some(slot) = self
-            .messages
-            .iter_mut()
-            .find(|item| item.id == record.id)
-        {
+        if let Some(slot) = self.messages.iter_mut().find(|item| item.id == record.id) {
             *slot = record.clone();
             return Ok(());
         }
@@ -298,9 +291,7 @@ impl State {
             .filter(|item| item.group_id == record.group_id)
             .count();
         if count >= MAX_MESSAGES_PER_GROUP {
-            return Err(StorageError::Capacity(
-                "group message limit reached".into(),
-            ));
+            return Err(StorageError::Capacity("group message limit reached".into()));
         }
         self.messages.push(record.clone());
         Ok(())
@@ -426,9 +417,11 @@ impl State {
                     .retain(|item| item.message_id != message_id);
             }
         }
-        if let Some(slot) = self.pending_events.iter_mut().find(|existing| {
-            event_ids(existing).ok().map(|(_, id)| id) == Some(message_id.clone())
-        }) {
+        if let Some(slot) = self
+            .pending_events
+            .iter_mut()
+            .find(|existing| event_ids(existing).ok().map(|(_, id)| id) == Some(message_id.clone()))
+        {
             if pending_authority_upgrade(slot, event)? {
                 *slot = event.clone();
                 return Ok(());
@@ -440,9 +433,10 @@ impl State {
                 "pending application event id reused with different content".into(),
             ));
         }
-        let known = self.messages.iter().any(|record| {
-            record.id == message_id && record.group_id == group_id
-        });
+        let known = self
+            .messages
+            .iter()
+            .any(|record| record.id == message_id && record.group_id == group_id);
         if !known {
             return Err(StorageError::NotFound);
         }
@@ -572,7 +566,9 @@ impl State {
             } else {
                 self.operation_tombstones.clone()
             },
-            tombstone_high_water: self.tombstone_high_water.max(self.operation_tombstones.len() as u64),
+            tombstone_high_water: self
+                .tombstone_high_water
+                .max(self.operation_tombstones.len() as u64),
             history_manifest: self.history_manifest.clone(),
             observed_leaves: self.observed_leaves.clone(),
             sync_cursors: self.sync_cursors.clone(),
@@ -680,9 +676,7 @@ impl State {
         state.policies = unmap_bytes(saved.policies);
         state.markers = unmap_bytes(saved.markers);
         for signer in saved.signers {
-            state
-                .signers
-                .insert(signer.marmot_identity.clone(), signer);
+            state.signers.insert(signer.marmot_identity.clone(), signer);
         }
         for key in saved.history_keys {
             state.history_keys.insert(
@@ -787,9 +781,7 @@ impl GroupImage {
     }
 }
 
-fn optional_json<T: Serialize>(
-    value: &Option<T>,
-) -> Result<Option<Value>, PersistError> {
+fn optional_json<T: Serialize>(value: &Option<T>) -> Result<Option<Value>, PersistError> {
     value
         .as_ref()
         .map(|item| serde_json::to_value(item).map_err(|_| PersistError::Corrupt))
@@ -853,16 +845,16 @@ fn event_ids(event: &GroupEvent) -> StorageResult<(GroupId, MessageId)> {
             ..
         } => Ok((group_id.clone(), via_welcome.clone())),
         _ => Err(StorageError::Backend(
-            "pending application outbox accepts only MessageReceived and GroupJoined events"
-                .into(),
+            "pending application outbox accepts only MessageReceived and GroupJoined events".into(),
         )),
     }
 }
 
 fn event_group(event: &GroupEvent) -> Option<&GroupId> {
     match event {
-        GroupEvent::MessageReceived { group_id, .. }
-        | GroupEvent::GroupJoined { group_id, .. } => Some(group_id),
+        GroupEvent::MessageReceived { group_id, .. } | GroupEvent::GroupJoined { group_id, .. } => {
+            Some(group_id)
+        }
         _ => None,
     }
 }
@@ -1097,6 +1089,49 @@ pub struct AccountBinding {
     pub group_id_hex: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub migrations: BTreeMap<String, ConversationMigration>,
+    /// `0` on a snapshot from before generations means the original generation.
+    #[serde(default)]
+    pub membership_generation: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub roster_transitions: BTreeMap<String, RosterTransition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub membership_intents: Vec<MembershipIntent>,
+}
+
+/// One explicit-group roster change. The previous MLS group is not rewritten.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterTransition {
+    pub source_group: String,
+    pub target_group: String,
+    pub source_roster: Vec<String>,
+    pub target_roster: Vec<String>,
+    pub generation_before: u64,
+    pub generation_after: u64,
+    #[serde(default)]
+    pub target_devices: Vec<String>,
+    pub prepared_at_ms: u64,
+    pub committed: bool,
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+impl RosterTransition {
+    pub fn pending(&self) -> bool {
+        !self.committed && !self.cancelled
+    }
+}
+
+/// An alert recorded before encryption. The roster is the full authorized set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MembershipIntent {
+    pub alert_id: String,
+    pub group_id_hex: String,
+    pub roster: Vec<String>,
+    pub generation: u64,
+    pub payload_sha256: String,
+    pub devices: Vec<String>,
+    #[serde(default)]
+    pub withheld: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1132,6 +1167,14 @@ pub struct PreparedPublication {
     pub alert_id: String,
     #[serde(default)]
     pub recipient_hex: String,
+    /// Every authorized recipient. Empty on a historical row, which is then
+    /// bound only to `recipient_hex` and is not widened later.
+    #[serde(default)]
+    pub authorized_recipients: Vec<String>,
+    #[serde(default)]
+    pub membership_generation: u64,
+    #[serde(default)]
+    pub device_authorization: Vec<String>,
     #[serde(default = "default_operation_kind")]
     pub operation_kind: String,
     pub payload_sha256: [u8; 32],
@@ -1178,8 +1221,15 @@ pub struct PreparedPublication {
 
 impl PreparedPublication {
     pub(crate) fn expire_push(&mut self, now: u64) {
-        for attempt in self.publications.iter_mut().filter(|item| item.role == "push") {
-            if !matches!(attempt.phase.as_str(), "relay_accepted" | "rejected" | "retired") {
+        for attempt in self
+            .publications
+            .iter_mut()
+            .filter(|item| item.role == "push")
+        {
+            if !matches!(
+                attempt.phase.as_str(),
+                "relay_accepted" | "rejected" | "retired"
+            ) {
                 attempt.phase = "expired".into();
                 attempt.reason = "operation_expired".into();
             }
@@ -1191,21 +1241,32 @@ impl PreparedPublication {
 
     pub fn terminal_push_records(&self) -> Option<BTreeMap<String, (String, String)>> {
         let mut targets = BTreeMap::<String, (String, String)>::new();
-        for record in self.publications.iter().filter(|record| record.role == "push") {
+        for record in self
+            .publications
+            .iter()
+            .filter(|record| record.role == "push")
+        {
             let state = targets.entry(record.event_id.clone()).or_default();
             if state.0 != "relay_accepted" {
                 *state = (record.phase.clone(), record.reason.clone());
             }
         }
         let terminal = |phase: &str, reason: &str| {
-            matches!(phase, "relay_accepted" | "rejected" | "retired" | "expired" | "terminal_failure")
-                || (phase == "unobservable" && reason == "push_unobservable")
+            matches!(
+                phase,
+                "relay_accepted" | "rejected" | "retired" | "expired" | "terminal_failure"
+            ) || (phase == "unobservable" && reason == "push_unobservable")
         };
-        if !targets.values().all(|(phase, reason)| terminal(phase, reason)) {
+        if !targets
+            .values()
+            .all(|(phase, reason)| terminal(phase, reason))
+        {
             return None;
         }
         match self.push_phase.as_str() {
-            "relay_accepted" | "rejected" | "not_required" | "expired" | "terminal_failure" => Some(targets),
+            "relay_accepted" | "rejected" | "not_required" | "expired" | "terminal_failure" => {
+                Some(targets)
+            }
             "unobservable" if !targets.is_empty() => Some(targets),
             _ if self.message_phase == "rejected" && targets.is_empty() => Some(targets),
             _ => None,
@@ -1446,8 +1507,7 @@ pub(crate) struct SavedImage {
 
 impl SavedImage {
     fn load(self) -> Result<(SnapKey, GroupImage), PersistError> {
-        let group: Group =
-            serde_json::from_value(self.group).map_err(|_| PersistError::Corrupt)?;
+        let group: Group = serde_json::from_value(self.group).map_err(|_| PersistError::Corrupt)?;
         let messages = self
             .messages
             .map(|value| serde_json::from_value(value).map_err(|_| PersistError::Corrupt))
