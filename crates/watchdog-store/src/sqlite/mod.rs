@@ -45,6 +45,7 @@ impl From<rusqlite::Error> for StoreError {
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
+    check_history_ms: i64,
 }
 
 impl SqliteStore {
@@ -76,6 +77,7 @@ impl SqliteStore {
         let conn = Connection::open(path)?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
+            check_history_ms: crate::sql::retention::CHECK_HISTORY_MS,
         };
         store.migrate()?;
         #[cfg(unix)]
@@ -131,9 +133,16 @@ impl SqliteStore {
     pub fn memory() -> Result<Self, StoreError> {
         let store = Self {
             conn: Arc::new(Mutex::new(Connection::open_in_memory()?)),
+            check_history_ms: crate::sql::retention::CHECK_HISTORY_MS,
         };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// Keeps individual checks for the hosted window. A trusted install stays
+    /// on the shorter window chosen when the store was opened.
+    pub fn retain_hosted_checks(&mut self) {
+        self.check_history_ms = crate::sql::retention::CHECK_HISTORY_HOSTED_MS;
     }
 
     fn migrate(&self) -> Result<(), StoreError> {

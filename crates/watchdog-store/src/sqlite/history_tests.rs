@@ -338,6 +338,42 @@ fn prune_removes_checks_after_a_week_and_daily_totals_after_400_days() {
 }
 
 #[test]
+fn hosted_prune_keeps_checks_for_fourteen_days() {
+    let mut store = SqliteStore::memory().unwrap();
+    store.retain_hosted_checks();
+    let now = 1_000 * DAY;
+    assert!(record(
+        &store,
+        "web",
+        MonitorStatus::Healthy,
+        Some(1),
+        now - 14 * DAY - 1
+    ));
+    assert!(record(
+        &store,
+        "web",
+        MonitorStatus::Healthy,
+        Some(1),
+        now - 14 * DAY
+    ));
+    assert!(record(
+        &store,
+        "web",
+        MonitorStatus::Healthy,
+        Some(1),
+        now - 8 * DAY
+    ));
+    store.prune(now).unwrap();
+    let kept = store.recent_checks("web", i64::MAX, 10).unwrap();
+    assert_eq!(
+        kept.iter()
+            .map(|check| check.checked_at)
+            .collect::<Vec<_>>(),
+        [now - 8 * DAY, now - 14 * DAY]
+    );
+}
+
+#[test]
 fn frequent_history_statements_walk_the_primary_key_and_not_the_whole_table() {
     // Prune runs after every check cycle, and the pages read the daily totals
     // on every load. On D1 a full scan would read every history row each time.

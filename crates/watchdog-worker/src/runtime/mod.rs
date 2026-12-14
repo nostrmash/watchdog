@@ -358,7 +358,10 @@ pub async fn scheduled(event: ScheduledEvent, env: Env) -> Result<()> {
         )
     };
     let settings = load_settings(get);
-    let store = D1Store::new(&db);
+    let mut store = D1Store::new(&db);
+    if watchdog_core::trust::selected(&get) {
+        store.retain_hosted_checks();
+    }
     let notifier = WorkerNotifier {
         db: env.d1("DB")?,
         vars: vars.clone(),

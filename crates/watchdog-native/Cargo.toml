@@ -11,6 +11,10 @@ rust-version.workspace = true
 name = "nostr-watchdog"
 path = "src/main.rs"
 
+[[bin]]
+name = "watchdog-hosted"
+path = "src/bin/watchdog-hosted.rs"
+
 [dependencies]
 axum = "0.8"
 chrono = { workspace = true }

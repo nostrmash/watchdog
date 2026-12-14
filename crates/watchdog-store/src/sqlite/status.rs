@@ -12,7 +12,7 @@ use super::SqliteStore;
 impl SqliteStore {
     pub fn prune(&self, now: i64) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        for (statement, binds) in sql::prune_plan(now) {
+        for (statement, binds) in sql::prune_plan_for(now, self.check_history_ms) {
             conn.execute(statement, rusqlite::params_from_iter(binds))?;
         }
         Ok(())

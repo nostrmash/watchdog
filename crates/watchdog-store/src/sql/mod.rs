@@ -42,8 +42,10 @@ pub mod retention {
     pub const CLOSED_INCIDENT_MS: i64 = 90 * DAY_MS;
     /// Release and advisory feed responses.
     pub const UPSTREAM_MS: i64 = 7 * DAY_MS;
-    /// Individual check results.
+    /// Individual check results on a trusted install.
     pub const CHECK_HISTORY_MS: i64 = 7 * DAY_MS;
+    /// Individual check results on a hosted instance.
+    pub const CHECK_HISTORY_HOSTED_MS: i64 = 14 * DAY_MS;
     /// Daily check totals.
     pub const CHECK_ROLLUP_MS: i64 = 400 * DAY_MS;
     /// Maintenance windows that have ended.
@@ -51,8 +53,13 @@ pub mod retention {
 }
 
 /// The retention deletes for one prune at `now`, each with the values it binds.
-/// Both adapters run exactly this list.
+/// Both adapters run exactly this list. Check history uses the trusted window.
 pub fn prune_plan(now: i64) -> Vec<(&'static str, Vec<i64>)> {
+    prune_plan_for(now, retention::CHECK_HISTORY_MS)
+}
+
+/// Same deletes as [`prune_plan`], with the caller's check-history window.
+pub fn prune_plan_for(now: i64, check_history_ms: i64) -> Vec<(&'static str, Vec<i64>)> {
     vec![
         (heartbeat::PRUNE_NONCES, vec![now]),
         (relay_cache::PRUNE_NEGATIVE, vec![now]),
@@ -66,10 +73,7 @@ pub fn prune_plan(now: i64) -> Vec<(&'static str, Vec<i64>)> {
             vendor::PRUNE_UPSTREAM,
             vec![now - retention::UPSTREAM_MS, now],
         ),
-        (
-            history::PRUNE_CHECKS,
-            vec![now - retention::CHECK_HISTORY_MS],
-        ),
+        (history::PRUNE_CHECKS, vec![now - check_history_ms]),
         (
             history::PRUNE_ROLLUPS,
             vec![now - retention::CHECK_ROLLUP_MS],
