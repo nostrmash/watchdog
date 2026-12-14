@@ -217,6 +217,8 @@ fn telegram_alert() -> OutboxRow {
                 destination: Destination::Telegram,
                 severity: Severity::Critical,
                 text: "The service is down.".to_string(),
+                envelope_json: None,
+                bind_error: None,
             },
             now,
         )
@@ -558,6 +560,8 @@ async fn the_telegram_loop_delivers_a_queued_page_and_records_it() {
                 destination: Destination::Telegram,
                 severity: Severity::Critical,
                 text: "The service is down.".to_string(),
+                envelope_json: None,
+                bind_error: None,
             },
             now,
         )

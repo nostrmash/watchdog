@@ -1467,28 +1467,37 @@ fn version_alerts(
     let project = project_by_id(&monitor.project_id)
         .map(|item| item.display_name.to_string())
         .unwrap_or_else(|| monitor.project_id.to_string());
-    routed_drafts(
-        settings,
+    seal_nostr(
         get,
-        monitor,
-        Severity::Info,
-        AlertClass::Update,
-        &format!("update:{}:{latest}", monitor.id),
-        |destination, id| {
-            if destination == Destination::Telegram {
-                format_compact_notice("ℹ️ Update available", &monitor.display_name, &project, id)
-            } else {
-                format_version_message(
-                    &project,
-                    &monitor.display_name,
-                    installed,
-                    latest,
-                    url,
-                    now,
-                    id,
-                )
-            }
-        },
+        routed_drafts(
+            settings,
+            get,
+            monitor,
+            Severity::Info,
+            AlertClass::Update,
+            &format!("update:{}:{latest}", monitor.id),
+            |destination, id| {
+                if destination == Destination::Telegram {
+                    format_compact_notice(
+                        "ℹ️ Update available",
+                        &monitor.display_name,
+                        &project,
+                        id,
+                    )
+                } else {
+                    format_version_message(
+                        &project,
+                        &monitor.display_name,
+                        installed,
+                        latest,
+                        url,
+                        now,
+                        id,
+                    )
+                }
+            },
+        ),
+        now,
     )
 }
 
@@ -1504,33 +1513,48 @@ fn integrity_alerts(
         .map(|item| item.display_name.to_string())
         .unwrap_or_else(|| monitor.project_id.to_string());
     let code = outcome.error_code.unwrap_or("unavailable");
-    routed_drafts(
-        settings,
+    seal_nostr(
         get,
-        monitor,
-        Severity::Warning,
-        AlertClass::Integrity,
-        &format!("integrity:{}:vendor:{previous_success}", monitor.id),
-        |destination, id| {
-            if destination == Destination::Telegram {
-                format_compact_notice(
-                    "⚠️ Advisory checks failing",
-                    &monitor.display_name,
-                    &project,
-                    id,
-                )
-            } else {
-                format_integrity_message(
-                    &project,
-                    &monitor.display_name,
-                    consecutive,
-                    code,
-                    outcome.checked_at,
-                    id,
-                )
-            }
-        },
+        routed_drafts(
+            settings,
+            get,
+            monitor,
+            Severity::Warning,
+            AlertClass::Integrity,
+            &format!("integrity:{}:vendor:{previous_success}", monitor.id),
+            |destination, id| {
+                if destination == Destination::Telegram {
+                    format_compact_notice(
+                        "⚠️ Advisory checks failing",
+                        &monitor.display_name,
+                        &project,
+                        id,
+                    )
+                } else {
+                    format_integrity_message(
+                        &project,
+                        &monitor.display_name,
+                        consecutive,
+                        code,
+                        outcome.checked_at,
+                        id,
+                    )
+                }
+            },
+        ),
+        outcome.checked_at,
     )
+}
+
+fn seal_nostr(
+    get: &impl Fn(&str) -> String,
+    mut drafts: Vec<AlertDraft>,
+    now: i64,
+) -> Vec<AlertDraft> {
+    for alert in &mut drafts {
+        crate::nip17::queue_with_sender(get, alert, now);
+    }
+    drafts
 }
 
 fn routed_drafts(
@@ -1545,14 +1569,35 @@ fn routed_drafts(
     let route = route_for(settings, get, &monitor.project_id, severity);
     let mut drafts = Vec::new();
     let mut enqueue = |destination: Destination| {
-        let Ok(suffixes) =
-            crate::nip17::notification_suffixes(settings, get, &monitor.project_id, destination)
-        else {
-            return;
+        let suffixes = match crate::nip17::notification_suffixes(
+            settings,
+            get,
+            &monitor.project_id,
+            destination,
+        ) {
+            Ok(suffixes) => suffixes,
+            Err("recipient_missing") => return,
+            Err(error) => {
+                let id = format!("alt_{}", Uuid::new_v4());
+                drafts.push(AlertDraft {
+                    id,
+                    alert_class: class,
+                    incident_id: None,
+                    monitor_id: monitor.id.to_string(),
+                    project_id: monitor.project_id.to_string(),
+                    dedupe_key: format!("{logical_key}:withheld:{error}"),
+                    destination,
+                    severity,
+                    text: format!("notification withheld: {error}"),
+                    envelope_json: None,
+                    bind_error: Some(error.to_string()),
+                });
+                return;
+            }
         };
         for suffix in suffixes {
             let id = format!("alt_{}", Uuid::new_v4());
-            drafts.push(AlertDraft {
+            let alert = AlertDraft {
                 id: id.clone(),
                 alert_class: class,
                 incident_id: None,
@@ -1562,7 +1607,10 @@ fn routed_drafts(
                 destination,
                 severity,
                 text: text_for(destination, &id),
-            });
+                envelope_json: None,
+                bind_error: None,
+            };
+            drafts.push(alert);
         }
     };
     if route.nip17 {
@@ -1615,10 +1663,34 @@ fn security_alerts(
     let route = route_for(settings, get, &monitor.project_id, severity);
     let mut drafts = Vec::new();
     let mut push = |destination: Destination| {
-        let Ok(tails) =
-            crate::nip17::notification_suffixes(settings, get, &monitor.project_id, destination)
-        else {
-            return;
+        let tails = match crate::nip17::notification_suffixes(
+            settings,
+            get,
+            &monitor.project_id,
+            destination,
+        ) {
+            Ok(tails) => tails,
+            Err("recipient_missing") => return,
+            Err(error) => {
+                let id = format!("alt_{}", Uuid::new_v4());
+                drafts.push(AlertDraft {
+                    id,
+                    alert_class: class,
+                    incident_id: None,
+                    monitor_id: monitor.id.to_string(),
+                    project_id: monitor.project_id.to_string(),
+                    dedupe_key: format!(
+                        "security:{}:{fingerprint}:{suffix}:withheld:{error}",
+                        monitor.id
+                    ),
+                    destination,
+                    severity,
+                    text: format!("notification withheld: {error}"),
+                    envelope_json: None,
+                    bind_error: Some(error.to_string()),
+                });
+                return;
+            }
         };
         for tail in tails {
             let id = format!("alt_{}", Uuid::new_v4());
@@ -1637,7 +1709,7 @@ fn security_alerts(
                     alert_id: &id,
                 })
             };
-            drafts.push(AlertDraft {
+            let mut alert = AlertDraft {
                 id,
                 alert_class: class,
                 incident_id: None,
@@ -1647,7 +1719,11 @@ fn security_alerts(
                 destination,
                 severity,
                 text,
-            });
+                envelope_json: None,
+                bind_error: None,
+            };
+            crate::nip17::queue_with_sender(get, &mut alert, now);
+            drafts.push(alert);
         }
     };
     if route.nip17 {
@@ -1675,6 +1751,7 @@ fn security_alerts(
 mod tests {
     use std::collections::HashMap;
 
+    use nostr::prelude::ToBech32;
     use watchdog_core::settings::logical_notification_key;
 
     fn fixture_recipient() -> String {
@@ -1689,10 +1766,15 @@ mod tests {
         let monitor = watchdog_core::catalog::monitor_by_id("sfs-web").expect("builtin monitor");
         let first = nostr::prelude::Keys::generate().public_key().to_hex();
         let second = nostr::prelude::Keys::generate().public_key().to_hex();
+        let sender = nostr::prelude::Keys::generate()
+            .secret_key()
+            .to_bech32()
+            .unwrap();
         let recipients = format!(r#"{{"smartflowsocial":["{first}","{second}"]}}"#);
         let get = |key: &str| {
             match key {
             "PROJECT_RECIPIENTS" => recipients.clone(),
+            "SFS_BOT_NSEC" => sender.clone(),
             "ENABLE_MARMOT" => "true".into(),
             "TELEGRAM_CHAT_IDS" => r#"{"smartflowsocial":"-1001"}"#.into(),
             "EMAIL_PROVIDER" => "resend".into(),
@@ -1763,6 +1845,42 @@ mod tests {
         assert!(drafts.iter().any(|draft| {
             draft.destination == Destination::Marmot && draft.dedupe_key.ends_with(":marmot")
         }));
+    }
+
+    #[test]
+    fn an_invalid_recipient_is_withheld_instead_of_dropped() {
+        let monitor = watchdog_core::catalog::monitor_by_id("sfs-web").expect("builtin monitor");
+        let get = |key: &str| match key {
+            "PROJECT_RECIPIENTS" => r#"{"smartflowsocial":["not-a-key"]}"#.into(),
+            "ENABLE_MARMOT" => "false".into(),
+            "ENABLE_NIP17" => "true".into(),
+            _ => String::new(),
+        };
+        let settings = watchdog_core::settings::load_settings(get);
+        let finding = SecurityFinding {
+            status: SecurityStatus::Affected,
+            fingerprint: "advisory",
+            installed: Some("1.2.3"),
+            summary: "example",
+            url: None,
+        };
+        let drafts = security_alerts(
+            &settings,
+            &get,
+            &monitor,
+            &finding,
+            1_700_000_000_000,
+            "",
+            AlertClass::Security,
+        );
+        let nostr: Vec<_> = drafts
+            .iter()
+            .filter(|draft| draft.destination == Destination::Nostr)
+            .collect();
+        assert_eq!(nostr.len(), 1, "{drafts:?}");
+        assert_eq!(nostr[0].bind_error.as_deref(), Some("recipient_invalid"));
+        assert!(nostr[0].dedupe_key.contains(":withheld:recipient_invalid"));
+        assert!(nostr[0].envelope_json.is_none());
     }
 
     #[test]
@@ -2325,9 +2443,14 @@ mod tests {
                 catalog: CatalogFence::NONE,
             })
             .unwrap();
+        let sender = nostr::prelude::Keys::generate()
+            .secret_key()
+            .to_bech32()
+            .unwrap();
         let get = |key: &str| match key {
             "GITHUB_TOKEN" => VENDOR_TOKEN.to_string(),
             "ADMIN_NPUB" => fixture_recipient(),
+            "SFS_BOT_NSEC" => sender.clone(),
             _ => String::new(),
         };
         let settings = load_settings(get);

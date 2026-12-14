@@ -230,6 +230,8 @@ impl D1Store<'_> {
                     text(guard.incident_id),
                     number(guard.decision_generation),
                     number(guard.reminder_count_after),
+                    optional_text(alert.envelope_json.as_deref()),
+                    optional_text(alert.bind_error.as_deref()),
                 ],
             )?);
         }

@@ -93,6 +93,8 @@ fn page(store: &SqliteStore, loaded: &LoadedMemory, alert_id: &str, now: i64) ->
         destination: Destination::SecondaryWebhook,
         severity: Severity::Critical,
         text: "still down".to_string(),
+        envelope_json: None,
+        bind_error: None,
     };
     assert!(
         store

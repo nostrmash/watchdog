@@ -238,6 +238,8 @@ impl SqliteStore {
                     logical_notification_id(&alert.dedupe_key),
                     vendor_generation + 1,
                     token,
+                    alert.envelope_json.as_deref(),
+                    alert.bind_error.as_deref(),
                 ],
             )?;
         }

@@ -68,9 +68,10 @@ WHERE observed_versions.generation = ?12
     /// Queues a vendor alert only when the vendor row carries this cycle's commit token.
     ENQUEUE_ALERT = "INSERT OR IGNORE INTO alert_outbox (
    id, alert_class, incident_id, monitor_id, project_id, dedupe_key, destination, severity,
-   state, payload_text, attempt_count, next_attempt_at, created_at, updated_at, logical_id
+   state, payload_text, attempt_count, next_attempt_at, created_at, updated_at, logical_id,
+   envelope_json, last_error
 )
-SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, 0, ?10, ?10, ?10, ?11
+SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CASE WHEN ?15 IS NULL THEN 'queued' ELSE 'failed' END, ?9, 0, ?10, ?10, ?10, ?11, ?14, ?15
 FROM vendor_checks WHERE monitor_id = ?4 AND generation = ?12 AND commit_token = ?13";
 
     /// The version row for one monitor.

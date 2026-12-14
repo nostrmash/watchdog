@@ -274,6 +274,8 @@ impl SqliteStore {
                     guard.incident_id,
                     guard.decision_generation,
                     guard.reminder_count_after,
+                    alert.envelope_json.as_deref(),
+                    alert.bind_error.as_deref(),
                 ],
             )?;
         }

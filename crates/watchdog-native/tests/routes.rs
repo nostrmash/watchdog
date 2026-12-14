@@ -232,6 +232,8 @@ fn record_telegram(
                 destination: Destination::Telegram,
                 severity: Severity::Critical,
                 text: "down".to_string(),
+                envelope_json: None,
+                bind_error: None,
             },
             1,
         )

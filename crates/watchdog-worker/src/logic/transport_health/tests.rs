@@ -1,3 +1,4 @@
+use nostr::prelude::ToBech32;
 use serde_json::{json, Value};
 use watchdog_core::catalog::projects;
 use watchdog_core::settings::load_settings;
@@ -421,7 +422,7 @@ struct Sampler {
 
 impl Sampler {
     fn new(vars: &[(&str, &str)]) -> Self {
-        Self {
+        let mut sampler = Self {
             vars: vars
                 .iter()
                 .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
@@ -429,7 +430,15 @@ impl Sampler {
             previous: Value::Null,
             now: NOW,
             issued: 0,
+        };
+        if !sampler.vars.iter().any(|(name, _)| name == "SFS_BOT_NSEC") {
+            let nsec = nostr::prelude::Keys::generate()
+                .secret_key()
+                .to_bech32()
+                .expect("test sender");
+            sampler.vars.push(("SFS_BOT_NSEC".to_string(), nsec));
         }
+        sampler
     }
 
     fn set(&mut self, key: &str, value: &str) {

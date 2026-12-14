@@ -287,6 +287,8 @@ fn row() -> OutboxRow {
                 destination: Destination::Marmot,
                 severity: Severity::Critical,
                 text: "🔴 Critical outage · SmartFlowSocial app readiness".to_string(),
+                envelope_json: None,
+                bind_error: None,
             },
             1_700_000_000_000,
         )

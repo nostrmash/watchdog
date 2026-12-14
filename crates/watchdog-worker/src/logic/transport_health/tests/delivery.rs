@@ -45,6 +45,8 @@ fn queue(store: &SqliteStore, notices: &[Value]) {
                         .unwrap(),
                     severity: Severity::parse(notice["severity"].as_str().unwrap()).unwrap(),
                     text: notice["text"].as_str().unwrap().to_string(),
+                    envelope_json: notice["envelope"].as_str().map(str::to_string),
+                    bind_error: None,
                 },
                 NOW,
             )
@@ -151,11 +153,12 @@ fn p_tag(event_json: &str) -> String {
         .unwrap()
 }
 
-fn produce(recipients: &[&Keys]) -> (Sampler, Vec<Value>) {
+fn produce(recipients: &[&Keys], sender: &Keys) -> (Sampler, Vec<Value>) {
     let mut sampler = Sampler::new(&[
         ("ENABLE_MARMOT", "true"),
         ("TRANSPORT_HEALTH_FAILURE_THRESHOLD", "1"),
     ]);
+    sampler.set("SFS_BOT_NSEC", &sender.secret_key().to_bech32().unwrap());
     let listed = recipients
         .iter()
         .map(|key| format!("\"{}\"", key.public_key().to_hex()))
@@ -173,7 +176,7 @@ fn produce(recipients: &[&Keys]) -> (Sampler, Vec<Value>) {
 async fn the_producer_and_consumer_bind_one_recipient_and_reuse_it_after_restart() {
     let recipient = Keys::generate();
     let sender = Keys::generate();
-    let (_sampler, notices) = produce(&[&recipient]);
+    let (_sampler, notices) = produce(&[&recipient], &sender);
     assert_eq!(notices.len(), 1, "{notices:?}");
     let key = notices[0]["dedupeKey"].as_str().unwrap();
     assert!(key.ends_with(&format!(":nostr:{}", recipient.public_key().to_hex())));
@@ -229,7 +232,7 @@ async fn each_recipient_is_independent_and_a_removed_one_is_not_retargeted() {
     let first = Keys::generate();
     let second = Keys::generate();
     let sender = Keys::generate();
-    let (_sampler, notices) = produce(&[&first, &second]);
+    let (_sampler, notices) = produce(&[&first, &second], &sender);
     assert_eq!(notices.len(), 2, "{notices:?}");
     assert_eq!(
         logical_notification_key(notices[0]["dedupeKey"].as_str().unwrap()),
@@ -286,6 +289,7 @@ async fn each_recipient_is_independent_and_a_removed_one_is_not_retargeted() {
     let mut unbound = notices[0].clone();
     unbound["id"] = json!("alt_unbound");
     unbound["dedupeKey"] = json!("transport-health:smartflowsocial:marmot:1:open");
+    unbound["envelope"] = Value::Null;
     let store = SqliteStore::memory().unwrap();
     queue(&store, &[unbound]);
     let relay = Relay {
@@ -306,7 +310,7 @@ async fn a_recipient_change_before_dispatch_does_not_follow_the_new_list() {
     let original = Keys::generate();
     let replacement = Keys::generate();
     let sender = Keys::generate();
-    let (mut sampler, notices) = produce(&[&original]);
+    let (mut sampler, notices) = produce(&[&original], &sender);
     assert_eq!(notices.len(), 1);
     let store = SqliteStore::memory().unwrap();
     queue(&store, &notices);
@@ -431,4 +435,71 @@ async fn storage_warning_and_recovery_are_bound_to_the_same_recipient() {
         logical_notification_key(warned[0]["dedupeKey"].as_str().unwrap()),
         logical_notification_key(recovered[0]["dedupeKey"].as_str().unwrap())
     );
+}
+
+#[tokio::test]
+async fn a_sender_change_after_queueing_does_not_reseal_the_notice() {
+    let recipient = Keys::generate();
+    let first_sender = Keys::generate();
+    let rotated = Keys::generate();
+    let mut sampler = Sampler::new(&[
+        ("ENABLE_MARMOT", "true"),
+        ("TRANSPORT_HEALTH_FAILURE_THRESHOLD", "1"),
+    ]);
+    sampler.set(
+        "SFS_BOT_NSEC",
+        &first_sender.secret_key().to_bech32().unwrap(),
+    );
+    let listed = format!("\"{}\"", recipient.public_key().to_hex());
+    sampler.set(
+        "PROJECT_RECIPIENTS",
+        &format!(r#"{{"smartflowsocial":[{listed}]}}"#),
+    );
+    let notices = sampler.sample(&marmot_down(), &Value::Null);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let (opened, sender_hex) = watchdog_notify::open_gift_wrap(
+        notices[0]["envelope"].as_str().unwrap(),
+        &recipient.secret_key().to_bech32().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sender_hex, first_sender.public_key().to_hex());
+    assert!(opened.contains("Delivery failing"), "{opened}");
+
+    let store = SqliteStore::memory().unwrap();
+    queue(&store, &notices);
+    let inbox = sign_inbox(
+        &recipient.secret_key().to_bech32().unwrap(),
+        &["wss://inbox.example/"],
+        1_700_000_000,
+    )
+    .unwrap();
+    let relay = Relay {
+        inbox_on: "wss://bootstrap.example".into(),
+        inbox_json: inbox,
+        published: Mutex::new(Vec::new()),
+        reject_first: 0,
+        attempts: AtomicUsize::new(0),
+    };
+    let rows = claim(&store, 1);
+    let outcome = send(
+        &store,
+        &relay,
+        &config(
+            &rotated,
+            &format!(
+                r#"{{"smartflowsocial":"{}"}}"#,
+                recipient.public_key().to_hex()
+            ),
+        ),
+        &rows,
+    )
+    .await;
+    assert!(outcome[0].accepted, "{outcome:?}");
+    let published = relay.published.lock().unwrap();
+    let (_, published_sender) = watchdog_notify::open_gift_wrap(
+        &published[0].1,
+        &recipient.secret_key().to_bech32().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(published_sender, first_sender.public_key().to_hex());
 }

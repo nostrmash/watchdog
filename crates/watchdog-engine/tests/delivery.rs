@@ -151,6 +151,8 @@ impl Fixture {
                     destination,
                     severity,
                     text: format!("🔴 Critical outage · SmartFlowSocial app readiness\n{id}"),
+                    envelope_json: None,
+                    bind_error: None,
                 },
                 created,
             )
@@ -524,6 +526,8 @@ async fn two_transports_failing_for_one_incident_share_one_fallback() {
                     destination,
                     severity: Severity::Critical,
                     text: "🔴 Critical outage · SmartFlowSocial app readiness".to_string(),
+                    envelope_json: None,
+                    bind_error: None,
                 },
                 NOW,
             )

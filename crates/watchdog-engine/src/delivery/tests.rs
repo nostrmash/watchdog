@@ -36,6 +36,8 @@ fn queued(store: &SqliteStore, destination: Destination) -> OutboxRow {
                 destination,
                 severity: Severity::Critical,
                 text: "down".to_string(),
+                envelope_json: None,
+                bind_error: None,
             },
             CREATED,
         )

@@ -490,6 +490,7 @@ pub(crate) fn assess(
                 );
                 match bound_notice_keys(settings, get, &project.id, destination, &base) {
                     Ok(keys) => {
+                        let mut sealed = Vec::new();
                         for dedupe_key in keys {
                             let id = next_id();
                             let text = transport_notice(&TransportNotice {
@@ -505,19 +506,46 @@ pub(crate) fn assess(
                                 capacity: &capacity,
                                 episode: &episode,
                             });
-                            notices.push(json!({
+                            let mut notice_json = json!({
                                 "id": id,
                                 "monitorId": monitor, "projectId": project.id,
                                 "dedupeKey": dedupe_key,
                                 "destination": destination.as_str(), "severity": severity.as_str(),
                                 "text": text,
-                            }));
+                            });
+                            if destination == Destination::Nostr {
+                                let draft = watchdog_core::domain::AlertDraft {
+                                    id: id.clone(),
+                                    alert_class: watchdog_core::domain::AlertClass::TransportHealth,
+                                    incident_id: None,
+                                    monitor_id: monitor.clone(),
+                                    project_id: project.id.to_string(),
+                                    dedupe_key: dedupe_key.clone(),
+                                    destination,
+                                    severity,
+                                    text: notice_json["text"].as_str().unwrap_or("").to_string(),
+                                    envelope_json: None,
+                                    bind_error: None,
+                                };
+                                match watchdog_engine::seal_queued_envelope(get, &draft, now) {
+                                    Ok(json) => notice_json["envelope"] = json!(json),
+                                    Err(error) => {
+                                        bind_error = Some(error);
+                                        sealed.clear();
+                                        break;
+                                    }
+                                }
+                            }
+                            sealed.push(notice_json);
                         }
-                        // One episode covers every recipient of this sample.
-                        // A bind error leaves it unnotified so a later valid
-                        // recipient list can still send, without queueing an
-                        // unbound row on each sample.
-                        episode.record_notice(notice);
+                        if bind_error.is_none() {
+                            notices.extend(sealed);
+                            // One episode covers every recipient of this sample.
+                            // A bind error leaves it unnotified so a later valid
+                            // recipient list can still send, without queueing an
+                            // unbound row on each sample.
+                            episode.record_notice(notice);
+                        }
                     }
                     Err(error) => bind_error = Some(error),
                 }

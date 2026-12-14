@@ -312,5 +312,7 @@ fn fence_alert(id: &str, dedupe: &str, destination: &str) -> AlertDraft {
             .unwrap_or(watchdog_core::domain::Destination::Marmot),
         severity: watchdog_core::domain::Severity::Critical,
         text: "fence".to_string(),
+        envelope_json: None,
+        bind_error: None,
     }
 }

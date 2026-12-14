@@ -29,7 +29,10 @@ pub use locations::{
     answered_status, location_answer, peer_probe, probe_once, NoLocations, PeerLocations,
     ProbeLocations, LOCATION_TIMEOUT_MS,
 };
-pub use nip17::{deliver_nip17, notification_suffixes, InboxFrames, RelayIo};
+pub use nip17::{
+    deliver_nip17, notification_suffixes, queue_with_sender, seal_queued_envelope, InboxFrames,
+    RelayIo,
+};
 pub use primal::{
     run_primal_socket, PrimalExchange, PrimalFrame, PrimalIo, PrimalProgress, PrimalSocket,
 };
