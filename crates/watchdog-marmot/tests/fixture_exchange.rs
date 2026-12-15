@@ -1605,6 +1605,27 @@ async fn browser_setup_exchange() {
         receive_packaged_alert(&runtime, &recipient_hex, &group_hex, &text).await,
         "the independent recipient did not decrypt the browser test alert"
     );
+    assert_eq!(
+        sent["monitoring"].as_str(),
+        Some("enabled"),
+        "the browser did not enable monitoring"
+    );
+    let check_deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let rows: i64 = sql_value(
+            &db,
+            "SELECT COUNT(*) FROM check_history WHERE monitor_id = 'positive-orders-web'",
+        )
+        .parse()
+        .unwrap_or(0);
+        if rows > 0 {
+            break;
+        }
+        if std::time::Instant::now() > check_deadline {
+            panic!("no check history was recorded after monitoring was enabled");
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     let _ = runtime.shutdown_and_close().await;
     watchdog.stop();
     helper.stop();
@@ -2968,7 +2989,7 @@ fn start_positive_watchdog(
         ("ENABLE_MARMOT", "true"),
         ("ENABLE_NIP17", "false"),
         ("ALERTS_ENABLED", "true"),
-        ("WATCHDOG_ENABLED", "false"),
+        ("WATCHDOG_ENABLED", "true"),
         ("ENVIRONMENT", "test"),
         ("PRIVATE_NETWORK_PROFILE", "true"),
         ("BOOTSTRAP_RELAYS", relay),

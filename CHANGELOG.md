@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The native setup-page qualification enables monitoring after relay and push accept the test alert, then records at least one check for the configured monitor. Set `ACTIVATE_MONITORING=false` on the script to stop after the decrypted test alert.
 - A transport-health notice tries the next eligible healthy route when the first cannot bind its destination or seal its message. A route that was queued is not also sent on another channel. A route that is disabled or unauthorized is not used. The episode stays unnotified when every route fails.
 - A scoped GitHub token that answers 404 for a public vendor feed is retried once without that credential. A complete public list is fresh coverage and is not stored as the token's representation. A draft or a row without a tag no longer discards the rest of the page. A 304 whose cached document cannot be read is fetched once without the validator. A feed that cannot finish before the cycle deadline is left cached and is not counted as another failed check.
 - The setup page can send one test alert after a local helper has established the conversation, and an independent recipient decrypts that alert. The browser check with no helper still sends nothing.
