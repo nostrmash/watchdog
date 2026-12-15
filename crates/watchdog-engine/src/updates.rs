@@ -143,6 +143,7 @@ async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
     let mut failed = 0;
     let mut incomplete = 0;
     let mut rate_limited = 0;
+    let mut budget = 0;
     let mut partial = 0;
     // Releases and advisories for every vendor share one GitHub credential.
     let mut gate = GithubGate::default();
@@ -158,7 +159,16 @@ async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
             return Ok(Some("lease_lost"));
         }
         let outcome = match check_vendor(
-            store, settings, get, http, &monitor, vendor, now, &mut gate,
+            store,
+            settings,
+            get,
+            http,
+            &monitor,
+            vendor,
+            now,
+            &mut gate,
+            clock,
+            cycle.deadline_ms,
         )
         .await
         {
@@ -185,6 +195,8 @@ async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
             "unavailable" => {
                 if outcome.error_code == Some("rate_limited") {
                     rate_limited += 1;
+                } else if outcome.error_code == Some("budget_exhausted") {
+                    budget += 1;
                 } else {
                     failed += 1;
                 }
@@ -192,6 +204,8 @@ async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
             _ => {
                 if outcome.error_code == Some("rate_limited") {
                     rate_limited += 1;
+                } else if outcome.error_code == Some("budget_exhausted") {
+                    budget += 1;
                 } else {
                     partial += 1;
                 }
@@ -223,6 +237,8 @@ async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
         Some("vendor_checks_failed")
     } else if rate_limited > 0 {
         Some("rate_limited")
+    } else if budget > 0 {
+        Some("budget_exhausted")
     } else if incomplete > 0 {
         Some("coverage_incomplete")
     } else if partial > 0 {
@@ -250,7 +266,7 @@ struct Outcome {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn check_vendor<S: OperationalStore, H: HttpClient>(
+async fn check_vendor<S: OperationalStore, H: HttpClient, C: Clock>(
     store: &S,
     settings: &Settings,
     get: &impl Fn(&str) -> String,
@@ -259,6 +275,8 @@ async fn check_vendor<S: OperationalStore, H: HttpClient>(
     vendor: VendorId,
     now: i64,
     gate: &mut GithubGate,
+    clock: &C,
+    deadline_ms: i64,
 ) -> Result<Outcome, watchdog_store::StoreError> {
     let (owner, repo) = vendor.github();
     let installed = store.installed_version(&monitor.id).await?;
@@ -278,6 +296,8 @@ async fn check_vendor<S: OperationalStore, H: HttpClient>(
         now,
         parse_releases,
         gate,
+        clock,
+        deadline_ms,
     )
     .await?;
     let advisories = load_feed(
@@ -294,6 +314,8 @@ async fn check_vendor<S: OperationalStore, H: HttpClient>(
         now,
         parse_advisories,
         gate,
+        clock,
+        deadline_ms,
     )
     .await?;
     let previous = store.read_version(&monitor.id).await?;
@@ -483,8 +505,13 @@ async fn record_vendor<S: OperationalStore>(
     outcome: &Outcome,
     catalog: CatalogFence,
 ) -> Result<bool, watchdog_store::StoreError> {
-    let rate_limited = outcome.error_code == Some("rate_limited");
-    let hard_failure = outcome.coverage == "unavailable" && !rate_limited;
+    // A cycle that ran out of time did not observe the upstream. The next
+    // lease owner retries that feed. It is not another consecutive failure.
+    let deferred = matches!(
+        outcome.error_code,
+        Some("rate_limited") | Some("budget_exhausted")
+    );
+    let hard_failure = outcome.coverage == "unavailable" && !deferred;
     let consecutive = if outcome.succeeded {
         0
     } else if hard_failure {
@@ -647,9 +674,12 @@ fn vendor_error<T, U>(
             code,
             "rate_limited"
                 | "permission_denied"
+                | "not_found"
                 | "timeout"
                 | "response_too_large"
                 | "page_truncated"
+                | "budget_exhausted"
+                | "malformed"
         ) {
             return Some(code);
         }
@@ -842,7 +872,8 @@ async fn apply_limit<S: OperationalStore>(
     persist_limit(store, auth, until, now).await
 }
 
-async fn load_feed<T, S: OperationalStore, H: HttpClient>(
+#[allow(clippy::too_many_arguments)]
+async fn load_feed<T, S: OperationalStore, H: HttpClient, C: Clock>(
     store: &S,
     http: &H,
     settings: &Settings,
@@ -850,6 +881,8 @@ async fn load_feed<T, S: OperationalStore, H: HttpClient>(
     now: i64,
     parse: fn(&Value) -> Option<T>,
     gate: &mut GithubGate,
+    clock: &C,
+    deadline_ms: i64,
 ) -> Result<Feed<T>, watchdog_store::StoreError>
 where
     T: serde::Serialize + serde::de::DeserializeOwned,
@@ -876,6 +909,18 @@ where
         }
         return Ok(rate_limited_feed(&cache));
     }
+    if deadline_ms.saturating_sub(clock.unix_ms()) < settings.timeout_ms {
+        // Do not start a request that cannot finish inside this invocation.
+        // The cached feed stays visible and is not described as fresh.
+        return Ok(Feed {
+            value: cache
+                .as_ref()
+                .and_then(|row| decode(row.payload_json.as_deref())),
+            fresh: false,
+            error_code: Some("budget_exhausted"),
+            fetched_at: cache.as_ref().map(|row| row.fetched_at),
+        });
+    }
     let path = format!("/repos/{owner}/{repo}/{query}");
     let page = page_size(&path);
     let auth = identity;
@@ -885,17 +930,54 @@ where
             .and_then(|stored| matching_etag(stored, auth, &page))
             .map(str::to_string)
     });
-    let fetched = request_github(
+    let anon_conditional = cache.as_ref().and_then(|row| {
+        row.etag
+            .as_deref()
+            .and_then(|stored| matching_etag(stored, "anon", &page))
+            .map(str::to_string)
+    });
+    let mut fetched = request_github(
         &settings.github_api,
         &path,
         token,
         conditional.as_deref(),
+        anon_conditional.as_deref(),
         settings.timeout_ms,
         http,
         gate,
+        clock,
+        deadline_ms,
         now,
     )
     .await;
+    // A 304 is usable only when the stored document decodes. Otherwise the
+    // etag is pinning a cache we cannot read, and one unconditional read
+    // replaces it.
+    if matches!(fetched.result, Github::NotModified) && conditional.is_some() {
+        let readable = cache
+            .as_ref()
+            .and_then(|row| decode::<T>(row.payload_json.as_deref()))
+            .is_some();
+        if !readable && deadline_ms.saturating_sub(clock.unix_ms()) >= settings.timeout_ms {
+            if let Some(hold) = fetched.limit.take() {
+                apply_limit(store, gate, fetched.auth, hold, now).await?;
+            }
+            fetched = request_github(
+                &settings.github_api,
+                &path,
+                token,
+                None,
+                None,
+                settings.timeout_ms,
+                http,
+                gate,
+                clock,
+                deadline_ms,
+                now,
+            )
+            .await;
+        }
+    }
     if let Some(hold) = fetched.limit {
         apply_limit(store, gate, fetched.auth, hold, now).await?;
     }
@@ -955,6 +1037,7 @@ where
             Ok(rate_limited_feed(&cache))
         }
         Github::PermissionDenied => Ok(kept_cache(&cache, "permission_denied")),
+        Github::NotFound => Ok(kept_cache(&cache, "not_found")),
         Github::TooLarge => Ok(kept_cache(&cache, "response_too_large")),
         Github::Timeout => Ok(kept_cache(&cache, "timeout")),
         Github::Unavailable => Ok(kept_cache(&cache, "unavailable")),
@@ -965,7 +1048,7 @@ where
                         .as_ref()
                         .and_then(|row| decode(row.payload_json.as_deref())),
                     fresh: false,
-                    error_code: Some("unavailable"),
+                    error_code: Some("malformed"),
                     fetched_at: cache.as_ref().map(|row| row.fetched_at),
                 });
             };
@@ -1025,10 +1108,16 @@ fn kept_cache<T: serde::de::DeserializeOwned>(
 }
 
 enum Github {
-    Ok { etag: Option<String>, body: Value },
+    Ok {
+        etag: Option<String>,
+        body: Value,
+    },
     NotModified,
     RateLimited(RateHold),
     PermissionDenied,
+    /// The token cannot see this repository or endpoint. A public retry may
+    /// still hold the published list.
+    NotFound,
     TooLarge,
     Timeout,
     Unavailable,
@@ -1108,15 +1197,22 @@ fn fetch_stop(kind: &Github, limit: Option<RateHold>) -> bool {
     matches!(kind, Github::RateLimited(_)) || limit.is_some()
 }
 
+fn token_invisible(kind: &Github) -> bool {
+    matches!(kind, Github::PermissionDenied | Github::NotFound)
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn request_github<H: HttpClient>(
+async fn request_github<H: HttpClient, C: Clock>(
     api_base: &str,
     path: &str,
     token: &str,
     etag: Option<&str>,
+    anon_etag: Option<&str>,
     timeout_ms: i64,
     http: &H,
     gate: &mut GithubGate,
+    clock: &C,
+    deadline_ms: i64,
     now: i64,
 ) -> GithubFetch {
     let mut path = path.to_string();
@@ -1136,10 +1232,17 @@ async fn request_github<H: HttpClient>(
         };
     }
     let mut credential_rejected = false;
-    if matches!(result, Github::PermissionDenied) && !token.is_empty() {
-        credential_rejected = true;
+    if token_invisible(&result) && !token.is_empty() {
+        // 401 and 403 reject the credential. A scoped token also answers 404
+        // for a public repository it was not granted. The published list is a
+        // different representation: do not send the authenticated etag, and
+        // do not bind a public success to the token. A 404 that the public
+        // endpoint can read is still complete public coverage.
+        if matches!(result, Github::PermissionDenied) {
+            credential_rejected = true;
+        }
         auth = "anon";
-        if gate.blocked("anon", now) {
+        if gate.blocked("anon", now) || deadline_ms.saturating_sub(clock.unix_ms()) < timeout_ms {
             return GithubFetch {
                 result,
                 credential_rejected,
@@ -1149,9 +1252,8 @@ async fn request_github<H: HttpClient>(
                 limit: None,
             };
         }
-        // The public list is a different representation. Do not send the
-        // authenticated etag, and do not treat the public success as the token.
-        (result, limit) = request_github_once(api_base, &path, "", None, timeout_ms, http).await;
+        (result, limit) =
+            request_github_once(api_base, &path, "", anon_etag, timeout_ms, http).await;
         if fetch_stop(&result, limit) {
             return GithubFetch {
                 result,
@@ -1165,7 +1267,10 @@ async fn request_github<H: HttpClient>(
     }
     let mut truncated = false;
     while matches!(result, Github::TooLarge) {
-        if limit.is_some() || gate.blocked(auth, now) {
+        if limit.is_some()
+            || gate.blocked(auth, now)
+            || deadline_ms.saturating_sub(clock.unix_ms()) < timeout_ms
+        {
             break;
         }
         let Some(next) = smaller_page(&path) else {
@@ -1173,16 +1278,23 @@ async fn request_github<H: HttpClient>(
         };
         path = next;
         truncated = true;
-        let caller = if credential_rejected { "" } else { token };
+        let caller = if credential_rejected || auth == "anon" {
+            ""
+        } else {
+            token
+        };
         (result, limit) =
             request_github_once(api_base, &path, caller, None, timeout_ms, http).await;
         if fetch_stop(&result, limit) {
             break;
         }
-        if matches!(result, Github::PermissionDenied) && !token.is_empty() && !credential_rejected {
-            credential_rejected = true;
+        if token_invisible(&result) && !token.is_empty() && auth != "anon" {
+            if matches!(result, Github::PermissionDenied) {
+                credential_rejected = true;
+            }
             auth = "anon";
-            if gate.blocked("anon", now) {
+            if gate.blocked("anon", now) || deadline_ms.saturating_sub(clock.unix_ms()) < timeout_ms
+            {
                 break;
             }
             (result, limit) =
@@ -1358,6 +1470,9 @@ fn classify_github(response: ProbeResponse) -> Github {
     if response.status == 304 {
         return Github::NotModified;
     }
+    if response.status == 404 {
+        return Github::NotFound;
+    }
     if (300..400).contains(&response.status) {
         return Github::Unavailable;
     }
@@ -1379,10 +1494,28 @@ fn classify_github(response: ProbeResponse) -> Github {
 fn parse_releases(body: &Value) -> Option<Vec<ReleaseRef>> {
     let items = body.as_array()?;
     let mut releases = Vec::new();
+    let mut skipped = false;
     for item in items {
-        let tag = item.get("tag_name")?.as_str()?;
-        let Some(url) = official_github_url(item.get("html_url")?.as_str()?) else {
-            // An untrusted link must not suppress other valid release notices.
+        // Drafts are returned only to a token with push access, and a draft
+        // may have no tag. One such row must not discard the published list.
+        if item.get("draft").and_then(Value::as_bool) == Some(true) {
+            skipped = true;
+            continue;
+        }
+        let Some(tag) = item.get("tag_name").and_then(Value::as_str) else {
+            skipped = true;
+            continue;
+        };
+        if tag.is_empty() {
+            skipped = true;
+            continue;
+        }
+        let Some(url) = item
+            .get("html_url")
+            .and_then(Value::as_str)
+            .and_then(official_github_url)
+        else {
+            skipped = true;
             continue;
         };
         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
@@ -1394,14 +1527,14 @@ fn parse_releases(body: &Value) -> Option<Vec<ReleaseRef>> {
                 .get("prerelease")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            draft: item.get("draft").and_then(Value::as_bool).unwrap_or(false),
+            draft: false,
             security_related: security_hint(&format!(
                 "{name}\n{}",
                 text.chars().take(8_000).collect::<String>()
             )),
         });
     }
-    if !items.is_empty() && releases.is_empty() {
+    if releases.is_empty() && skipped {
         return None;
     }
     Some(releases)
@@ -1410,8 +1543,12 @@ fn parse_releases(body: &Value) -> Option<Vec<ReleaseRef>> {
 fn parse_advisories(body: &Value) -> Option<Vec<AdvisoryRef>> {
     let items = body.as_array()?;
     let mut advisories = Vec::new();
+    let mut skipped = false;
     for item in items {
-        let id = item.get("ghsa_id")?.as_str()?;
+        let Some(id) = item.get("ghsa_id").and_then(Value::as_str) else {
+            skipped = true;
+            continue;
+        };
         if item
             .get("state")
             .and_then(Value::as_str)
@@ -1419,7 +1556,13 @@ fn parse_advisories(body: &Value) -> Option<Vec<AdvisoryRef>> {
         {
             continue;
         }
-        let url = official_github_url(item.get("html_url").and_then(Value::as_str).unwrap_or(""))?;
+        let Some(url) =
+            official_github_url(item.get("html_url").and_then(Value::as_str).unwrap_or(""))
+        else {
+            // One unpublished or off-site row must not hide the rest of the page.
+            skipped = true;
+            continue;
+        };
         let mut ranges = Vec::new();
         if let Some(vulnerabilities) = item.get("vulnerabilities").and_then(Value::as_array) {
             for vulnerability in vulnerabilities {
@@ -1442,6 +1585,9 @@ fn parse_advisories(body: &Value) -> Option<Vec<AdvisoryRef>> {
                 .map(str::to_string),
             ranges,
         });
+    }
+    if advisories.is_empty() && skipped {
+        return None;
     }
     Some(advisories)
 }
@@ -1907,6 +2053,10 @@ mod tests {
             Github::PermissionDenied
         ));
         assert!(matches!(
+            classify_github(reply(404, &[], "missing")),
+            Github::NotFound
+        ));
+        assert!(matches!(
             classify_github(reply(
                 403,
                 &[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "100"),],
@@ -2000,9 +2150,12 @@ mod tests {
             "/repos/getAlby/hub/releases?per_page=20",
             "super-secret-token",
             None,
+            None,
             1_000,
             &http,
             &mut gate,
+            &watchdog_core::clock::ManualClock::new(1_000),
+            i64::MAX,
             1_000,
         )
         .await;
@@ -2175,6 +2328,8 @@ mod tests {
                 VendorId::AlbyHub,
                 now,
                 &mut gate,
+                &watchdog_core::clock::ManualClock::new(now),
+                i64::MAX,
             )
             .await
             .unwrap();
@@ -2470,6 +2625,8 @@ mod tests {
                 VendorId::AlbyHub,
                 now,
                 &mut gate,
+                &watchdog_core::clock::ManualClock::new(now),
+                i64::MAX,
             )
             .await
             .unwrap();
@@ -2538,6 +2695,8 @@ mod tests {
             VendorId::AlbyHub,
             4_000,
             &mut gate,
+            &watchdog_core::clock::ManualClock::new(4_000),
+            i64::MAX,
         )
         .await
         .unwrap();
@@ -2589,6 +2748,8 @@ mod tests {
             VendorId::AlbyHub,
             5_000,
             &mut gate,
+            &watchdog_core::clock::ManualClock::new(5_000),
+            i64::MAX,
         )
         .await
         .unwrap();
@@ -2718,6 +2879,8 @@ mod tests {
             VendorId::AlbyHub,
             now,
             &mut gate,
+            &watchdog_core::clock::ManualClock::new(now),
+            i64::MAX,
         )
         .await
         .unwrap();
@@ -3123,6 +3286,8 @@ mod tests {
             VendorId::AlbyHub,
             1_700_000_000_000,
             &mut gate,
+            &watchdog_core::clock::ManualClock::new(1_700_000_000_000),
+            i64::MAX,
         )
         .await
         .unwrap();
@@ -3154,6 +3319,8 @@ mod tests {
             VendorId::AlbyHub,
             5_000,
             &mut gate,
+            &watchdog_core::clock::ManualClock::new(5_000),
+            i64::MAX,
         )
         .await
         .unwrap();
@@ -3169,5 +3336,318 @@ mod tests {
         assert!(stored.contains("v1.2.3"), "{stored}");
         assert!(stored.len() < 2_000, "{}", stored.len());
         assert!(!stored.contains(&"x".repeat(100)));
+    }
+
+    fn install_alby(store: &SqliteStore, monitor: &MonitorDefinition) {
+        use watchdog_core::{check_result, MonitorMemory, MonitorStatus};
+        let installed = check_result(
+            MonitorStatus::Healthy,
+            None,
+            "ready",
+            None,
+            Some("1.2.0".into()),
+        );
+        store
+            .commit_check(&CheckCommit {
+                monitor_id: &monitor.id,
+                project_id: &monitor.project_id,
+                previous_generation: 0,
+                memory: &MonitorMemory {
+                    observed_version: installed.observed_version.clone(),
+                    ..MonitorMemory::empty()
+                },
+                check: &installed,
+                now: 1,
+                notices: &[],
+                alerts: &[],
+                record_history: false,
+                catalog: CatalogFence::NONE,
+            })
+            .unwrap();
+    }
+
+    struct ScopedFeeds {
+        public_ok: bool,
+        calls: std::cell::Cell<u32>,
+    }
+
+    impl HttpClient for ScopedFeeds {
+        async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
+            self.calls.set(self.calls.get() + 1);
+            let authed = request.headers.contains_key("authorization");
+            if authed || !self.public_ok {
+                return Ok(ProbeResponse {
+                    status: 404,
+                    headers: HashMap::new(),
+                    body: br#"{"message":"Not Found"}"#.to_vec(),
+                    too_large: false,
+                });
+            }
+            let body: Vec<u8> = if request.url.contains("security-advisories") {
+                b"[]".to_vec()
+            } else {
+                br#"[{"tag_name":"v1.2.3","html_url":"https://github.com/getAlby/hub/releases/tag/v1.2.3","draft":false},{"tag_name":null,"draft":true,"html_url":"https://github.com/getAlby/hub/releases/tag/draft"}]"#.to_vec()
+            };
+            Ok(ProbeResponse {
+                status: 200,
+                headers: HashMap::from([("etag".into(), r#"W/"public""#.into())]),
+                body,
+                too_large: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scoped_token_404_uses_the_public_feed_as_fresh_coverage() {
+        let store = SqliteStore::memory().unwrap();
+        let monitor = watchdog_core::catalog::monitor_by_id("sfs-alby-hub").unwrap();
+        install_alby(&store, &monitor);
+        let http = ScopedFeeds {
+            public_ok: true,
+            calls: std::cell::Cell::new(0),
+        };
+        let get = |key: &str| match key {
+            "GITHUB_TOKEN" => "scoped-token-must-not-be-stored".into(),
+            _ => String::new(),
+        };
+        let settings = load_settings(get);
+        let mut gate = GithubGate::default();
+        let outcome = check_vendor(
+            &store,
+            &settings,
+            &get,
+            &http,
+            &monitor,
+            VendorId::AlbyHub,
+            9_000,
+            &mut gate,
+            &watchdog_core::clock::ManualClock::new(9_000),
+            i64::MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            http.calls.get(),
+            4,
+            "each feed tries the token, then the public list"
+        );
+        assert_eq!(outcome.coverage, "complete");
+        assert_eq!(outcome.error_code, None);
+        assert_eq!(outcome.releases_state, "fresh");
+        assert_eq!(outcome.advisories_state, "fresh");
+        let releases = store
+            .read_upstream("releases:getAlby/hub")
+            .unwrap()
+            .unwrap();
+        let payload = releases.payload_json.unwrap_or_default();
+        assert!(payload.contains("v1.2.3"), "{payload}");
+        assert!(!payload.contains("draft\":true"), "{payload}");
+        assert!(
+            releases
+                .etag
+                .as_deref()
+                .is_some_and(|etag| etag.starts_with("b1\tanon\t")),
+            "public coverage is not bound to the token"
+        );
+        assert!(!payload.contains("scoped-token"));
+        assert!(!releases.etag.unwrap_or_default().contains("scoped-token"));
+    }
+
+    #[tokio::test]
+    async fn a_public_404_keeps_the_cache_and_is_not_called_fresh() {
+        let store = SqliteStore::memory().unwrap();
+        let monitor = watchdog_core::catalog::monitor_by_id("sfs-alby-hub").unwrap();
+        install_alby(&store, &monitor);
+        store
+            .write_upstream(
+                "releases:getAlby/hub",
+                &UpstreamRow {
+                    etag: Some("b1\ttoken\t20\tW/\"old\"".into()),
+                    payload_json: Some(CACHED_RELEASE.into()),
+                    fetched_at: 1_000,
+                    rate_limited_until: None,
+                },
+            )
+            .unwrap();
+        let http = ScopedFeeds {
+            public_ok: false,
+            calls: std::cell::Cell::new(0),
+        };
+        let get = |key: &str| match key {
+            "GITHUB_TOKEN" => "scoped-token".into(),
+            _ => String::new(),
+        };
+        let settings = load_settings(get);
+        let mut gate = GithubGate::default();
+        let outcome = check_vendor(
+            &store,
+            &settings,
+            &get,
+            &http,
+            &monitor,
+            VendorId::AlbyHub,
+            9_000,
+            &mut gate,
+            &watchdog_core::clock::ManualClock::new(9_000),
+            i64::MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.error_code, Some("not_found"));
+        assert_ne!(outcome.coverage, "complete");
+        assert_eq!(outcome.releases_state, "cached");
+        let kept = store
+            .read_upstream("releases:getAlby/hub")
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.fetched_at, 1_000);
+        assert_eq!(kept.payload_json.as_deref(), Some(CACHED_RELEASE));
+    }
+
+    struct UnreadableCache {
+        calls: std::cell::Cell<u32>,
+    }
+
+    impl HttpClient for UnreadableCache {
+        async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            if request.url.contains("security-advisories") {
+                return Ok(ProbeResponse {
+                    status: 200,
+                    headers: HashMap::new(),
+                    body: b"[]".to_vec(),
+                    too_large: false,
+                });
+            }
+            if request.headers.contains_key("if-none-match") {
+                return Ok(ProbeResponse {
+                    status: 304,
+                    headers: HashMap::new(),
+                    body: Vec::new(),
+                    too_large: false,
+                });
+            }
+            Ok(ProbeResponse {
+                status: 200,
+                headers: HashMap::from([("etag".into(), r#"W/"again""#.into())]),
+                body: br#"[{"tag_name":"v1.2.3","html_url":"https://github.com/getAlby/hub/releases/tag/v1.2.3","draft":false}]"#.to_vec(),
+                too_large: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_304_is_read_once_without_the_validator() {
+        let store = SqliteStore::memory().unwrap();
+        let monitor = watchdog_core::catalog::monitor_by_id("sfs-alby-hub").unwrap();
+        install_alby(&store, &monitor);
+        store
+            .write_upstream(
+                "releases:getAlby/hub",
+                &UpstreamRow {
+                    etag: Some("b1\ttoken\t20\tW/\"stuck\"".into()),
+                    payload_json: Some("{".into()),
+                    fetched_at: 1_000,
+                    rate_limited_until: None,
+                },
+            )
+            .unwrap();
+        let http = UnreadableCache {
+            calls: std::cell::Cell::new(0),
+        };
+        let get = |key: &str| match key {
+            "GITHUB_TOKEN" => "fixture-token".into(),
+            _ => String::new(),
+        };
+        let settings = load_settings(get);
+        let mut gate = GithubGate::default();
+        let outcome = check_vendor(
+            &store,
+            &settings,
+            &get,
+            &http,
+            &monitor,
+            VendorId::AlbyHub,
+            9_000,
+            &mut gate,
+            &watchdog_core::clock::ManualClock::new(9_000),
+            i64::MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.releases_state, "fresh");
+        assert_eq!(outcome.advisories_state, "fresh");
+        assert_eq!(outcome.coverage, "complete");
+        let stored = store
+            .read_upstream("releases:getAlby/hub")
+            .unwrap()
+            .unwrap()
+            .payload_json
+            .unwrap_or_default();
+        assert!(stored.contains("v1.2.3"), "{stored}");
+        assert!(!stored.starts_with('{'));
+    }
+
+    struct SharedShot<'a> {
+        calls: std::cell::Cell<u32>,
+        clock: &'a watchdog_core::clock::ManualClock,
+    }
+
+    impl HttpClient for SharedShot<'_> {
+        async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
+            self.calls.set(self.calls.get() + 1);
+            self.clock.set(10_000);
+            let body: Vec<u8> = if request.url.contains("security-advisories") {
+                b"[]".to_vec()
+            } else {
+                br#"[{"tag_name":"v1.2.3","html_url":"https://github.com/getAlby/hub/releases/tag/v1.2.3","draft":false}]"#
+                    .to_vec()
+            };
+            Ok(ProbeResponse {
+                status: 200,
+                headers: HashMap::new(),
+                body,
+                too_large: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_feed_that_cannot_finish_in_the_cycle_is_not_requested() {
+        let store = SqliteStore::memory().unwrap();
+        let monitor = watchdog_core::catalog::monitor_by_id("sfs-alby-hub").unwrap();
+        install_alby(&store, &monitor);
+        let shared = watchdog_core::clock::ManualClock::new(0);
+        let http = SharedShot {
+            calls: std::cell::Cell::new(0),
+            clock: &shared,
+        };
+        let get = |key: &str| match key {
+            "CHECK_TIMEOUT_MS" => "5000".into(),
+            "GITHUB_TOKEN" => "fixture-token".into(),
+            _ => String::new(),
+        };
+        let settings = load_settings(get);
+        let mut gate = GithubGate::default();
+        let outcome = check_vendor(
+            &store,
+            &settings,
+            &get,
+            &http,
+            &monitor,
+            VendorId::AlbyHub,
+            0,
+            &mut gate,
+            &shared,
+            5_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(http.calls.get(), 1);
+        assert_eq!(outcome.releases_state, "fresh");
+        assert_eq!(outcome.advisories_state, "unavailable");
+        assert_eq!(outcome.error_code, Some("budget_exhausted"));
+        assert_ne!(outcome.coverage, "complete");
     }
 }
