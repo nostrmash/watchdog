@@ -12,6 +12,8 @@ const base = process.env.BASE_URL;
 const token = process.env.OPERATOR_TOKEN;
 const recipient = (process.env.RECIPIENT || "").trim().toLowerCase();
 const chromeBin = process.env.CHROME;
+const activate =
+  process.env.ACTIVATE_MONITORING !== "false" && process.env.ACTIVATE_MONITORING !== "0";
 
 const project = {
   id: "positive-orders",
@@ -241,7 +243,7 @@ async function scenario(session) {
   await page.fill("url", project.url);
   await page.click('[data-action="save-target"]');
   await page.heading("Check");
-  await page.fill("interval", "90");
+  await page.fill("interval", "60");
   await page.fill("failure", "3");
   await page.fill("recovery", "2");
   await page.click('[data-action="save-check"]');
@@ -303,7 +305,51 @@ async function scenario(session) {
   if (status.data.conversationAuthority !== "established") {
     throw new Error("conversationAuthority was " + status.data.conversationAuthority);
   }
-  process.stdout.write(JSON.stringify({ alertId: alertId }) + "\n");
+
+  if (!activate) {
+    process.stdout.write(JSON.stringify({ alertId: alertId, monitoring: status.data.monitoring }) + "\n");
+    return;
+  }
+
+  const acceptDeadline = Date.now() + 240000;
+  while (Date.now() < acceptDeadline) {
+    const latest = await api("/v1/operator/onboarding?project=" + project.id);
+    const test = latest.data.test || {};
+    if (test.relay === "accepted" && test.push === "accepted") break;
+    await delay(1000);
+    await reopen(page);
+  }
+  const accepted = await api("/v1/operator/onboarding?project=" + project.id);
+  const test = accepted.data.test || {};
+  if (test.relay !== "accepted" || test.push !== "accepted") {
+    throw new Error(
+      "test alert was not accepted on relay and push: " + JSON.stringify(test),
+    );
+  }
+
+  await page.heading("Monitoring", 60000);
+  await page.wait(
+    `(() => { const node = document.querySelector('[data-action="enable"]'); return Boolean(node && !node.disabled); })()`,
+    60000,
+  );
+  await page.click('[data-action="enable"]');
+  await page.wait(
+    `location.pathname === "/dashboard" || document.getElementById("app").textContent.includes("Checks on")`,
+    30000,
+  );
+
+  const enabledDeadline = Date.now() + 30000;
+  let monitoring = "paused";
+  while (Date.now() < enabledDeadline) {
+    const latest = await api("/v1/operator/onboarding?project=" + project.id);
+    monitoring = latest.data.monitoring || monitoring;
+    if (monitoring === "enabled") break;
+    await delay(500);
+  }
+  if (monitoring !== "enabled") {
+    throw new Error("monitoring stayed " + monitoring);
+  }
+  process.stdout.write(JSON.stringify({ alertId: alertId, monitoring }) + "\n");
 }
 
 try {

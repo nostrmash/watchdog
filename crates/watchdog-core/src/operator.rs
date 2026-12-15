@@ -760,6 +760,12 @@ pub fn acceptance_word(specific: Option<&str>, overall: &str) -> &'static str {
     ) {
         return "accepted";
     }
+    // Native Marmot settles relay-accepted messages with an unobservable push
+    // trigger once delivery accepts permanent push uncertainty.
+    if matches!(specific, Some("unobservable" | "push_unobservable")) && overall == "relay_accepted"
+    {
+        return "accepted";
+    }
     if overall == "failed" || matches!(specific, Some("failed" | "terminal_failure" | "rejected")) {
         return "failed";
     }
@@ -769,6 +775,27 @@ pub fn acceptance_word(specific: Option<&str>, overall: &str) -> &'static str {
         return "waiting";
     }
     "not_sent"
+}
+
+fn push_test_acceptance_word(
+    message_state: Option<&str>,
+    push_state: Option<&str>,
+    overall: &str,
+) -> &'static str {
+    let message_ready = matches!(
+        message_state,
+        Some(
+            "relay_accepted"
+                | "push_trigger_accepted"
+                | "accepted"
+                | "message_accepted"
+                | "published"
+        )
+    );
+    if message_ready && matches!(push_state, Some("unobservable" | "push_unobservable")) {
+        return "accepted";
+    }
+    acceptance_word(push_state, overall)
 }
 
 /// Adds the test-alert words. Phone delivery is never inferred from them.
@@ -785,7 +812,7 @@ pub fn with_test_evidence(
     let (relay, push) = if bound {
         (
             acceptance_word(message_state, overall),
-            acceptance_word(push_state, overall),
+            push_test_acceptance_word(message_state, push_state, overall),
         )
     } else {
         ("not_sent", "not_sent")
@@ -849,7 +876,7 @@ pub fn release_decision(
     }
     let accepted = trial_matches(status)
         && acceptance_word(message_state, overall) == "accepted"
-        && acceptance_word(push_state, overall) == "accepted";
+        && push_test_acceptance_word(message_state, push_state, overall) == "accepted";
     if accepted {
         return Ok("accepted-test");
     }
@@ -2361,5 +2388,22 @@ mod tests {
         assert_eq!(evidenced["test"]["phone"], "not_observed");
         assert_eq!(evidenced["test"]["relay"], "accepted");
         assert_eq!(evidenced["test"]["push"], "accepted");
+    }
+
+    #[test]
+    fn native_push_uncertainty_reads_as_accepted_when_delivery_settled() {
+        assert_eq!(
+            acceptance_word(Some("unobservable"), "relay_accepted"),
+            "accepted"
+        );
+        assert_eq!(
+            acceptance_word(Some("push_unobservable"), "relay_accepted"),
+            "accepted"
+        );
+        assert_eq!(acceptance_word(Some("unobservable"), "retrying"), "waiting");
+        assert_eq!(
+            push_test_acceptance_word(Some("relay_accepted"), Some("unobservable"), "retrying"),
+            "accepted"
+        );
     }
 }

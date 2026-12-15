@@ -1504,7 +1504,7 @@ async fn browser_setup_exchange() {
     let mut welcomed = false;
     let mut token_ready = false;
     let status = loop {
-        if started.elapsed() > Duration::from_secs(240) {
+        if started.elapsed() > Duration::from_secs(480) {
             panic!(
                 "the setup browser did not finish\n{}",
                 positive_failure(&browser_err, &log, &seal, operator)
@@ -1550,25 +1550,27 @@ async fn browser_setup_exchange() {
                     }
                 }
             }
-            if welcomed && !token_ready {
+            if welcomed {
                 sync_recipient(&runtime).await;
                 let _ = helper_ipc(&socket, json!({"op": "sync"}));
-                let readiness = helper_ipc(
-                    &socket,
-                    json!({
-                        "op": "readiness",
-                        "account": account,
-                        "recipient": recipient_hex,
-                        "group": group
-                    }),
-                );
-                if readiness
-                    .get("active_recipient_tokens")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-                    >= 1
-                {
-                    token_ready = true;
+                if !token_ready && !account.is_empty() {
+                    let readiness = helper_ipc(
+                        &socket,
+                        json!({
+                            "op": "readiness",
+                            "account": account,
+                            "recipient": recipient_hex,
+                            "group": group
+                        }),
+                    );
+                    if readiness
+                        .get("active_recipient_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        >= 1
+                    {
+                        token_ready = true;
+                    }
                 }
             }
         }
@@ -1605,6 +1607,27 @@ async fn browser_setup_exchange() {
         receive_packaged_alert(&runtime, &recipient_hex, &group_hex, &text).await,
         "the independent recipient did not decrypt the browser test alert"
     );
+    assert_eq!(
+        sent["monitoring"].as_str(),
+        Some("enabled"),
+        "the browser did not enable monitoring"
+    );
+    let check_deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let rows: i64 = sql_value(
+            &db,
+            "SELECT COUNT(*) FROM check_history WHERE monitor_id = 'positive-orders-web'",
+        )
+        .parse()
+        .unwrap_or(0);
+        if rows > 0 {
+            break;
+        }
+        if std::time::Instant::now() > check_deadline {
+            panic!("no check history was recorded after monitoring was enabled");
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     let _ = runtime.shutdown_and_close().await;
     watchdog.stop();
     helper.stop();
@@ -2968,7 +2991,7 @@ fn start_positive_watchdog(
         ("ENABLE_MARMOT", "true"),
         ("ENABLE_NIP17", "false"),
         ("ALERTS_ENABLED", "true"),
-        ("WATCHDOG_ENABLED", "false"),
+        ("WATCHDOG_ENABLED", "true"),
         ("ENVIRONMENT", "test"),
         ("PRIVATE_NETWORK_PROFILE", "true"),
         ("BOOTSTRAP_RELAYS", relay),
