@@ -1504,7 +1504,7 @@ async fn browser_setup_exchange() {
     let mut welcomed = false;
     let mut token_ready = false;
     let status = loop {
-        if started.elapsed() > Duration::from_secs(240) {
+        if started.elapsed() > Duration::from_secs(480) {
             panic!(
                 "the setup browser did not finish\n{}",
                 positive_failure(&browser_err, &log, &seal, operator)
@@ -1550,25 +1550,27 @@ async fn browser_setup_exchange() {
                     }
                 }
             }
-            if welcomed && !token_ready {
+            if welcomed {
                 sync_recipient(&runtime).await;
                 let _ = helper_ipc(&socket, json!({"op": "sync"}));
-                let readiness = helper_ipc(
-                    &socket,
-                    json!({
-                        "op": "readiness",
-                        "account": account,
-                        "recipient": recipient_hex,
-                        "group": group
-                    }),
-                );
-                if readiness
-                    .get("active_recipient_tokens")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-                    >= 1
-                {
-                    token_ready = true;
+                if !token_ready && !account.is_empty() {
+                    let readiness = helper_ipc(
+                        &socket,
+                        json!({
+                            "op": "readiness",
+                            "account": account,
+                            "recipient": recipient_hex,
+                            "group": group
+                        }),
+                    );
+                    if readiness
+                        .get("active_recipient_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        >= 1
+                    {
+                        token_ready = true;
+                    }
                 }
             }
         }

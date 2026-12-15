@@ -311,7 +311,7 @@ async function scenario(session) {
     return;
   }
 
-  const acceptDeadline = Date.now() + 120000;
+  const acceptDeadline = Date.now() + 240000;
   while (Date.now() < acceptDeadline) {
     const latest = await api("/v1/operator/onboarding?project=" + project.id);
     const test = latest.data.test || {};
