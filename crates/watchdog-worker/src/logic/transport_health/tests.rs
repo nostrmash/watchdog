@@ -943,3 +943,203 @@ fn the_failure_threshold_is_read_within_its_bounds() {
         "transport-health/v1/smartflowsocial"
     );
 }
+
+fn fallback_observations() -> Value {
+    json!({
+        "recent": [
+            {"destination": "telegram", "state": "failed", "observedAt": NOW + 10},
+            {"destination": "nostr", "state": "relay_accepted", "observedAt": NOW, "lastConfirmed": NOW},
+            {
+                "destination": "marmot", "state": "relay_accepted",
+                "message": "relay_accepted", "push": "relay_accepted",
+                "observedAt": NOW, "lastConfirmed": NOW,
+            },
+        ],
+        "pending": {},
+        "notices": [],
+    })
+}
+
+fn fallback_sampler(extra: &[(&str, &str)]) -> Sampler {
+    let mut vars = vec![
+        ("ENABLE_MARMOT", "true"),
+        ("TRANSPORT_HEALTH_FAILURE_THRESHOLD", "1"),
+        ("ADMIN_NPUB", "pending"),
+    ];
+    vars.extend(TELEGRAM);
+    vars.extend_from_slice(extra);
+    let mut sampler = Sampler::new(&vars);
+    let recipient = recipient_hex();
+    if sampler
+        .vars
+        .iter()
+        .any(|(name, value)| name == "ADMIN_NPUB" && value == "pending")
+    {
+        sampler.set("ADMIN_NPUB", &recipient);
+    }
+    sampler
+}
+
+fn open_telegram(sampler: &mut Sampler) -> Vec<Value> {
+    sampler.sample(&fallback_observations(), &ready())
+}
+
+#[test]
+fn a_healthy_route_with_a_bad_sender_is_skipped_for_the_next_route() {
+    let mut sampler = fallback_sampler(&[]);
+    sampler.set("SFS_BOT_NSEC", "not-a-nsec");
+
+    let notices = open_telegram(&mut sampler);
+
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0]["destination"], "marmot");
+    assert!(notices[0].get("envelope").is_none());
+    assert!(!notices[0]["text"].as_str().unwrap().contains("not-a-nsec"));
+    let telegram = sampler.transport("telegram");
+    assert_eq!(telegram["independentChannel"], "Marmot");
+    assert_eq!(telegram["notificationBind"], Value::Null);
+    assert_eq!(telegram["rejectedRoutes"][0]["destination"], "nostr");
+    assert_eq!(telegram["rejectedRoutes"][0]["error"], "sender_key_invalid");
+    assert!(sampler
+        .sample(&fallback_observations(), &ready())
+        .is_empty());
+}
+
+#[test]
+fn a_route_that_cannot_bind_a_recipient_is_skipped() {
+    let mut sampler = fallback_sampler(&[]);
+    sampler.set("ADMIN_NPUB", "not-a-key");
+
+    let notices = open_telegram(&mut sampler);
+
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0]["destination"], "marmot");
+    assert_eq!(
+        sampler.transport("telegram")["rejectedRoutes"][0]["error"],
+        "recipient_invalid"
+    );
+}
+
+#[test]
+fn a_missing_sender_is_a_seal_failure_and_the_next_route_is_used() {
+    let mut sampler = fallback_sampler(&[]);
+    sampler.set("SFS_BOT_NSEC", "");
+
+    let notices = open_telegram(&mut sampler);
+
+    assert_eq!(notices[0]["destination"], "marmot");
+    assert_eq!(
+        sampler.transport("telegram")["rejectedRoutes"][0]["error"],
+        "sender_key_missing"
+    );
+}
+
+#[test]
+fn every_eligible_route_failing_leaves_the_episode_unnotified() {
+    let mut sampler = Sampler::new(&[
+        ("TRANSPORT_HEALTH_FAILURE_THRESHOLD", "1"),
+        ("ADMIN_NPUB", "pending"),
+    ]);
+    sampler.set("ADMIN_NPUB", &recipient_hex());
+    sampler.set("SFS_BOT_NSEC", "not-a-nsec");
+    let mut vars_telegram = TELEGRAM.to_vec();
+    for (key, value) in vars_telegram.drain(..) {
+        sampler.set(key, value);
+    }
+
+    let notices = open_telegram(&mut sampler);
+
+    assert!(notices.is_empty(), "{notices:?}");
+    let telegram = sampler.transport("telegram");
+    assert_eq!(telegram["independentChannel"], Value::Null);
+    assert_eq!(telegram["notificationBind"], "sender_key_invalid");
+    assert_eq!(telegram["noIndependentHealthyChannel"], false);
+    assert_eq!(sampler.previous["episodes"]["telegram"]["opened"], false);
+}
+
+#[test]
+fn a_disabled_route_is_not_a_fallback() {
+    let mut sampler = fallback_sampler(&[("EMERGENCY_DISABLE_MARMOT", "true")]);
+    sampler.set("SFS_BOT_NSEC", "not-a-nsec");
+
+    let notices = open_telegram(&mut sampler);
+
+    assert!(notices.is_empty(), "{notices:?}");
+    let rejected = &sampler.transport("telegram")["rejectedRoutes"];
+    assert_eq!(rejected.as_array().unwrap().len(), 1);
+    assert_eq!(rejected[0]["destination"], "nostr");
+}
+
+#[test]
+fn recovery_uses_the_same_dispatch_rules() {
+    let mut sampler = fallback_sampler(&[]);
+    sampler.set("SFS_BOT_NSEC", "not-a-nsec");
+    assert_eq!(open_telegram(&mut sampler)[0]["destination"], "marmot");
+
+    let recovered_rows = json!({
+        "recent": [
+            {"destination": "telegram", "state": "relay_accepted", "observedAt": NOW, "lastConfirmed": NOW},
+            {"destination": "nostr", "state": "relay_accepted", "observedAt": NOW, "lastConfirmed": NOW},
+            {
+                "destination": "marmot", "state": "relay_accepted",
+                "message": "relay_accepted", "push": "relay_accepted",
+                "observedAt": NOW, "lastConfirmed": NOW,
+            },
+        ],
+        "pending": {},
+        "notices": [],
+    });
+    assert!(sampler.sample(&recovered_rows, &ready()).is_empty());
+    let recovered = sampler.sample(&recovered_rows, &ready());
+
+    assert_eq!(recovered.len(), 1, "{recovered:?}");
+    assert_eq!(recovered[0]["destination"], "marmot");
+    assert!(recovered[0]["dedupeKey"]
+        .as_str()
+        .unwrap()
+        .contains(":recovery:"));
+    assert_eq!(
+        sampler.transport("telegram")["rejectedRoutes"][0]["error"],
+        "sender_key_invalid"
+    );
+}
+
+#[test]
+fn a_route_that_seals_is_not_followed_by_another_channel() {
+    let first = recipient_hex();
+    let second = recipient_hex();
+    let mut sampler = fallback_sampler(&[]);
+    sampler.set(
+        "PROJECT_RECIPIENTS",
+        &format!(r#"{{"smartflowsocial":["{first}","{second}"]}}"#),
+    );
+
+    let notices = open_telegram(&mut sampler);
+
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert!(notices
+        .iter()
+        .all(|notice| notice["destination"] == "nostr"));
+    assert!(notices.iter().all(|notice| notice["envelope"].is_string()));
+    let keys: Vec<_> = notices
+        .iter()
+        .map(|notice| notice["dedupeKey"].as_str().unwrap().to_string())
+        .collect();
+    assert!(keys
+        .iter()
+        .any(|key| key.ends_with(&format!(":nostr:{first}"))));
+    assert!(keys
+        .iter()
+        .any(|key| key.ends_with(&format!(":nostr:{second}"))));
+    assert_eq!(
+        sampler.transport("telegram")["independentChannel"],
+        "NIP-17"
+    );
+    assert!(sampler
+        .transport("telegram")
+        .get("rejectedRoutes")
+        .is_none());
+    assert!(sampler
+        .sample(&fallback_observations(), &ready())
+        .is_empty());
+}
