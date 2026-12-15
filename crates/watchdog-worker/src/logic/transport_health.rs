@@ -231,6 +231,24 @@ fn display(destination: Destination) -> &'static str {
     }
 }
 
+fn candidates(
+    channels: &Map<String, Value>,
+    settings: &Settings,
+    get: &impl Fn(&str) -> String,
+    project: &str,
+    excluded: Option<Destination>,
+    severity: Severity,
+) -> Vec<Destination> {
+    CHANNELS
+        .into_iter()
+        .filter(|&destination| {
+            Some(destination) != excluded
+                && channels[destination.as_str()]["health"] == "healthy"
+                && allows(settings, get, project, destination, severity)
+        })
+        .collect()
+}
+
 fn fallback(
     channels: &Map<String, Value>,
     settings: &Settings,
@@ -239,11 +257,9 @@ fn fallback(
     excluded: Option<Destination>,
     severity: Severity,
 ) -> Option<Destination> {
-    CHANNELS.into_iter().find(|&destination| {
-        Some(destination) != excluded
-            && channels[destination.as_str()]["health"] == "healthy"
-            && allows(settings, get, project, destination, severity)
-    })
+    candidates(channels, settings, get, project, excluded, severity)
+        .into_iter()
+        .next()
 }
 
 fn capacity_view(authority: &Value, enabled: bool, warning: u64, critical: u64) -> Value {
@@ -460,13 +476,17 @@ pub(crate) fn assess(
             } else {
                 Severity::Critical
             };
-        let route = fallback(&channels, settings, get, &project.id, excluded, severity);
+        let preferred = fallback(&channels, settings, get, &project.id, excluded, severity);
+        let mut committed = None;
         let mut bind_error = None;
-        if let (Some(notice), Some(destination)) = (notice, route) {
+        let mut rejected = Vec::new();
+        let mut attempted = false;
+        if let Some(notice) = notice {
             if settings.enabled
                 && settings.alerts_enabled
                 && !pending_notices.is_some_and(|ids| ids.iter().any(|id| id == &monitor))
             {
+                attempted = true;
                 let phase = match notice {
                     Notice::Critical => "critical",
                     Notice::Recovered => "recovery",
@@ -488,66 +508,86 @@ pub(crate) fn assess(
                     project.id,
                     episode.started_at.unwrap_or(now)
                 );
-                match bound_notice_keys(settings, get, &project.id, destination, &base) {
-                    Ok(keys) => {
-                        let mut sealed = Vec::new();
-                        for dedupe_key in keys {
-                            let id = next_id();
-                            let text = transport_notice(&TransportNotice {
-                                notice,
-                                capacity_subject: key == "capacity",
-                                label,
-                                subject,
-                                project: &project.display_name,
-                                now,
-                                alert_id: &id,
-                                via: display(destination),
-                                reading,
-                                capacity: &capacity,
-                                episode: &episode,
-                            });
-                            let mut notice_json = json!({
-                                "id": id,
-                                "monitorId": monitor, "projectId": project.id,
-                                "dedupeKey": dedupe_key,
-                                "destination": destination.as_str(), "severity": severity.as_str(),
-                                "text": text,
-                            });
-                            if destination == Destination::Nostr {
-                                let draft = watchdog_core::domain::AlertDraft {
-                                    id: id.clone(),
-                                    alert_class: watchdog_core::domain::AlertClass::TransportHealth,
-                                    incident_id: None,
-                                    monitor_id: monitor.clone(),
-                                    project_id: project.id.to_string(),
-                                    dedupe_key: dedupe_key.clone(),
-                                    destination,
-                                    severity,
-                                    text: notice_json["text"].as_str().unwrap_or("").to_string(),
-                                    envelope_json: None,
-                                    bind_error: None,
-                                };
-                                match watchdog_engine::seal_queued_envelope(get, &draft, now) {
-                                    Ok(json) => notice_json["envelope"] = json!(json),
-                                    Err(error) => {
-                                        bind_error = Some(error);
-                                        sealed.clear();
-                                        break;
-                                    }
+                // Health is not dispatch. A route that cannot bind or seal is
+                // skipped, and the next eligible healthy route is tried. A
+                // route that does enqueue is the only one used for this sample.
+                for destination in
+                    candidates(&channels, settings, get, &project.id, excluded, severity)
+                {
+                    let keys =
+                        match bound_notice_keys(settings, get, &project.id, destination, &base) {
+                            Ok(keys) => keys,
+                            Err(error) => {
+                                rejected.push(
+                                    json!({"destination": destination.as_str(), "error": error}),
+                                );
+                                bind_error = Some(error);
+                                continue;
+                            }
+                        };
+                    let mut sealed = Vec::new();
+                    let mut failed = None;
+                    for dedupe_key in keys {
+                        let id = next_id();
+                        let text = transport_notice(&TransportNotice {
+                            notice,
+                            capacity_subject: key == "capacity",
+                            label,
+                            subject,
+                            project: &project.display_name,
+                            now,
+                            alert_id: &id,
+                            via: display(destination),
+                            reading,
+                            capacity: &capacity,
+                            episode: &episode,
+                        });
+                        let mut notice_json = json!({
+                            "id": id,
+                            "monitorId": monitor, "projectId": project.id,
+                            "dedupeKey": dedupe_key,
+                            "destination": destination.as_str(), "severity": severity.as_str(),
+                            "text": text,
+                        });
+                        if destination == Destination::Nostr {
+                            let draft = watchdog_core::domain::AlertDraft {
+                                id: id.clone(),
+                                alert_class: watchdog_core::domain::AlertClass::TransportHealth,
+                                incident_id: None,
+                                monitor_id: monitor.clone(),
+                                project_id: project.id.to_string(),
+                                dedupe_key: dedupe_key.clone(),
+                                destination,
+                                severity,
+                                text: notice_json["text"].as_str().unwrap_or("").to_string(),
+                                envelope_json: None,
+                                bind_error: None,
+                            };
+                            match watchdog_engine::seal_queued_envelope(get, &draft, now) {
+                                Ok(json) => notice_json["envelope"] = json!(json),
+                                Err(error) => {
+                                    failed = Some(error);
+                                    sealed.clear();
+                                    break;
                                 }
                             }
-                            sealed.push(notice_json);
                         }
-                        if bind_error.is_none() {
-                            notices.extend(sealed);
-                            // One episode covers every recipient of this sample.
-                            // A bind error leaves it unnotified so a later valid
-                            // recipient list can still send, without queueing an
-                            // unbound row on each sample.
-                            episode.record_notice(notice);
-                        }
+                        sealed.push(notice_json);
                     }
-                    Err(error) => bind_error = Some(error),
+                    if let Some(error) = failed {
+                        rejected.push(json!({"destination": destination.as_str(), "error": error}));
+                        bind_error = Some(error);
+                        continue;
+                    }
+                    notices.extend(sealed);
+                    // One episode covers every recipient of this sample.
+                    // A bind error leaves it unnotified so a later valid
+                    // recipient list can still send, without queueing an
+                    // unbound row on each sample.
+                    episode.record_notice(notice);
+                    committed = Some(destination);
+                    bind_error = None;
+                    break;
                 }
             }
         }
@@ -556,12 +596,16 @@ pub(crate) fn assess(
         } else {
             channels.get_mut(key).expect("known transport")
         };
-        reading["independentChannel"] = json!(route.map(display));
+        let shown = if attempted { committed } else { preferred };
+        reading["independentChannel"] = json!(shown.map(display));
         reading["notificationBind"] = match bind_error {
             Some(error) => json!(error),
             None => Value::Null,
         };
-        reading["noIndependentHealthyChannel"] = json!(health.is_failure() && route.is_none());
+        if !rejected.is_empty() {
+            reading["rejectedRoutes"] = json!(rejected);
+        }
+        reading["noIndependentHealthyChannel"] = json!(health.is_failure() && preferred.is_none());
         reading["incidentOpen"] = json!(
             episode.opened || (health.is_failure() && episode.failing_samples >= threshold as u32)
         );
