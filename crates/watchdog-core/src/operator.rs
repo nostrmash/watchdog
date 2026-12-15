@@ -762,8 +762,7 @@ pub fn acceptance_word(specific: Option<&str>, overall: &str) -> &'static str {
     }
     // Native Marmot settles relay-accepted messages with an unobservable push
     // trigger once delivery accepts permanent push uncertainty.
-    if matches!(specific, Some("unobservable" | "push_unobservable"))
-        && overall == "relay_accepted"
+    if matches!(specific, Some("unobservable" | "push_unobservable")) && overall == "relay_accepted"
     {
         return "accepted";
     }
@@ -2403,11 +2402,7 @@ mod tests {
         );
         assert_eq!(acceptance_word(Some("unobservable"), "retrying"), "waiting");
         assert_eq!(
-            push_test_acceptance_word(
-                Some("relay_accepted"),
-                Some("unobservable"),
-                "retrying"
-            ),
+            push_test_acceptance_word(Some("relay_accepted"), Some("unobservable"), "retrying"),
             "accepted"
         );
     }
