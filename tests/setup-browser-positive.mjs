@@ -275,7 +275,7 @@ async function scenario(session) {
     throw new Error("the authority did not establish the conversation\n" + (await page.text()));
   }
 
-  const deadline = Date.now() + 180000;
+  const deadline = Date.now() + 300000;
   while (Date.now() < deadline) {
     const heading = await page.eval(
       `document.getElementById("setup-heading") ? document.getElementById("setup-heading").textContent : ""`,

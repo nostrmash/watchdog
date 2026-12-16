@@ -2455,14 +2455,19 @@ new_sqlite_classes = ["MarmotSender"]
     fs::write(&operational, config).unwrap();
     let storage_key = Keys::generate().secret_key().to_secret_hex();
     let catalog_seal = Keys::generate().secret_key().to_secret_hex();
+    let recipients = json!({
+        "positive-orders": recipient.keys().public_key().to_bech32().unwrap(),
+    });
     fs::write(
         scratch.0.join(".dev.vars"),
         format!(
             "OPERATOR_TOKEN={operator}\nMARMOT_OPERATOR_TOKEN={operator}\nMARMOT_STORAGE_KEY={storage_key}\n\
-             CATALOG_SEAL_KEY={catalog_seal}\nORDERS_BOT_NSEC={sender_nsec}\nTELEGRAM_CRITICAL_MODE=nostr_fallback\n\
-             TELEGRAM_BOT_TOKEN=local-fixture\nTELEGRAM_CHAT_IDS='{{\"positive-orders\":\"1\",\"orders\":\"1\"}}'\n",
+             CATALOG_SEAL_KEY={catalog_seal}\nORDERS_BOT_NSEC={sender_nsec}\nPROJECT_RECIPIENTS='{recipients}'\n\
+             TELEGRAM_CRITICAL_MODE=nostr_fallback\nTELEGRAM_BOT_TOKEN=local-fixture\n\
+             TELEGRAM_CHAT_IDS='{{\"positive-orders\":\"1\",\"orders\":\"1\"}}'\n",
             operator = POSITIVE_OPERATOR,
             sender_nsec = sender.secret_key().to_bech32().unwrap(),
+            recipients = recipients,
         ),
     )
     .unwrap();
@@ -2544,6 +2549,8 @@ new_sqlite_classes = ["MarmotSender"]
 
     let mut group_hex = String::new();
     let mut gossiped = false;
+    let mut republished_key = false;
+    let mut last_onboard_nudge = Instant::now() - Duration::from_secs(30);
     let started = Instant::now();
     while browser.try_wait().unwrap().is_none() {
         assert!(
@@ -2551,6 +2558,43 @@ new_sqlite_classes = ["MarmotSender"]
             "browser timed out\n{}",
             fs::read_to_string(&browser_err).unwrap_or_default()
         );
+        let _ = query(
+            "UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'",
+        );
+        tick(&worker_url);
+        if !republished_key && started.elapsed() > Duration::from_secs(12) && group_hex.is_empty() {
+            publish_key_package(&worker_dir, &relay.url, &scratch.0, &recipient).await;
+            republished_key = true;
+        }
+        if group_hex.is_empty() && last_onboard_nudge.elapsed() > Duration::from_secs(10) {
+            last_onboard_nudge = Instant::now();
+            let output = worker_request_auth(
+                &format!("{worker_url}/v1/operator/onboarding?project=positive-orders"),
+                None,
+                POSITIVE_OPERATOR,
+            );
+            if let Ok(onboarding) = serde_json::from_slice::<Value>(&output.stdout) {
+                let recipient_set = onboarding
+                    .get("recipientKey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.is_empty());
+                let authority = onboarding
+                    .get("conversationAuthority")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if recipient_set && authority != "established" {
+                    let _ = worker_request_auth(
+                        &format!("{worker_url}/v1/diagnostics/marmot/onboard"),
+                        Some(&json!({
+                            "projectId": "positive-orders",
+                            "operationId": "initial:positive-orders",
+                            "replace": false
+                        })),
+                        POSITIVE_OPERATOR,
+                    );
+                }
+            }
+        }
         let welcomes = query_relay(
             &worker_dir,
             &relay.url,
@@ -2595,12 +2639,6 @@ new_sqlite_classes = ["MarmotSender"]
             )
             .await;
             gossiped = true;
-        }
-        if gossiped {
-            let _ = query(
-                "UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'",
-            );
-            tick(&worker_url);
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
