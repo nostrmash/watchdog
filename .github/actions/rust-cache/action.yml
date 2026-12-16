@@ -10,7 +10,10 @@ inputs:
     description: Stable class for this operating system, architecture, toolchain, target, and profile.
     required: true
   workspaces:
-    description: Cargo workspace to target-directory mappings, one per line.
+    description: |
+      Cargo workspace to target-directory mappings, one per line.
+      The target directory is relative to that workspace, so a nested
+      crate is `crates/example -> target`, not a path from the repository root.
     required: false
     default: ". -> target"
   key:
@@ -50,8 +53,8 @@ runs:
         # for unchanged dependencies, and it avoids a new multi-gigabyte
         # entry on every build.
         add-job-id-key: "false"
-        # A failed test must not discard a completed dependency build.
-        # The cache stores dependency artifacts, not the test verdict.
-        cache-on-failure: "true"
+        # GitHub cache keys are immutable. A cancelled compile must not
+        # save a partial target, because that entry can never be replaced.
+        cache-on-failure: "false"
         cache-workspace-crates: "false"
         save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}

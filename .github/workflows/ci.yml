@@ -163,11 +163,11 @@ jobs:
       - name: Cache Rust dependencies
         uses: ./.github/actions/rust-cache
         with:
-          shared-key: msrv-1.91-1.94
+          shared-key: msrv-1.91-1.94-v2
           rustup-toolchain: "1.91.0"
           workspaces: |
             . -> target
-            crates/watchdog-marmot-worker -> crates/watchdog-marmot-worker/target
+            crates/watchdog-marmot-worker -> target
 
       - name: Main workspace on Rust 1.91
         env:
@@ -203,10 +203,10 @@ jobs:
       - name: Cache Rust dependencies
         uses: ./.github/actions/rust-cache
         with:
-          shared-key: wasm32-1.100-check
+          shared-key: wasm32-1.100-check-v2
           workspaces: |
             . -> target
-            probes/mdk-engine -> probes/mdk-engine/target
+            probes/mdk-engine -> target
 
       - name: Check and lint the operational Worker
         run: cargo clippy --locked -p watchdog-worker --target wasm32-unknown-unknown -- -D warnings
@@ -384,10 +384,10 @@ jobs:
       - name: Cache Rust dependencies
         uses: ./.github/actions/rust-cache
         with:
-          shared-key: host-1.100-release-marmot
+          shared-key: host-1.100-release-marmot-v2
           workspaces: |
             . -> target
-            crates/watchdog-marmot -> crates/watchdog-marmot/target
+            crates/watchdog-marmot -> target
 
       - name: Install Node
         uses: actions/setup-node@v7
@@ -474,11 +474,11 @@ jobs:
       - name: Cache Rust dependencies
         uses: ./.github/actions/rust-cache
         with:
-          shared-key: production-workers-1.100
+          shared-key: production-workers-1.100-v2
           key: worker-build-0.9.0
           workspaces: |
             . -> target
-            crates/watchdog-marmot-worker -> crates/watchdog-marmot-worker/target
+            crates/watchdog-marmot-worker -> target
 
       - name: Install pinned local runtime and build tool
         run: npm ci --prefix crates/watchdog-marmot-worker/worker
