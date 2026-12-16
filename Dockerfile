@@ -50,39 +50,10 @@ RUN cargo chef prepare --recipe-path /tmp/recipe-main.json
 FROM chef AS build
 COPY --from=planner /tmp/recipe-main.json /tmp/recipe-main.json
 RUN cargo chef cook --release --locked --package watchdog-native --recipe-path /tmp/recipe-main.json
-# The helper has its own lockfile, a patched SQLCipher package, and a
-# dev-dependency on the Worker workspace. Keep those real manifests and
-# compile only dummy sources here, so application edits do not rebuild
-# the helper's registry and git dependencies.
+# Build the helper from the real tree. A dummy core compiled into the helper
+# target directory is reused after the real sources are copied, and the release
+# binary then cannot see the core modules.
 COPY Cargo.toml Cargo.lock ./
-COPY crates/watchdog-core/Cargo.toml crates/watchdog-core/Cargo.toml
-COPY crates/watchdog-store/Cargo.toml crates/watchdog-store/Cargo.toml
-COPY crates/watchdog-engine/Cargo.toml crates/watchdog-engine/Cargo.toml
-COPY crates/watchdog-notify/Cargo.toml crates/watchdog-notify/Cargo.toml
-COPY crates/watchdog-native/Cargo.toml crates/watchdog-native/Cargo.toml
-COPY crates/watchdog-worker/Cargo.toml crates/watchdog-worker/Cargo.toml
-COPY crates/watchdog-marmot/Cargo.toml crates/watchdog-marmot/Cargo.lock crates/watchdog-marmot/
-COPY crates/watchdog-sqlcipher-compat crates/watchdog-sqlcipher-compat
-COPY crates/watchdog-marmot-worker/Cargo.toml crates/watchdog-marmot-worker/Cargo.toml
-COPY crates/watchdog-marmot-worker/interop/Cargo.toml crates/watchdog-marmot-worker/interop/Cargo.toml
-COPY crates/watchdog-marmot-worker/runtime/Cargo.toml crates/watchdog-marmot-worker/runtime/Cargo.toml
-COPY crates/watchdog-marmot-worker/storage/Cargo.toml crates/watchdog-marmot-worker/storage/Cargo.toml
-COPY crates/watchdog-marmot-worker/worker/Cargo.toml crates/watchdog-marmot-worker/worker/Cargo.toml
-# Cargo reads the helper dev-dependency manifests while checking the lockfile.
-# Those crates are not built for the release binary. Give each one an empty
-# library so the manifest loads, then compile only the helper binary.
-RUN mkdir -p crates/watchdog-marmot/src crates/watchdog-core/src \
-        crates/watchdog-marmot-worker/interop/src \
-        crates/watchdog-marmot-worker/runtime/src \
-        crates/watchdog-marmot-worker/storage/src \
-        crates/watchdog-marmot-worker/worker/src \
-    && printf 'fn main() {}\n' > crates/watchdog-marmot/src/main.rs \
-    && printf '\n' > crates/watchdog-core/src/lib.rs \
-    && printf '\n' > crates/watchdog-marmot-worker/interop/src/lib.rs \
-    && printf '\n' > crates/watchdog-marmot-worker/runtime/src/lib.rs \
-    && printf '\n' > crates/watchdog-marmot-worker/storage/src/lib.rs \
-    && printf '\n' > crates/watchdog-marmot-worker/worker/src/lib.rs \
-    && cargo build --release --locked --manifest-path crates/watchdog-marmot/Cargo.toml --bin watchdog-marmot
 COPY crates ./crates
 COPY migrations ./migrations
 COPY schema ./schema
