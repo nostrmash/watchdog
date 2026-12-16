@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+# A newer pull-request commit cancels the older run. A main push is left
+# running so a production deploy is not cancelled underneath itself.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   client-and-tools:
     runs-on: ubuntu-latest
@@ -35,6 +41,9 @@ jobs:
   rust:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -44,6 +53,11 @@ jobs:
         with:
           toolchain: "1.100.0"
           components: rustfmt, clippy
+
+      - name: Cache Rust dependencies
+        uses: ./.github/actions/rust-cache
+        with:
+          shared-key: host-1.100-dev-release
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -77,9 +91,10 @@ jobs:
         run: sh tests/runtime/setup-browser.sh native
 
       - name: Install cargo-deny and cargo-audit
-        run: |
-          cargo install cargo-deny --version 0.22.1 --locked
-          cargo install cargo-audit --version 0.23.0 --locked
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-deny@0.22.1,cargo-audit@0.23.0
+          fallback: none
 
       - name: Dependency policy
         run: |
@@ -96,6 +111,9 @@ jobs:
   coverage:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -106,8 +124,16 @@ jobs:
           toolchain: "1.100.0"
           components: llvm-tools
 
+      - name: Cache Rust dependencies
+        uses: ./.github/actions/rust-cache
+        with:
+          shared-key: host-1.100-llvm-cov
+
       - name: Install cargo-llvm-cov
-        run: cargo install cargo-llvm-cov --version 0.9.4 --locked
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-llvm-cov@0.9.4
+          fallback: none
 
       # Host line coverage of the main workspace. The wasm32-only Worker
       # handlers and D1 adapter are not compiled here; the workerd job runs
@@ -118,16 +144,30 @@ jobs:
   minimum-rust:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
       # RUSTUP_TOOLCHAIN overrides rust-toolchain.toml, so each step builds
-      # with the rust-version its manifest declares.
+      # with the rust-version its manifest declares. Install those compilers
+      # before the cache so the key includes them and cannot be restored
+      # into a stable 1.100 job.
       - name: Install the declared minimum toolchains
         run: |
           rustup toolchain install 1.91.0 1.94.0 --profile minimal \
             --target wasm32-unknown-unknown --component llvm-tools
+
+      - name: Cache Rust dependencies
+        uses: ./.github/actions/rust-cache
+        with:
+          shared-key: msrv-1.91-1.94
+          rustup-toolchain: "1.91.0"
+          workspaces: |
+            . -> target
+            crates/watchdog-marmot-worker -> crates/watchdog-marmot-worker/target
 
       - name: Main workspace on Rust 1.91
         env:
@@ -146,6 +186,9 @@ jobs:
   wasm-worker:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -156,6 +199,14 @@ jobs:
           toolchain: "1.100.0"
           targets: wasm32-unknown-unknown
           components: llvm-tools, clippy
+
+      - name: Cache Rust dependencies
+        uses: ./.github/actions/rust-cache
+        with:
+          shared-key: wasm32-1.100-check
+          workspaces: |
+            . -> target
+            probes/mdk-engine -> probes/mdk-engine/target
 
       - name: Check and lint the operational Worker
         run: cargo clippy --locked -p watchdog-worker --target wasm32-unknown-unknown -- -D warnings
@@ -173,16 +224,36 @@ jobs:
         include:
           - name: image
             runner: ubuntu-latest
+            platform: linux/amd64
+            cache-scope: watchdog-image-v1
           - name: image-arm64
             runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            cache-scope: watchdog-image-arm64-v1
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
       - name: Build the image
-        run: docker build -t nostr-watchdog:ci .
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          platforms: ${{ matrix.platform }}
+          tags: nostr-watchdog:ci
+          cache-from: type=gha,scope=${{ matrix.cache-scope }}
+          cache-to: type=gha,scope=${{ matrix.cache-scope }},mode=max,ignore-error=true
 
       - name: Boot, health, persistent state, and helper startup
         run: |
@@ -225,9 +296,24 @@ jobs:
           # This smoke test covers the packaged executables and volume only.
           # The native conversation test runs separately with the official recipient.
 
+      - name: Build the image test driver
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: image-test-driver
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          platforms: ${{ matrix.platform }}
+          tags: nostr-watchdog-test-driver:ci
+          cache-from: |
+            type=gha,scope=${{ matrix.cache-scope }}
+            type=gha,scope=${{ matrix.cache-scope }}-driver
+          cache-to: type=gha,scope=${{ matrix.cache-scope }}-driver,mode=max,ignore-error=true
+
       - name: Verify actual image conversation across container replacement
         run: |
-          docker build --target image-test-driver -t nostr-watchdog-test-driver:ci .
           driver=$(docker create nostr-watchdog-test-driver:ci)
           trap 'docker rm "$driver"' EXIT
           docker cp "$driver:/out/fixture_exchange" /tmp/watchdog-image-fixture
@@ -237,6 +323,9 @@ jobs:
   workerd:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -253,8 +342,14 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Cache Rust dependencies
+        uses: ./.github/actions/rust-cache
+        with:
+          shared-key: wasm32-1.100-workerd
+          key: worker-build-0.9.0
+
       - name: Install worker-build
-        run: cargo install worker-build --version 0.9.0 --locked
+        uses: ./.github/actions/worker-build
 
       - name: Workerd scheduled suite
         run: sh tests/runtime/worker-scheduled.sh
@@ -273,6 +368,9 @@ jobs:
   native-marmot:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -282,6 +380,14 @@ jobs:
         with:
           toolchain: "1.100.0"
           components: llvm-tools
+
+      - name: Cache Rust dependencies
+        uses: ./.github/actions/rust-cache
+        with:
+          shared-key: host-1.100-release-marmot
+          workspaces: |
+            . -> target
+            crates/watchdog-marmot -> crates/watchdog-marmot/target
 
       - name: Install Node
         uses: actions/setup-node@v7
@@ -344,6 +450,9 @@ jobs:
   cloudflare-marmot:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -360,10 +469,22 @@ jobs:
         with:
           node-version: "22"
 
+      # The production deploy build restores this same class after CI has
+      # saved it for the qualified commit's dependency set.
+      - name: Cache Rust dependencies
+        uses: ./.github/actions/rust-cache
+        with:
+          shared-key: production-workers-1.100
+          key: worker-build-0.9.0
+          workspaces: |
+            . -> target
+            crates/watchdog-marmot-worker -> crates/watchdog-marmot-worker/target
+
       - name: Install pinned local runtime and build tool
-        run: |
-          npm ci --prefix crates/watchdog-marmot-worker/worker
-          cargo install worker-build --version 0.9.0 --locked
+        run: npm ci --prefix crates/watchdog-marmot-worker/worker
+
+      - name: Install worker-build
+        uses: ./.github/actions/worker-build
 
       - name: Test the Marmot Worker workspace
         run: |

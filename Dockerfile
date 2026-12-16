@@ -1,16 +1,26 @@
 # Builds for the architecture of the build platform: linux/amd64 or linux/arm64.
 # Odin publishes a pinned compiler tarball for each. A build for any other
 # architecture stops here instead of linking a binary that cannot run.
-FROM rust:1.100.0-bookworm AS build
+#
+# cargo-chef cooks registry and git dependencies before application sources
+# are copied. A later source-only change reuses that layer. BuildKit keeps
+# the amd64 and arm64 caches separate in CI.
+FROM rust:1.100.0-bookworm AS chef
 WORKDIR /src
 RUN arch="$(dpkg --print-architecture)" \
     && case "$arch" in \
-         amd64) odin_sha256=c3c8b095621fd0c75f7f73e3a0829f1b4d45324225f20ba11ed8dc4da310a8ab ;; \
-         arm64) odin_sha256=99c43e9670a285901d6cfee5f56197b74c7d6f7c537b35ecba0c1b44ac2e4df8 ;; \
+         amd64) \
+           odin_sha256=c3c8b095621fd0c75f7f73e3a0829f1b4d45324225f20ba11ed8dc4da310a8ab; \
+           chef_asset=cargo-chef-x86_64-unknown-linux-gnu.tar.xz; \
+           chef_sha256=70ef940ef90d04d122f0176fdb8d6c39069191b484a1eaa29b327370c2e1c3c0 ;; \
+         arm64) \
+           odin_sha256=99c43e9670a285901d6cfee5f56197b74c7d6f7c537b35ecba0c1b44ac2e4df8; \
+           chef_asset=cargo-chef-aarch64-unknown-linux-gnu.tar.xz; \
+           chef_sha256=a47e13fba89c2895f5a5c3d0844acd2a5fd416eceb3a6f9dfb26e28155099f4e ;; \
          *) echo "unsupported architecture: $arch (linux/amd64 and linux/arm64 only)" >&2; exit 1 ;; \
        esac \
     && apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates clang curl \
+    && apt-get install -y --no-install-recommends ca-certificates clang curl xz-utils \
     && rm -rf /var/lib/apt/lists/* \
     && curl -fsSL -o /tmp/odin.tar.gz \
         "https://github.com/odin-lang/Odin/releases/download/dev-2026-10/odin-linux-${arch}-dev-2026-10.tar.gz" \
@@ -19,11 +29,34 @@ RUN arch="$(dpkg --print-architecture)" \
     && tar -xzf /tmp/odin.tar.gz -C /opt/odin --strip-components=1 \
     && rm /tmp/odin.tar.gz \
     && /opt/odin/odin version | tee /tmp/odin-version.txt \
-    && grep -E "dev-2026-10|84bc3fc" /tmp/odin-version.txt
+    && grep -E "dev-2026-10|84bc3fc" /tmp/odin-version.txt \
+    && curl -fsSL -o /tmp/cargo-chef.tar.xz \
+        "https://github.com/LukeMathWalker/cargo-chef/releases/download/v0.1.78/${chef_asset}" \
+    && echo "${chef_sha256}  /tmp/cargo-chef.tar.xz" | sha256sum -c - \
+    && mkdir -p /tmp/cargo-chef \
+    && tar -xJf /tmp/cargo-chef.tar.xz -C /tmp/cargo-chef --strip-components=1 \
+    && install -m 0755 /tmp/cargo-chef/cargo-chef /usr/local/cargo/bin/cargo-chef \
+    && rm -rf /tmp/cargo-chef /tmp/cargo-chef.tar.xz \
+    && cargo chef --version | grep -F "0.1.78"
 ENV PATH="/opt/odin:${PATH}"
 COPY rust-toolchain.toml ./
 # Install the LLVM tools for the project toolchain that builds the Marmot helper.
 RUN rustup component add llvm-tools
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path /tmp/recipe-main.json \
+    && (cd crates/watchdog-marmot \
+        && cargo chef prepare --recipe-path /tmp/recipe-marmot.json)
+
+FROM chef AS build
+COPY --from=planner /tmp/recipe-main.json /tmp/recipe-marmot.json /tmp/
+# Cook each workspace in its own directory. The Marmot helper is not a member
+# of the root workspace and has its own lockfile.
+RUN cargo chef cook --release --locked --package watchdog-native --recipe-path /tmp/recipe-main.json \
+    && mkdir -p crates/watchdog-marmot \
+    && (cd crates/watchdog-marmot \
+        && cargo chef cook --release --locked --tests --bin watchdog-marmot --recipe-path /tmp/recipe-marmot.json)
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY migrations ./migrations
