@@ -45,7 +45,7 @@ A hosted instance shares the Cloudflare account. The operator can see monitoring
 
 `prepare_backup` keeps the catalog document, a check-history count, and the schema ids. It drops a Marmot conversation and a cryptographic snapshot even when the caller still has both. The document does not include an `nsec`, a probe token, or MLS state. `backup_document` is version 1. `restore_backup` reads that document and writes nothing. `restore_isolated` writes the accepted catalog to the caller's own target after that check. A document that still carries a conversation or a snapshot is refused, and the refusal does not echo the payload. Version 2 (`watchdog-hosted backup` and `restore`) copies the retained operational rows into another SQLite file, checks a SHA-256 tag, and leaves monitoring unpublished. The procedure is [hosted-recovery.md](hosted-recovery.md).
 
-`check_upgrade` returns pending migration ids when the applied list is a prefix of the binary's list. It does not apply SQL. A gap, a duplicate, an empty id, or an id the binary does not list is `schema_unsupported`. Asking the check to restore a snapshot is refused.
+`check_upgrade` returns pending migration ids when the applied list is a prefix of the binary's list. It does not apply SQL. A gap, a duplicate, an empty id, or an id the binary does not list is `schema_unsupported`. Asking the check to restore a snapshot is refused. `watchdog-hosted upgrade --execute --database` applies the named prefix to that SQLite file and records each id only after its statement commits.
 
 Restoring a Marmot conversation is refused. Recovery is a new onboarding. A stale cryptographic snapshot is not copied onto a live object. The hosted process still refuses the credential backup and recovery routes.
 

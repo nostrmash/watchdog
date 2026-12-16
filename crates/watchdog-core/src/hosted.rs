@@ -1024,6 +1024,21 @@ impl HostedLedger {
         execute_upgrade(plan, record, binary, restore_snapshot)
     }
 
+    pub fn apply_schema(
+        &mut self,
+        plan: &ProvisionPlan,
+        binary: &[(&str, &str)],
+        target: &mut dyn SchemaTarget,
+        restore_snapshot: bool,
+    ) -> Result<UpgradeCheck, String> {
+        let record = self
+            .stacks
+            .iter_mut()
+            .find(|item| item.customer_id == plan.customer_id)
+            .ok_or_else(|| "the stack is not in this ledger".to_string())?;
+        apply_customer_schema(plan, record, binary, target, restore_snapshot)
+    }
+
     fn remember(&mut self, record: StackRecord) {
         if let Some(existing) = self
             .stacks
@@ -1200,6 +1215,67 @@ pub fn execute_upgrade(
         return Ok(check);
     }
     record.schema.extend(check.pending.iter().cloned());
+    check.applies = true;
+    check.restores_cryptographic_state = false;
+    Ok(check)
+}
+
+/// Reads the ids already committed and applies one migration statement.
+///
+/// `applied_ids` is the database ledger, not the stack record. `apply_migration`
+/// commits that id only when its SQL succeeds.
+pub trait SchemaTarget {
+    fn applied_ids(&mut self) -> Result<Vec<String>, String>;
+    fn apply_migration(&mut self, id: &str, sql: &str) -> Result<(), String>;
+}
+
+/// Applies each pending migration on the customer database, then records that
+/// id. A failed statement leaves later ids off the stack record. A snapshot is
+/// not restored. `applies` is true only after SQL ran.
+pub fn apply_customer_schema(
+    plan: &ProvisionPlan,
+    record: &mut StackRecord,
+    binary: &[(&str, &str)],
+    target: &mut dyn SchemaTarget,
+    restore_snapshot: bool,
+) -> Result<UpgradeCheck, String> {
+    fence_plan(plan)?;
+    if record.customer_id != plan.customer_id {
+        return Err("the stack belongs to a different customer".into());
+    }
+    if !record.applied {
+        return Err("the stack is not applied".into());
+    }
+    for resource in &record.resources {
+        fence_resource(resource)?;
+    }
+    if restore_snapshot {
+        return Err("A stale cryptographic snapshot is not copied onto a live object.".into());
+    }
+    let ids: Vec<&str> = binary.iter().map(|(id, _)| *id).collect();
+    let applied_owned = target.applied_ids()?;
+    let applied_refs: Vec<&str> = applied_owned.iter().map(String::as_str).collect();
+    let mut check = check_upgrade(&applied_refs, &ids, restore_snapshot)?;
+    if check.pending.is_empty() {
+        record.schema = applied_owned;
+        return Ok(check);
+    }
+    let pending = check.pending.clone();
+    let mut statements = Vec::with_capacity(pending.len());
+    for id in &pending {
+        let sql = binary
+            .iter()
+            .find(|(name, _)| name == id)
+            .map(|(_, sql)| *sql)
+            .filter(|sql| !sql.trim().is_empty())
+            .ok_or_else(|| "schema_unsupported".to_string())?;
+        statements.push((id.clone(), sql));
+    }
+    record.schema = applied_owned;
+    for (id, sql) in &statements {
+        target.apply_migration(id, sql)?;
+        record.schema.push(id.clone());
+    }
     check.applies = true;
     check.restores_cryptographic_state = false;
     Ok(check)
@@ -1843,6 +1919,31 @@ mod tests {
     use crate::url_policy::{is_blocked_address, resolved_addresses_allowed};
     use std::net::{IpAddr, Ipv4Addr};
 
+    struct RecordingSchema {
+        applied: Vec<String>,
+        fail: Option<&'static str>,
+        calls: u32,
+    }
+
+    impl SchemaTarget for RecordingSchema {
+        fn applied_ids(&mut self) -> Result<Vec<String>, String> {
+            self.calls = self.calls.saturating_add(1);
+            Ok(self.applied.clone())
+        }
+
+        fn apply_migration(&mut self, id: &str, sql: &str) -> Result<(), String> {
+            self.calls = self.calls.saturating_add(1);
+            if sql.is_empty() {
+                return Err("schema_unsupported".into());
+            }
+            if self.fail == Some(id) {
+                return Err(format!("migration {id} was not applied"));
+            }
+            self.applied.push(id.to_string());
+            Ok(())
+        }
+    }
+
     fn catalog(plan: &ProvisionPlan, kind: &str, extra: &str) -> String {
         let sender = plan
             .credentials
@@ -2431,6 +2532,45 @@ mod tests {
         destroy_provision(&plan, &record, &mut account, true).unwrap();
         assert_eq!(account.deletes, 3);
         assert_eq!(account.resource_count(), 0);
+    }
+
+    #[test]
+    fn a_customer_upgrade_applies_sql_and_stops_when_a_statement_fails() {
+        let plan = plan_provision("ada", "Ada").unwrap();
+        let mut account = MemoryAccount::default();
+        let mut record = execute_provision(&plan, &mut account).unwrap();
+        let binary = [
+            ("0001_init", "create one"),
+            ("0002_hardening", "create two"),
+        ];
+        let mut target = RecordingSchema {
+            applied: Vec::new(),
+            fail: Some("0002_hardening"),
+            calls: 0,
+        };
+        let error =
+            apply_customer_schema(&plan, &mut record, &binary, &mut target, false).unwrap_err();
+        assert!(error.contains("0002_hardening"), "{error}");
+        assert_eq!(record.schema, vec!["0001_init"]);
+        assert_eq!(target.applied, vec!["0001_init"]);
+
+        target.fail = None;
+        let applied =
+            apply_customer_schema(&plan, &mut record, &binary, &mut target, false).unwrap();
+        assert!(applied.applies);
+        assert!(!applied.restores_cryptographic_state);
+        assert_eq!(record.schema, vec!["0001_init", "0002_hardening"]);
+        let again = apply_customer_schema(&plan, &mut record, &binary, &mut target, false).unwrap();
+        assert!(!again.applies);
+        assert!(apply_customer_schema(&plan, &mut record, &binary, &mut target, true).is_err());
+        assert_eq!(record.schema.len(), 2);
+
+        let mut blocked = plan.clone();
+        blocked.d1_name = "nostr-watchdog".to_string();
+        let calls = target.calls;
+        assert!(apply_customer_schema(&blocked, &mut record, &binary, &mut target, false).is_err());
+        assert_eq!(target.calls, calls);
+        assert_eq!(record.schema.len(), 2);
     }
 
     #[test]

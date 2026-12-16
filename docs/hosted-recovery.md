@@ -38,6 +38,8 @@ The backup schema has to be a non-empty prefix of the binary's migration list. P
 
 `plan_upgrade` remains the prefix comparison. `check_upgrade` is the one a hosted restore uses.
 
+`watchdog-hosted upgrade --execute --database <file> --schema <ids>` applies those statements. `--schema` has to be a leading prefix of this binary's migrations, in order. The ids already committed in that file are the applied list. Each pending statement runs in its own transaction with the insert into `schema_migrations`. A failed statement leaves that id and every later id unrecorded, and the stack record keeps the ids that committed. `applies` is true only after SQL ran. The command refuses a file named for the production installation. Without `--execute` it prints the pending count and writes nothing. Without `--database` it does not record ids.
+
 ## Catalog and credentials
 
 The catalog document can move to another database of the same customer because it names issued ids, not key material. Importing it is the normal catalog publish path, after `restore_backup` has accepted the document. This dry run does not publish it.

@@ -16,6 +16,41 @@ use watchdog_core::domain::{check_result, Notice};
 use watchdog_core::transition::{transition, TransitionInput};
 
 #[test]
+fn a_hosted_migration_commits_its_id_only_when_the_sql_succeeds() {
+    let path = std::env::temp_dir().join(format!(
+        "watchdog-migrate-{}-{}.sqlite",
+        std::process::id(),
+        "0001"
+    ));
+    let _ = std::fs::remove_file(&path);
+    assert!(read_migration_ids(&path).unwrap().is_empty());
+    let (id, sql) = crate::schema::MIGRATIONS[0];
+    apply_hosted_migration(&path, id, sql).unwrap();
+    assert_eq!(read_migration_ids(&path).unwrap(), vec![id.to_string()]);
+    let conn = Connection::open(&path).unwrap();
+    let table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'monitor_state'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .unwrap()
+        .unwrap_or(false);
+    assert!(table);
+    drop(conn);
+    apply_hosted_migration(&path, id, sql).unwrap();
+    assert_eq!(read_migration_ids(&path).unwrap().len(), 1);
+    assert!(apply_hosted_migration(&path, "0002_hardening", "NOT SQL").is_err());
+    assert_eq!(read_migration_ids(&path).unwrap(), vec![id.to_string()]);
+    let production = path.with_file_name("nostr-watchdog");
+    assert!(read_migration_ids(&production).is_err());
+    assert!(apply_hosted_migration(&production, id, sql).is_err());
+    assert!(!production.exists());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn an_unknown_ledger_id_is_refused_before_startup_writes_a_migration() {
     let store = SqliteStore::memory().unwrap();
     let version = crate::schema::SCHEMA_VERSION;
