@@ -5,7 +5,9 @@
 # cargo-chef cooks registry and git dependencies before application sources
 # are copied. A later source-only change reuses that layer. BuildKit keeps
 # the amd64 and arm64 caches separate in CI.
-FROM rust:1.100.0-bookworm AS chef
+# The bases are the Docker Official Images on public ECR, so a build does not
+# request a Docker Hub token.
+FROM public.ecr.aws/docker/library/rust:1.100.0-bookworm AS chef
 WORKDIR /src
 RUN arch="$(dpkg --print-architecture)" \
     && case "$arch" in \
@@ -73,7 +75,7 @@ FROM scratch AS image-test-driver
 COPY --from=image-test-driver-build /out/fixture_exchange /out/fixture_exchange
 ENTRYPOINT ["/out/fixture_exchange"]
 
-FROM debian:bookworm-slim
+FROM public.ecr.aws/docker/library/debian:bookworm-slim
 LABEL org.opencontainers.image.title="Watchdog" \
     org.opencontainers.image.description="Infrastructure monitoring with encrypted Nostr alerts." \
     org.opencontainers.image.source="https://github.com/nostrmash/watchdog" \
