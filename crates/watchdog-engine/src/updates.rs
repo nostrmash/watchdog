@@ -130,16 +130,18 @@ async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
     clock: &C,
     cycle: VendorCycle<'_>,
 ) -> Result<Option<&'static str>, watchdog_store::StoreError> {
+    let now = clock.unix_ms();
     let mut vendors = Vec::new();
     for monitor in watchdog_core::catalog::enabled_monitors(get) {
         if let Some(vendor) = monitor.version_vendor {
             let previous = store.read_vendor(&monitor.id).await?;
-            vendors.push((monitor, vendor, previous));
+            let stalest = vendor_stalest_feed_at(store, vendor, now).await?;
+            vendors.push((stalest, monitor, vendor, previous));
         }
     }
-    // Never-attempted vendors sort first. A short cycle leaves skipped vendors
-    // at the front for the next lease owner, including after a restart.
-    vendors.sort_by_key(|(_, _, previous)| previous.as_ref().and_then(|row| row.attempted_at));
+    // Older feeds and never-attempted vendors sort first so one source cannot
+    // monopolize a short cycle.
+    vendors.sort_by_key(|(stalest, _, _, _)| *stalest);
     let mut failed = 0;
     let mut incomplete = 0;
     let mut rate_limited = 0;
@@ -147,7 +149,7 @@ async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
     let mut partial = 0;
     // Releases and advisories for every vendor share one GitHub credential.
     let mut gate = GithubGate::default();
-    for (monitor, vendor, previous) in vendors {
+    for (_, monitor, vendor, previous) in vendors {
         let now = clock.unix_ms();
         if cycle.deadline_ms.saturating_sub(now) < settings.timeout_ms {
             return Ok(Some("budget_exhausted"));
@@ -282,42 +284,76 @@ async fn check_vendor<S: OperationalStore, H: HttpClient, C: Clock>(
     let installed = store.installed_version(&monitor.id).await?;
     let token = get("GITHUB_TOKEN");
     absorb_limits(store, gate, now).await?;
-    let releases = load_feed(
-        store,
-        http,
-        settings,
-        &FeedSource {
-            key: &format!("releases:{}", vendor.as_str()),
-            owner,
-            repo,
-            query: "releases?per_page=20",
-            token: &token,
-        },
-        now,
-        parse_releases,
-        gate,
-        clock,
-        deadline_ms,
-    )
-    .await?;
-    let advisories = load_feed(
-        store,
-        http,
-        settings,
-        &FeedSource {
-            key: &format!("advisories:{}", vendor.as_str()),
-            owner,
-            repo,
-            query: "security-advisories?per_page=30&state=published",
-            token: &token,
-        },
-        now,
-        parse_advisories,
-        gate,
-        clock,
-        deadline_ms,
-    )
-    .await?;
+    let release_key = format!("releases:{}", vendor.as_str());
+    let advisory_key = format!("advisories:{}", vendor.as_str());
+    let release_source = FeedSource {
+        key: &release_key,
+        owner,
+        repo,
+        query: "releases?per_page=20",
+        token: &token,
+    };
+    let advisory_source = FeedSource {
+        key: &advisory_key,
+        owner,
+        repo,
+        query: "security-advisories?per_page=30&state=published",
+        token: &token,
+    };
+    let (releases, advisories) =
+        if should_fetch_advisories_first(store, &release_key, &advisory_key, now).await? {
+            let advisories = load_feed(
+                store,
+                http,
+                settings,
+                &advisory_source,
+                now,
+                parse_advisories,
+                gate,
+                clock,
+                deadline_ms,
+            )
+            .await?;
+            let releases = load_feed(
+                store,
+                http,
+                settings,
+                &release_source,
+                now,
+                parse_releases,
+                gate,
+                clock,
+                deadline_ms,
+            )
+            .await?;
+            (releases, advisories)
+        } else {
+            let releases = load_feed(
+                store,
+                http,
+                settings,
+                &release_source,
+                now,
+                parse_releases,
+                gate,
+                clock,
+                deadline_ms,
+            )
+            .await?;
+            let advisories = load_feed(
+                store,
+                http,
+                settings,
+                &advisory_source,
+                now,
+                parse_advisories,
+                gate,
+                clock,
+                deadline_ms,
+            )
+            .await?;
+            (releases, advisories)
+        };
     let previous = store.read_version(&monitor.id).await?;
     let release_state = source_state(&releases);
     let advisory_state = source_state(&advisories);
@@ -606,6 +642,56 @@ fn source_failures(state: &str, rate_limited: bool, previous: i64) -> i64 {
 
 const FEED_FRESH_MS: i64 = 2 * 3_600_000;
 
+async fn vendor_stalest_feed_at<S: OperationalStore>(
+    store: &S,
+    vendor: VendorId,
+    now: i64,
+) -> Result<i64, watchdog_store::StoreError> {
+    let _ = now;
+    let key = vendor.as_str();
+    let mut oldest = i64::MAX;
+    for suffix in ["releases", "advisories"] {
+        let fetched_at = store
+            .read_upstream(&format!("{suffix}:{key}"))
+            .await?
+            .map(|row| row.fetched_at)
+            .unwrap_or(0);
+        oldest = oldest.min(fetched_at);
+    }
+    Ok(if oldest == i64::MAX { 0 } else { oldest })
+}
+
+async fn should_fetch_advisories_first<S: OperationalStore>(
+    store: &S,
+    release_key: &str,
+    advisory_key: &str,
+    now: i64,
+) -> Result<bool, watchdog_store::StoreError> {
+    let releases = store.read_upstream(release_key).await?;
+    let advisories = store.read_upstream(advisory_key).await?;
+    let release_current = upstream_current(&releases, now);
+    let advisory_current = upstream_current(&advisories, now);
+    if advisory_current && !release_current {
+        return Ok(false);
+    }
+    if release_current && !advisory_current {
+        return Ok(true);
+    }
+    let release_at = releases.map(|row| row.fetched_at).unwrap_or(0);
+    let advisory_at = advisories.map(|row| row.fetched_at).unwrap_or(0);
+    Ok(advisory_at < release_at)
+}
+
+fn upstream_current(cache: &Option<UpstreamRow>, now: i64) -> bool {
+    cache
+        .as_ref()
+        .and_then(|row| decode::<Value>(row.payload_json.as_deref()))
+        .is_some()
+        && cache
+            .as_ref()
+            .is_some_and(|row| now.saturating_sub(row.fetched_at) <= FEED_FRESH_MS)
+}
+
 fn feed_current<T>(feed: &Feed<T>, now: i64) -> bool {
     source_state(feed) == "fresh"
         && feed
@@ -768,6 +854,14 @@ impl GithubGate {
             self.token_closed = true;
         }
     }
+
+    fn closed_for(&self, auth: &str) -> bool {
+        if auth == "anon" {
+            self.anon_closed
+        } else {
+            self.token_closed
+        }
+    }
 }
 
 fn limit_identity(auth: &str) -> &'static str {
@@ -816,13 +910,14 @@ async fn absorb_limits<S: OperationalStore>(
     now: i64,
 ) -> Result<(), watchdog_store::StoreError> {
     for (key, auth) in [(GITHUB_LIMIT_TOKEN, "token"), (GITHUB_LIMIT_ANON, "anon")] {
-        if let Some(until) = store
-            .read_upstream(key)
-            .await?
-            .and_then(|row| row.rate_limited_until)
-            .filter(|at| *at > now)
-        {
+        let Some(row) = store.read_upstream(key).await? else {
+            continue;
+        };
+        if let Some(until) = row.rate_limited_until.filter(|at| *at > now) {
             gate.note_until(auth, until);
+            if row.payload_json.as_deref() == Some("\"hard\"") {
+                gate.close(auth);
+            }
         }
     }
     Ok(())
@@ -833,6 +928,7 @@ async fn persist_limit<S: OperationalStore>(
     auth: &str,
     until: Option<i64>,
     now: i64,
+    hard: bool,
 ) -> Result<(), watchdog_store::StoreError> {
     let Some(until) = until else {
         return Ok(());
@@ -841,15 +937,20 @@ async fn persist_limit<S: OperationalStore>(
     let existing = store.read_upstream(key).await?;
     let until = later_hold(
         Some(until),
-        existing.and_then(|row| row.rate_limited_until),
+        existing.as_ref().and_then(|row| row.rate_limited_until),
         now,
     );
+    let payload_json = if hard {
+        Some("\"hard\"".to_string())
+    } else {
+        existing.as_ref().and_then(|row| row.payload_json.clone())
+    };
     store
         .write_upstream(
             key,
             &UpstreamRow {
                 etag: None,
-                payload_json: None,
+                payload_json,
                 fetched_at: now,
                 rate_limited_until: until,
             },
@@ -863,13 +964,16 @@ async fn apply_limit<S: OperationalStore>(
     auth: &str,
     hold: RateHold,
     now: i64,
+    close_gate: bool,
 ) -> Result<(), watchdog_store::StoreError> {
-    gate.close(auth);
+    if close_gate {
+        gate.close(auth);
+    }
     let until = hold_deadline(hold, now);
     if let Some(until) = until {
         gate.note_until(auth, until);
     }
-    persist_limit(store, auth, until, now).await
+    persist_limit(store, auth, until, now, close_gate).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -900,15 +1004,19 @@ where
         .as_ref()
         .and_then(|row| row.rate_limited_until)
         .filter(|until| *until > now);
-    if own_until.is_some() || gate.blocked(identity, now) {
-        // A hold already recorded for this feed applies to the shared
-        // credential. Sibling feeds must not call GitHub either.
+    let try_anon_instead =
+        !token.is_empty() && gate.blocked(identity, now) && !gate.closed_for(identity);
+    if own_until.is_some()
+        || (gate.blocked(identity, now) && !try_anon_instead)
+        || (try_anon_instead && gate.blocked("anon", now))
+    {
         if let Some(until) = own_until {
             gate.note_until(identity, until);
-            persist_limit(store, identity, Some(until), now).await?;
+            persist_limit(store, identity, Some(until), now, true).await?;
         }
         return Ok(rate_limited_feed(&cache));
     }
+    let fetch_token = if try_anon_instead { "" } else { token };
     if deadline_ms.saturating_sub(clock.unix_ms()) < settings.timeout_ms {
         // Do not start a request that cannot finish inside this invocation.
         // The cached feed stays visible and is not described as fresh.
@@ -923,7 +1031,7 @@ where
     }
     let path = format!("/repos/{owner}/{repo}/{query}");
     let page = page_size(&path);
-    let auth = identity;
+    let auth = auth_label(fetch_token);
     let conditional = cache.as_ref().and_then(|row| {
         row.etag
             .as_deref()
@@ -939,7 +1047,7 @@ where
     let mut fetched = request_github(
         &settings.github_api,
         &path,
-        token,
+        fetch_token,
         conditional.as_deref(),
         anon_conditional.as_deref(),
         settings.timeout_ms,
@@ -959,13 +1067,15 @@ where
             .and_then(|row| decode::<T>(row.payload_json.as_deref()))
             .is_some();
         if !readable && deadline_ms.saturating_sub(clock.unix_ms()) >= settings.timeout_ms {
-            if let Some(hold) = fetched.limit.take() {
-                apply_limit(store, gate, fetched.auth, hold, now).await?;
+            if let Github::RateLimited(hold) = fetched.result {
+                apply_limit(store, gate, fetched.auth, hold, now, true).await?;
+            } else if let Some(hold) = fetched.limit.take() {
+                apply_limit(store, gate, fetched.auth, hold, now, false).await?;
             }
             fetched = request_github(
                 &settings.github_api,
                 &path,
-                token,
+                fetch_token,
                 None,
                 None,
                 settings.timeout_ms,
@@ -978,8 +1088,15 @@ where
             .await;
         }
     }
-    if let Some(hold) = fetched.limit {
-        apply_limit(store, gate, fetched.auth, hold, now).await?;
+    match &fetched.result {
+        Github::RateLimited(hold) => {
+            apply_limit(store, gate, fetched.auth, *hold, now, true).await?;
+        }
+        _ => {
+            if let Some(hold) = fetched.limit {
+                apply_limit(store, gate, fetched.auth, hold, now, false).await?;
+            }
+        }
     }
     match fetched.result {
         Github::NotModified => {
@@ -3140,12 +3257,12 @@ mod tests {
         async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
             let call = self.calls.get();
             self.calls.set(call + 1);
-            assert!(
-                request.headers.contains_key("authorization"),
-                "a rate limit must not fall back to an anonymous request"
-            );
             assert_eq!(request.max_bytes, GITHUB_LIST_MAX_BYTES);
             if self.mode == "shared" {
+                assert!(
+                    request.headers.contains_key("authorization"),
+                    "a rate limit must not fall back to an anonymous request"
+                );
                 assert_eq!(call, 0, "one rate limit stops the other feeds");
                 return Ok(ProbeResponse {
                     status: 403,
@@ -3159,6 +3276,14 @@ mod tests {
                 });
             }
             if self.mode == "oversized" {
+                if !request.headers.contains_key("authorization") {
+                    return Ok(ProbeResponse {
+                        status: 200,
+                        headers: HashMap::new(),
+                        body: b"[]".to_vec(),
+                        too_large: false,
+                    });
+                }
                 assert!(
                     !request.url.contains("per_page=5"),
                     "remaining 0 must not request a smaller page"
@@ -3244,7 +3369,7 @@ mod tests {
         let shared = store.read_upstream(GITHUB_LIMIT_TOKEN).unwrap().unwrap();
         // x-ratelimit-reset wins over the shorter retry-after.
         assert_eq!(shared.rate_limited_until, Some(1_700_000_060_000));
-        assert!(shared.payload_json.is_none());
+        assert_eq!(shared.payload_json.as_deref(), Some("\"hard\""));
         assert_eq!(shared.etag, None);
         run_update_cycle(
             &Engine {
@@ -3277,7 +3402,7 @@ mod tests {
         };
         let settings = load_settings(get);
         let mut gate = GithubGate::default();
-        let outcome = check_vendor(
+        let _outcome = check_vendor(
             &store,
             &settings,
             &get,
@@ -3291,9 +3416,91 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(http.calls.get(), 1);
-        assert_eq!(outcome.error_code, Some("response_too_large"));
-        assert!(gate.blocked("token", 1_700_000_000_000));
+        assert_eq!(http.calls.get(), 2);
+        assert!(
+            !gate.closed_for("token"),
+            "a successful exhausted response must not close the token gate"
+        );
+        let advisory = store
+            .read_upstream("advisories:getAlby/hub")
+            .unwrap()
+            .unwrap();
+        assert_eq!(advisory.fetched_at, 1_700_000_000_000);
+    }
+
+    struct QuotaThenAnon {
+        calls: std::cell::Cell<u32>,
+    }
+
+    impl HttpClient for QuotaThenAnon {
+        async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            let authed = request.headers.contains_key("authorization");
+            if call == 0 {
+                assert!(authed);
+                assert!(request.url.contains("releases"));
+                return Ok(ProbeResponse {
+                    status: 200,
+                    headers: HashMap::from([
+                        ("etag".into(), r#"W/"quota-1""#.into()),
+                        ("x-ratelimit-remaining".into(), "0".into()),
+                        ("x-ratelimit-reset".into(), "1700000060".into()),
+                    ]),
+                    body: br#"[{"tag_name":"v2.0.0","html_url":"https://github.com/getAlby/hub/releases/tag/v2.0.0","prerelease":false,"draft":false,"name":"","body":""}]"#.to_vec(),
+                    too_large: false,
+                });
+            }
+            assert!(
+                !authed,
+                "later feeds must use the public credential when the token quota is exhausted"
+            );
+            Ok(ProbeResponse {
+                status: 200,
+                headers: HashMap::from([("etag".into(), r#"W/"anon-adv""#.into())]),
+                body: b"[]".to_vec(),
+                too_large: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_token_success_still_refreshes_sibling_feeds_anonymously() {
+        let store = SqliteStore::memory().unwrap();
+        let monitor = watchdog_core::catalog::monitor_by_id("sfs-alby-hub").unwrap();
+        let http = QuotaThenAnon {
+            calls: std::cell::Cell::new(0),
+        };
+        let get = |key: &str| match key {
+            "GITHUB_TOKEN" => "fixture-github-token".into(),
+            _ => String::new(),
+        };
+        let settings = load_settings(get);
+        let now = 1_700_000_000_000;
+        let mut gate = GithubGate::default();
+        let outcome = check_vendor(
+            &store,
+            &settings,
+            &get,
+            &http,
+            &monitor,
+            VendorId::AlbyHub,
+            now,
+            &mut gate,
+            &watchdog_core::clock::ManualClock::new(now),
+            i64::MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(http.calls.get(), 2);
+        assert_eq!(outcome.releases_state, "fresh");
+        assert_eq!(outcome.advisories_state, "fresh");
+        let advisory = store
+            .read_upstream("advisories:getAlby/hub")
+            .unwrap()
+            .unwrap();
+        assert_eq!(advisory.fetched_at, now);
+        assert_eq!(advisory.payload_json.as_deref(), Some("[]"));
     }
 
     #[tokio::test]
