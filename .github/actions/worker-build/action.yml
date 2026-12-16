@@ -1,0 +1,17 @@
+name: Pinned worker-build
+description: |
+  Use worker-build 0.9.0 from the Rust dependency cache when that exact
+  version is already present. Otherwise install it from crates.io with
+  --locked. The binary is the upstream crate, not a third-party rebuild.
+
+runs:
+  using: composite
+  steps:
+    - name: Install worker-build 0.9.0
+      shell: bash
+      run: |
+        set -eu
+        if ! command -v worker-build >/dev/null 2>&1 || [ "$(worker-build --version)" != "0.9.0" ]; then
+          cargo install worker-build --version 0.9.0 --locked --force
+        fi
+        test "$(worker-build --version)" = "0.9.0"

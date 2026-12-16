@@ -13,3 +13,5 @@ src
 !README.md
 .dev.vars
 .setup-secrets.json
+.env
+**/.env

@@ -1,0 +1,57 @@
+name: Rust dependency cache
+description: |
+  Restore compiled dependency artifacts for one compatible build class.
+  Cache keys stay separate across operating system, architecture, toolchain,
+  target, and the shared-key passed by the job. Fork pull requests can
+  restore a trusted cache but cannot save one.
+
+inputs:
+  shared-key:
+    description: Stable class for this operating system, architecture, toolchain, target, and profile.
+    required: true
+  workspaces:
+    description: Cargo workspace to target-directory mappings, one per line.
+    required: false
+    default: ". -> target"
+  key:
+    description: Extra key segment, such as a pinned helper version.
+    required: false
+    default: ""
+  rustup-toolchain:
+    description: Toolchain used to compute the cache key. Empty uses the default.
+    required: false
+    default: ""
+
+outputs:
+  cache-hit:
+    description: True when the exact dependency cache was restored.
+    value: ${{ steps.cache.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Select the cache toolchain
+      if: inputs.rustup-toolchain != ''
+      shell: bash
+      env:
+        SELECTED_TOOLCHAIN: ${{ inputs.rustup-toolchain }}
+      run: printf 'RUSTUP_TOOLCHAIN=%s\n' "$SELECTED_TOOLCHAIN" >> "$GITHUB_ENV"
+
+    - name: Restore Rust dependencies
+      id: cache
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        prefix-key: v1-watchdog
+        shared-key: ${{ inputs.shared-key }}-${{ runner.os }}-${{ runner.arch }}
+        key: ${{ inputs.key }}
+        workspaces: ${{ inputs.workspaces }}
+        # A stable key keeps one dependency cache per class. GitHub does not
+        # let a later run overwrite an existing key, which is what we want
+        # for unchanged dependencies, and it avoids a new multi-gigabyte
+        # entry on every build.
+        add-job-id-key: "false"
+        # A failed test must not discard a completed dependency build.
+        # The cache stores dependency artifacts, not the test verdict.
+        cache-on-failure: "true"
+        cache-workspace-crates: "false"
+        save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
