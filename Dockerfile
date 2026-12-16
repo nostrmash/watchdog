@@ -60,11 +60,14 @@ COPY --from=planner /tmp/recipe-main.json /tmp/recipe-marmot.json /tmp/
 # Cook each workspace in its own directory. The Marmot helper is not a member
 # of the root workspace and has its own lockfile.
 RUN cargo chef cook --release --locked --package watchdog-native --recipe-path /tmp/recipe-main.json
-# The helper's dev-dependency on the Worker interop crate is not part of the
-# release binary. Cooking --tests asks for that crate before its manifest exists.
+# Lay out the helper skeleton without compiling it. The SQLCipher adapter is a
+# patch whose package name is libsqlite3-sys, which the skeleton does not keep,
+# so the real adapter is restored before the dependency build.
 RUN mkdir -p crates/watchdog-marmot \
     && cd crates/watchdog-marmot \
-    && cargo chef cook --release --locked --bin watchdog-marmot --recipe-path /tmp/recipe-marmot.json
+    && cargo chef cook --release --locked --bin watchdog-marmot --recipe-path /tmp/recipe-marmot.json --no-build
+COPY crates/watchdog-sqlcipher-compat crates/watchdog-sqlcipher-compat
+RUN cargo build --release --locked --manifest-path crates/watchdog-marmot/Cargo.toml --bin watchdog-marmot
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY migrations ./migrations
