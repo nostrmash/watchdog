@@ -2454,12 +2454,13 @@ new_sqlite_classes = ["MarmotSender"]
     );
     fs::write(&operational, config).unwrap();
     let storage_key = Keys::generate().secret_key().to_secret_hex();
+    let catalog_seal = Keys::generate().secret_key().to_secret_hex();
     fs::write(
         scratch.0.join(".dev.vars"),
         format!(
             "OPERATOR_TOKEN={operator}\nMARMOT_OPERATOR_TOKEN={operator}\nMARMOT_STORAGE_KEY={storage_key}\n\
-             ORDERS_BOT_NSEC={sender_nsec}\nTELEGRAM_CRITICAL_MODE=nostr_fallback\nTELEGRAM_BOT_TOKEN=local-fixture\n\
-             TELEGRAM_CHAT_IDS='{{\"positive-orders\":\"1\",\"orders\":\"1\"}}'\n",
+             CATALOG_SEAL_KEY={catalog_seal}\nORDERS_BOT_NSEC={sender_nsec}\nTELEGRAM_CRITICAL_MODE=nostr_fallback\n\
+             TELEGRAM_BOT_TOKEN=local-fixture\nTELEGRAM_CHAT_IDS='{{\"positive-orders\":\"1\",\"orders\":\"1\"}}'\n",
             operator = POSITIVE_OPERATOR,
             sender_nsec = sender.secret_key().to_bech32().unwrap(),
         ),
