@@ -2333,7 +2333,11 @@ fn start_watchdog_workerd(
 }
 
 fn worker_json(url: &str, body: Option<&Value>) -> Value {
-    let reply = worker_request(url, body);
+    worker_json_auth(url, body, TOKEN)
+}
+
+fn worker_json_auth(url: &str, body: Option<&Value>, token: &str) -> Value {
+    let reply = worker_request_auth(url, body, token);
     assert!(
         reply.status.success(),
         "{}: {}",
@@ -2344,6 +2348,10 @@ fn worker_json(url: &str, body: Option<&Value>) -> Value {
 }
 
 fn worker_request(url: &str, body: Option<&Value>) -> std::process::Output {
+    worker_request_auth(url, body, TOKEN)
+}
+
+fn worker_request_auth(url: &str, body: Option<&Value>, token: &str) -> std::process::Output {
     let mut curl = Command::new("curl");
     curl.args([
         "--silent",
@@ -2353,7 +2361,7 @@ fn worker_request(url: &str, body: Option<&Value>) -> std::process::Output {
         "30",
         url,
     ]);
-    curl.args(["-H", &format!("Authorization: Bearer {TOKEN}")]);
+    curl.args(["-H", &format!("Authorization: Bearer {token}")]);
     if let Some(body) = body {
         curl.args([
             "-H",
@@ -2363,4 +2371,333 @@ fn worker_request(url: &str, body: Option<&Value>) -> std::process::Output {
         ]);
     }
     curl.output().unwrap()
+}
+
+const POSITIVE_OPERATOR: &str = "positive-browser-operator-token";
+
+#[tokio::test]
+#[ignore = "opens /setup in Chrome against workerd and an independent recipient decrypts the test alert"]
+async fn browser_setup_sends_one_test_alert_through_the_operator_page() {
+    let chrome = std::env::var("CHROME")
+        .ok()
+        .filter(|path| Path::new(path).is_file());
+    assert!(
+        chrome.is_some(),
+        "CHROME must point at a browser binary for this qualification"
+    );
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let production = root.join("crates/watchdog-worker/production.mjs");
+    let marmot_shim = root.join("crates/watchdog-marmot-worker/worker/build/worker/shim.mjs");
+    assert!(
+        production.is_file() && marmot_shim.is_file(),
+        "run scripts/build-production-workers.sh before this test"
+    );
+    let worker_dir = root.join("crates/watchdog-marmot-worker/worker");
+    let wrangler = worker_dir.join("node_modules/.bin/wrangler");
+    assert!(wrangler.is_file(), "npm ci in crates/watchdog-marmot-worker/worker");
+    let scratch = TestDirectory::new();
+    let persist = scratch.0.join("state");
+    let operational = scratch.0.join("operational.toml");
+    let recipient = OfficialRecipient::generate().unwrap();
+    let recipient_hex = recipient.public_key_hex();
+    let server = Keys::generate();
+    let sender = Keys::generate();
+    let relay = start_relay(&worker_dir);
+    let _relay_guard = KillProcess(relay.child.id());
+
+    let mut catalog: Value =
+        serde_json::from_str(include_str!("../../../../examples/orders/catalog.json")).unwrap();
+    catalog["monitors"][0]["http"]["path"] = json!("/healthcheck");
+    catalog["monitors"][0]["http"]["predicates"][0]["equals"] = json!("ok");
+    let config = format!(
+        r#"name = "nostr-watchdog-browser-positive"
+main = "{main}"
+compatibility_date = "2026-11-22"
+compatibility_flags = ["nodejs_compat", "disallow_importable_env"]
+
+[limits]
+cpu_ms = 30000
+
+[[d1_databases]]
+binding = "DB"
+database_name = "nostr-watchdog-browser-positive"
+database_id = "00000000-0000-4000-8000-0000000000cc"
+migrations_dir = "{migrations}"
+
+[vars]
+ENVIRONMENT = "test"
+WATCHDOG_CATALOG = '{catalog}'
+WATCHDOG_ENABLED = "true"
+ALERTS_ENABLED = "true"
+ENABLE_MARMOT = "true"
+ENABLE_ORDERS_API = "true"
+PRIVATE_NETWORK_PROFILE = "true"
+ORDERS_READY_URL = "{fixture}/healthcheck"
+CHECK_TIMEOUT_MS = "5000"
+MARMOT_ALLOW_LOOPBACK = "1"
+MARMOT_BOOTSTRAP_RELAYS = "{relay}"
+ENABLE_NIP17 = "false"
+
+[[durable_objects.bindings]]
+name = "MARMOT_SENDER"
+class_name = "MarmotSender"
+
+[[migrations]]
+tag = "browser-positive-v1"
+new_sqlite_classes = ["MarmotSender"]
+"#,
+        main = production.display(),
+        migrations = root.join("migrations").display(),
+        catalog = catalog.to_string(),
+        fixture = relay.http,
+        relay = relay.url,
+    );
+    fs::write(&operational, config).unwrap();
+    let storage_key = Keys::generate().secret_key().to_secret_hex();
+    let catalog_seal = Keys::generate().secret_key().to_secret_hex();
+    let recipients = json!({
+        "positive-orders": recipient.keys().public_key().to_bech32().unwrap(),
+    });
+    fs::write(
+        scratch.0.join(".dev.vars"),
+        format!(
+            "OPERATOR_TOKEN={operator}\nMARMOT_OPERATOR_TOKEN={operator}\nMARMOT_STORAGE_KEY={storage_key}\n\
+             CATALOG_SEAL_KEY={catalog_seal}\nORDERS_BOT_NSEC={sender_nsec}\nPROJECT_RECIPIENTS='{recipients}'\n\
+             TELEGRAM_CRITICAL_MODE=nostr_fallback\nTELEGRAM_BOT_TOKEN=local-fixture\n\
+             TELEGRAM_CHAT_IDS='{{\"positive-orders\":\"1\",\"orders\":\"1\"}}'\n",
+            operator = POSITIVE_OPERATOR,
+            sender_nsec = sender.secret_key().to_bech32().unwrap(),
+            recipients = recipients,
+        ),
+    )
+    .unwrap();
+    let database = "nostr-watchdog-browser-positive";
+    let state = persist.to_str().unwrap();
+    let operational = operational.to_str().unwrap();
+    assert!(
+        Command::new(&wrangler)
+            .args([
+                "d1",
+                "migrations",
+                "apply",
+                database,
+                "--local",
+                "--persist-to",
+                state,
+                "--config",
+                operational,
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "apply D1 migrations"
+    );
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let worker_url = format!("http://127.0.0.1:{port}");
+    let mut worker = start_watchdog_workerd(&wrangler, operational, state, port, &scratch.0);
+    let tick = |url: &str| {
+        worker_json_auth(&format!("{url}/__scheduled?cron=*+*+*+*+*"), None, POSITIVE_OPERATOR)
+    };
+    publish_key_package(&worker_dir, &relay.url, &scratch.0, &recipient).await;
+
+    let script = root.join("tests/setup-browser-positive.mjs");
+    let browser_out = scratch.0.join("browser.out");
+    let browser_err = scratch.0.join("browser.err");
+    let mut browser = Command::new("node")
+        .arg(&script)
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("BASE_URL", &worker_url)
+        .env("OPERATOR_TOKEN", POSITIVE_OPERATOR)
+        .env("RECIPIENT", &recipient_hex)
+        .env("CHROME", chrome.as_ref().unwrap())
+        .env("ACTIVATE_MONITORING", "true")
+        .stdout(File::create(&browser_out).unwrap())
+        .stderr(File::create(&browser_err).unwrap())
+        .spawn()
+        .expect("chrome setup");
+
+    let query = |sql: &str| {
+        let output = Command::new(&wrangler)
+            .args([
+                "d1",
+                "execute",
+                database,
+                "--local",
+                "--persist-to",
+                state,
+                "--config",
+                operational,
+                "--json",
+                "--command",
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "D1: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()[0]["results"].clone()
+    };
+
+    let mut group_hex = String::new();
+    let mut gossiped = false;
+    let mut republished_key = false;
+    let mut last_onboard_nudge = Instant::now() - Duration::from_secs(30);
+    let started = Instant::now();
+    while browser.try_wait().unwrap().is_none() {
+        assert!(
+            started.elapsed() < Duration::from_secs(480),
+            "browser timed out\n{}",
+            fs::read_to_string(&browser_err).unwrap_or_default()
+        );
+        let _ = query(
+            "UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'",
+        );
+        tick(&worker_url);
+        if !republished_key && started.elapsed() > Duration::from_secs(12) && group_hex.is_empty() {
+            publish_key_package(&worker_dir, &relay.url, &scratch.0, &recipient).await;
+            republished_key = true;
+        }
+        if group_hex.is_empty() && last_onboard_nudge.elapsed() > Duration::from_secs(10) {
+            last_onboard_nudge = Instant::now();
+            let output = worker_request_auth(
+                &format!("{worker_url}/v1/operator/onboarding?project=positive-orders"),
+                None,
+                POSITIVE_OPERATOR,
+            );
+            if let Ok(onboarding) = serde_json::from_slice::<Value>(&output.stdout) {
+                let recipient_set = onboarding
+                    .get("recipientKey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.is_empty());
+                let authority = onboarding
+                    .get("conversationAuthority")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if recipient_set && authority != "established" {
+                    let _ = worker_request_auth(
+                        &format!("{worker_url}/v1/diagnostics/marmot/onboard"),
+                        Some(&json!({
+                            "projectId": "positive-orders",
+                            "operationId": "initial:positive-orders",
+                            "replace": false
+                        })),
+                        POSITIVE_OPERATOR,
+                    );
+                }
+            }
+        }
+        let welcomes = query_relay(
+            &worker_dir,
+            &relay.url,
+            &json!({"kinds": [1059], "#p": [recipient_hex.clone()], "limit": 20}),
+        );
+        if group_hex.is_empty() {
+            for wrap in welcomes {
+                if let Ok(group) = recipient
+                    .join_welcome(retrieved_transport(wrap))
+                    .await
+                {
+                    group_hex = hex::encode(group.as_slice());
+                    break;
+                }
+            }
+        }
+        if !group_hex.is_empty() && !gossiped {
+            let group = group_from_hex(&group_hex);
+            let plaintext = b"positive-browser-fcm";
+            let server_hex = server.public_key().to_hex();
+            let encrypted =
+                push::encrypt_token(Platform::Fcm, plaintext, &server_hex).unwrap();
+            let mut record = token_record(
+                &group_hex,
+                &recipient_hex,
+                recipient.own_leaf(&group).unwrap(),
+                &server_hex,
+                &relay.url,
+                plaintext,
+                &encrypted,
+            );
+            record.owner_sig =
+                push::sign_owner_proof(recipient.keys(), &record, false).unwrap();
+            publish_gossip(
+                &worker_dir,
+                &relay.url,
+                &scratch.0,
+                &recipient,
+                &group,
+                447,
+                &json!({"v": "marmot-push-v1", "tokens": [gossip_entry(&record)]}).to_string(),
+            )
+            .await;
+            gossiped = true;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    let log_tail = fs::read_to_string(scratch.0.join("watchdog-wrangler.log"))
+        .unwrap_or_default()
+        .chars()
+        .rev()
+        .take(4000)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect::<String>();
+    assert!(
+        browser.wait().unwrap().success(),
+        "setup browser failed: {}\nwrangler:\n{}",
+        fs::read_to_string(&browser_err).unwrap_or_default(),
+        log_tail
+    );
+    let stdout = fs::read_to_string(&browser_out).unwrap_or_default();
+    let sent: Value =
+        serde_json::from_str(stdout.trim()).expect("browser did not print setup result");
+    let alert_id = sent["alertId"].as_str().expect("alert id");
+    assert!(alert_id.starts_with("alt_"));
+    assert_eq!(sent["monitoring"], "enabled");
+
+    let rows = query(&format!(
+        "SELECT payload_text, message_event_id FROM alert_outbox WHERE id = '{alert_id}'"
+    ));
+    let row = rows
+        .get(0)
+        .expect("the test alert is not in the outbox");
+    let text = row["payload_text"].as_str().unwrap();
+    assert!(!text.is_empty());
+    let message_id = row["message_event_id"].as_str().unwrap();
+    let events = query_relay(
+        &worker_dir,
+        &relay.url,
+        &json!({"ids": [message_id], "kinds": [445]}),
+    );
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        recipient
+            .ingest(retrieved_transport(events[0].clone()))
+            .await
+            .unwrap(),
+        vec![text.to_string()]
+    );
+
+    query("UPDATE monitor_state SET last_check_at = 0 WHERE monitor_id = 'positive-orders-web'");
+    for _ in 0..4 {
+        tick(&worker_url);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let checks = query(
+        "SELECT COUNT(*) AS n FROM check_history WHERE monitor_id = 'positive-orders-web'",
+    );
+    assert!(
+        checks[0]["n"].as_i64().unwrap_or(0) > 0,
+        "no check history after monitoring was enabled"
+    );
+    stop_child(&mut worker.0);
 }

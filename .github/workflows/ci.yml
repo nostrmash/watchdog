@@ -499,7 +499,22 @@ jobs:
         run: |
           sh scripts/build-production-workers.sh
           cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
-            -p marmot-worker-interop --test workerd_conversation -- --ignored --test-threads=1 --skip public --show-output
+            -p marmot-worker-interop --test workerd_conversation -- --ignored --test-threads=1 \
+            --skip public --skip browser_setup_sends_one_test_alert_through_the_operator_page --show-output
+
+      - name: Install Chrome
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+
+      - name: Setup page sends one alert through the Worker
+        env:
+          CHROME: ${{ steps.chrome.outputs.chrome-path }}
+        run: |
+          cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
+            -p marmot-worker-interop --test workerd_conversation \
+            browser_setup_sends_one_test_alert_through_the_operator_page -- --ignored --exact --test-threads=1
 
       - name: Package the production Worker
         run: |
