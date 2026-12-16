@@ -234,13 +234,13 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: v1-watchdog
-          shared-key: production-workers-1.100-${{ runner.os }}-${{ runner.arch }}
+          shared-key: production-workers-1.100-v2-${{ runner.os }}-${{ runner.arch }}
           key: worker-build-0.9.0
           workspaces: |
             . -> target
-            crates/watchdog-marmot-worker -> crates/watchdog-marmot-worker/target
+            crates/watchdog-marmot-worker -> target
           add-job-id-key: "false"
-          cache-on-failure: "true"
+          cache-on-failure: "false"
           cache-workspace-crates: "false"
           save-if: "true"
 
