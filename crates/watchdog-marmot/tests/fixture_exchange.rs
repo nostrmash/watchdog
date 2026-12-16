@@ -1454,7 +1454,7 @@ async fn browser_setup_exchange() {
     let watchdog_bin = watchdog_binary();
     let mut helper = start_helper(&helper_bin, &marmot, &socket, &relay.url);
     wait_health(&marmot.join("health.sock"));
-    let listen = format!("127.0.0.1:{}", free_port());
+    let (listen_lock, listen) = claim_listen_address();
     let mut watchdog = start_positive_watchdog(
         &watchdog_bin,
         &listen,
@@ -1468,6 +1468,7 @@ async fn browser_setup_exchange() {
         &log,
     );
     wait_http(&format!("http://{listen}/healthz"), &log);
+    drop(listen_lock);
 
     let script =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/setup-browser-positive.mjs");
@@ -1665,16 +1666,20 @@ async fn acceptance_script_exchange() {
         })
         .await
         .unwrap();
-    let fixture = AcceptanceScript {
+    let mut fixture = AcceptanceScript {
         script: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../scripts/whitenoise-acceptance.sh"),
         state: Path::new("/tmp").join(temp_root("acceptance").file_name().unwrap()),
         watchdog: watchdog_binary(),
-        listen: format!("127.0.0.1:{}", free_port()),
+        listen: String::new(),
         relay: relay.url.clone(),
     };
     fixture.run(&["prepare", &recipient_hex]);
-    fixture.run(&["start"]);
+    {
+        let _listen_lock = ListenLock::acquire();
+        fixture.listen = format!("127.0.0.1:{}", free_port());
+        fixture.run(&["start"]);
+    }
     let onboarding: Value = serde_json::from_str(&fixture.run(&["conversation"])).unwrap();
     assert_eq!(onboarding["ok"], true, "script onboarding failed");
     let group = onboarding["group"].as_str().expect("test conversation");
@@ -1722,6 +1727,7 @@ async fn acceptance_script_exchange() {
 
     for index in 0..2 {
         if index == 1 {
+            let _listen_lock = ListenLock::acquire();
             fixture.run(&["restart"]);
             let resumed: Value = serde_json::from_str(&fixture.run(&["conversation"])).unwrap();
             assert_eq!(resumed["group"].as_str(), Some(group));
@@ -1816,8 +1822,6 @@ async fn executable_exchange() {
     let log = db_dir.join("watchdog.log");
     let helper_bin = PathBuf::from(env!("CARGO_BIN_EXE_watchdog-marmot"));
     let watchdog_bin = watchdog_binary();
-    let port = free_port();
-    let listen = format!("127.0.0.1:{port}");
     let operator = "fixture-operator-token";
 
     // This recipient stays open for the entire incident and restart. A frozen
@@ -1976,6 +1980,7 @@ async fn executable_exchange() {
         &serde_json::to_value(&decoy).expect("decoy json"),
     );
     let baseline = max_seq(&relay.url);
+    let (listen_lock, listen) = claim_listen_address();
     let mut watchdog = start_watchdog(
         None,
         &watchdog_bin,
@@ -1991,6 +1996,7 @@ async fn executable_exchange() {
         &log,
     );
     wait_http(&format!("http://{listen}/healthz"), &log);
+    drop(listen_lock);
     verify_operator_onboarding(&listen, operator, &db, &group);
 
     let alert = wait_monitor_alert(&db, false).await;
@@ -2068,6 +2074,7 @@ async fn executable_exchange() {
         "relay_accepted:unobservable"
     );
 
+    let restart_lock = ListenLock::acquire();
     watchdog.stop();
     helper.stop();
     sql_exec(
@@ -2099,6 +2106,7 @@ async fn executable_exchange() {
         &log,
     );
     wait_http(&format!("http://{listen}/healthz"), &log);
+    drop(restart_lock);
     wait_outbox_settled(&db, &alert).await;
     let mut reconciled = false;
     for _ in 0..40 {
@@ -2354,7 +2362,6 @@ async fn image_exchange() {
     } else {
         watchdog_binary()
     };
-    let listen = format!("127.0.0.1:{}", free_port());
     let operator = "fixture-operator-token";
     let mut helper =
         start_fixture_helper(container.as_ref(), &helper_bin, &root, &socket, &relay.url);
@@ -2396,6 +2403,7 @@ async fn image_exchange() {
         .unwrap();
     assert_eq!(hex::encode(joined.as_slice()), group);
     let log_seq = max_seq(&relay.url);
+    let (listen_lock, listen) = claim_listen_address();
 
     // Both processes write to the same mounted directory in the image run.
     let start = |container: Option<&DockerFixture>| {
@@ -2416,6 +2424,7 @@ async fn image_exchange() {
     };
     let mut watchdog = start(container.as_ref());
     wait_http(&format!("http://{listen}/healthz"), &log);
+    drop(listen_lock);
     verify_operator_onboarding(&listen, operator, &db, group);
 
     let alert = wait_monitor_alert(&db, false).await;
@@ -2437,6 +2446,7 @@ async fn image_exchange() {
     let chats = decrypt_fixture_chats(&recipient, &relay.url, log_seq, &mut decrypted).await;
     let first = matching_relay_id(&chats, &first_text);
 
+    let restart_lock = ListenLock::acquire();
     watchdog.stop();
     helper.stop();
     if let Some(container) = &mut container {
@@ -2455,6 +2465,7 @@ async fn image_exchange() {
     wait_health(&root.join("health.sock"));
     watchdog = start(container.as_ref());
     wait_http(&format!("http://{listen}/healthz"), &log);
+    drop(restart_lock);
     wait_image_message_receipt(&db, &alert).await;
     assert_eq!(read(&alert, "message_event_id"), first_id);
     assert_eq!(journal_ids(&root, &alert), [first_id]);
@@ -2661,6 +2672,65 @@ fn watchdog_binary() -> PathBuf {
 fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
     listener.local_addr().expect("port").port()
+}
+
+/// Cross-process claim around the moment a fixture binds a port. `free_port`
+/// releases its socket before the child binds, so concurrent fixtures can
+/// otherwise draw the same port.
+struct ListenLock(std::path::PathBuf);
+
+impl ListenLock {
+    fn acquire() -> Self {
+        let path = std::env::temp_dir().join("watchdog-fixture-listen.lock");
+        let started = std::time::Instant::now();
+        loop {
+            if std::fs::create_dir(&path).is_ok() {
+                let _ = std::fs::write(path.join("pid"), std::process::id().to_string());
+                return Self(path);
+            }
+            let holder = std::fs::read_to_string(path.join("pid")).ok();
+            let stale = holder
+                .as_deref()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+                .map(|pid| !process_alive(pid))
+                .unwrap_or(false);
+            let abandoned = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|time| time.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(45));
+            if stale || abandoned {
+                let _ = std::fs::remove_dir_all(&path);
+                continue;
+            }
+            if started.elapsed() > Duration::from_secs(120) {
+                panic!("timed out waiting for an isolated fixture listen port");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for ListenLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(true)
+}
+
+fn claim_listen_address() -> (ListenLock, String) {
+    let lock = ListenLock::acquire();
+    let address = format!("127.0.0.1:{}", free_port());
+    (lock, address)
 }
 
 struct KillOnDrop(Child);
