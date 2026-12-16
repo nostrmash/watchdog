@@ -1201,7 +1201,9 @@ pub fn cloudflare_d1_list(account_id: &str) -> Result<AccountCall, String> {
 }
 
 pub fn cloudflare_d1_delete(account_id: &str, database_id: &str) -> Result<AccountCall, String> {
-    if !account_id_ok(account_id) || !database_id_ok(database_id) || production_database_id(database_id)
+    if !account_id_ok(account_id)
+        || !database_id_ok(database_id)
+        || production_database_id(database_id)
     {
         return Err(production_refusal());
     }
@@ -1223,7 +1225,10 @@ pub fn cloudflare_workers_get(account_id: &str, script_name: &str) -> Result<Acc
     })
 }
 
-pub fn cloudflare_workers_delete(account_id: &str, script_name: &str) -> Result<AccountCall, String> {
+pub fn cloudflare_workers_delete(
+    account_id: &str,
+    script_name: &str,
+) -> Result<AccountCall, String> {
     if !account_id_ok(account_id) || production_worker(script_name) {
         return Err(production_refusal());
     }
@@ -1250,7 +1255,8 @@ pub fn cloudflare_workers_settings(
 
 /// Invokes a guarded Cloudflare account API call under `/accounts/{account_id}`.
 pub trait CloudflareInvoker {
-    fn invoke(&mut self, account_id: &str, call: &AccountCall) -> Result<serde_json::Value, String>;
+    fn invoke(&mut self, account_id: &str, call: &AccountCall)
+        -> Result<serde_json::Value, String>;
 }
 
 /// A live Cloudflare account used for dedicated stacks. Database rows use the
@@ -1291,9 +1297,9 @@ impl<I: CloudflareInvoker + ?Sized> HostedAccount for CloudflareAccount<'_, I> {
             ResourceKind::Worker => Err(
                 "worker creation requires `watchdog-hosted deploy` after D1 provisioning".into(),
             ),
-            ResourceKind::Namespace => Err(
-                "namespace metadata is recorded after the customer Worker is deployed".into(),
-            ),
+            ResourceKind::Namespace => {
+                Err("namespace metadata is recorded after the customer Worker is deployed".into())
+            }
         }
     }
 
@@ -1315,9 +1321,9 @@ impl<I: CloudflareInvoker + ?Sized> HostedAccount for CloudflareAccount<'_, I> {
                 api_ok(&body)?;
                 Ok(())
             }
-            ResourceKind::Namespace => Err(
-                "delete the customer Worker; the namespace is removed with that script".into(),
-            ),
+            ResourceKind::Namespace => {
+                Err("delete the customer Worker; the namespace is removed with that script".into())
+            }
         }
     }
 }
@@ -1381,7 +1387,9 @@ fn create_d1<I: CloudflareInvoker + ?Sized>(
     let call = cloudflare_d1_create(account_id, name)?;
     let body = invoker.invoke(account_id, &call)?;
     api_ok(&body)?;
-    let result = body.get("result").ok_or_else(|| "d1 create returned no result".to_string())?;
+    let result = body
+        .get("result")
+        .ok_or_else(|| "d1 create returned no result".to_string())?;
     let id = result
         .get("uuid")
         .and_then(serde_json::Value::as_str)
@@ -1431,7 +1439,8 @@ fn lookup_namespace<I: CloudflareInvoker + ?Sized>(
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "worker settings returned no bindings".to_string())?;
     for binding in bindings {
-        if binding.get("type").and_then(serde_json::Value::as_str) != Some("durable_object_namespace")
+        if binding.get("type").and_then(serde_json::Value::as_str)
+            != Some("durable_object_namespace")
         {
             continue;
         }
@@ -2504,11 +2513,9 @@ mod tests {
             calls: Vec::new(),
         };
         let mut account = CloudflareAccount::new(account_id, &mut invoker);
-        assert!(
-            execute_provision(&plan, &mut account)
-                .unwrap_err()
-                .contains("deploy")
-        );
+        assert!(execute_provision(&plan, &mut account)
+            .unwrap_err()
+            .contains("deploy"));
     }
 
     #[test]
