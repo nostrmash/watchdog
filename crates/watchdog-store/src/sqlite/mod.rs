@@ -22,6 +22,8 @@ use crate::request::{
 };
 use crate::{sql, OperationalStore};
 
+mod backup;
+pub use backup::OperationalRestoreReport;
 mod catalog;
 pub use catalog::{CatalogSession, SealedCredentialRow};
 mod heartbeat;

@@ -814,8 +814,8 @@ pub fn plan_offboard(plan: &ProvisionPlan, catalog: &str) -> Result<OffboardPlan
 /// Cloudflare account. They may not name these resources.
 const PRODUCTION_WORKERS: &[&str] = &["watchdog", "nostr-watchdog", "nostr-watchdog-marmot"];
 const PRODUCTION_DATABASE_NAMES: &[&str] = &["nostr-watchdog"];
-const PRODUCTION_DATABASE_ID: &str = "fbb00d08-4cd1-40a3-a4c5-437a439c1a09";
-const PRODUCTION_NAMESPACE_ID: &str = "b47d426a56c1400394b9006a7225c355";
+pub(crate) const PRODUCTION_DATABASE_ID: &str = "fbb00d08-4cd1-40a3-a4c5-437a439c1a09";
+pub(crate) const PRODUCTION_NAMESPACE_ID: &str = "b47d426a56c1400394b9006a7225c355";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ResourceKind {
@@ -1169,6 +1169,19 @@ pub fn execute_upgrade(
 pub trait RestoreTarget {
     fn replace_catalog(&mut self, catalog: &str) -> Result<(), String>;
     fn apply_pending(&mut self, pending: &[String]) -> Result<(), String>;
+}
+
+/// The stack belongs to this customer, is already applied, and does not name
+/// the production Worker, D1 database, or Marmot namespace.
+pub fn require_applied_customer(plan: &ProvisionPlan, record: &StackRecord) -> Result<(), String> {
+    fence_plan(plan)?;
+    if record.customer_id != plan.customer_id || !record.applied {
+        return Err("restore requires the customer's applied stack".into());
+    }
+    for resource in &record.resources {
+        fence_resource(resource)?;
+    }
+    Ok(())
 }
 
 pub fn restore_isolated(
