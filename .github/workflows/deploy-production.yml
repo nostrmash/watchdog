@@ -240,7 +240,7 @@ jobs:
             . -> target
             crates/watchdog-marmot-worker -> crates/watchdog-marmot-worker/target
           add-job-id-key: "false"
-          cache-on-failure: "false"
+          cache-on-failure: "true"
           cache-workspace-crates: "false"
           save-if: "true"
 

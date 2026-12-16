@@ -50,6 +50,8 @@ runs:
         # for unchanged dependencies, and it avoids a new multi-gigabyte
         # entry on every build.
         add-job-id-key: "false"
-        cache-on-failure: "false"
+        # A failed test must not discard a completed dependency build.
+        # The cache stores dependency artifacts, not the test verdict.
+        cache-on-failure: "true"
         cache-workspace-crates: "false"
         save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}

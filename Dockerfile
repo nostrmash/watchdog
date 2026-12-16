@@ -45,7 +45,13 @@ RUN rustup component add llvm-tools
 
 FROM chef AS planner
 COPY . .
+# Drop the helper's dev-dependencies before preparing its recipe. Cargo still
+# reads those manifests during `cargo build --bin`, and the Worker interop
+# crate is not part of the release dependency graph.
 RUN cargo chef prepare --recipe-path /tmp/recipe-main.json \
+    && awk 'BEGIN{skip=0} /^\[dev-dependencies\]/{skip=1; next} /^\[/{if(skip){skip=0}} skip==0{print}' \
+        crates/watchdog-marmot/Cargo.toml > /tmp/marmot.toml \
+    && mv /tmp/marmot.toml crates/watchdog-marmot/Cargo.toml \
     && (cd crates/watchdog-marmot \
         && cargo chef prepare --recipe-path /tmp/recipe-marmot.json)
 
