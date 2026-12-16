@@ -452,29 +452,18 @@ jobs:
         id: watchdog
         run: cargo build --release --locked -p watchdog-native
 
+      - name: Build the native fixture once
+        id: fixture
+        run: bash scripts/ci-native-fixtures.sh build
+
       - name: Report sccache stats
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         run: |
-          sccache --show-stats
-          sccache --show-stats | grep -E 'Compile requests[[:space:]]+[1-9]'
-
-      - name: Native executable incident, restart, and independent recipient
-        env:
-          WATCHDOG_TEST_BINARY: ${{ github.workspace }}/target/release/nostr-watchdog
-        run: |
-          for run in 1 2 3; do
-            echo "Optimized native exchange $run of 3"
-            cargo test --release --locked --manifest-path crates/watchdog-marmot/Cargo.toml \
-              --test fixture_exchange -- --test-threads=1
-          done
-
-      - name: Exercise the owner's WhiteNoise acceptance script
-        if: ${{ !cancelled() && steps.watchdog.outcome == 'success' }}
-        env:
-          WATCHDOG_TEST_BINARY: ${{ github.workspace }}/target/release/nostr-watchdog
-        run: |
-          cargo test --release --locked --manifest-path crates/watchdog-marmot/Cargo.toml \
-            --test fixture_exchange whitenoise_script_onboards_and_reuses_the_conversation -- --ignored --exact
+          sccache --show-stats || true
+          sccache --stop-server || true
+          if [ -f "$RUNNER_TEMP/sccache.log" ]; then
+            cat "$RUNNER_TEMP/sccache.log"
+          fi
 
       - name: Install Chrome
         id: chrome
@@ -482,23 +471,12 @@ jobs:
         with:
           chrome-version: stable
 
-      - name: Setup page sends one alert to an independent recipient
-        if: ${{ !cancelled() && steps.watchdog.outcome == 'success' }}
+      - name: Native fixtures
         env:
           WATCHDOG_TEST_BINARY: ${{ github.workspace }}/target/release/nostr-watchdog
           CHROME: ${{ steps.chrome.outputs.chrome-path }}
-        run: |
-          cargo test --release --locked --manifest-path crates/watchdog-marmot/Cargo.toml \
-            --test fixture_exchange browser_setup_sends_one_alert_to_an_independent_recipient -- --ignored --exact --test-threads=1
-
-      - name: Stop sccache
-        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: |
-          sccache --show-stats || true
-          sccache --stop-server || true
-          if [ -f "$RUNNER_TEMP/sccache.log" ]; then
-            cat "$RUNNER_TEMP/sccache.log"
-          fi
+          FIXTURE_EXECUTABLE: ${{ steps.fixture.outputs.executable }}
+        run: bash scripts/ci-native-fixtures.sh run
 
   cloudflare-marmot:
     runs-on: ubuntu-latest
