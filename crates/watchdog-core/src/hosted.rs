@@ -789,6 +789,8 @@ pub struct OffboardPlan {
     pub delete: Vec<String>,
     pub retention_days: u32,
     pub executed: bool,
+    /// True after a version 2 export for this customer has been accepted.
+    pub export_retained: bool,
 }
 
 pub fn plan_offboard(plan: &ProvisionPlan, catalog: &str) -> Result<OffboardPlan, String> {
@@ -807,6 +809,7 @@ pub fn plan_offboard(plan: &ProvisionPlan, catalog: &str) -> Result<OffboardPlan
         ],
         retention_days: LIMITS.retention_days,
         executed: false,
+        export_retained: false,
     })
 }
 
@@ -994,6 +997,19 @@ impl HostedLedger {
         Ok(())
     }
 
+    /// Accepts a paused version 2 export for this customer, then deletes the
+    /// recorded stack. A rejected export leaves the stack in place.
+    pub fn destroy_with_export(
+        &mut self,
+        plan: &ProvisionPlan,
+        confirm: bool,
+        export: &str,
+        binary_schema: &[&str],
+    ) -> Result<(), String> {
+        accept_offboard_export(plan, export, binary_schema)?;
+        self.destroy(plan, confirm)
+    }
+
     pub fn upgrade(
         &mut self,
         plan: &ProvisionPlan,
@@ -1125,6 +1141,8 @@ pub fn execute_offboard(
     record: &StackRecord,
     account: &mut dyn HostedAccount,
     confirm: bool,
+    export: &str,
+    binary_schema: &[&str],
 ) -> Result<OffboardPlan, String> {
     if plan.executed {
         return Err("offboarding already ran".into());
@@ -1133,10 +1151,31 @@ pub fn execute_offboard(
         return Err("offboarding export still contains key material".into());
     }
     let provision = plan_from_offboard(plan)?;
+    accept_offboard_export(&provision, export, binary_schema)?;
     destroy_provision(&provision, record, account, confirm)?;
     let mut done = plan.clone();
     done.executed = true;
+    done.export_retained = true;
     Ok(done)
+}
+
+/// The export is a version 2 backup for this customer, with monitoring paused.
+/// Production ids in the document are refused. This does not delete anything.
+pub fn accept_offboard_export(
+    plan: &ProvisionPlan,
+    export: &str,
+    binary_schema: &[&str],
+) -> Result<(), String> {
+    fence_plan(plan)?;
+    let opened = crate::operational_backup::open_operational_backup(
+        export,
+        &plan.customer_id,
+        binary_schema,
+    )?;
+    if !opened.monitoring_paused {
+        return Err("offboarding export would activate monitoring".into());
+    }
+    Ok(())
 }
 
 pub fn execute_upgrade(
@@ -2048,11 +2087,17 @@ mod tests {
         assert_eq!(offboard.delete.len(), 3);
         assert!(!offboard.export_catalog.contains("nsec1"));
         let record = status_provision(&plan, &mut MemoryAccount::default()).unwrap();
-        assert!(
-            execute_offboard(&offboard, &record, &mut MemoryAccount::default(), false)
-                .unwrap_err()
-                .contains("does not delete")
-        );
+        let export = paused_export("ada");
+        assert!(execute_offboard(
+            &offboard,
+            &record,
+            &mut MemoryAccount::default(),
+            false,
+            &export,
+            &["0001_init"],
+        )
+        .unwrap_err()
+        .contains("does not delete"));
         let note = "probe failed authorization: Bearer nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
         let report = diagnostic(&plan, 1, note).unwrap();
         assert_eq!(report.customer_id, "ada");
@@ -2585,11 +2630,59 @@ mod tests {
         let mut ledger = HostedLedger::default();
         let record = ledger.execute(&plan).unwrap();
         assert!(record.applied);
-        let done = execute_offboard(&offboard, &record, &mut ledger.account, true).unwrap();
+        let export = paused_export("ada");
+        let foreign = paused_export("bea");
+        let rejected = execute_offboard(
+            &offboard,
+            &record,
+            &mut ledger.account,
+            true,
+            &foreign,
+            &["0001_init"],
+        )
+        .unwrap_err();
+        assert!(rejected.contains("different customer"), "{rejected}");
+        assert_eq!(ledger.account.resource_count(), 3);
+        assert_eq!(ledger.account.deletes, 0);
+        let done = execute_offboard(
+            &offboard,
+            &record,
+            &mut ledger.account,
+            true,
+            &export,
+            &["0001_init"],
+        )
+        .unwrap();
         assert!(done.executed);
+        assert!(done.export_retained);
+        assert_eq!(done.retention_days, 14);
         assert_eq!(ledger.account.resource_count(), 0);
         assert_eq!(ledger.account.deletes, 3);
-        let repeated = execute_offboard(&done, &record, &mut ledger.account, true).unwrap_err();
+        let repeated = execute_offboard(
+            &done,
+            &record,
+            &mut ledger.account,
+            true,
+            &export,
+            &["0001_init"],
+        )
+        .unwrap_err();
         assert!(repeated.contains("already ran"), "{repeated}");
+    }
+
+    fn paused_export(customer: &str) -> String {
+        crate::operational_backup::seal_operational_backup(
+            crate::operational_backup::OperationalBackupInput {
+                customer_id: customer.to_string(),
+                created_at: 1,
+                schema: vec!["0001_init".to_string()],
+                tables: vec![crate::operational_backup::OperationalTable {
+                    name: "monitor_state".to_string(),
+                    columns: vec!["monitor_id".to_string()],
+                    rows: Vec::new(),
+                }],
+            },
+        )
+        .unwrap()
     }
 }

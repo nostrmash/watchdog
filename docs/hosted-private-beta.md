@@ -49,7 +49,7 @@ A hosted instance shares the Cloudflare account. The operator can see monitoring
 
 Restoring a Marmot conversation is refused. Recovery is a new onboarding. A stale cryptographic snapshot is not copied onto a live object. The hosted process still refuses the credential backup and recovery routes.
 
-Offboarding sanitizes the catalog, names the Worker, database, and namespace to delete, and records 14 days of retention. `execute_offboard` deletes those three recorded resources only when the caller confirms it. Without that confirmation it deletes nothing.
+Offboarding sanitizes the catalog, names the Worker, database, and namespace to delete, and records 14 days of retention. `execute_offboard` deletes those three recorded resources only when the caller confirms it and a version 2 export for that customer verifies with monitoring paused. Without that confirmation, or without that export, it deletes nothing.
 
 Diagnostics for one customer name that customer's worker and a redacted note. They do not include another customer's stack.
 

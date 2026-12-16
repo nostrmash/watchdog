@@ -19,7 +19,7 @@ use watchdog_core::hosted::{
 };
 use watchdog_core::operational_backup::is_operational_backup;
 use watchdog_native::cloudflare_provider::HttpCloudflareInvoker;
-use watchdog_store::SqliteStore;
+use watchdog_store::{SqliteStore, MIGRATIONS};
 
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
@@ -193,7 +193,15 @@ fn destroy(args: &[String]) -> Result<String, String> {
     let plan = plan_from(args)?;
     let mut ledger = load(args)?;
     let confirm = flag(args, "--execute") && flag(args, "--confirm-destroy");
-    ledger.destroy(&plan, confirm)?;
+    if confirm || args.iter().any(|item| item == "--backup") {
+        let path = value(args, "--backup")?;
+        let export = fs::read_to_string(&path)
+            .map_err(|_| "offboarding export could not be read".to_string())?;
+        let schema: Vec<&str> = MIGRATIONS.iter().map(|(id, _)| *id).collect();
+        ledger.destroy_with_export(&plan, confirm, &export, &schema)?;
+    } else {
+        ledger.destroy(&plan, false)?;
+    }
     if confirm {
         save(args, &ledger)?;
     }
@@ -448,6 +456,51 @@ mod tests {
             "applied"
         );
 
+        let export = dir.join("export.json");
+        fs::write(
+            &export,
+            watchdog_core::operational_backup::seal_operational_backup(
+                watchdog_core::operational_backup::OperationalBackupInput {
+                    customer_id: "ada".to_string(),
+                    created_at: 1,
+                    schema: vec!["0001_init".to_string()],
+                    tables: vec![watchdog_core::operational_backup::OperationalTable {
+                        name: "monitor_state".to_string(),
+                        columns: vec!["monitor_id".to_string()],
+                        rows: Vec::new(),
+                    }],
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let export = export.to_str().unwrap();
+        assert!(run(args(&[
+            "destroy",
+            "--customer",
+            "ada",
+            "--name",
+            "Ada",
+            "--ledger",
+            ledger,
+            "--execute",
+            "--confirm-destroy",
+        ]))
+        .unwrap_err()
+        .contains("--backup is required"));
+        assert_eq!(
+            run(args(&[
+                "status",
+                "--customer",
+                "ada",
+                "--name",
+                "Ada",
+                "--ledger",
+                ledger
+            ]))
+            .unwrap(),
+            "applied"
+        );
         let destroy = args(&[
             "destroy",
             "--customer",
@@ -456,6 +509,8 @@ mod tests {
             "Ada",
             "--ledger",
             ledger,
+            "--backup",
+            export,
             "--execute",
             "--confirm-destroy",
         ]);
