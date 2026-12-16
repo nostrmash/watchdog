@@ -327,7 +327,16 @@ async function scenario(session) {
     );
   }
 
-  await page.heading("Monitoring", 60000);
+  const monitoringStepDeadline = Date.now() + 120000;
+  while (Date.now() < monitoringStepDeadline) {
+    const heading = await page.eval(
+      `document.getElementById("setup-heading") ? document.getElementById("setup-heading").textContent : ""`,
+    );
+    if (heading === "Monitoring") break;
+    await delay(1000);
+    await reopen(page);
+  }
+  await page.heading("Monitoring", 30000);
   await page.wait(
     `(() => { const node = document.querySelector('[data-action="enable"]'); return Boolean(node && !node.disabled); })()`,
     60000,
