@@ -560,6 +560,79 @@ fn logical_notification_id(dedupe_key: &str) -> String {
     watchdog_core::settings::logical_notification_key(dedupe_key).to_string()
 }
 
+/// Migration ids recorded in this file. A missing file has none. This does
+/// not apply SQL.
+pub fn read_migration_ids(path: &Path) -> Result<Vec<String>, StoreError> {
+    refuse_production_database(path)?;
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let conn = Connection::open(path)?;
+    let exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !exists {
+        return Ok(Vec::new());
+    }
+    applied_ids(&conn)
+}
+
+/// Runs one migration and records its id in the same transaction. An id that
+/// is already recorded is left untouched. A failed statement records nothing.
+pub fn apply_hosted_migration(path: &Path, id: &str, sql: &str) -> Result<(), StoreError> {
+    refuse_production_database(path)?;
+    if id.is_empty() || sql.trim().is_empty() {
+        return Err(StoreError::Database("schema_unsupported".into()));
+    }
+    if !path.exists() {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .open(path)
+            .map_err(|error| StoreError::Database(error.to_string()))?;
+    }
+    let mut conn = Connection::open(path)?;
+    conn.execute_batch(sql::migration::CREATE_LEDGER)?;
+    let applied = applied_ids(&conn)?;
+    if applied.iter().any(|row| row == id) {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(sql)?;
+    tx.execute(
+        "INSERT INTO schema_migrations (id, applied_at) VALUES (?1, ?2)",
+        params![id, 0],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn refuse_production_database(path: &Path) -> Result<(), StoreError> {
+    let name = path
+        .file_name()
+        .and_then(|item| item.to_str())
+        .unwrap_or("");
+    if name == "nostr-watchdog"
+        || name.contains("fbb00d08-4cd1-40a3-a4c5-437a439c1a09")
+        || name.contains("b47d426a56c1400394b9006a7225c355")
+    {
+        return Err(StoreError::Database(
+            "upgrade refuses the production installation".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn applied_ids(conn: &Connection) -> Result<Vec<String>, StoreError> {
     let mut stmt = conn.prepare("SELECT id FROM schema_migrations")?;
     let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
