@@ -1612,6 +1612,42 @@ pub fn wrangler_d1_create(plan: &ProvisionPlan) -> Result<WranglerCommand, Strin
     Ok(command)
 }
 
+/// Wrangler command that applies this binary's migration files to the customer
+/// D1 named in the config. The production database name and id are refused
+/// before any process is started.
+pub fn wrangler_d1_migrations_apply(
+    plan: &ProvisionPlan,
+    config_path: &str,
+    config_text: &str,
+) -> Result<WranglerCommand, String> {
+    fence_plan(plan)?;
+    if config_path.ends_with("wrangler.production.toml")
+        || production_marker(config_path)
+        || production_marker(config_text)
+    {
+        return Err(production_refusal());
+    }
+    let named = format!("database_name = \"{}\"", plan.d1_name);
+    if !config_text.contains(&named) || !config_text.contains("database_id = \"") {
+        return Err("wrangler config does not name this customer's database".into());
+    }
+    let command = WranglerCommand {
+        args: vec![
+            "d1".to_string(),
+            "migrations".to_string(),
+            "apply".to_string(),
+            plan.d1_name.clone(),
+            "--config".to_string(),
+            config_path.to_string(),
+            "--remote".to_string(),
+        ],
+    };
+    if command.args.iter().any(|arg| production_marker(arg)) {
+        return Err(production_refusal());
+    }
+    Ok(command)
+}
+
 pub fn database_id_for_stack(record: &StackRecord, plan: &ProvisionPlan) -> Result<String, String> {
     record
         .resources
@@ -2612,6 +2648,21 @@ mod tests {
         let mut blocked = plan.clone();
         blocked.d1_name = "nostr-watchdog".to_string();
         assert!(wrangler_d1_create(&blocked).is_err());
+        let config = customer_wrangler_toml(
+            &plan,
+            "0123456789abcdef0123456789abcdef",
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        )
+        .unwrap();
+        let apply = wrangler_d1_migrations_apply(&plan, "customer.toml", &config).unwrap();
+        assert_eq!(apply.args[3], "watchdog-ada-db");
+        assert!(apply.args.iter().any(|arg| arg == "--remote"));
+        assert!(wrangler_d1_migrations_apply(&plan, "wrangler.production.toml", &config).is_err());
+        let production = config.replace(
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "fbb00d08-4cd1-40a3-a4c5-437a439c1a09",
+        );
+        assert!(wrangler_d1_migrations_apply(&plan, "customer.toml", &production).is_err());
         let mut calls = 0;
         let blocked_command = WranglerCommand {
             args: vec!["d1".into(), "create".into(), "nostr-watchdog".into()],

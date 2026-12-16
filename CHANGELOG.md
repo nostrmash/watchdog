@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `watchdog-hosted d1-migrations-apply` builds the Wrangler command for the customer D1 named in that config. It refuses a path or file that names the production database before Wrangler starts.
 - `watchdog-hosted upgrade --execute --database` applies the named migration prefix to that customer SQLite file. Each id is recorded only after its statement commits. A failed statement leaves later ids unrecorded, and a file named for the production installation is refused.
 - Image builds take the BuildKit builder from the public Google mirror and the Rust and Debian bases from public ECR. A Docker Hub token refusal no longer stops those jobs.
 - A GitHub token request that fails before a document is returned is retried once without that token. The public list is stored as fresh coverage. A 5xx or transport failure is reported as `unavailable` instead of a stale-cache miss.
