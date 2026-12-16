@@ -958,6 +958,29 @@ impl HostedLedger {
         status_provision(plan, &mut account)
     }
 
+    pub fn stack(&self, plan: &ProvisionPlan) -> Option<&StackRecord> {
+        self.stacks
+            .iter()
+            .find(|item| item.customer_id == plan.customer_id)
+    }
+
+    pub fn refresh_cloudflare(
+        &mut self,
+        plan: &ProvisionPlan,
+        account: &mut dyn HostedAccount,
+    ) -> Result<StackRecord, String> {
+        let schema = self
+            .stack(plan)
+            .map(|record| record.schema.clone())
+            .unwrap_or_default();
+        let mut record = status_provision(plan, account)?;
+        if record.schema.is_empty() {
+            record.schema = schema;
+        }
+        self.remember(record.clone());
+        Ok(record)
+    }
+
     pub fn destroy(&mut self, plan: &ProvisionPlan, confirm: bool) -> Result<(), String> {
         let record = self
             .stacks
@@ -1498,6 +1521,29 @@ pub fn wrangler_d1_create(plan: &ProvisionPlan) -> Result<WranglerCommand, Strin
         return Err(production_refusal());
     }
     Ok(command)
+}
+
+pub fn database_id_for_stack(record: &StackRecord, plan: &ProvisionPlan) -> Result<String, String> {
+    record
+        .resources
+        .iter()
+        .find(|item| item.kind == ResourceKind::Database && item.name == plan.d1_name)
+        .filter(|item| item.present && !item.id.is_empty())
+        .map(|item| item.id.clone())
+        .ok_or_else(|| "the ledger has no database id for this stack".to_string())
+}
+
+pub fn wrangler_deploy(config_path: &str) -> Result<WranglerCommand, String> {
+    if production_marker(config_path) {
+        return Err(production_refusal());
+    }
+    Ok(WranglerCommand {
+        args: vec![
+            "deploy".to_string(),
+            "--config".to_string(),
+            config_path.to_string(),
+        ],
+    })
 }
 
 pub fn run_wrangler(

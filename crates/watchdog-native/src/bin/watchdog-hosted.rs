@@ -11,8 +11,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use watchdog_core::hosted::{
-    plan_provision, restore_isolated, status_provision, wrangler_d1_create, CloudflareAccount,
-    HostedLedger, ProvisionPlan, RestoreTarget,
+    customer_wrangler_toml, database_id_for_stack, plan_provision, restore_isolated, run_wrangler,
+    status_provision, wrangler_d1_create, wrangler_deploy, CloudflareAccount, HostedLedger,
+    ProvisionPlan, RestoreTarget,
 };
 use watchdog_native::cloudflare_provider::HttpCloudflareInvoker;
 
@@ -58,8 +59,10 @@ fn run(args: Vec<String>) -> Result<String, String> {
             let command = wrangler_d1_create(&plan)?;
             Ok(command.args.join(" "))
         }
+        "deploy" => deploy_worker(&args),
+        "refresh" => refresh_stack(&args),
         _ => Err(
-            "usage: watchdog-hosted plan|apply|status|upgrade|restore|destroy|wrangler-d1-create"
+            "usage: watchdog-hosted plan|apply|status|deploy|refresh|upgrade|restore|destroy|wrangler-d1-create"
                 .into(),
         ),
     }
@@ -238,6 +241,79 @@ fn account_id(args: &[String]) -> Result<String, String> {
         return Err("--account-id must be a 32-character hex Cloudflare account id".into());
     }
     Ok(id)
+}
+
+fn deploy_worker(args: &[String]) -> Result<String, String> {
+    let plan = plan_from(args)?;
+    let ledger = load(args)?;
+    let record = ledger
+        .stack(&plan)
+        .ok_or_else(|| "the stack is not in this ledger".to_string())?
+        .clone();
+    let database_id = database_id_for_stack(&record, &plan)?;
+    let account_id = account_id(args)?;
+    let config_path = wrangler_config_path(args)?;
+    let toml = customer_wrangler_toml(&plan, &account_id, &database_id)?;
+    fs::write(&config_path, toml)
+        .map_err(|_| "customer wrangler config was not written".to_string())?;
+    let command = wrangler_deploy(&config_path)?;
+    let root = watchdog_root(args)?;
+    let execute = flag(args, "--execute");
+    run_wrangler(&command, execute, &mut |wrangler_args| {
+        let status = std::process::Command::new("npx")
+            .arg("wrangler")
+            .args(wrangler_args)
+            .current_dir(&root)
+            .status()
+            .map_err(|_| "wrangler deploy could not be started".to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("wrangler deploy failed".into())
+        }
+    })?;
+    if !execute {
+        return Ok(format!("dry run: would deploy using {config_path}"));
+    }
+    let mut ledger = load(args)?;
+    let mut invoker = HttpCloudflareInvoker::from_env()?;
+    let mut account = CloudflareAccount::new(&account_id, &mut invoker);
+    let updated = ledger.refresh_cloudflare(&plan, &mut account)?;
+    save(args, &ledger)?;
+    Ok(if updated.applied {
+        "deployed and stack refreshed".to_string()
+    } else {
+        "deployed; stack is still incomplete".to_string()
+    })
+}
+
+fn refresh_stack(args: &[String]) -> Result<String, String> {
+    let plan = plan_from(args)?;
+    let account_id = account_id(args)?;
+    let mut ledger = load(args)?;
+    let mut invoker = HttpCloudflareInvoker::from_env()?;
+    let mut account = CloudflareAccount::new(&account_id, &mut invoker);
+    let record = ledger.refresh_cloudflare(&plan, &mut account)?;
+    save(args, &ledger)?;
+    Ok(if record.applied {
+        "refreshed: applied".to_string()
+    } else {
+        "refreshed: not applied".to_string()
+    })
+}
+
+fn wrangler_config_path(args: &[String]) -> Result<String, String> {
+    value(args, "--wrangler-config").or_else(|_| {
+        let ledger = value(args, "--ledger")?;
+        Ok(format!("{ledger}.customer.toml"))
+    })
+}
+
+fn watchdog_root(args: &[String]) -> Result<std::path::PathBuf, String> {
+    if let Ok(root) = value(args, "--watchdog-root") {
+        return Ok(std::path::PathBuf::from(root));
+    }
+    std::env::current_dir().map_err(|_| "working directory is unavailable".to_string())
 }
 
 #[cfg(test)]
