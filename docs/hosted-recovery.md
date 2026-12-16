@@ -56,7 +56,7 @@ Losing the Marmot namespace loses the conversation. The replacement is a new onb
 
 ## Compromise
 
-Treat the issued sender and any platform token for that instance as exposed. Do not copy a snapshot taken before the compromise onto the live object or onto a replacement. Plan the replacement with `plan_provision`. That names a new Worker, database, and namespace and does not create them. Re-onboard the conversation as a new conversation. `plan_offboard` names the old Worker, database, and namespace and records 14 days of retention. `execute_offboard` deletes them only when the caller confirms the recorded customer stack. It does not delete the production installation.
+Treat the issued sender and any platform token for that instance as exposed. Do not copy a snapshot taken before the compromise onto the live object or onto a replacement. Plan the replacement with `plan_provision`. That names a new Worker, database, and namespace and does not create them. Re-onboard the conversation as a new conversation. `plan_offboard` names the old Worker, database, and namespace and records 14 days of retention. `execute_offboard` deletes them only when the caller confirms the recorded customer stack and supplies a version 2 export for that customer. The export has to verify, name that customer, and keep monitoring paused. A missing export, another customer's export, or a document that fails its integrity check leaves the stack in place. The caller keeps that file for the retention window. The command does not delete the production installation. `watchdog-hosted destroy --execute --confirm-destroy` requires `--backup` for that export.
 
 ## Retention
 
