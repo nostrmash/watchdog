@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The workerd runtime fixture rejects a self-hosted catalog and a probe grant aimed at the wrong target when `HOSTED_INSTANCE` is set.
 - An hourly vendor cycle fetches the stale feed of a pair first, orders vendors by the oldest cached source, and falls back to the public GitHub credential when the token quota is exhausted on a successful response. A hard rate-limit rejection still blocks the rest of that credential until reset, including across cron invocations. A sibling feed is not left stale behind an exhausted token.
 - The Worker setup-page qualification walks `/setup` in Chrome against workerd, enables monitoring after the test alert is accepted, and an independent recipient decrypts that alert. The Worker browser check without Marmot still sends nothing.
 - The native setup-page qualification enables monitoring after relay and push accept the test alert, then records at least one check for the configured monitor. Set `ACTIVATE_MONITORING=false` on the script to stop after the decrypted test alert.
