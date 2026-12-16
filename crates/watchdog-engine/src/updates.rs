@@ -3402,7 +3402,7 @@ mod tests {
         };
         let settings = load_settings(get);
         let mut gate = GithubGate::default();
-        let outcome = check_vendor(
+        let _outcome = check_vendor(
             &store,
             &settings,
             &get,
