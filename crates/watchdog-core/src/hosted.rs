@@ -843,7 +843,7 @@ pub struct StackRecord {
 
 /// Lookup is read-only. Create and delete are the only mutations.
 pub trait HostedAccount {
-    fn lookup(&self, kind: ResourceKind, name: &str) -> Result<Option<CloudResource>, String>;
+    fn lookup(&mut self, kind: ResourceKind, name: &str) -> Result<Option<CloudResource>, String>;
     fn create(&mut self, kind: ResourceKind, name: &str) -> Result<CloudResource, String>;
     fn delete(&mut self, resource: &CloudResource) -> Result<(), String>;
 }
@@ -874,7 +874,7 @@ impl MemoryAccount {
 }
 
 impl HostedAccount for MemoryAccount {
-    fn lookup(&self, kind: ResourceKind, name: &str) -> Result<Option<CloudResource>, String> {
+    fn lookup(&mut self, kind: ResourceKind, name: &str) -> Result<Option<CloudResource>, String> {
         Ok(self
             .resources
             .iter()
@@ -939,6 +939,16 @@ impl HostedLedger {
 
     pub fn execute(&mut self, plan: &ProvisionPlan) -> Result<StackRecord, String> {
         let record = execute_provision(plan, &mut self.account)?;
+        self.remember(record.clone());
+        Ok(record)
+    }
+
+    pub fn execute_with(
+        &mut self,
+        plan: &ProvisionPlan,
+        account: &mut dyn HostedAccount,
+    ) -> Result<StackRecord, String> {
+        let record = execute_provision(plan, account)?;
         self.remember(record.clone());
         Ok(record)
     }
@@ -1177,6 +1187,285 @@ pub fn cloudflare_d1_create(account_id: &str, database_name: &str) -> Result<Acc
         path: format!("/accounts/{account_id}/d1/database"),
         body: Some(serde_json::json!({ "name": database_name }).to_string()),
     })
+}
+
+pub fn cloudflare_d1_list(account_id: &str) -> Result<AccountCall, String> {
+    if !account_id_ok(account_id) {
+        return Err("account id is invalid".into());
+    }
+    guard_call(AccountCall {
+        method: "GET",
+        path: format!("/accounts/{account_id}/d1/database"),
+        body: None,
+    })
+}
+
+pub fn cloudflare_d1_delete(account_id: &str, database_id: &str) -> Result<AccountCall, String> {
+    if !account_id_ok(account_id) || !database_id_ok(database_id) || production_database_id(database_id)
+    {
+        return Err(production_refusal());
+    }
+    guard_call(AccountCall {
+        method: "DELETE",
+        path: format!("/accounts/{account_id}/d1/database/{database_id}"),
+        body: None,
+    })
+}
+
+pub fn cloudflare_workers_get(account_id: &str, script_name: &str) -> Result<AccountCall, String> {
+    if !account_id_ok(account_id) || production_worker(script_name) {
+        return Err(production_refusal());
+    }
+    guard_call(AccountCall {
+        method: "GET",
+        path: format!("/accounts/{account_id}/workers/scripts/{script_name}"),
+        body: None,
+    })
+}
+
+pub fn cloudflare_workers_delete(account_id: &str, script_name: &str) -> Result<AccountCall, String> {
+    if !account_id_ok(account_id) || production_worker(script_name) {
+        return Err(production_refusal());
+    }
+    guard_call(AccountCall {
+        method: "DELETE",
+        path: format!("/accounts/{account_id}/workers/scripts/{script_name}"),
+        body: None,
+    })
+}
+
+pub fn cloudflare_workers_settings(
+    account_id: &str,
+    script_name: &str,
+) -> Result<AccountCall, String> {
+    if !account_id_ok(account_id) || production_worker(script_name) {
+        return Err(production_refusal());
+    }
+    guard_call(AccountCall {
+        method: "GET",
+        path: format!("/accounts/{account_id}/workers/scripts/{script_name}/settings"),
+        body: None,
+    })
+}
+
+/// Invokes a guarded Cloudflare account API call under `/accounts/{account_id}`.
+pub trait CloudflareInvoker {
+    fn invoke(&mut self, account_id: &str, call: &AccountCall) -> Result<serde_json::Value, String>;
+}
+
+/// A live Cloudflare account used for dedicated stacks. Database rows use the
+/// account API. A Worker must already exist, or be created by a later deploy
+/// step, before namespace metadata can be read from its bindings.
+pub struct CloudflareAccount<'a, I: CloudflareInvoker + ?Sized> {
+    account_id: &'a str,
+    invoker: &'a mut I,
+}
+
+impl<'a, I: CloudflareInvoker + ?Sized> CloudflareAccount<'a, I> {
+    pub fn new(account_id: &'a str, invoker: &'a mut I) -> Self {
+        Self {
+            account_id,
+            invoker,
+        }
+    }
+}
+
+impl<I: CloudflareInvoker + ?Sized> HostedAccount for CloudflareAccount<'_, I> {
+    fn lookup(&mut self, kind: ResourceKind, name: &str) -> Result<Option<CloudResource>, String> {
+        match kind {
+            ResourceKind::Database => lookup_d1(self.account_id, self.invoker, name),
+            ResourceKind::Worker => lookup_worker(self.account_id, self.invoker, name),
+            ResourceKind::Namespace => lookup_namespace(self.account_id, self.invoker, name),
+        }
+    }
+
+    fn create(&mut self, kind: ResourceKind, name: &str) -> Result<CloudResource, String> {
+        fence_resource(&CloudResource {
+            kind,
+            name: name.to_string(),
+            id: String::new(),
+            present: false,
+        })?;
+        match kind {
+            ResourceKind::Database => create_d1(self.account_id, self.invoker, name),
+            ResourceKind::Worker => Err(
+                "worker creation requires `watchdog-hosted deploy` after D1 provisioning".into(),
+            ),
+            ResourceKind::Namespace => Err(
+                "namespace metadata is recorded after the customer Worker is deployed".into(),
+            ),
+        }
+    }
+
+    fn delete(&mut self, resource: &CloudResource) -> Result<(), String> {
+        fence_resource(resource)?;
+        match resource.kind {
+            ResourceKind::Database => {
+                let call = cloudflare_d1_delete(self.account_id, &resource.id)?;
+                let body = self.invoker.invoke(self.account_id, &call)?;
+                api_ok(&body)?;
+                Ok(())
+            }
+            ResourceKind::Worker => {
+                let call = cloudflare_workers_delete(self.account_id, &resource.name)?;
+                let body = self.invoker.invoke(self.account_id, &call)?;
+                if api_missing(&body) {
+                    return Ok(());
+                }
+                api_ok(&body)?;
+                Ok(())
+            }
+            ResourceKind::Namespace => Err(
+                "delete the customer Worker; the namespace is removed with that script".into(),
+            ),
+        }
+    }
+}
+
+fn api_ok(body: &serde_json::Value) -> Result<(), String> {
+    if body.get("success").and_then(serde_json::Value::as_bool) == Some(true) {
+        Ok(())
+    } else {
+        Err("cloudflare api call failed".into())
+    }
+}
+
+fn api_missing(body: &serde_json::Value) -> bool {
+    body.get("success").and_then(serde_json::Value::as_bool) == Some(false)
+        && body
+            .get("errors")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|errors| {
+                errors.iter().any(|error| {
+                    error.get("code").and_then(serde_json::Value::as_u64) == Some(10_007)
+                })
+            })
+}
+
+fn lookup_d1<I: CloudflareInvoker + ?Sized>(
+    account_id: &str,
+    invoker: &mut I,
+    name: &str,
+) -> Result<Option<CloudResource>, String> {
+    if production_database_name(name) {
+        return Err(production_refusal());
+    }
+    let call = cloudflare_d1_list(account_id)?;
+    let body = invoker.invoke(account_id, &call)?;
+    api_ok(&body)?;
+    let Some(rows) = body.get("result").and_then(serde_json::Value::as_array) else {
+        return Ok(None);
+    };
+    for row in rows {
+        if row.get("name").and_then(serde_json::Value::as_str) != Some(name) {
+            continue;
+        }
+        let Some(id) = row.get("uuid").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        return Ok(Some(CloudResource {
+            kind: ResourceKind::Database,
+            name: name.to_string(),
+            id: id.to_string(),
+            present: true,
+        }));
+    }
+    Ok(None)
+}
+
+fn create_d1<I: CloudflareInvoker + ?Sized>(
+    account_id: &str,
+    invoker: &mut I,
+    name: &str,
+) -> Result<CloudResource, String> {
+    let call = cloudflare_d1_create(account_id, name)?;
+    let body = invoker.invoke(account_id, &call)?;
+    api_ok(&body)?;
+    let result = body.get("result").ok_or_else(|| "d1 create returned no result".to_string())?;
+    let id = result
+        .get("uuid")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "d1 create returned no uuid".to_string())?;
+    Ok(CloudResource {
+        kind: ResourceKind::Database,
+        name: name.to_string(),
+        id: id.to_string(),
+        present: true,
+    })
+}
+
+fn lookup_worker<I: CloudflareInvoker + ?Sized>(
+    account_id: &str,
+    invoker: &mut I,
+    name: &str,
+) -> Result<Option<CloudResource>, String> {
+    let call = cloudflare_workers_get(account_id, name)?;
+    let body = invoker.invoke(account_id, &call)?;
+    if api_missing(&body) {
+        return Ok(None);
+    }
+    api_ok(&body)?;
+    Ok(Some(CloudResource {
+        kind: ResourceKind::Worker,
+        name: name.to_string(),
+        id: name.to_string(),
+        present: true,
+    }))
+}
+
+fn lookup_namespace<I: CloudflareInvoker + ?Sized>(
+    account_id: &str,
+    invoker: &mut I,
+    namespace_name: &str,
+) -> Result<Option<CloudResource>, String> {
+    let worker_name = worker_name_for_namespace(namespace_name)?;
+    let call = cloudflare_workers_settings(account_id, &worker_name)?;
+    let body = invoker.invoke(account_id, &call)?;
+    if api_missing(&body) {
+        return Ok(None);
+    }
+    api_ok(&body)?;
+    let bindings = body
+        .get("result")
+        .and_then(|row| row.get("bindings"))
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "worker settings returned no bindings".to_string())?;
+    for binding in bindings {
+        if binding.get("type").and_then(serde_json::Value::as_str) != Some("durable_object_namespace")
+        {
+            continue;
+        }
+        if binding.get("name").and_then(serde_json::Value::as_str) != Some("MARMOT_SENDER") {
+            continue;
+        }
+        let Some(id) = binding
+            .get("namespace_id")
+            .or_else(|| binding.get("namespaceId"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        if production_namespace_id(id) {
+            return Err(production_refusal());
+        }
+        return Ok(Some(CloudResource {
+            kind: ResourceKind::Namespace,
+            name: namespace_name.to_string(),
+            id: id.to_string(),
+            present: true,
+        }));
+    }
+    Ok(None)
+}
+
+fn worker_name_for_namespace(namespace_name: &str) -> Result<String, String> {
+    let worker = namespace_name
+        .strip_suffix("-marmot")
+        .ok_or_else(|| "namespace name does not match a watchdog worker".to_string())?;
+    if !worker.starts_with("watchdog-") {
+        return Err("namespace name does not match a watchdog worker".into());
+    }
+    Ok(worker.to_string())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2143,6 +2432,82 @@ mod tests {
         assert!(
             customer_wrangler_toml(&plan, account, "fbb00d08-4cd1-40a3-a4c5-437a439c1a09",)
                 .is_err()
+        );
+    }
+
+    struct StubInvoker {
+        responses: std::collections::VecDeque<serde_json::Value>,
+        calls: Vec<AccountCall>,
+    }
+
+    impl CloudflareInvoker for StubInvoker {
+        fn invoke(
+            &mut self,
+            _account_id: &str,
+            call: &AccountCall,
+        ) -> Result<serde_json::Value, String> {
+            self.calls.push(call.clone());
+            self.responses
+                .pop_front()
+                .ok_or_else(|| "no stub response".to_string())
+        }
+    }
+
+    #[test]
+    fn cloudflare_account_creates_and_looks_up_d1() {
+        let plan = plan_provision("ada", "Ada").unwrap();
+        let account_id = "9f65435f3bc2df9dee3cb9aeb02da2f4";
+        let mut invoker = StubInvoker {
+            responses: std::collections::VecDeque::from([
+                serde_json::json!({ "success": true, "result": [] }),
+                serde_json::json!({
+                    "success": true,
+                    "result": { "uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "name": plan.d1_name }
+                }),
+                serde_json::json!({
+                    "success": true,
+                    "result": [{ "uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "name": plan.d1_name }]
+                }),
+            ]),
+            calls: Vec::new(),
+        };
+        let mut account = CloudflareAccount::new(account_id, &mut invoker);
+        assert!(account
+            .lookup(ResourceKind::Database, &plan.d1_name)
+            .unwrap()
+            .is_none());
+        let created = account
+            .create(ResourceKind::Database, &plan.d1_name)
+            .unwrap();
+        assert_eq!(created.id, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+        let found = account
+            .lookup(ResourceKind::Database, &plan.d1_name)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, created.id);
+        assert_eq!(invoker.calls.len(), 3);
+    }
+
+    #[test]
+    fn cloudflare_provision_stops_before_worker_deploy() {
+        let plan = plan_provision("ada", "Ada").unwrap();
+        let account_id = "9f65435f3bc2df9dee3cb9aeb02da2f4";
+        let mut invoker = StubInvoker {
+            responses: std::collections::VecDeque::from([
+                serde_json::json!({ "success": false, "errors": [{ "code": 10007 }] }),
+                serde_json::json!({ "success": true, "result": [] }),
+                serde_json::json!({
+                    "success": true,
+                    "result": { "uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "name": plan.d1_name }
+                }),
+            ]),
+            calls: Vec::new(),
+        };
+        let mut account = CloudflareAccount::new(account_id, &mut invoker);
+        assert!(
+            execute_provision(&plan, &mut account)
+                .unwrap_err()
+                .contains("deploy")
         );
     }
 

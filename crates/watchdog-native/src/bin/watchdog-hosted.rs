@@ -11,9 +11,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use watchdog_core::hosted::{
-    plan_provision, restore_isolated, wrangler_d1_create, HostedLedger, ProvisionPlan,
-    RestoreTarget,
+    plan_provision, restore_isolated, status_provision, wrangler_d1_create, CloudflareAccount,
+    HostedLedger, ProvisionPlan, RestoreTarget,
 };
+use watchdog_native::cloudflare_provider::HttpCloudflareInvoker;
 
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
@@ -67,15 +68,32 @@ fn run(args: Vec<String>) -> Result<String, String> {
 fn apply(args: &[String]) -> Result<String, String> {
     let plan = plan_from(args)?;
     let mut ledger = load(args)?;
+    let provider = provider(args)?;
     if !flag(args, "--execute") {
-        let record = ledger.status(&plan)?;
+        let record = match provider.as_str() {
+            "cloudflare" => {
+                let account_id = account_id(args)?;
+                let mut invoker = HttpCloudflareInvoker::from_env()?;
+                let mut account = CloudflareAccount::new(&account_id, &mut invoker);
+                status_provision(&plan, &mut account)?
+            }
+            _ => ledger.status(&plan)?,
+        };
         return Ok(if record.applied {
             "dry run: already applied".to_string()
         } else {
             "dry run: not applied".to_string()
         });
     }
-    let record = ledger.execute(&plan)?;
+    let record = match provider.as_str() {
+        "cloudflare" => {
+            let account_id = account_id(args)?;
+            let mut invoker = HttpCloudflareInvoker::from_env()?;
+            let mut account = CloudflareAccount::new(&account_id, &mut invoker);
+            ledger.execute_with(&plan, &mut account)?
+        }
+        _ => ledger.execute(&plan)?,
+    };
     save(args, &ledger)?;
     Ok(if record.applied {
         "applied".to_string()
@@ -204,6 +222,22 @@ fn value(args: &[String], name: &str) -> Result<String, String> {
 
 fn flag(args: &[String], name: &str) -> bool {
     args.iter().any(|item| item == name)
+}
+
+fn provider(args: &[String]) -> Result<String, String> {
+    let name = value(args, "--provider").unwrap_or_else(|_| "memory".into());
+    match name.as_str() {
+        "memory" | "cloudflare" => Ok(name),
+        _ => Err("--provider must be memory or cloudflare".into()),
+    }
+}
+
+fn account_id(args: &[String]) -> Result<String, String> {
+    let id = value(args, "--account-id")?;
+    if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("--account-id must be a 32-character hex Cloudflare account id".into());
+    }
+    Ok(id)
 }
 
 #[cfg(test)]
