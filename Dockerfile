@@ -68,9 +68,20 @@ COPY crates/watchdog-marmot-worker/interop/Cargo.toml crates/watchdog-marmot-wor
 COPY crates/watchdog-marmot-worker/runtime/Cargo.toml crates/watchdog-marmot-worker/runtime/Cargo.toml
 COPY crates/watchdog-marmot-worker/storage/Cargo.toml crates/watchdog-marmot-worker/storage/Cargo.toml
 COPY crates/watchdog-marmot-worker/worker/Cargo.toml crates/watchdog-marmot-worker/worker/Cargo.toml
+# Cargo reads the helper dev-dependency manifests while checking the lockfile.
+# Those crates are not built for the release binary. Give each one an empty
+# library so the manifest loads, then compile only the helper binary.
 RUN mkdir -p crates/watchdog-marmot/src crates/watchdog-core/src \
+        crates/watchdog-marmot-worker/interop/src \
+        crates/watchdog-marmot-worker/runtime/src \
+        crates/watchdog-marmot-worker/storage/src \
+        crates/watchdog-marmot-worker/worker/src \
     && printf 'fn main() {}\n' > crates/watchdog-marmot/src/main.rs \
     && printf '\n' > crates/watchdog-core/src/lib.rs \
+    && printf '\n' > crates/watchdog-marmot-worker/interop/src/lib.rs \
+    && printf '\n' > crates/watchdog-marmot-worker/runtime/src/lib.rs \
+    && printf '\n' > crates/watchdog-marmot-worker/storage/src/lib.rs \
+    && printf '\n' > crates/watchdog-marmot-worker/worker/src/lib.rs \
     && cargo build --release --locked --manifest-path crates/watchdog-marmot/Cargo.toml --bin watchdog-marmot
 COPY crates ./crates
 COPY migrations ./migrations
