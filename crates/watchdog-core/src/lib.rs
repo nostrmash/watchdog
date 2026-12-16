@@ -27,6 +27,7 @@ pub mod marmot_conversation;
 pub mod marmot_failure;
 pub mod marmot_recovery;
 pub mod net_judge;
+pub mod operational_backup;
 pub mod operator;
 pub mod protocol;
 pub mod readiness;

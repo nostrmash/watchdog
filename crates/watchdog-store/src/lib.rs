@@ -33,4 +33,4 @@ pub use schema::{
 pub use seal::{open_secret, seal_secret};
 pub use sql::outbox::SETTLEMENT_PREDICATE;
 #[cfg(feature = "sqlite")]
-pub use sqlite::{CatalogSession, SealedCredentialRow, SqliteStore};
+pub use sqlite::{CatalogSession, OperationalRestoreReport, SealedCredentialRow, SqliteStore};

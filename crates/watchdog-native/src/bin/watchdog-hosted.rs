@@ -10,12 +10,16 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use watchdog_core::hosted::{
-    customer_wrangler_toml, database_id_for_stack, plan_provision, restore_isolated, run_wrangler,
-    status_provision, wrangler_d1_create, wrangler_deploy, CloudflareAccount, HostedLedger,
-    ProvisionPlan, RestoreTarget,
+    customer_wrangler_toml, database_id_for_stack, plan_provision, require_applied_customer,
+    restore_isolated, run_wrangler, status_provision, wrangler_d1_create, wrangler_deploy,
+    CloudflareAccount, HostedLedger, ProvisionPlan, RestoreTarget,
 };
+use watchdog_core::operational_backup::is_operational_backup;
 use watchdog_native::cloudflare_provider::HttpCloudflareInvoker;
+use watchdog_store::SqliteStore;
 
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
@@ -52,6 +56,7 @@ fn run(args: Vec<String>) -> Result<String, String> {
             })
         }
         "upgrade" => upgrade(&args),
+        "backup" => backup(&args),
         "restore" => restore(&args),
         "destroy" => destroy(&args),
         "wrangler-d1-create" => {
@@ -62,7 +67,7 @@ fn run(args: Vec<String>) -> Result<String, String> {
         "deploy" => deploy_worker(&args),
         "refresh" => refresh_stack(&args),
         _ => Err(
-            "usage: watchdog-hosted plan|apply|status|deploy|refresh|upgrade|restore|destroy|wrangler-d1-create"
+            "usage: watchdog-hosted plan|apply|status|deploy|refresh|upgrade|backup|restore|destroy|wrangler-d1-create"
                 .into(),
         ),
     }
@@ -118,16 +123,39 @@ fn upgrade(args: &[String]) -> Result<String, String> {
     Ok(format!("pending {}", check.pending.len()))
 }
 
+fn backup(args: &[String]) -> Result<String, String> {
+    let plan = plan_from(args)?;
+    let database = database_path(args)?;
+    let out = value(args, "--out")?;
+    if !flag(args, "--execute") {
+        return Ok("dry run: backup was not written".to_string());
+    }
+    let created_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "clock is unavailable".to_string())?
+        .as_millis() as i64;
+    let store = SqliteStore::open(Path::new(&database))
+        .map_err(|_| "operational database could not be opened".to_string())?;
+    let document = store
+        .export_operational_backup(&plan.customer_id, created_at)
+        .map_err(|_| "backup was not written".to_string())?;
+    fs::write(&out, document).map_err(|_| "backup was not written".to_string())?;
+    Ok("backed up".to_string())
+}
+
 fn restore(args: &[String]) -> Result<String, String> {
     let plan = plan_from(args)?;
-    let schema = schema_from(args)?;
     let backup = value(args, "--backup")?;
     if !flag(args, "--execute") {
         return Ok("dry run: restore was not written".to_string());
     }
-    let refs: Vec<&str> = schema.iter().map(String::as_str).collect();
     let document =
         fs::read_to_string(&backup).map_err(|_| "backup could not be read".to_string())?;
+    if is_operational_backup(&document) {
+        return restore_operational(args, &plan, &document);
+    }
+    let schema = schema_from(args)?;
+    let refs: Vec<&str> = schema.iter().map(String::as_str).collect();
     let ledger = load(args)?;
     let record = ledger.status(&plan)?;
     let mut target = FileRestore {
@@ -139,6 +167,26 @@ fn restore(args: &[String]) -> Result<String, String> {
         return Err("restore was not written".into());
     }
     Ok("restored".to_string())
+}
+
+fn restore_operational(
+    args: &[String],
+    plan: &ProvisionPlan,
+    document: &str,
+) -> Result<String, String> {
+    let ledger = load(args)?;
+    let record = ledger.status(plan)?;
+    require_applied_customer(plan, &record)?;
+    let database = database_path(args)?;
+    let store = SqliteStore::open(Path::new(&database))
+        .map_err(|_| "operational database could not be opened".to_string())?;
+    let report = store
+        .restore_operational_backup(&plan.customer_id, document)
+        .map_err(|_| "restore was not written".to_string())?;
+    if !report.monitoring_paused || report.tables == 0 {
+        return Err("restore was not written".into());
+    }
+    Ok(format!("restored {} rows", report.rows))
 }
 
 fn destroy(args: &[String]) -> Result<String, String> {
@@ -207,6 +255,21 @@ fn load(args: &[String]) -> Result<HostedLedger, String> {
 fn save(args: &[String], ledger: &HostedLedger) -> Result<(), String> {
     let path = value(args, "--ledger")?;
     fs::write(&path, ledger.to_json()).map_err(|_| "hosted ledger could not be written".to_string())
+}
+
+fn database_path(args: &[String]) -> Result<String, String> {
+    let path = value(args, "--database")?;
+    let name = Path::new(&path)
+        .file_name()
+        .and_then(|item| item.to_str())
+        .unwrap_or("");
+    if name == "nostr-watchdog"
+        || name.contains("fbb00d08-4cd1-40a3-a4c5-437a439c1a09")
+        || name.contains("b47d426a56c1400394b9006a7225c355")
+    {
+        return Err("restore refuses the production installation".into());
+    }
+    Ok(path)
 }
 
 fn restore_path(args: &[String]) -> Result<String, String> {
@@ -410,6 +473,87 @@ mod tests {
             .unwrap(),
             "not applied"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_operational_backup_restores_into_another_database() {
+        let dir =
+            std::env::temp_dir().join(format!("watchdog-hosted-backup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ledger = dir.join("ledger.json");
+        let source = dir.join("source.sqlite");
+        let target = dir.join("target.sqlite");
+        let out = dir.join("backup.json");
+        let ledger = ledger.to_str().unwrap();
+        let source = source.to_str().unwrap();
+        let target = target.to_str().unwrap();
+        let out = out.to_str().unwrap();
+        assert_eq!(
+            run(args(&[
+                "apply",
+                "--customer",
+                "ada",
+                "--name",
+                "Ada",
+                "--ledger",
+                ledger,
+                "--execute",
+            ]))
+            .unwrap(),
+            "applied"
+        );
+        SqliteStore::open(Path::new(source)).unwrap();
+        assert_eq!(
+            run(args(&[
+                "backup",
+                "--customer",
+                "ada",
+                "--name",
+                "Ada",
+                "--database",
+                source,
+                "--out",
+                out,
+            ]))
+            .unwrap(),
+            "dry run: backup was not written"
+        );
+        assert!(!Path::new(out).exists());
+        assert_eq!(
+            run(args(&[
+                "backup",
+                "--customer",
+                "ada",
+                "--name",
+                "Ada",
+                "--database",
+                source,
+                "--out",
+                out,
+                "--execute",
+            ]))
+            .unwrap(),
+            "backed up"
+        );
+        let restored = run(args(&[
+            "restore",
+            "--customer",
+            "ada",
+            "--name",
+            "Ada",
+            "--ledger",
+            ledger,
+            "--database",
+            target,
+            "--backup",
+            out,
+            "--execute",
+        ]))
+        .unwrap();
+        assert!(restored.starts_with("restored "));
+        assert!(Path::new(target).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
