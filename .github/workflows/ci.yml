@@ -354,6 +354,9 @@ jobs:
       - name: Workerd scheduled suite
         run: sh tests/runtime/worker-scheduled.sh
 
+      - name: Workerd hosted credential grants
+        run: sh tests/runtime/hosted-worker-grants.sh
+
       - name: Install Chrome
         id: chrome
         uses: browser-actions/setup-chrome@v1
