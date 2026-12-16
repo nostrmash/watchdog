@@ -606,6 +606,40 @@ mod tests {
     }
 
     #[test]
+    fn the_setup_poll_follows_settled_push_uncertainty_onto_monitoring() {
+        // Native delivery records a settled push trigger as `unobservable`.
+        // The page has to show the server's accepted word and leave Test alert.
+        let script = SCRIPT;
+        let refresh = script
+            .split("async function refreshDelivery()")
+            .nth(1)
+            .unwrap()
+            .split("function armPoll()")
+            .next()
+            .unwrap();
+        assert!(refresh.contains("const next = furthest(box.status);"));
+        assert!(refresh.contains("box.step === \"test\" && rank(next) > rank(box.step)"));
+        let lines = script
+            .split("function deliveryLines()")
+            .nth(1)
+            .unwrap()
+            .split("function stopPoll()")
+            .next()
+            .unwrap();
+        assert!(lines.contains("shownPhase(test.relay)"));
+        assert!(lines.contains("shownPhase(test.push)"));
+        let words = script
+            .split("function phaseWord(")
+            .nth(1)
+            .unwrap()
+            .split("function shownPhase(")
+            .next()
+            .unwrap();
+        assert!(words.contains("push_unobservable"));
+        assert!(words.contains("overall === \"relay_accepted\""));
+    }
+
+    #[test]
     fn each_page_names_its_view_and_only_the_status_page_may_be_indexed() {
         let dashboard = page(&settings(&[]), Page::Dashboard);
         assert!(html(&dashboard).contains("<body data-view=\"operator\">"));
