@@ -13,13 +13,13 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use watchdog_core::hosted::{
-    customer_wrangler_toml, database_id_for_stack, plan_provision, require_applied_customer,
-    restore_isolated, run_wrangler, status_provision, wrangler_d1_create, wrangler_deploy,
-    CloudflareAccount, HostedLedger, ProvisionPlan, RestoreTarget,
+    customer_wrangler_toml, database_id_for_stack, plan_provision, plan_upgrade,
+    require_applied_customer, restore_isolated, run_wrangler, status_provision, wrangler_d1_create,
+    wrangler_deploy, CloudflareAccount, HostedLedger, ProvisionPlan, RestoreTarget, SchemaTarget,
 };
 use watchdog_core::operational_backup::is_operational_backup;
 use watchdog_native::cloudflare_provider::HttpCloudflareInvoker;
-use watchdog_store::SqliteStore;
+use watchdog_store::{apply_hosted_migration, read_migration_ids, SqliteStore, MIGRATIONS};
 
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
@@ -113,14 +113,61 @@ fn apply(args: &[String]) -> Result<String, String> {
 fn upgrade(args: &[String]) -> Result<String, String> {
     let plan = plan_from(args)?;
     let schema = schema_from(args)?;
+    let scripts = migration_scripts(&schema)?;
+    let has_database = args.iter().any(|item| item == "--database");
     if !flag(args, "--execute") {
-        return Ok("dry run: schema was not recorded".to_string());
+        if !has_database {
+            return Ok("dry run: schema was not applied".to_string());
+        }
+        let path = database_path(args)?;
+        let applied = read_migration_ids(Path::new(&path))
+            .map_err(|_| "operational database could not be opened".to_string())?;
+        let applied_refs: Vec<&str> = applied.iter().map(String::as_str).collect();
+        let binary: Vec<&str> = scripts.iter().map(|(id, _)| *id).collect();
+        let pending = plan_upgrade(&applied_refs, &binary)?;
+        return Ok(format!("dry run: pending {}", pending.len()));
     }
-    let refs: Vec<&str> = schema.iter().map(String::as_str).collect();
+    if !has_database {
+        return Err("--database is required".into());
+    }
+    let path = database_path(args)?;
     let mut ledger = load(args)?;
-    let check = ledger.upgrade(&plan, &refs, false)?;
+    let mut target = SqliteSchema { path };
+    let outcome = ledger.apply_schema(&plan, &scripts, &mut target, false);
     save(args, &ledger)?;
-    Ok(format!("pending {}", check.pending.len()))
+    let check = outcome?;
+    Ok(format!("applied {}", check.pending.len()))
+}
+
+struct SqliteSchema {
+    path: String,
+}
+
+impl SchemaTarget for SqliteSchema {
+    fn applied_ids(&mut self) -> Result<Vec<String>, String> {
+        read_migration_ids(Path::new(&self.path))
+            .map_err(|_| "operational database could not be opened".to_string())
+    }
+
+    fn apply_migration(&mut self, id: &str, sql: &str) -> Result<(), String> {
+        apply_hosted_migration(Path::new(&self.path), id, sql)
+            .map_err(|_| format!("migration {id} was not applied"))
+    }
+}
+
+fn migration_scripts(ids: &[String]) -> Result<Vec<(&'static str, &'static str)>, String> {
+    if ids.len() > MIGRATIONS.len() {
+        return Err("schema_unsupported".into());
+    }
+    let mut scripts = Vec::with_capacity(ids.len());
+    for (index, id) in ids.iter().enumerate() {
+        let (name, sql) = MIGRATIONS[index];
+        if name != id {
+            return Err("schema_unsupported".into());
+        }
+        scripts.push((name, sql));
+    }
+    Ok(scripts)
 }
 
 fn backup(args: &[String]) -> Result<String, String> {
@@ -554,6 +601,123 @@ mod tests {
         .unwrap();
         assert!(restored.starts_with("restored "));
         assert!(Path::new(target).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_applies_the_named_migrations_to_the_customer_database() {
+        let dir =
+            std::env::temp_dir().join(format!("watchdog-hosted-upgrade-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ledger = dir.join("ledger.json");
+        let database = dir.join("customer.sqlite");
+        let ledger = ledger.to_str().unwrap();
+        let database = database.to_str().unwrap();
+        assert_eq!(
+            run(args(&[
+                "apply",
+                "--customer",
+                "ada",
+                "--name",
+                "Ada",
+                "--ledger",
+                ledger,
+                "--execute",
+            ]))
+            .unwrap(),
+            "applied"
+        );
+        assert_eq!(
+            run(args(&[
+                "upgrade",
+                "--customer",
+                "ada",
+                "--name",
+                "Ada",
+                "--ledger",
+                ledger,
+                "--schema",
+                "0001_init,0002_hardening",
+                "--database",
+                database,
+            ]))
+            .unwrap(),
+            "dry run: pending 2"
+        );
+        assert!(!Path::new(database).exists());
+        assert!(run(args(&[
+            "upgrade",
+            "--customer",
+            "ada",
+            "--name",
+            "Ada",
+            "--ledger",
+            ledger,
+            "--schema",
+            "0001_init,0002_hardening",
+            "--execute",
+        ]))
+        .unwrap_err()
+        .contains("--database is required"));
+        assert_eq!(
+            run(args(&[
+                "upgrade",
+                "--customer",
+                "ada",
+                "--name",
+                "Ada",
+                "--ledger",
+                ledger,
+                "--schema",
+                "0001_init,0002_hardening",
+                "--database",
+                database,
+                "--execute",
+            ]))
+            .unwrap(),
+            "applied 2"
+        );
+        assert_eq!(
+            read_migration_ids(Path::new(database)).unwrap(),
+            vec!["0001_init".to_string(), "0002_hardening".to_string()]
+        );
+        assert_eq!(
+            run(args(&[
+                "upgrade",
+                "--customer",
+                "ada",
+                "--name",
+                "Ada",
+                "--ledger",
+                ledger,
+                "--schema",
+                "0001_init,0002_hardening",
+                "--database",
+                database,
+                "--execute",
+            ]))
+            .unwrap(),
+            "applied 0"
+        );
+        let production = dir.join("nostr-watchdog");
+        let production = production.to_str().unwrap();
+        assert!(run(args(&[
+            "upgrade",
+            "--customer",
+            "ada",
+            "--name",
+            "Ada",
+            "--ledger",
+            ledger,
+            "--schema",
+            "0001_init,0002_hardening",
+            "--database",
+            production,
+            "--execute",
+        ]))
+        .is_err());
+        assert!(!Path::new(production).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
