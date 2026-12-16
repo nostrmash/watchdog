@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use watchdog_store::SqliteStore;
 
+pub mod cloudflare_provider;
 pub mod config;
 pub mod http_client;
 pub mod loops;

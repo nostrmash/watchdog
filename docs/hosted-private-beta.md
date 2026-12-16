@@ -13,7 +13,7 @@ The production Worker `watchdog` stays a trusted-operator install. A customer pr
 - a Marmot namespace `watchdog-<customer>-marmot`
 - issued credential ids for a sender, an enable flag, a target, and a probe token
 
-The ids are slots. The plan does not contain an `nsec` or any other key. `apply_provision` is the dry run and creates nothing. `execute_provision` creates the three resources only on the account the caller passes in. `watchdog-hosted apply` writes a local ledger when `--execute` is set. Neither path calls Cloudflare from this tool. A Worker name, database name, database id, or Marmot namespace id of the internal production installation is refused before a create or a delete.
+The ids are slots. The plan does not contain an `nsec` or any other key. `apply_provision` is the dry run and creates nothing. `execute_provision` creates the three resources only on the account the caller passes in. `watchdog-hosted apply` writes a local ledger when `--execute` is set and `--provider memory` is selected (the default). With `--provider cloudflare --account-id <32-hex> --execute`, D1 provisioning uses the Cloudflare API when `CLOUDFLARE_API_TOKEN` is set. `watchdog-hosted deploy --execute` writes a customer `wrangler` config from the ledger, runs `wrangler deploy` from `--watchdog-root` (default: current directory), and `refresh` re-reads Worker and Marmot namespace bindings into the ledger. A Worker name, database name, database id, or Marmot namespace id of the internal production installation is refused before a create or a delete.
 
 The assisted beta is at most five of those stacks. A sixth id is refused. Each stack's credential ids are distinct. A catalog that names another customer's id does not validate.
 
