@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `watchdog-hosted upgrade --execute --database` applies the named migration prefix to that customer SQLite file. Each id is recorded only after its statement commits. A failed statement leaves later ids unrecorded, and a file named for the production installation is refused.
+- Image builds take the BuildKit builder from the public Google mirror and the Rust and Debian bases from public ECR. A Docker Hub token refusal no longer stops those jobs.
 - A GitHub token request that fails before a document is returned is retried once without that token. The public list is stored as fresh coverage. A 5xx or transport failure is reported as `unavailable` instead of a stale-cache miss.
 - A hosted operational backup is version 2. It stores the retained rows, a schema prefix, and a SHA-256 tag. Notification payloads, tokens, sealed credentials, leases, and Marmot state stay out. Restoring into an isolated SQLite database applies the binary's migrations, writes those rows in one transaction, and leaves the catalog unpublished so monitoring does not resume on its own.
 - The workerd runtime fixture rejects a self-hosted catalog and a probe grant aimed at the wrong target when `HOSTED_INSTANCE` is set.
