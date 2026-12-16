@@ -2178,7 +2178,7 @@
       box.focusStep = true;
       draw();
     }
-    function phaseWord(value) {
+    function phaseWord(value, overall) {
       if (
         value === "relay_accepted" ||
         value === "push_trigger_accepted" ||
@@ -2188,10 +2188,38 @@
       ) {
         return "accepted";
       }
-      if (value === "failed" || value === "rejected" || value === "terminal_failure")
+      // A relay-accepted message whose push trigger settled as unobservable
+      // is accepted. The server uses the same rule for the onboarding words.
+      if (
+        (value === "unobservable" || value === "push_unobservable") &&
+        overall === "relay_accepted"
+      ) {
+        return "accepted";
+      }
+      if (
+        overall === "failed" ||
+        value === "failed" ||
+        value === "rejected" ||
+        value === "terminal_failure"
+      ) {
         return "failed";
-      if (!value) return "not sent";
-      return "waiting";
+      }
+      if (value || overall === "queued" || overall === "retrying" || overall === "relay_accepted") {
+        return "waiting";
+      }
+      return "not sent";
+    }
+    function pushWord(message, push, overall) {
+      const messageReady =
+        message === "relay_accepted" ||
+        message === "push_trigger_accepted" ||
+        message === "accepted" ||
+        message === "message_accepted" ||
+        message === "published";
+      if (messageReady && (push === "unobservable" || push === "push_unobservable")) {
+        return "accepted";
+      }
+      return phaseWord(push, overall);
     }
     function shownPhase(word) {
       if (word === "not_sent" || !word) return "not sent";
@@ -2199,10 +2227,16 @@
     }
     function deliveryLines() {
       const test = (box.status && box.status.test) || {};
+      // The onboarding payload is the acceptance record. A raw outbox row
+      // still says "unobservable" after that push has settled.
+      if (test.relay || test.push) {
+        return { relay: shownPhase(test.relay), push: shownPhase(test.push) };
+      }
       const row = box.delivery || {};
-      const relay = box.delivery ? phaseWord(row.messageState) : shownPhase(test.relay);
-      const push = box.delivery ? phaseWord(row.pushState) : shownPhase(test.push);
-      return { relay: relay, push: push };
+      return {
+        relay: phaseWord(row.messageState, row.state),
+        push: pushWord(row.messageState, row.pushState, row.state),
+      };
     }
     function stopPoll() {
       if (!box.polling) return;
@@ -2222,6 +2256,11 @@
       } catch {
         box.note = "The server could not be reached. The test alert was not sent again.";
         box.noteKind = "warn";
+      }
+      const next = furthest(box.status);
+      if (box.step === "test" && rank(next) > rank(box.step)) {
+        box.step = next;
+        box.focusStep = true;
       }
       draw();
     }
