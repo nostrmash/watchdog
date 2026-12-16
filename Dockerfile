@@ -45,28 +45,33 @@ RUN rustup component add llvm-tools
 
 FROM chef AS planner
 COPY . .
-# Drop the helper's dev-dependencies before preparing its recipe. Cargo still
-# reads those manifests during `cargo build --bin`, and the Worker interop
-# crate is not part of the release dependency graph.
-RUN cargo chef prepare --recipe-path /tmp/recipe-main.json \
-    && awk 'BEGIN{skip=0} /^\[dev-dependencies\]/{skip=1; next} /^\[/{if(skip){skip=0}} skip==0{print}' \
-        crates/watchdog-marmot/Cargo.toml > /tmp/marmot.toml \
-    && mv /tmp/marmot.toml crates/watchdog-marmot/Cargo.toml \
-    && (cd crates/watchdog-marmot \
-        && cargo chef prepare --recipe-path /tmp/recipe-marmot.json)
+RUN cargo chef prepare --recipe-path /tmp/recipe-main.json
 
 FROM chef AS build
-COPY --from=planner /tmp/recipe-main.json /tmp/recipe-marmot.json /tmp/
-# Cook each workspace in its own directory. The Marmot helper is not a member
-# of the root workspace and has its own lockfile.
+COPY --from=planner /tmp/recipe-main.json /tmp/recipe-main.json
 RUN cargo chef cook --release --locked --package watchdog-native --recipe-path /tmp/recipe-main.json
-# The skeleton is not a locked build. Compiling it with --locked tries to
-# rewrite the helper lockfile. Real sources are copied below and built there.
-# This step only records the helper recipe so a later cook can reuse it.
-RUN mkdir -p crates/watchdog-marmot \
-    && cd crates/watchdog-marmot \
-    && cargo chef cook --release --locked --bin watchdog-marmot --recipe-path /tmp/recipe-marmot.json --no-build
+# The helper has its own lockfile, a patched SQLCipher package, and a
+# dev-dependency on the Worker workspace. Keep those real manifests and
+# compile only dummy sources here, so application edits do not rebuild
+# the helper's registry and git dependencies.
 COPY Cargo.toml Cargo.lock ./
+COPY crates/watchdog-core/Cargo.toml crates/watchdog-core/Cargo.toml
+COPY crates/watchdog-store/Cargo.toml crates/watchdog-store/Cargo.toml
+COPY crates/watchdog-engine/Cargo.toml crates/watchdog-engine/Cargo.toml
+COPY crates/watchdog-notify/Cargo.toml crates/watchdog-notify/Cargo.toml
+COPY crates/watchdog-native/Cargo.toml crates/watchdog-native/Cargo.toml
+COPY crates/watchdog-worker/Cargo.toml crates/watchdog-worker/Cargo.toml
+COPY crates/watchdog-marmot/Cargo.toml crates/watchdog-marmot/Cargo.lock crates/watchdog-marmot/
+COPY crates/watchdog-sqlcipher-compat crates/watchdog-sqlcipher-compat
+COPY crates/watchdog-marmot-worker/Cargo.toml crates/watchdog-marmot-worker/Cargo.toml
+COPY crates/watchdog-marmot-worker/interop/Cargo.toml crates/watchdog-marmot-worker/interop/Cargo.toml
+COPY crates/watchdog-marmot-worker/runtime/Cargo.toml crates/watchdog-marmot-worker/runtime/Cargo.toml
+COPY crates/watchdog-marmot-worker/storage/Cargo.toml crates/watchdog-marmot-worker/storage/Cargo.toml
+COPY crates/watchdog-marmot-worker/worker/Cargo.toml crates/watchdog-marmot-worker/worker/Cargo.toml
+RUN mkdir -p crates/watchdog-marmot/src crates/watchdog-core/src \
+    && printf 'fn main() {}\n' > crates/watchdog-marmot/src/main.rs \
+    && printf '\n' > crates/watchdog-core/src/lib.rs \
+    && cargo build --release --locked --manifest-path crates/watchdog-marmot/Cargo.toml --bin watchdog-marmot
 COPY crates ./crates
 COPY migrations ./migrations
 COPY schema ./schema
