@@ -766,6 +766,7 @@ fn vendor_error<T, U>(
                 | "page_truncated"
                 | "budget_exhausted"
                 | "malformed"
+                | "unavailable"
         ) {
             return Some(code);
         }
@@ -1348,8 +1349,30 @@ async fn request_github<H: HttpClient, C: Clock>(
             limit,
         };
     }
+    // A token call that never produced a document (transport rejection, 5xx,
+    // or a body we cannot read) is not a reason to skip the public list.
+    // The public request does not send the token or the token's validator.
+    if matches!(result, Github::Unavailable)
+        && !token.is_empty()
+        && !gate.blocked("anon", now)
+        && deadline_ms.saturating_sub(clock.unix_ms()) >= timeout_ms
+    {
+        auth = "anon";
+        (result, limit) =
+            request_github_once(api_base, &path, "", anon_etag, timeout_ms, http).await;
+        if fetch_stop(&result, limit) {
+            return GithubFetch {
+                result,
+                credential_rejected: false,
+                truncated: false,
+                auth,
+                page: page_size(&path),
+                limit,
+            };
+        }
+    }
     let mut credential_rejected = false;
-    if token_invisible(&result) && !token.is_empty() {
+    if token_invisible(&result) && !token.is_empty() && auth != "anon" {
         // 401 and 403 reject the credential. A scoped token also answers 404
         // for a public repository it was not granted. The published list is a
         // different representation: do not send the authenticated etag, and
@@ -3019,7 +3042,10 @@ mod tests {
             .unwrap();
         let text = format!("{:?} {:?}", release.payload_json, vendor.error_code);
         assert!(!text.contains(STATUS_LEAK), "{text}");
-        if vendor.error_code.as_deref() == Some("feeds_not_fresh") {
+        if matches!(
+            vendor.error_code.as_deref(),
+            Some("feeds_not_fresh" | "unavailable")
+        ) {
             let view = crate::ui::overview(
                 &store,
                 &settings,
@@ -3040,7 +3066,10 @@ mod tests {
             // must not treat this row as a healthy shield.
             assert_eq!(row["status"], "healthy");
             assert_ne!(row["security"]["coverage"], "complete");
-            assert_eq!(row["security"]["errorCode"], "feeds_not_fresh");
+            assert_eq!(
+                row["security"]["errorCode"],
+                vendor.error_code.as_deref().unwrap()
+            );
             assert_eq!(row["security"]["advisoriesStale"], true);
         }
         VendorStored {
@@ -3203,7 +3232,7 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(stale.error.as_deref(), Some("feeds_not_fresh"));
+        assert_eq!(stale.error.as_deref(), Some("unavailable"));
         assert_eq!(stale.coverage, "unavailable");
         assert_eq!(stale.security, "unknown");
         assert_eq!(stale.fetched_at, 1_000);
@@ -3501,6 +3530,81 @@ mod tests {
             .unwrap();
         assert_eq!(advisory.fetched_at, now);
         assert_eq!(advisory.payload_json.as_deref(), Some("[]"));
+    }
+
+    struct TokenTransportThenPublic {
+        calls: std::cell::Cell<u32>,
+    }
+
+    impl HttpClient for TokenTransportThenPublic {
+        async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
+            self.calls.set(self.calls.get() + 1);
+            if request.headers.contains_key("authorization") {
+                return Err("probe_failed".to_string());
+            }
+            assert!(
+                !request.headers.contains_key("if-none-match"),
+                "the public retry must not send the token validator"
+            );
+            if request.url.contains("security-advisories") {
+                return Ok(ProbeResponse {
+                    status: 200,
+                    headers: HashMap::from([("etag".into(), r#""adv-public""#.into())]),
+                    body: b"[]".to_vec(),
+                    too_large: false,
+                });
+            }
+            Ok(ProbeResponse {
+                status: 200,
+                headers: HashMap::from([("etag".into(), r#"W/"rel-public""#.into())]),
+                body: br#"[{"tag_name":"v2.0.0","html_url":"https://github.com/getAlby/hub/releases/tag/v2.0.0","prerelease":false,"draft":false,"name":"","body":""}]"#.to_vec(),
+                too_large: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_token_transport_still_stores_the_public_feeds() {
+        let store = SqliteStore::memory().unwrap();
+        let monitor = watchdog_core::catalog::monitor_by_id("sfs-alby-hub").unwrap();
+        let http = TokenTransportThenPublic {
+            calls: std::cell::Cell::new(0),
+        };
+        let get = |key: &str| match key {
+            "GITHUB_TOKEN" => "fixture-github-token".into(),
+            _ => String::new(),
+        };
+        let settings = load_settings(get);
+        let now = 1_700_000_000_000;
+        let mut gate = GithubGate::default();
+        let outcome = check_vendor(
+            &store,
+            &settings,
+            &get,
+            &http,
+            &monitor,
+            VendorId::AlbyHub,
+            now,
+            &mut gate,
+            &watchdog_core::clock::ManualClock::new(now),
+            i64::MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(http.calls.get(), 4);
+        assert_eq!(outcome.releases_state, "fresh");
+        assert_eq!(outcome.advisories_state, "fresh");
+        assert_eq!(outcome.coverage, "incomplete");
+        let release = store
+            .read_upstream("releases:getAlby/hub")
+            .unwrap()
+            .unwrap();
+        assert_eq!(release.fetched_at, now);
+        assert!(release
+            .etag
+            .as_deref()
+            .is_some_and(|etag| etag.contains("anon")));
+        assert!(!release.etag.as_deref().unwrap_or("").contains("token"));
     }
 
     #[tokio::test]
