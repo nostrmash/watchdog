@@ -420,17 +420,27 @@ jobs:
             sccache-v0.21.0-x86_64-unknown-linux-musl/sccache
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/sccache" --version
+          echo "RUSTC_WRAPPER=$HOME/.local/bin/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=on" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_VERSION=1" >> "$GITHUB_ENV"
+          echo "SCCACHE_ERROR_LOG=$RUNNER_TEMP/sccache.log" >> "$GITHUB_ENV"
 
       - name: Configure sccache
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
         with:
           script: |
-            core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL || '')
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '')
-            core.exportVariable('SCCACHE_GHA_ENABLED', 'on')
-            core.exportVariable('SCCACHE_GHA_VERSION', '1')
-            core.exportVariable('RUSTC_WRAPPER', 'sccache')
+            for (const name of [
+              'ACTIONS_RESULTS_URL',
+              'ACTIONS_RUNTIME_TOKEN',
+              'ACTIONS_CACHE_URL',
+              'ACTIONS_CACHE_SERVICE_V2',
+            ]) {
+              core.exportVariable(name, process.env[name] || '')
+            }
+            if (!process.env.ACTIONS_CACHE_SERVICE_V2) {
+              core.exportVariable('ACTIONS_CACHE_SERVICE_V2', 'on')
+            }
 
       - name: Test and build the helper
         run: |
@@ -441,6 +451,12 @@ jobs:
       - name: Build the optimized watchdog executable
         id: watchdog
         run: cargo build --release --locked -p watchdog-native
+
+      - name: Report sccache stats
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          sccache --show-stats
+          sccache --show-stats | grep -E 'Compile requests[[:space:]]+[1-9]'
 
       - name: Native executable incident, restart, and independent recipient
         env:
@@ -475,9 +491,14 @@ jobs:
           cargo test --release --locked --manifest-path crates/watchdog-marmot/Cargo.toml \
             --test fixture_exchange browser_setup_sends_one_alert_to_an_independent_recipient -- --ignored --exact --test-threads=1
 
-      - name: Report sccache stats
+      - name: Stop sccache
         if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        run: sccache --show-stats
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
+          if [ -f "$RUNNER_TEMP/sccache.log" ]; then
+            cat "$RUNNER_TEMP/sccache.log"
+          fi
 
   cloudflare-marmot:
     runs-on: ubuntu-latest
