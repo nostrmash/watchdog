@@ -2,11 +2,16 @@
 
 ## Unreleased
 
-- `scripts/vendor_sustained_check.py` scores three consecutive complete vendor_cycles from hourly `vendor_checks` exports without calling GitHub.
-- The Incidents tab adds filters (critical, unacknowledged, silenced), a summary banner, and monitor deep links from closed incidents.
-- The operator dashboard adds a health banner, relative last-updated time, monitor quick filters, skeleton loading, delivery rows sorted by time, keyboard refresh, and clearer posture and installation cues.
-- `watchdog-hosted remote-restore` and Cloudflare offboarding via remote D1 export land on the production-verify branch with store import tests.
-- The operator dashboard shows incident and delivery counts on section navigation, turns non-zero summary tiles into deep links, and opens the monitor named in a hash route without leaving the row hidden behind search.
+Nothing yet.
+
+## 0.5.0 - 2026-12-17
+
+Built from `main` through merge #143 (`ce5bbc61b36e56fab3fd7fc5da0f0e2fff69d2ba`). Publish the tag and images only after the gates in `docs/operational-acceptance-checklist.md` pass on the verified production upload SHA.
+
+- Report `0.5.0` from the product workspace.
+- `scripts/operational-acceptance.sh` bundles the local automatable v0.5.0 gate scripts; set `OPERATIONAL_ACCEPTANCE_HOSTED=1` to include `tests/runtime/hosted-lifecycle.sh`.
+- `scripts/vendor_sustained_check.py` scores three consecutive complete vendor cycles from hourly `vendor_checks` exports without calling GitHub.
+- The operator dashboard adds a health banner, relative last-updated time, incident and delivery nav badges, monitor quick filters, skeleton loading, partial-failure refresh, delivery rows sorted by time, keyboard refresh, posture and installation cues, incident filters with a summary banner, and monitor deep links from closed incidents. Non-zero summary tiles link into the right section.
 - `watchdog-hosted remote-restore` verifies a version 2 operational backup and runs bounded Wrangler `d1 execute --remote --file` batches that reload retained rows without replaying credentials or monitoring.
 - Cloudflare destroy compares the offboarding export to a fresh remote D1 export through `--wrangler-config` instead of operator-supplied `--database`, and refresh syncs the ledger before provider deletion when monitoring is already off in Worker settings.
 - Deploy verification treats transport-health `degraded` and `unverified` as observational, not a missing Marmot route, so capacity warnings do not fail an otherwise healthy authority read.
@@ -16,7 +21,7 @@
 - `scripts/hosted-remote-operational-backup.sh` exports remote customer D1 SQL, imports it with `sqlite3`, and writes a version 2 operational backup through `watchdog-hosted backup`.
 - `docs/vendor-sustained-recovery.md` describes read-only evidence for three consecutive complete vendor cycles on Alby Hub and BTCPay.
 - `watchdog-hosted d1-export` builds the Wrangler command that exports the remote customer D1 to a SQL file. It refuses production and incomplete hosted configs before Wrangler starts.
-- `docs/implementation-progress.md` and `docs/operational-acceptance-checklist.md` record the v0.5.0 gate state after hosted lifecycle, dashboard, and CI qualifications on `main`.
+- `docs/implementation-progress.md`, `docs/operational-acceptance-checklist.md`, and `docs/vendor-sustained-recovery.md` record the v0.5.0 gate state after hosted lifecycle, dashboard, and CI qualifications on `main`.
 - `native-marmot` opens `/dashboard` in Chrome, signs in, and walks hash navigation across overview, monitors, security, and a monitor deep link plus search.
 - The operator dashboard uses section navigation with hash deep links. Overview separates infrastructure posture, delivery failures, scheduler health, and vendor coverage, lists what needs attention first, and adds monitor search plus a dedicated vendor security view.
 - CI runs `tests/runtime/hosted-lifecycle.sh` to qualify the hosted operator CLI on an isolated memory account: provision, upgrade, backup, restore, offboarding checks, cross-customer export refusal, and Cloudflare-account deletion refusal.
