@@ -1,0 +1,48 @@
+# v0.5.0 operational acceptance checklist
+
+This lists what must pass before tagging **v0.5.0**. It does not record secrets or private payloads. Physical delivery and paid third-party services stay owner-dependent; they are listed here so the release is not claimed without them.
+
+Published baseline stays **v0.4.0** at `67b7a1e` until a new tag is deliberately published from qualified `main`.
+
+## Automatable (CI and scripts)
+
+| Gate                          | Command or workflow                                                       | Required for v0.5.0 |
+| ----------------------------- | ------------------------------------------------------------------------- | ------------------- |
+| Full CI on `main`             | GitHub Actions `CI` (all jobs)                                            | Yes                 |
+| Secret scan                   | `Gitleaks`                                                                | Yes                 |
+| Hosted operator CLI lifecycle | `tests/runtime/hosted-lifecycle.sh` in `rust`                             | Yes                 |
+| Setup page (native)           | `tests/runtime/setup-browser.sh native` in `native-marmot`                | Yes                 |
+| Operator dashboard (native)   | `tests/runtime/dashboard-browser.sh` in `native-marmot`                   | Yes                 |
+| Setup page (Worker)           | `tests/runtime/setup-browser.sh worker` in `cloudflare-marmot`            | Yes                 |
+| Production deploy             | `Deploy production` after merge; `correctness: pass` on the live revision | Yes                 |
+| Hosted Worker grants          | `tests/runtime/hosted-worker-grants.sh` in `workerd`                      | Yes                 |
+
+Do not relax a check to ship. A skipped deploy workflow run is not an upload.
+
+## Operator-run (no unsolicited production alerts)
+
+| Gate                                       | Where to run                                       | Required for v0.5.0                           |
+| ------------------------------------------ | -------------------------------------------------- | --------------------------------------------- |
+| WhiteNoise readability and preview         | [acceptance.md](acceptance.md) § Alert readability | Document result; not automated                |
+| Native WhiteNoise rehearsal                | [acceptance.md](acceptance.md) § Native            | Document result                               |
+| Cloudflare WhiteNoise on production Worker | [acceptance.md](acceptance.md) § Cloudflare        | Owner authorization only                      |
+| 100-send latency qualification             | [acceptance.md](acceptance.md) § 100-send          | Owner authorization only                      |
+| Dead-man heartbeat                         | Set `DEADMAN_URL` on production after purchase     | Optional for v0.5.0; do not buy without owner |
+| Acknowledgement links                      | Set `ACK_LINK_BASE` and `ACK_LINK_SECRET`          | Optional for v0.5.0                           |
+| Email mailbox proof                        | Resend or generic SMTP to a real inbox             | Optional for v0.5.0                           |
+
+## Evidence to capture (read-only where possible)
+
+| Item                | What “pass” means                                                                                                         |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| Vendor feeds        | Three consecutive complete scheduled cycles for Alby Hub and BTCPay from production cache rows (no extra GitHub fetches). |
+| Transport health    | No new `recipient_unbound` rows beyond the six historical terminals.                                                      |
+| Hosted beta         | No customer instance on production `watchdog`; `HOSTED_INSTANCE` unset on internal Worker.                                |
+| First real customer | Not required for v0.5.0; commercial hosting stays deferred.                                                               |
+
+## Release steps (after gates)
+
+1. Confirm `main` matches the verified production upload SHA.
+2. Refresh [implementation-progress.md](implementation-progress.md) with that SHA and deploy id.
+3. Complete [CHANGELOG.md](../CHANGELOG.md) **Unreleased** for v0.5.0.
+4. Publish tag and artifacts through the existing release workflow (do not move `v0.4.0`).

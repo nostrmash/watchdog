@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `watchdog-hosted d1-export` builds the Wrangler command that exports the remote customer D1 to a SQL file. It refuses production and incomplete hosted configs before Wrangler starts.
+- `docs/implementation-progress.md` and `docs/operational-acceptance-checklist.md` record the v0.5.0 gate state after hosted lifecycle, dashboard, and CI qualifications on `main`.
 - `native-marmot` opens `/dashboard` in Chrome, signs in, and walks hash navigation across overview, monitors, security, and a monitor deep link plus search.
 - The operator dashboard uses section navigation with hash deep links. Overview separates infrastructure posture, delivery failures, scheduler health, and vendor coverage, lists what needs attention first, and adds monitor search plus a dedicated vendor security view.
 - CI runs `tests/runtime/hosted-lifecycle.sh` to qualify the hosted operator CLI on an isolated memory account: provision, upgrade, backup, restore, offboarding checks, cross-customer export refusal, and Cloudflare-account deletion refusal.

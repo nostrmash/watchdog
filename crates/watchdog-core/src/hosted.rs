@@ -1895,6 +1895,46 @@ pub fn wrangler_d1_migrations_apply(
     Ok(command)
 }
 
+/// Wrangler command that exports the remote customer D1 named in the config to
+/// a SQL file. The production database is refused before any process is started.
+pub fn wrangler_d1_export(
+    plan: &ProvisionPlan,
+    config_path: &str,
+    config_text: &str,
+    output_path: &str,
+) -> Result<WranglerCommand, String> {
+    fence_plan(plan)?;
+    if config_path.ends_with("wrangler.production.toml")
+        || production_marker(config_path)
+        || production_marker(config_text)
+        || production_marker(output_path)
+    {
+        return Err(production_refusal());
+    }
+    let database_id = database_id_in_config(config_text)?;
+    require_hosted_config(config_text, plan, &database_id)?;
+    if output_path.is_empty() {
+        return Err("export output path is required".into());
+    }
+    let command = WranglerCommand {
+        args: vec![
+            "d1".to_string(),
+            "export".to_string(),
+            plan.d1_name.clone(),
+            "--config".to_string(),
+            config_path.to_string(),
+            "--remote".to_string(),
+            "--output".to_string(),
+            output_path.to_string(),
+            "--skip-confirmation".to_string(),
+        ],
+    };
+    if command.args.iter().any(|arg| production_marker(arg)) {
+        return Err(production_refusal());
+    }
+    Ok(command)
+}
+
 pub fn database_id_for_stack(record: &StackRecord, plan: &ProvisionPlan) -> Result<String, String> {
     record
         .resources
@@ -3177,6 +3217,19 @@ mod tests {
             "fbb00d08-4cd1-40a3-a4c5-437a439c1a09",
         );
         assert!(wrangler_d1_migrations_apply(&plan, "customer.toml", &production).is_err());
+        let sql = wrangler_d1_export(&plan, "customer.toml", &config, "/tmp/watchdog-ada.sql").unwrap();
+        assert_eq!(sql.args[2], "watchdog-ada-db");
+        assert!(sql.args.iter().any(|arg| arg == "--output"));
+        assert!(wrangler_d1_export(&plan, "wrangler.production.toml", &config, "/tmp/out.sql").is_err());
+        assert!(
+            wrangler_d1_export(
+                &plan,
+                "customer.toml",
+                &production,
+                "/tmp/watchdog-ada.sql"
+            )
+            .is_err()
+        );
         let mut calls = 0;
         let blocked_command = WranglerCommand {
             args: vec!["d1".into(), "create".into(), "nostr-watchdog".into()],
