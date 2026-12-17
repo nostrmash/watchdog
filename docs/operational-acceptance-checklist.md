@@ -33,12 +33,12 @@ Do not relax a check to ship. A skipped deploy workflow run is not an upload.
 
 ## Evidence to capture (read-only where possible)
 
-| Item                | What “pass” means                                                                                                         |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| Vendor feeds        | Three consecutive complete scheduled cycles for Alby Hub and BTCPay from production cache rows (no extra GitHub fetches). |
-| Transport health    | No new `recipient_unbound` rows beyond the six historical terminals.                                                      |
-| Hosted beta         | No customer instance on production `watchdog`; `HOSTED_INSTANCE` unset on internal Worker.                                |
-| First real customer | Not required for v0.5.0; commercial hosting stays deferred.                                                               |
+| Item                | What “pass” means                                                                                                                                                                                  |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Vendor feeds        | Three consecutive complete scheduled cycles for Alby Hub and BTCPay from production cache rows (no extra GitHub fetches). Procedure: [vendor-sustained-recovery.md](vendor-sustained-recovery.md). |
+| Transport health    | No new `recipient_unbound` rows beyond the six historical terminals.                                                                                                                               |
+| Hosted beta         | No customer instance on production `watchdog`; `HOSTED_INSTANCE` unset on internal Worker.                                                                                                         |
+| First real customer | Not required for v0.5.0; commercial hosting stays deferred.                                                                                                                                        |
 
 ## Release steps (after gates)
 
