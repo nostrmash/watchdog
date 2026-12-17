@@ -616,6 +616,18 @@ mod tests {
     }
 
     #[test]
+    fn the_dashboard_page_stays_small() {
+        // The page is one document with no build step. A redesign that
+        // doubles it has left the budget that keeps first paint local.
+        assert!(
+            SCRIPT.len() + STYLE.len() < 220_000,
+            "script {} + style {}",
+            SCRIPT.len(),
+            STYLE.len()
+        );
+    }
+
+    #[test]
     fn the_setup_poll_follows_settled_push_uncertainty_onto_monitoring() {
         // Native delivery records a settled push trigger as `unobservable`.
         // The page has to show the server's accepted word and leave Test alert.

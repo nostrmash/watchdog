@@ -126,18 +126,19 @@ Both pages are built into the binary and the Worker. Each is one HTML document w
 
 ### Operator dashboard
 
-Open `/dashboard` and paste a token. The page shows every monitor with its state, last check, latency and daily uptime, and a monitor's name opens its recent checks. With the operator token it also lists open incidents, recent closed incidents and failed alerts, and it can:
+Open `/dashboard` and paste a token. Sections are `#overview`, `#monitors`, `#incidents`, `#security`, `#notifications`, `#system` and `#admin`. A monitor link is `#monitors/<id>`, and `#monitors?state=down` keeps a filter. Overview shows one health banner, a posture strip and a single list of what needs attention. The monitors table sorts trouble first, marks a stale monitor as stale, and a name opens recent checks. With the operator token the page also lists incidents and deliveries, and it can:
 
 - acknowledge an open incident, or silence it for 1 hour, 4 hours, 24 hours or 7 days
-- start a [maintenance window](#maintenance-windows) of 30 minutes, 1 hour, 4 hours or 24 hours from a monitor's detail, and end it early
-- requeue a failed alert
+- start a [maintenance window](#maintenance-windows) of 30 minutes, 1 hour, 4 hours or 24 hours from a monitor's detail, with an optional note, and end it early after a confirmation
+- requeue a failed alert from the delivery list
+- remove a monitor, roll the catalog back, or commit a roster change, each after a confirmation
 - send a test alert for a project on one transport
 
 With `STATUS_READ_TOKEN` the page shows the monitors only and says so.
 
 The token stays in that browser tab's session storage until you sign out or close the tab. It is sent as an `Authorization` header and never in a URL or a cookie. Serve the dashboard over HTTPS, and do not paste the operator token on a shared computer. The page itself is public and holds no data, so a reverse proxy or Cloudflare Access can restrict `/dashboard` without affecting the API. Set `DASHBOARD_ENABLED=false` to stop serving it. The API routes stay.
 
-The page refreshes once a minute while its tab is visible. A test alert that the page reports as accepted was accepted by a relay or a service. That does not prove it reached a phone.
+The page refreshes once a minute while its tab is visible, and it waits while a menu, the search box, a text field or a confirmation is open. Typing, focus and a half-filled admin form survive that refresh. A test alert that the page reports as accepted was accepted by a relay or a service. That does not prove it reached a phone. Uptime bars use height as well as colour. Admin catalog changes need `CATALOG_SEAL_KEY`; without it the section says the seal is not configured.
 
 ### Public status page
 
