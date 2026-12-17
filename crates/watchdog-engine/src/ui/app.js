@@ -515,7 +515,7 @@
   }
 
   function focusMonitorRow(monitorId) {
-    requestAnimationFrame(() => {
+    globalThis.requestAnimationFrame(() => {
       const control = app.querySelector('[data-key="toggle:' + monitorId + '"]');
       if (control) control.scrollIntoView({ block: "nearest" });
     });
@@ -1179,7 +1179,7 @@
     const down = running.filter((monitor) => monitor.status === "down").length;
     const stale = running.filter((monitor) => monitor.stale).length;
     const scheduler = overview.scheduler || {};
-    const { total, active } = notificationAttentionCount();
+    const { active } = notificationAttentionCount();
     if (!overview.monitoringEnabled) {
       return {
         kind: "warn",
