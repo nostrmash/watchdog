@@ -3429,12 +3429,14 @@ mod tests {
         ledger.set_bindings_verified(&plan, true).unwrap();
         ledger.set_monitoring(&plan, true).unwrap();
         assert!(ledger.stack(&plan).unwrap().monitoring);
+        invoker.watchdog_enabled = true;
         let active = {
             let mut account = CloudflareAccount::new(account_id, &mut invoker);
             ledger.destroy_with(&plan, true, &mut account).unwrap_err()
         };
         assert!(active.contains("monitoring"), "{active}");
         assert_eq!(invoker.databases.len(), 1);
+        invoker.watchdog_enabled = false;
         ledger.set_monitoring(&plan, false).unwrap();
         invoker.watchdog_enabled = true;
         let live = {
