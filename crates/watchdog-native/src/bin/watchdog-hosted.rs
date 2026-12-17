@@ -15,8 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use watchdog_core::hosted::{
     accept_offboard_export, customer_wrangler_toml, database_id_for_stack, plan_provision,
     plan_upgrade, require_applied_customer, restore_isolated, run_wrangler, status_provision,
-    wrangler_d1_create, wrangler_d1_migrations_apply, wrangler_deploy, CloudflareAccount,
-    HostedLedger, ProvisionPlan, RestoreTarget, SchemaTarget,
+    wrangler_d1_create, wrangler_d1_export, wrangler_d1_migrations_apply, wrangler_deploy,
+    CloudflareAccount, HostedLedger, ProvisionPlan, RestoreTarget, SchemaTarget,
 };
 use watchdog_core::operational_backup::{
     backup_matches_live, is_operational_backup, OFFBOARD_BACKUP_MAX_AGE_MS,
@@ -68,11 +68,12 @@ fn run(args: Vec<String>) -> Result<String, String> {
             Ok(command.args.join(" "))
         }
         "d1-migrations-apply" => d1_migrations_apply(&args),
+        "d1-export" => d1_export(&args),
         "deploy" => deploy_worker(&args),
         "refresh" => refresh_stack(&args),
         "activate" => activate(&args),
         _ => Err(
-            "usage: watchdog-hosted plan|apply|status|deploy|refresh|activate|upgrade|backup|restore|destroy|wrangler-d1-create|d1-migrations-apply"
+            "usage: watchdog-hosted plan|apply|status|deploy|refresh|activate|upgrade|backup|restore|destroy|wrangler-d1-create|d1-migrations-apply|d1-export"
                 .into(),
         ),
     }
@@ -197,6 +198,31 @@ fn d1_migrations_apply(args: &[String]) -> Result<String, String> {
         }
     })?;
     Ok("migrations applied".to_string())
+}
+
+fn d1_export(args: &[String]) -> Result<String, String> {
+    let plan = plan_from(args)?;
+    let config_path = value(args, "--wrangler-config")?;
+    let output_path = value(args, "--output")?;
+    let config_text = fs::read_to_string(&config_path)
+        .map_err(|_| "wrangler config could not be read".to_string())?;
+    let command = wrangler_d1_export(&plan, &config_path, &config_text, &output_path)?;
+    if !flag(args, "--execute") {
+        return Ok(format!("dry run: {}", command.args.join(" ")));
+    }
+    run_wrangler(&command, true, &mut |argv| {
+        let status = std::process::Command::new("npx")
+            .arg("wrangler")
+            .args(argv)
+            .status()
+            .map_err(|_| "wrangler could not be started".to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("wrangler did not export the database".into())
+        }
+    })?;
+    Ok("exported".to_string())
 }
 
 fn backup(args: &[String]) -> Result<String, String> {
@@ -995,6 +1021,55 @@ mod tests {
         ]))
         .unwrap_err()
         .contains("incomplete"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn d1_export_prints_the_customer_command_and_refuses_production() {
+        let dir =
+            std::env::temp_dir().join(format!("watchdog-hosted-export-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("customer.toml");
+        let out = dir.join("customer.sql");
+        let generated = customer_wrangler_toml(
+            &plan_provision("ada", "Ada").unwrap(),
+            "0123456789abcdef0123456789abcdef",
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            false,
+        )
+        .unwrap();
+        fs::write(&config, generated).unwrap();
+        let printed = run(args(&[
+            "d1-export",
+            "--customer",
+            "ada",
+            "--name",
+            "Ada",
+            "--wrangler-config",
+            config.to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+        ]))
+        .unwrap();
+        assert!(printed.starts_with("dry run: d1 export watchdog-ada-db"));
+        assert!(printed.contains("--remote"));
+        assert!(printed.contains("--output"));
+        assert!(!Path::new(out.as_os_str()).exists());
+        let blocked = dir.join("wrangler.production.toml");
+        fs::write(&blocked, "database_name = \"watchdog-ada-db\"\n").unwrap();
+        assert!(run(args(&[
+            "d1-export",
+            "--customer",
+            "ada",
+            "--name",
+            "Ada",
+            "--wrangler-config",
+            blocked.to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+        ]))
+        .is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
