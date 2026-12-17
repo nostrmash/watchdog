@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- `watchdog-hosted d1-migrations-apply` builds the Wrangler command for the customer D1 named in that config. It refuses a path or file that names the production database before Wrangler starts.
+- Hosted provisioning creates the customer D1 first and keeps that id when the Worker still has to be deployed. The customer Wrangler file sets hosted isolation, the dedicated database, and a new Marmot Durable Object, and it leaves monitoring off. A dry run does not write that file. Bindings are recorded only after the live Worker settings match the stack. `activate` is the step that turns monitoring on. Destroying a Cloudflare stack goes through that account, requires a backup that matches the live database and is less than a day old, and does not treat a memory ledger as the deletion. A missing hosted setting, a production resource, or an active Worker blocks the step.
+- `watchdog-hosted d1-migrations-apply` builds the Wrangler command for the customer D1 named in that config. It refuses a path or file that names the production database, or a config that is not a hosted customer file, before Wrangler starts.
 - Hosted offboarding deletes a customer stack only after a version 2 export for that customer verifies and monitoring stays paused. Another customer's export, a broken integrity tag, or a missing `--backup` leaves the stack in place. The caller keeps the export for the 14-day retention window.
 - `watchdog-hosted upgrade --execute --database` applies the named migration prefix to that customer SQLite file. Each id is recorded only after its statement commits. A failed statement leaves later ids unrecorded, and a file named for the production installation is refused.
 - Image builds take the BuildKit builder from the public Google mirror and the Rust and Debian bases from public ECR. A Docker Hub token refusal no longer stops those jobs.

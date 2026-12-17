@@ -229,6 +229,47 @@ pub fn is_operational_backup(document: &str) -> bool {
         == Some(VERSION)
 }
 
+/// A backup used as proof of retention has to be this recent.
+pub const OFFBOARD_BACKUP_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// `export` matches the document just read from the live database.
+///
+/// A valid file is not enough. The schema and retained rows have to be the
+/// ones in `live`, and `createdAt` has to fall inside `max_age_ms` of `now_ms`.
+pub fn backup_matches_live(
+    export: &str,
+    live: &str,
+    customer_id: &str,
+    binary_schema: &[&str],
+    now_ms: i64,
+    max_age_ms: i64,
+) -> Result<(), String> {
+    if max_age_ms <= 0 || now_ms < 0 {
+        return Err("backup is not a current retention of this database".into());
+    }
+    let saved = open_operational_backup(export, customer_id, binary_schema)?;
+    let current = open_operational_backup(live, customer_id, binary_schema)?;
+    if !saved.monitoring_paused || !current.monitoring_paused {
+        return Err("backup would activate monitoring".into());
+    }
+    if saved.created_at > now_ms.saturating_add(120_000)
+        || now_ms.saturating_sub(saved.created_at) > max_age_ms
+    {
+        return Err("backup is not a current retention of this database".into());
+    }
+    if saved.schema != current.schema
+        || tables_fingerprint(&saved.tables) != tables_fingerprint(&current.tables)
+    {
+        return Err("backup does not match the live database".into());
+    }
+    Ok(())
+}
+
+fn tables_fingerprint(tables: &[OperationalTable]) -> String {
+    let value = serde_json::Value::Array(tables.iter().map(table_value).collect());
+    hex::encode(Sha256::digest(canonical(&value).as_bytes()))
+}
+
 fn validate_customer(customer_id: &str) -> Result<(), String> {
     crate::hosted::plan_provision(customer_id, "Restore")
         .map(|_| ())
@@ -681,5 +722,26 @@ mod tests {
         assert!(!is_operational_backup(
             r#"{"version":1,"catalog":"{}","checkHistoryCount":0,"schema":["0001_init"]}"#
         ));
+    }
+
+    #[test]
+    fn an_arbitrary_valid_backup_is_not_retention_of_the_live_database() {
+        let schema = ["0001_init", "0002_hardening"];
+        let saved = seal_operational_backup(sample()).unwrap();
+        let now = 1_700_000_000_000;
+        assert!(backup_matches_live(&saved, &saved, "ada", &schema, now, 60_000).is_ok());
+        assert!(
+            backup_matches_live(&saved, &saved, "ada", &schema, now + 86_400_000, 60_000)
+                .unwrap_err()
+                .contains("not a current retention")
+        );
+        let mut other = sample();
+        other.tables[0].rows[0][1] = serde_json::json!("other-monitor");
+        let live = seal_operational_backup(other).unwrap();
+        assert!(
+            backup_matches_live(&saved, &live, "ada", &schema, now, 60_000)
+                .unwrap_err()
+                .contains("does not match the live database")
+        );
     }
 }

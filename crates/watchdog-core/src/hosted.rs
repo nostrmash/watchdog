@@ -842,6 +842,15 @@ pub struct StackRecord {
     #[serde(default)]
     pub schema: Vec<String>,
     pub applied: bool,
+    /// Set from the provider that created or refreshed the stack. Empty for a memory ledger.
+    #[serde(default)]
+    pub account_id: String,
+    /// True only after worker settings were read and matched this record.
+    #[serde(default)]
+    pub bindings_verified: bool,
+    /// True only after an explicit activation. Provisioning does not turn monitoring on.
+    #[serde(default)]
+    pub monitoring: bool,
 }
 
 /// Lookup is read-only. Create and delete are the only mutations.
@@ -849,6 +858,19 @@ pub trait HostedAccount {
     fn lookup(&mut self, kind: ResourceKind, name: &str) -> Result<Option<CloudResource>, String>;
     fn create(&mut self, kind: ResourceKind, name: &str) -> Result<CloudResource, String>;
     fn delete(&mut self, resource: &CloudResource) -> Result<(), String>;
+
+    /// The Cloudflare account this handle is bound to. A memory ledger has none.
+    fn bound_account(&self) -> Option<&str> {
+        None
+    }
+
+    /// Confirms the Worker is not scheduling or sending alerts.
+    ///
+    /// A missing Worker is inactive. The memory ledger has no live Worker, so
+    /// the stack record's monitoring flag is the check for that account.
+    fn monitoring_inactive(&mut self, _worker_name: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// An account that lives in the caller's ledger. It does not call Cloudflare.
@@ -941,6 +963,12 @@ impl HostedLedger {
     }
 
     pub fn execute(&mut self, plan: &ProvisionPlan) -> Result<StackRecord, String> {
+        if self
+            .stack(plan)
+            .is_some_and(|record| !record.account_id.is_empty())
+        {
+            return Err("this stack is bound to a cloudflare account".into());
+        }
         let record = execute_provision(plan, &mut self.account)?;
         self.remember(record.clone());
         Ok(record)
@@ -1010,6 +1038,74 @@ impl HostedLedger {
         self.destroy(plan, confirm)
     }
 
+    /// Deletes through the account the caller supplies, then drops the stack
+    /// only when that deletion verified the resources are gone.
+    pub fn destroy_with(
+        &mut self,
+        plan: &ProvisionPlan,
+        confirm: bool,
+        account: &mut dyn HostedAccount,
+    ) -> Result<(), String> {
+        let record = self
+            .stacks
+            .iter()
+            .find(|item| item.customer_id == plan.customer_id)
+            .cloned()
+            .ok_or_else(|| "the stack is not in this ledger".to_string())?;
+        destroy_provision(plan, &record, account, confirm)?;
+        if confirm {
+            self.stacks
+                .retain(|item| item.customer_id != plan.customer_id);
+        }
+        Ok(())
+    }
+
+    pub fn set_bindings_verified(
+        &mut self,
+        plan: &ProvisionPlan,
+        verified: bool,
+    ) -> Result<(), String> {
+        let record = self
+            .stacks
+            .iter_mut()
+            .find(|item| item.customer_id == plan.customer_id)
+            .ok_or_else(|| "the stack is not in this ledger".to_string())?;
+        if verified && !record.applied {
+            return Err("worker bindings are not verified".into());
+        }
+        record.bindings_verified = verified;
+        if !verified {
+            record.monitoring = false;
+        }
+        Ok(())
+    }
+
+    pub fn bind_account(&mut self, plan: &ProvisionPlan, account_id: &str) -> Result<(), String> {
+        if !account_id_ok(account_id) {
+            return Err("account id is invalid".into());
+        }
+        let record = self
+            .stacks
+            .iter_mut()
+            .find(|item| item.customer_id == plan.customer_id)
+            .ok_or_else(|| "the stack is not in this ledger".to_string())?;
+        record.account_id = account_id.to_string();
+        Ok(())
+    }
+
+    pub fn set_monitoring(&mut self, plan: &ProvisionPlan, enabled: bool) -> Result<(), String> {
+        let record = self
+            .stacks
+            .iter_mut()
+            .find(|item| item.customer_id == plan.customer_id)
+            .ok_or_else(|| "the stack is not in this ledger".to_string())?;
+        if enabled && !record.bindings_verified {
+            return Err("worker bindings are not verified".into());
+        }
+        record.monitoring = enabled;
+        Ok(())
+    }
+
     pub fn upgrade(
         &mut self,
         plan: &ProvisionPlan,
@@ -1046,9 +1142,13 @@ impl HostedLedger {
             .find(|item| item.customer_id == record.customer_id)
         {
             let schema = std::mem::take(&mut existing.schema);
+            let account_id = existing.account_id.clone();
             *existing = record;
             if existing.schema.is_empty() {
                 existing.schema = schema;
+            }
+            if existing.account_id.is_empty() {
+                existing.account_id = account_id;
             }
         } else {
             self.stacks.push(record);
@@ -1076,9 +1176,17 @@ fn reconcile(
     apply: bool,
 ) -> Result<StackRecord, String> {
     fence_plan(plan)?;
+    if let Some(bound) = account.bound_account() {
+        if !account_id_ok(bound) {
+            return Err("account id is invalid".into());
+        }
+    }
+    // The database is first. A provider that cannot create the Worker or the
+    // namespace in this step leaves those slots empty so the database id can
+    // be saved and a later deploy can resume.
     let wanted = [
-        (ResourceKind::Worker, plan.worker_name.clone()),
         (ResourceKind::Database, plan.d1_name.clone()),
+        (ResourceKind::Worker, plan.worker_name.clone()),
         (ResourceKind::Namespace, plan.marmot_namespace.clone()),
     ];
     let mut resources = Vec::with_capacity(wanted.len());
@@ -1092,21 +1200,26 @@ fn reconcile(
             continue;
         }
         if !apply {
-            resources.push(CloudResource {
-                kind,
-                name,
-                id: String::new(),
-                present: false,
-            });
+            resources.push(absent_resource(kind, name));
             continue;
         }
-        let created = account.create(kind, &name)?;
-        if created.kind != kind || created.name != name || !created.present || created.id.is_empty()
-        {
-            return Err("the account created a resource this plan does not own".into());
+        match account.create(kind, &name) {
+            Ok(created) => {
+                if created.kind != kind
+                    || created.name != name
+                    || !created.present
+                    || created.id.is_empty()
+                {
+                    return Err("the account created a resource this plan does not own".into());
+                }
+                fence_resource(&created)?;
+                resources.push(created);
+            }
+            Err(error) if kind != ResourceKind::Database && provision_deferred(&error) => {
+                resources.push(absent_resource(kind, name));
+            }
+            Err(error) => return Err(error),
         }
-        fence_resource(&created)?;
-        resources.push(created);
     }
     let applied = resources.iter().all(|item| item.present);
     Ok(StackRecord {
@@ -1114,7 +1227,24 @@ fn reconcile(
         resources,
         schema: Vec::new(),
         applied,
+        account_id: account.bound_account().unwrap_or("").to_string(),
+        bindings_verified: false,
+        monitoring: false,
     })
+}
+
+fn absent_resource(kind: ResourceKind, name: String) -> CloudResource {
+    CloudResource {
+        kind,
+        name,
+        id: String::new(),
+        present: false,
+    }
+}
+
+fn provision_deferred(error: &str) -> bool {
+    error.contains("watchdog-hosted deploy")
+        || error.contains("namespace metadata is recorded after")
 }
 
 pub fn destroy_provision(
@@ -1127,28 +1257,66 @@ pub fn destroy_provision(
     if record.customer_id != plan.customer_id {
         return Err("the stack belongs to a different customer".into());
     }
+    match (record.account_id.as_str(), account.bound_account()) {
+        ("", None) => {}
+        ("", Some(_)) => {
+            return Err("this stack is not bound to that cloudflare account".into());
+        }
+        (_, None) => {
+            return Err(
+                "this stack is bound to a cloudflare account; the memory ledger cannot delete it"
+                    .into(),
+            );
+        }
+        (recorded, Some(bound)) if recorded == bound => {}
+        _ => return Err("the stack belongs to a different cloudflare account".into()),
+    }
+    if record.monitoring {
+        return Err("monitoring is still active".into());
+    }
     if !confirm {
         return Err("dry run does not delete Cloudflare resources".into());
     }
-    let owned = owned_resources(plan, record)?;
-    let mut found = Vec::with_capacity(owned.len());
+    account.monitoring_inactive(&plan.worker_name)?;
+    let owned = deletion_targets(plan, record)?;
+    let mut present = Vec::new();
     for resource in &owned {
+        if !resource.present {
+            match account.lookup(resource.kind, &resource.name)? {
+                None => continue,
+                Some(_) => {
+                    return Err("the account has a resource this stack did not record".into());
+                }
+            }
+        }
         fence_resource(resource)?;
         match account.lookup(resource.kind, &resource.name)? {
             Some(current) if current.id == resource.id && current.present => {
                 fence_resource(&current)?;
-                found.push(current);
+                present.push(current);
             }
             Some(_) => return Err("the account id does not match the stack record".into()),
-            None => {
-                return Err("the stack record names a resource the account does not have".into())
-            }
+            None => {}
         }
     }
-    for resource in &found {
-        account.delete(resource)?;
+    for resource in &present {
+        if let Err(error) = account.delete(resource) {
+            if resource.kind == ResourceKind::Namespace && namespace_follows_worker(&error) {
+                continue;
+            }
+            return Err(error);
+        }
+    }
+    for resource in &owned {
+        if account.lookup(resource.kind, &resource.name)?.is_some() {
+            return Err("a recorded resource is still present".into());
+        }
     }
     Ok(())
+}
+
+fn namespace_follows_worker(error: &str) -> bool {
+    error.contains("delete the customer Worker")
 }
 
 pub fn execute_offboard(
@@ -1425,9 +1593,51 @@ impl<'a, I: CloudflareInvoker + ?Sized> CloudflareAccount<'a, I> {
             invoker,
         }
     }
+
+    /// Reads the Worker settings and requires this customer's database, Marmot
+    /// namespace, and hosted isolation flag.
+    pub fn verify_bindings(
+        &mut self,
+        plan: &ProvisionPlan,
+        record: &StackRecord,
+    ) -> Result<(), String> {
+        if record.customer_id != plan.customer_id {
+            return Err("the stack belongs to a different customer".into());
+        }
+        if record.account_id != self.account_id {
+            return Err("the stack belongs to a different cloudflare account".into());
+        }
+        let database_id = database_id_for_stack(record, plan)?;
+        let namespace_id = record
+            .resources
+            .iter()
+            .find(|item| item.kind == ResourceKind::Namespace && item.present)
+            .map(|item| item.id.as_str());
+        let call = cloudflare_workers_settings(self.account_id, &plan.worker_name)?;
+        let body = self.invoker.invoke(self.account_id, &call)?;
+        if api_missing(&body) {
+            return Err("worker bindings are not verified".into());
+        }
+        api_ok(&body)?;
+        verify_hosted_bindings(plan, &database_id, namespace_id, &body)
+    }
 }
 
 impl<I: CloudflareInvoker + ?Sized> HostedAccount for CloudflareAccount<'_, I> {
+    fn bound_account(&self) -> Option<&str> {
+        Some(self.account_id)
+    }
+
+    fn monitoring_inactive(&mut self, worker_name: &str) -> Result<(), String> {
+        let call = cloudflare_workers_settings(self.account_id, worker_name)?;
+        let body = self.invoker.invoke(self.account_id, &call)?;
+        if api_missing(&body) {
+            return Ok(());
+        }
+        api_ok(&body)?;
+        worker_is_inactive(&body)
+    }
+
     fn lookup(&mut self, kind: ResourceKind, name: &str) -> Result<Option<CloudResource>, String> {
         match kind {
             ResourceKind::Database => lookup_d1(self.account_id, self.invoker, name),
@@ -1666,10 +1876,8 @@ pub fn wrangler_d1_migrations_apply(
     {
         return Err(production_refusal());
     }
-    let named = format!("database_name = \"{}\"", plan.d1_name);
-    if !config_text.contains(&named) || !config_text.contains("database_id = \"") {
-        return Err("wrangler config does not name this customer's database".into());
-    }
+    let database_id = database_id_in_config(config_text)?;
+    require_hosted_config(config_text, plan, &database_id)?;
     let command = WranglerCommand {
         args: vec![
             "d1".to_string(),
@@ -1724,24 +1932,265 @@ pub fn run_wrangler(
     run(&command.args)
 }
 
-/// A customer Wrangler file. It does not copy production secrets, cron, the
-/// production database id, or the Marmot namespace transfer.
+/// A customer Wrangler file.
+///
+/// Monitoring stays off unless `monitoring` is set. The file does not copy the
+/// internal installation's routes, transfers, targets, or secret values.
+/// Group conversations are not enabled; direct conversations stay the default.
 pub fn customer_wrangler_toml(
     plan: &ProvisionPlan,
     account_id: &str,
     database_id: &str,
+    monitoring: bool,
 ) -> Result<String, String> {
     fence_plan(plan)?;
-    if !account_id_ok(account_id)
-        || !database_id_ok(database_id)
-        || production_database_id(database_id)
-    {
+    if !account_id_ok(account_id) {
+        return Err("account id is invalid".into());
+    }
+    if production_database_id(database_id) {
         return Err(production_refusal());
     }
-    Ok(format!(
-        "name = \"{}\"\naccount_id = \"{account_id}\"\nmain = \"crates/watchdog-worker/production.mjs\"\n\n[[d1_databases]]\nbinding = \"DB\"\ndatabase_name = \"{}\"\ndatabase_id = \"{database_id}\"\n",
-        plan.worker_name, plan.d1_name
-    ))
+    if !database_id_ok(database_id) {
+        return Err("database id is invalid".into());
+    }
+    let enabled = if monitoring { "true" } else { "false" };
+    let toml = format!(
+        "\
+name = \"{worker}\"
+account_id = \"{account_id}\"
+main = \"crates/watchdog-worker/production.mjs\"
+compatibility_date = \"2026-11-22\"
+compatibility_flags = [\"nodejs_compat\", \"disallow_importable_env\"]
+workers_dev = true
+preview_urls = false
+
+[build]
+command = \"sh scripts/build-production-workers.sh\"
+
+[limits]
+cpu_ms = 30000
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+
+[triggers]
+crons = [\"* * * * *\", \"0 * * * *\"]
+
+[vars]
+ENVIRONMENT = \"hosted\"
+WATCHDOG_ENABLED = \"{enabled}\"
+ALERTS_ENABLED = \"false\"
+ENABLE_NIP17 = \"false\"
+ENABLE_MARMOT = \"false\"
+HOSTED_INSTANCE = \"true\"
+WATCHDOG_OPERATOR_TRUST = \"hosted\"
+CHECK_CONCURRENCY = \"2\"
+PRIVATE_NETWORK_PROFILE = \"false\"
+MARMOT_ALLOW_LOOPBACK = \"0\"
+MARMOT_BOOTSTRAP_RELAYS = \"wss://nos.lol,wss://relay.primal.net\"
+
+[secrets]
+required = [\"OPERATOR_TOKEN\", \"MARMOT_OPERATOR_TOKEN\", \"MARMOT_STORAGE_KEY\"]
+
+[[d1_databases]]
+binding = \"DB\"
+database_name = \"{database}\"
+database_id = \"{database_id}\"
+migrations_dir = \"migrations\"
+
+[[durable_objects.bindings]]
+name = \"MARMOT_SENDER\"
+class_name = \"MarmotSender\"
+
+[[migrations]]
+tag = \"marmot-v1\"
+new_sqlite_classes = [\"MarmotSender\"]
+",
+        worker = plan.worker_name,
+        database = plan.d1_name,
+    );
+    require_hosted_config(&toml, plan, database_id)?;
+    if monitoring {
+        if !toml.contains("WATCHDOG_ENABLED = \"true\"") {
+            return Err("hosted config would not activate monitoring".into());
+        }
+    } else if !toml.contains("WATCHDOG_ENABLED = \"false\"") {
+        return Err("hosted deploy would activate monitoring".into());
+    }
+    Ok(toml)
+}
+
+/// The file is a hosted customer Worker for this plan and database.
+///
+/// Missing isolation, a production resource, a transferred class, or a group
+/// conversation mode is refused. This does not deploy anything.
+pub fn require_hosted_config(
+    config: &str,
+    plan: &ProvisionPlan,
+    database_id: &str,
+) -> Result<(), String> {
+    fence_plan(plan)?;
+    if production_marker(config) || config.contains("transferred_classes") {
+        return Err(production_refusal());
+    }
+    if config.contains("CONVERSATION_MODE") || config.contains("GROUP_NAME") {
+        return Err("hosted config must not enable a group conversation".into());
+    }
+    if config.contains("custom_domain") {
+        return Err("hosted config must not copy a production route".into());
+    }
+    let required = [
+        format!("name = \"{}\"", plan.worker_name),
+        format!("database_name = \"{}\"", plan.d1_name),
+        format!("database_id = \"{database_id}\""),
+        "HOSTED_INSTANCE = \"true\"".to_string(),
+        "WATCHDOG_OPERATOR_TRUST = \"hosted\"".to_string(),
+        "PRIVATE_NETWORK_PROFILE = \"false\"".to_string(),
+        "CHECK_CONCURRENCY = \"2\"".to_string(),
+        "binding = \"DB\"".to_string(),
+        "name = \"MARMOT_SENDER\"".to_string(),
+        "class_name = \"MarmotSender\"".to_string(),
+        "new_sqlite_classes = [\"MarmotSender\"]".to_string(),
+        "compatibility_date = \"2026-11-22\"".to_string(),
+        "nodejs_compat".to_string(),
+        "main = \"crates/watchdog-worker/production.mjs\"".to_string(),
+        "migrations_dir = \"migrations\"".to_string(),
+    ];
+    if required.iter().any(|needle| !config.contains(needle)) {
+        return Err("hosted worker config is incomplete".into());
+    }
+    if config.contains("HOSTED_INSTANCE = \"false\"")
+        || config.contains("WATCHDOG_OPERATOR_TRUST = \"trusted\"")
+    {
+        return Err("hosted worker config is incomplete".into());
+    }
+    Ok(())
+}
+
+/// Worker settings from the account API match this customer's database,
+/// Marmot namespace, and hosted isolation flag.
+pub fn verify_hosted_bindings(
+    plan: &ProvisionPlan,
+    database_id: &str,
+    namespace_id: Option<&str>,
+    settings: &serde_json::Value,
+) -> Result<(), String> {
+    fence_plan(plan)?;
+    if production_database_id(database_id) || !database_id_ok(database_id) {
+        return Err(production_refusal());
+    }
+    if namespace_id.is_some_and(production_namespace_id) {
+        return Err(production_refusal());
+    }
+    let bindings = settings
+        .get("result")
+        .and_then(|row| row.get("bindings"))
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "worker bindings are not verified".to_string())?;
+    let mut saw_database = false;
+    let mut saw_hosted = false;
+    let mut saw_namespace = false;
+    for binding in bindings {
+        let kind = binding.get("type").and_then(serde_json::Value::as_str);
+        let name = binding.get("name").and_then(serde_json::Value::as_str);
+        if kind == Some("d1") && name == Some("DB") {
+            let id = binding
+                .get("id")
+                .or_else(|| binding.get("database_id"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if production_database_id(id) || id != database_id {
+                return Err("worker binding does not match this customer's database".into());
+            }
+            saw_database = true;
+        }
+        if kind == Some("plain_text") && name == Some("HOSTED_INSTANCE") {
+            if binding.get("text").and_then(serde_json::Value::as_str) != Some("true") {
+                return Err("hosted isolation is not enabled on the worker".into());
+            }
+            saw_hosted = true;
+        }
+        if kind == Some("durable_object_namespace") && name == Some("MARMOT_SENDER") {
+            let id = binding
+                .get("namespace_id")
+                .or_else(|| binding.get("namespaceId"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if production_namespace_id(id) || id.is_empty() {
+                return Err(production_refusal());
+            }
+            let class = binding
+                .get("class_name")
+                .or_else(|| binding.get("className"))
+                .and_then(serde_json::Value::as_str);
+            if class != Some("MarmotSender") {
+                return Err("marmot binding is not the dedicated sender class".into());
+            }
+            if let Some(expected) = namespace_id {
+                if id != expected {
+                    return Err(
+                        "worker binding does not match this customer's marmot namespace".into(),
+                    );
+                }
+            }
+            saw_namespace = true;
+        }
+    }
+    if !saw_database || !saw_hosted || !saw_namespace {
+        return Err("worker bindings are not verified".into());
+    }
+    Ok(())
+}
+
+fn worker_is_inactive(settings: &serde_json::Value) -> Result<(), String> {
+    let bindings = settings
+        .get("result")
+        .and_then(|row| row.get("bindings"))
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "monitoring is still active".to_string())?;
+    let mut watchdog = None;
+    let mut alerts = None;
+    for binding in bindings {
+        if binding.get("type").and_then(serde_json::Value::as_str) != Some("plain_text") {
+            continue;
+        }
+        let name = binding.get("name").and_then(serde_json::Value::as_str);
+        let text = binding.get("text").and_then(serde_json::Value::as_str);
+        if name == Some("WATCHDOG_ENABLED") {
+            watchdog = text;
+        }
+        if name == Some("ALERTS_ENABLED") {
+            alerts = text;
+        }
+    }
+    if watchdog != Some("false") || alerts != Some("false") {
+        return Err("monitoring is still active".into());
+    }
+    Ok(())
+}
+
+fn database_id_in_config(config: &str) -> Result<String, String> {
+    let marker = "database_id = \"";
+    let start = config
+        .find(marker)
+        .ok_or_else(|| "wrangler config does not name this customer's database".to_string())?;
+    let rest = &config[start + marker.len()..];
+    let end = rest
+        .find('"')
+        .ok_or_else(|| "wrangler config does not name this customer's database".to_string())?;
+    let id = &rest[..end];
+    if !database_id_ok(id) || production_database_id(id) {
+        return Err(production_refusal());
+    }
+    Ok(id.to_string())
 }
 
 fn plan_from_offboard(plan: &OffboardPlan) -> Result<ProvisionPlan, String> {
@@ -1758,13 +2207,13 @@ fn plan_from_offboard(plan: &OffboardPlan) -> Result<ProvisionPlan, String> {
     Ok(provision)
 }
 
-fn owned_resources(
+fn deletion_targets(
     plan: &ProvisionPlan,
     record: &StackRecord,
 ) -> Result<Vec<CloudResource>, String> {
     let wanted = [
-        (ResourceKind::Worker, plan.worker_name.as_str()),
         (ResourceKind::Database, plan.d1_name.as_str()),
+        (ResourceKind::Worker, plan.worker_name.as_str()),
         (ResourceKind::Namespace, plan.marmot_namespace.as_str()),
     ];
     if record.resources.len() != wanted.len() {
@@ -1775,10 +2224,11 @@ fn owned_resources(
         let resource = record
             .resources
             .iter()
-            .find(|item| {
-                item.kind == kind && item.name == name && item.present && !item.id.is_empty()
-            })
+            .find(|item| item.kind == kind && item.name == name)
             .ok_or_else(|| "the stack record does not match the plan".to_string())?;
+        if resource.present && resource.id.is_empty() {
+            return Err("the stack record does not match the plan".into());
+        }
         owned.push(resource.clone());
     }
     Ok(owned)
@@ -2553,11 +3003,29 @@ mod tests {
         assert!(execute_provision(&production, &mut account).is_err());
         assert_eq!(account.creates, 3);
 
-        account.resources[1].id = "fbb00d08-4cd1-40a3-a4c5-437a439c1a09".to_string();
+        let production_database = "fbb00d08-4cd1-40a3-a4c5-437a439c1a09";
+        account
+            .resources
+            .iter_mut()
+            .find(|item| item.kind == ResourceKind::Database)
+            .unwrap()
+            .id = production_database.to_string();
         let error = execute_provision(&plan, &mut account).unwrap_err();
         assert!(error.contains("internal production"), "{error}");
         assert_eq!(account.deletes, 0);
-        account.resources[1].id = record.resources[1].id.clone();
+        let restored = record
+            .resources
+            .iter()
+            .find(|item| item.kind == ResourceKind::Database)
+            .unwrap()
+            .id
+            .clone();
+        account
+            .resources
+            .iter_mut()
+            .find(|item| item.kind == ResourceKind::Database)
+            .unwrap()
+            .id = restored;
 
         let mut other = record.clone();
         other.customer_id = "bea".to_string();
@@ -2697,6 +3165,7 @@ mod tests {
             &plan,
             "0123456789abcdef0123456789abcdef",
             "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            false,
         )
         .unwrap();
         let apply = wrangler_d1_migrations_apply(&plan, "customer.toml", &config).unwrap();
@@ -2726,17 +3195,32 @@ mod tests {
         assert_eq!(call.body.as_deref(), Some("{\"name\":\"watchdog-ada-db\"}"));
         assert!(cloudflare_d1_create(account, "nostr-watchdog").is_err());
         let toml =
-            customer_wrangler_toml(&plan, account, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+            customer_wrangler_toml(&plan, account, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false)
+                .unwrap();
         assert!(toml.contains("name = \"watchdog-ada\""));
         assert!(toml.contains("database_name = \"watchdog-ada-db\""));
+        assert!(toml.contains("HOSTED_INSTANCE = \"true\""));
+        assert!(toml.contains("WATCHDOG_ENABLED = \"false\""));
+        assert!(toml.contains("new_sqlite_classes = [\"MarmotSender\"]"));
+        assert!(toml.contains("OPERATOR_TOKEN"));
         assert!(!toml.contains("fbb00d08-4cd1-40a3-a4c5-437a439c1a09"));
         assert!(!toml.contains("b47d426a56c1400394b9006a7225c355"));
         assert!(!toml.contains("transferred_classes"));
-        assert!(!toml.contains("OPERATOR_TOKEN"));
-        assert!(
-            customer_wrangler_toml(&plan, account, "fbb00d08-4cd1-40a3-a4c5-437a439c1a09",)
-                .is_err()
-        );
+        assert!(!toml.contains("CONVERSATION_MODE"));
+        assert!(!toml.contains("custom_domain"));
+        assert!(!toml.contains("SFS_BOT_NSEC"));
+        assert!(customer_wrangler_toml(
+            &plan,
+            account,
+            "fbb00d08-4cd1-40a3-a4c5-437a439c1a09",
+            false,
+        )
+        .is_err());
+        let active =
+            customer_wrangler_toml(&plan, account, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true)
+                .unwrap();
+        assert!(active.contains("WATCHDOG_ENABLED = \"true\""));
+        assert!(active.contains("ALERTS_ENABLED = \"false\""));
     }
 
     struct StubInvoker {
@@ -2793,24 +3277,252 @@ mod tests {
     }
 
     #[test]
-    fn cloudflare_provision_stops_before_worker_deploy() {
+    fn cloudflare_provision_persists_the_database_and_defers_the_worker() {
         let plan = plan_provision("ada", "Ada").unwrap();
-        let account_id = "9f65435f3bc2df9dee3cb9aeb02da2f4";
-        let mut invoker = StubInvoker {
-            responses: std::collections::VecDeque::from([
-                serde_json::json!({ "success": false, "errors": [{ "code": 10007 }] }),
-                serde_json::json!({ "success": true, "result": [] }),
-                serde_json::json!({
-                    "success": true,
-                    "result": { "uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "name": plan.d1_name }
-                }),
-            ]),
-            calls: Vec::new(),
+        let account_id = "0123456789abcdef0123456789abcdef";
+        let mut invoker = ScriptedAccount::new(account_id);
+        let mut ledger = HostedLedger::default();
+        let record = {
+            let mut account = CloudflareAccount::new(account_id, &mut invoker);
+            ledger.execute_with(&plan, &mut account).unwrap()
         };
-        let mut account = CloudflareAccount::new(account_id, &mut invoker);
-        assert!(execute_provision(&plan, &mut account)
-            .unwrap_err()
-            .contains("deploy"));
+        assert!(!record.applied);
+        assert!(!record.monitoring);
+        assert!(!record.bindings_verified);
+        assert_eq!(record.account_id, account_id);
+        let database_id = database_id_for_stack(&record, &plan).unwrap();
+        assert_eq!(database_id, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+        assert!(record
+            .resources
+            .iter()
+            .any(|item| item.kind == ResourceKind::Worker && !item.present));
+        assert_eq!(post_count(&invoker), 1);
+
+        let again = {
+            let mut account = CloudflareAccount::new(account_id, &mut invoker);
+            ledger.execute_with(&plan, &mut account).unwrap()
+        };
+        assert_eq!(database_id_for_stack(&again, &plan).unwrap(), database_id);
+        assert_eq!(post_count(&invoker), 1);
+
+        invoker.workers.push(plan.worker_name.clone());
+        invoker.namespaces.push((
+            plan.marmot_namespace.clone(),
+            "cccccccccccccccccccccccccccccccc".to_string(),
+        ));
+        invoker.hosted = true;
+        let refreshed = {
+            let mut account = CloudflareAccount::new(account_id, &mut invoker);
+            let refreshed = ledger.refresh_cloudflare(&plan, &mut account).unwrap();
+            account.verify_bindings(&plan, &refreshed).unwrap();
+            refreshed
+        };
+        assert!(refreshed.applied);
+        assert_eq!(refreshed.account_id, account_id);
+        ledger.set_bindings_verified(&plan, true).unwrap();
+        ledger.set_monitoring(&plan, true).unwrap();
+        assert!(ledger.stack(&plan).unwrap().monitoring);
+        let active = {
+            let mut account = CloudflareAccount::new(account_id, &mut invoker);
+            ledger.destroy_with(&plan, true, &mut account).unwrap_err()
+        };
+        assert!(active.contains("monitoring"), "{active}");
+        assert_eq!(invoker.databases.len(), 1);
+        ledger.set_monitoring(&plan, false).unwrap();
+        invoker.watchdog_enabled = true;
+        let live = {
+            let mut account = CloudflareAccount::new(account_id, &mut invoker);
+            ledger.destroy_with(&plan, true, &mut account).unwrap_err()
+        };
+        assert!(live.contains("monitoring"), "{live}");
+        assert_eq!(invoker.databases.len(), 1);
+        invoker.watchdog_enabled = false;
+
+        let mut other = ScriptedAccount::new("abcdef0123456789abcdef0123456789");
+        let wrong_account = {
+            let mut other_account =
+                CloudflareAccount::new("abcdef0123456789abcdef0123456789", &mut other);
+            destroy_provision(&plan, &refreshed, &mut other_account, true).unwrap_err()
+        };
+        assert!(
+            wrong_account.contains("different cloudflare account"),
+            "{wrong_account}"
+        );
+        assert!(other.calls.iter().all(|call| !call.starts_with("DELETE")));
+        let mut memory = MemoryAccount::default();
+        let simulated = destroy_provision(&plan, &refreshed, &mut memory, true).unwrap_err();
+        assert!(simulated.contains("memory ledger"), "{simulated}");
+        assert_eq!(memory.deletes, 0);
+
+        invoker.fail_worker_delete = true;
+        let interrupted = {
+            let mut account = CloudflareAccount::new(account_id, &mut invoker);
+            ledger.destroy_with(&plan, true, &mut account).unwrap_err()
+        };
+        assert!(
+            interrupted.contains("worker delete failed"),
+            "{interrupted}"
+        );
+        assert!(invoker.databases.is_empty());
+        assert_eq!(invoker.workers, vec![plan.worker_name.clone()]);
+        invoker.fail_worker_delete = false;
+        {
+            let mut account = CloudflareAccount::new(account_id, &mut invoker);
+            ledger.destroy_with(&plan, true, &mut account).unwrap();
+        }
+        assert!(invoker.workers.is_empty());
+        assert!(invoker.namespaces.is_empty());
+        assert!(ledger.stack(&plan).is_none());
+    }
+
+    fn post_count(invoker: &ScriptedAccount) -> usize {
+        invoker
+            .calls
+            .iter()
+            .filter(|call| call.starts_with("POST"))
+            .count()
+    }
+
+    struct ScriptedAccount {
+        account_id: String,
+        databases: Vec<(String, String)>,
+        workers: Vec<String>,
+        namespaces: Vec<(String, String)>,
+        hosted: bool,
+        watchdog_enabled: bool,
+        fail_worker_delete: bool,
+        calls: Vec<String>,
+    }
+
+    impl ScriptedAccount {
+        fn new(account_id: &str) -> Self {
+            Self {
+                account_id: account_id.to_string(),
+                databases: Vec::new(),
+                workers: Vec::new(),
+                namespaces: Vec::new(),
+                hosted: false,
+                watchdog_enabled: false,
+                fail_worker_delete: false,
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl CloudflareInvoker for ScriptedAccount {
+        fn invoke(
+            &mut self,
+            account_id: &str,
+            call: &AccountCall,
+        ) -> Result<serde_json::Value, String> {
+            if account_id != self.account_id || !call.path.contains(account_id) {
+                return Err("wrong account".into());
+            }
+            self.calls.push(format!("{} {}", call.method, call.path));
+            if call.method == "GET" && call.path.ends_with("/d1/database") {
+                let result: Vec<_> = self
+                    .databases
+                    .iter()
+                    .map(|(name, id)| serde_json::json!({ "name": name, "uuid": id }))
+                    .collect();
+                return Ok(serde_json::json!({ "success": true, "result": result }));
+            }
+            if call.method == "POST" && call.path.ends_with("/d1/database") {
+                let body: serde_json::Value =
+                    serde_json::from_str(call.body.as_deref().unwrap_or("{}"))
+                        .map_err(|_| "d1 create body was not JSON".to_string())?;
+                let name = body
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_string();
+                self.databases.push((name, id.clone()));
+                return Ok(serde_json::json!({
+                    "success": true,
+                    "result": { "uuid": id, "name": body["name"] }
+                }));
+            }
+            if call.method == "DELETE" && call.path.contains("/d1/database/") {
+                let id = call.path.rsplit('/').next().unwrap_or("");
+                let before = self.databases.len();
+                self.databases.retain(|(_, existing)| existing != id);
+                if self.databases.len() == before {
+                    return Ok(
+                        serde_json::json!({ "success": false, "errors": [{ "code": 7404 }] }),
+                    );
+                }
+                return Ok(serde_json::json!({ "success": true, "result": {} }));
+            }
+            let script = call
+                .path
+                .split("/workers/scripts/")
+                .nth(1)
+                .unwrap_or("")
+                .split('/')
+                .next()
+                .unwrap_or("");
+            if call.path.ends_with("/settings") {
+                if !self.workers.iter().any(|name| name == script) {
+                    return Ok(
+                        serde_json::json!({ "success": false, "errors": [{ "code": 10007 }] }),
+                    );
+                }
+                let database_id = self
+                    .databases
+                    .first()
+                    .map(|(_, id)| id.as_str())
+                    .unwrap_or("");
+                let mut bindings = vec![serde_json::json!({
+                    "type": "d1",
+                    "name": "DB",
+                    "id": database_id
+                })];
+                if self.hosted {
+                    bindings.push(serde_json::json!({
+                        "type": "plain_text",
+                        "name": "HOSTED_INSTANCE",
+                        "text": "true"
+                    }));
+                }
+                bindings.push(serde_json::json!({
+                    "type": "plain_text",
+                    "name": "WATCHDOG_ENABLED",
+                    "text": if self.watchdog_enabled { "true" } else { "false" }
+                }));
+                bindings.push(serde_json::json!({
+                    "type": "plain_text",
+                    "name": "ALERTS_ENABLED",
+                    "text": "false"
+                }));
+                if let Some((_, id)) = self.namespaces.first() {
+                    bindings.push(serde_json::json!({
+                        "type": "durable_object_namespace",
+                        "name": "MARMOT_SENDER",
+                        "class_name": "MarmotSender",
+                        "namespace_id": id
+                    }));
+                }
+                return Ok(
+                    serde_json::json!({ "success": true, "result": { "bindings": bindings } }),
+                );
+            }
+            if call.method == "GET" && call.path.contains("/workers/scripts/") {
+                if self.workers.iter().any(|name| name == script) {
+                    return Ok(serde_json::json!({ "success": true, "result": { "id": script } }));
+                }
+                return Ok(serde_json::json!({ "success": false, "errors": [{ "code": 10007 }] }));
+            }
+            if call.method == "DELETE" && call.path.contains("/workers/scripts/") {
+                if self.fail_worker_delete {
+                    return Err("worker delete failed".into());
+                }
+                self.workers.retain(|name| name != script);
+                self.namespaces.clear();
+                return Ok(serde_json::json!({ "success": true, "result": {} }));
+            }
+            Err(format!("unexpected call {} {}", call.method, call.path))
+        }
     }
 
     #[test]
