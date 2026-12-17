@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `watchdog-hosted d1-migrations-apply` builds the Wrangler command for the customer D1 named in that config. It refuses a path or file that names the production database before Wrangler starts.
 - Hosted offboarding deletes a customer stack only after a version 2 export for that customer verifies and monitoring stays paused. Another customer's export, a broken integrity tag, or a missing `--backup` leaves the stack in place. The caller keeps the export for the 14-day retention window.
 - `watchdog-hosted upgrade --execute --database` applies the named migration prefix to that customer SQLite file. Each id is recorded only after its statement commits. A failed statement leaves later ids unrecorded, and a file named for the production installation is refused.
 - Image builds take the BuildKit builder from the public Google mirror and the Rust and Debian bases from public ECR. A Docker Hub token refusal no longer stops those jobs.

@@ -15,7 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use watchdog_core::hosted::{
     customer_wrangler_toml, database_id_for_stack, plan_provision, plan_upgrade,
     require_applied_customer, restore_isolated, run_wrangler, status_provision, wrangler_d1_create,
-    wrangler_deploy, CloudflareAccount, HostedLedger, ProvisionPlan, RestoreTarget, SchemaTarget,
+    wrangler_d1_migrations_apply, wrangler_deploy, CloudflareAccount, HostedLedger, ProvisionPlan,
+    RestoreTarget, SchemaTarget,
 };
 use watchdog_core::operational_backup::is_operational_backup;
 use watchdog_native::cloudflare_provider::HttpCloudflareInvoker;
@@ -64,10 +65,11 @@ fn run(args: Vec<String>) -> Result<String, String> {
             let command = wrangler_d1_create(&plan)?;
             Ok(command.args.join(" "))
         }
+        "d1-migrations-apply" => d1_migrations_apply(&args),
         "deploy" => deploy_worker(&args),
         "refresh" => refresh_stack(&args),
         _ => Err(
-            "usage: watchdog-hosted plan|apply|status|deploy|refresh|upgrade|backup|restore|destroy|wrangler-d1-create"
+            "usage: watchdog-hosted plan|apply|status|deploy|refresh|upgrade|backup|restore|destroy|wrangler-d1-create|d1-migrations-apply"
                 .into(),
         ),
     }
@@ -168,6 +170,30 @@ fn migration_scripts(ids: &[String]) -> Result<Vec<(&'static str, &'static str)>
         scripts.push((name, sql));
     }
     Ok(scripts)
+}
+
+fn d1_migrations_apply(args: &[String]) -> Result<String, String> {
+    let plan = plan_from(args)?;
+    let config_path = value(args, "--wrangler-config")?;
+    let config_text = fs::read_to_string(&config_path)
+        .map_err(|_| "wrangler config could not be read".to_string())?;
+    let command = wrangler_d1_migrations_apply(&plan, &config_path, &config_text)?;
+    if !flag(args, "--execute") {
+        return Ok(format!("dry run: {}", command.args.join(" ")));
+    }
+    run_wrangler(&command, true, &mut |argv| {
+        let status = std::process::Command::new("npx")
+            .arg("wrangler")
+            .args(argv)
+            .status()
+            .map_err(|_| "wrangler could not be started".to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("wrangler did not apply the migrations".into())
+        }
+    })?;
+    Ok("migrations applied".to_string())
 }
 
 fn backup(args: &[String]) -> Result<String, String> {
@@ -773,6 +799,47 @@ mod tests {
         ]))
         .is_err());
         assert!(!Path::new(production).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn d1_migrations_apply_prints_the_customer_command_and_refuses_production() {
+        let dir = std::env::temp_dir().join(format!("watchdog-hosted-d1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("customer.toml");
+        fs::write(
+            &config,
+            "name = \"watchdog-ada\"\naccount_id = \"0123456789abcdef0123456789abcdef\"\n\n[[d1_databases]]\nbinding = \"DB\"\ndatabase_name = \"watchdog-ada-db\"\ndatabase_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\n",
+        )
+        .unwrap();
+        let config = config.to_str().unwrap();
+        let printed = run(args(&[
+            "d1-migrations-apply",
+            "--customer",
+            "ada",
+            "--name",
+            "Ada",
+            "--wrangler-config",
+            config,
+        ]))
+        .unwrap();
+        assert!(printed.starts_with("dry run: d1 migrations apply watchdog-ada-db"));
+        assert!(printed.contains("--remote"));
+        assert!(!printed.contains("nostr-watchdog"));
+        let blocked = dir.join("wrangler.production.toml");
+        fs::write(&blocked, "database_name = \"watchdog-ada-db\"\n").unwrap();
+        let blocked = blocked.to_str().unwrap();
+        assert!(run(args(&[
+            "d1-migrations-apply",
+            "--customer",
+            "ada",
+            "--name",
+            "Ada",
+            "--wrangler-config",
+            blocked,
+        ]))
+        .is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }
