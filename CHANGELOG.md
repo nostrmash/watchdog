@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `native-marmot` opens `/dashboard` in Chrome, signs in, and walks hash navigation across overview, monitors, security, and a monitor deep link plus search.
 - The operator dashboard uses section navigation with hash deep links. Overview separates infrastructure posture, delivery failures, scheduler health, and vendor coverage, lists what needs attention first, and adds monitor search plus a dedicated vendor security view.
 - CI runs `tests/runtime/hosted-lifecycle.sh` to qualify the hosted operator CLI on an isolated memory account: provision, upgrade, backup, restore, offboarding checks, cross-customer export refusal, and Cloudflare-account deletion refusal.
 - Hosted provisioning creates the customer D1 first and keeps that id when the Worker still has to be deployed. The customer Wrangler file sets hosted isolation, the dedicated database, and a new Marmot Durable Object, and it leaves monitoring off. A dry run does not write that file. Bindings are recorded only after the live Worker settings match the stack. `activate` is the step that turns monitoring on. Destroying a Cloudflare stack goes through that account, requires a backup that matches the live database and is less than a day old, and does not treat a memory ledger as the deletion. A missing hosted setting, a production resource, or an active Worker blocks the step.
