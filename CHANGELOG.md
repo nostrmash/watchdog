@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Deploy verification treats transport-health `degraded` and `unverified` as observational, not a missing Marmot route, so capacity warnings do not fail an otherwise healthy authority read.
+- The hourly vendor cycle budgets time per vendor on Workers and attempts later vendors with the remaining slice instead of reserving a full request timeout up front.
+- Imported customer D1 SQL reconciles Wrangler `d1_migrations` into `schema_migrations` before the native store opens, so operational backup export does not reapply SQL.
+- The operator dashboard keeps the last incident and delivery data when a refresh partial fails, and infrastructure or delivery posture no longer shows all-clear on unknown monitors or queued retries alone.
 - `scripts/hosted-remote-operational-backup.sh` exports remote customer D1 SQL, imports it with `sqlite3`, and writes a version 2 operational backup through `watchdog-hosted backup`.
 - `docs/vendor-sustained-recovery.md` describes read-only evidence for three consecutive complete vendor cycles on Alby Hub and BTCPay.
 - `watchdog-hosted d1-export` builds the Wrangler command that exports the remote customer D1 to a SQL file. It refuses production and incomplete hosted configs before Wrangler starts.

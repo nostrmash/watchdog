@@ -488,9 +488,16 @@ def project_record(project_id, marmot, health, pending, now_ms):
     elif health_name == "healthy":
         intent = None
         route_ready = True
-    elif health_name:
+    elif health_name in ("degraded", "unverified"):
+        # Capacity warnings and not-yet-sampled transports are not a dead route.
+        intent = None
+        route_ready = None
+    elif health_name in ("unavailable", "configuration_error"):
         intent = None
         route_ready = False
+    elif health_name:
+        intent = None
+        route_ready = None
     else:
         intent = None
         route_ready = None

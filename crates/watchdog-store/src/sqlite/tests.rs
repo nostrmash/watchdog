@@ -115,6 +115,45 @@ fn telegram_delivery_evidence_is_stored_per_project() {
 }
 
 #[test]
+fn wrangler_migration_names_import_without_reapplying_sql() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("d1-import-{}.sqlite", std::process::id()));
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    let _ = std::fs::remove_file(&path);
+    let store = SqliteStore::open(&path).unwrap();
+    {
+        let conn = store.lock().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS d1_migrations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute("DELETE FROM schema_migrations", []).unwrap();
+        for (id, _) in crate::schema::MIGRATIONS {
+            conn.execute(
+                "INSERT INTO d1_migrations (name) VALUES (?1)",
+                rusqlite::params![format!("{id}.sql")],
+            )
+            .unwrap();
+        }
+    }
+    drop(store);
+    let reopened = SqliteStore::open(&path).unwrap();
+    let count: i64 = reopened
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, crate::schema::MIGRATIONS.len() as i64);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn opening_again_does_not_apply_a_second_copy() {
     let store = SqliteStore::memory().unwrap();
     let count = |store: &SqliteStore| -> i64 {

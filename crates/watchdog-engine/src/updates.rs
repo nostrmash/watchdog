@@ -149,10 +149,14 @@ async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
     let mut partial = 0;
     // Releases and advisories for every vendor share one GitHub credential.
     let mut gate = GithubGate::default();
+    let mut vendors_skipped = 0;
     for (_, monitor, vendor, previous) in vendors {
         let now = clock.unix_ms();
-        if cycle.deadline_ms.saturating_sub(now) < settings.timeout_ms {
-            return Ok(Some("budget_exhausted"));
+        // Each vendor gets the remaining cycle budget. Do not reserve a full
+        // request timeout before starting the next vendor when time is tight.
+        if cycle.deadline_ms.saturating_sub(now) < 750 {
+            vendors_skipped += 1;
+            break;
         }
         if !store
             .renew_lease("updates", cycle.owner, now + 600_000, now)
@@ -239,7 +243,7 @@ async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
         Some("vendor_checks_failed")
     } else if rate_limited > 0 {
         Some("rate_limited")
-    } else if budget > 0 {
+    } else if budget > 0 || vendors_skipped > 0 {
         Some("budget_exhausted")
     } else if incomplete > 0 {
         Some("coverage_incomplete")
@@ -249,6 +253,19 @@ async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
         None
     };
     Ok(error)
+}
+
+/// Wall-clock budget for the hourly vendor cycle on Workers.
+pub fn vendor_cycle_budget_ms(settings: &Settings, get: &impl Fn(&str) -> String) -> i64 {
+    let vendors = watchdog_core::catalog::enabled_monitors(get)
+        .into_iter()
+        .filter(|monitor| monitor.version_vendor.is_some())
+        .count() as i64;
+    let per_vendor = settings.timeout_ms.saturating_mul(2);
+    per_vendor
+        .saturating_mul(vendors.max(1))
+        .saturating_add(3_000)
+        .min(28_000)
 }
 
 struct Outcome {

@@ -226,6 +226,31 @@ failures, _, notes = mod.judge_authority(presence, None)
 assert failures
 assert "healthy" not in " ".join(notes)
 
+degraded = mod.project_record(
+    "smartflowsocial",
+    {"project_id": "smartflowsocial"},
+    {
+        "payload_json": json.dumps(
+            {
+                "view": {
+                    "observedAt": 9_000_000_000_000,
+                    "transports": {
+                        "marmot": {
+                            "health": "degraded",
+                            "authority": {"binding": "authenticated"},
+                        }
+                    },
+                }
+            }
+        ),
+        "fetched_at": 9_000_000_000_000,
+    },
+    {},
+    9_000_000_000_100,
+)
+assert degraded["routeReady"] is None
+assert mod.classify_project(degraded) != "external_route"
+
 route = mod.healthy_authority("abc")
 route["projects"][0]["routeReady"] = False
 failures, warnings, notes = mod.judge_authority(route, None)

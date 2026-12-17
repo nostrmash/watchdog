@@ -607,10 +607,21 @@
           api("/v1/outbox/failed"),
           api("/v1/outbox/evidence"),
         ]);
-        state.openIncidents = open.ok ? open.data.incidents : [];
-        state.closedIncidents = closed.ok ? closed.data.incidents : [];
-        state.failed = failed.ok ? failed.data.alerts : [];
-        state.deliveries = deliveries.ok ? deliveries.data.deliveries : [];
+        const partial = [];
+        if (open.ok) state.openIncidents = open.data.incidents || [];
+        else if (state.openIncidents.length) partial.push("open incidents");
+        if (closed.ok) state.closedIncidents = closed.data.incidents || [];
+        else if (state.closedIncidents.length) partial.push("closed incidents");
+        if (failed.ok) state.failed = failed.data.alerts || [];
+        else if (state.failed.length) partial.push("delivery failures");
+        if (deliveries.ok) state.deliveries = deliveries.data.deliveries || [];
+        else if (state.deliveries.length) partial.push("delivery evidence");
+        if (partial.length) {
+          state.loadError =
+            "Some data could not be refreshed (" +
+            partial.join(", ") +
+            "). Showing the last result.";
+        }
         await loadManage();
       }
       if (withDaily) Object.keys(state.expanded).forEach(loadDetail);
@@ -1084,6 +1095,11 @@
     const running = monitors.filter((monitor) => monitor.enabled && !monitor.maintenance);
     const down = running.filter((monitor) => monitor.status === "down").length;
     const stale = running.filter((monitor) => monitor.stale).length;
+    const unknown = running.filter((monitor) => monitor.status === "unknown").length;
+    const notHealthy = running.filter(
+      (monitor) =>
+        monitor.status !== "healthy" && monitor.status !== "down" && monitor.status !== "unknown",
+    ).length;
     const advisory = running.filter((monitor) => advisoryGap(monitor)).length;
     const scheduler = overview.scheduler || {};
     const schedulerState = scheduler.state || "uninitialized";
@@ -1108,14 +1124,27 @@
         detail: overview.alertsEnabled ? "Operational routing is on" : "Alerts are paused",
       },
       {
-        kind: down === 0 && stale === 0 ? "ok" : down > 0 ? "bad" : "warn",
+        kind:
+          running.length === 0
+            ? "warn"
+            : down > 0
+              ? "bad"
+              : stale > 0 || unknown > 0 || notHealthy > 0
+                ? "warn"
+                : "ok",
         label: "Infrastructure",
         detail:
-          down > 0
-            ? down + " monitor(s) down"
-            : stale > 0
-              ? stale + " stale check(s)"
-              : running.length + " running monitor(s) current",
+          running.length === 0
+            ? "No enabled monitor is running"
+            : down > 0
+              ? down + " monitor(s) down"
+              : stale > 0
+                ? stale + " stale check(s)"
+                : unknown > 0
+                  ? unknown + " monitor(s) with unknown status"
+                  : notHealthy > 0
+                    ? notHealthy + " monitor(s) not healthy"
+                    : running.length + " running monitor(s) current",
       },
       {
         kind: advisory === 0 ? "ok" : "warn",
@@ -1127,13 +1156,23 @@
       },
     ];
     if (state.operator) {
+      const activeDelivery = state.deliveries.filter(
+        (row) => row && (row.state === "retrying" || row.state === "queued"),
+      ).length;
       rows.push({
-        kind: state.failed.length === 0 ? "ok" : "bad",
+        kind:
+          activeDelivery === 0 && state.failed.length === 0
+            ? "ok"
+            : activeDelivery > 0
+              ? "bad"
+              : "warn",
         label: "Delivery",
         detail:
-          state.failed.length === 0
-            ? "No terminal delivery failures in the outbox"
-            : state.failed.length + " alert(s) failed permanently",
+          activeDelivery > 0
+            ? activeDelivery + " alert(s) still retrying or queued"
+            : state.failed.length
+              ? state.failed.length + " terminal failure(s) on record"
+              : "No delivery problems in the outbox",
       });
       rows.push({
         kind: state.openIncidents.length === 0 ? "ok" : "bad",

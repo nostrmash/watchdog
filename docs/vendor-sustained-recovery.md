@@ -4,11 +4,18 @@ This documents how to confirm Alby Hub and BTCPay vendor monitors have **three c
 
 ## What “complete” means
 
-For each vendor security monitor (`getAlby/hub` and `btcpayserver/btcpayserver` in production):
+For each vendor security monitor in production:
+
+| Monitor id     | Vendor key (upstream cache) |
+| -------------- | --------------------------- |
+| `sfs-alby-hub` | `getAlby/hub`               |
+| `sfs-btcpay`   | `btcpayserver/btcpayserver` |
+
+Per monitor:
 
 - `coverage` is `complete` (not `partial` or `unavailable`).
 - `error_code` is empty or absent on the stored row.
-- Both `releases` and `advisories` sources were refreshed in that cycle (check `vendor_checks` timestamps or scheduler success metadata, not anonymous rate-limit rows).
+- Both `releases_checked_at` and `advisories_checked_at` are fresh for that cycle.
 
 An hourly cycle that ends with cached advisories and `unavailable` or `timeout` does **not** count as complete.
 
@@ -16,23 +23,31 @@ An hourly cycle that ends with cached advisories and `unavailable` or `timeout` 
 
 Use the production D1 binding read path already authorized for operations (`wrangler d1 execute … --remote` with production config, or the same tables via an existing evidence export). Do not run ad-hoc GitHub API calls from this repo.
 
-Example shape (table names match the deployed schema):
-
 ```sql
-SELECT monitor_id, coverage, error_code, releases_checked_at, advisories_checked_at
+SELECT monitor_id,
+       vendor,
+       coverage,
+       error_code,
+       releases_checked_at,
+       advisories_checked_at,
+       releases_state,
+       advisories_state,
+       updated_at
 FROM vendor_checks
-WHERE monitor_id IN ('getAlby/hub', 'btcpayserver/btcpayserver');
+WHERE monitor_id IN ('sfs-alby-hub', 'sfs-btcpay');
 ```
 
-Correlate with recent successful `vendor` scheduler finishes:
+Correlate with the vendor scheduler job (named `updates`, not `vendor`):
 
 ```sql
-SELECT job_name, last_success_at, last_error
+SELECT job_name, last_success_at, last_finished_at, last_error
 FROM scheduler_runs
-WHERE job_name = 'vendor';
+WHERE job_name = 'updates';
 ```
 
-Record three successive hours where both monitors show complete coverage and the vendor job completed without error. If any hour is partial, restart the count after the next fully complete hour.
+Upstream cache rows (optional, no payloads in evidence notes) use keys such as `releases:getAlby/hub` and `advisories:btcpayserver/btcpayserver`.
+
+Record three successive hours where both monitors show complete coverage and the `updates` job finished without error. If any hour is partial, restart the count after the next fully complete hour.
 
 ## When to update implementation progress
 
