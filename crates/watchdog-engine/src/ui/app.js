@@ -462,7 +462,25 @@
     },
     tab: "overview",
     monitorFilter: "",
+    monitorFilterKind: "all",
+    incidentFilter: "all",
   };
+
+  const INCIDENT_QUICK_FILTERS = [
+    ["all", "All open"],
+    ["critical", "Critical"],
+    ["unacked", "Unacknowledged"],
+    ["silenced", "Silenced"],
+  ];
+
+  const MONITOR_QUICK_FILTERS = [
+    ["all", "All"],
+    ["down", "Down"],
+    ["stale", "Stale"],
+    ["degraded", "Degraded"],
+    ["security", "Security gap"],
+    ["maintenance", "Maintenance"],
+  ];
 
   const DASHBOARD_TABS = [
     ["overview", "Overview"],
@@ -489,9 +507,18 @@
     const route = currentRoute();
     state.tab = route.tab;
     if (route.monitorId) {
+      state.monitorFilter = "";
+      state.monitorFilterKind = "all";
       state.expanded[route.monitorId] = true;
       if (!state.detail[route.monitorId]) loadDetail(route.monitorId);
     }
+  }
+
+  function focusMonitorRow(monitorId) {
+    globalThis.requestAnimationFrame(() => {
+      const control = app.querySelector('[data-key="toggle:' + monitorId + '"]');
+      if (control) control.scrollIntoView({ block: "nearest" });
+    });
   }
 
   function navigate(tab, monitorId) {
@@ -499,6 +526,7 @@
     location.hash = tab + suffix;
     syncRoute();
     render();
+    if (monitorId) focusMonitorRow(monitorId);
   }
 
   function storedToken() {
@@ -554,6 +582,9 @@
       message: null,
       loadError: "",
       refreshes: 0,
+      monitorFilterKind: "all",
+      monitorFilter: "",
+      incidentFilter: "all",
     });
     state.manage = {
       revision: null,
@@ -607,10 +638,21 @@
           api("/v1/outbox/failed"),
           api("/v1/outbox/evidence"),
         ]);
-        state.openIncidents = open.ok ? open.data.incidents : [];
-        state.closedIncidents = closed.ok ? closed.data.incidents : [];
-        state.failed = failed.ok ? failed.data.alerts : [];
-        state.deliveries = deliveries.ok ? deliveries.data.deliveries : [];
+        const partial = [];
+        if (open.ok) state.openIncidents = open.data.incidents || [];
+        else if (state.openIncidents.length) partial.push("open incidents");
+        if (closed.ok) state.closedIncidents = closed.data.incidents || [];
+        else if (state.closedIncidents.length) partial.push("closed incidents");
+        if (failed.ok) state.failed = failed.data.alerts || [];
+        else if (state.failed.length) partial.push("delivery failures");
+        if (deliveries.ok) state.deliveries = deliveries.data.deliveries || [];
+        else if (state.deliveries.length) partial.push("delivery evidence");
+        if (partial.length) {
+          state.loadError =
+            "Some data could not be refreshed (" +
+            partial.join(", ") +
+            "). Showing the last result.";
+        }
         await loadManage();
       }
       if (withDaily) Object.keys(state.expanded).forEach(loadDetail);
@@ -806,13 +848,46 @@
     );
   }
 
-  function tile(kind, value, label) {
+  function tile(kind, value, label, action) {
+    const active = value > 0 && typeof action === "function";
+    const props = { class: "tile " + (value > 0 ? kind : "") + (active ? " tile-action" : "") };
+    if (active) {
+      props.role = "button";
+      props.tabIndex = 0;
+      props.onclick = action;
+      props.onkeydown = (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          action();
+        }
+      };
+    }
     return el(
       "div",
-      { class: "tile " + (value > 0 ? kind : "") },
+      props,
       el("div", { class: "value", text: value }),
       el("div", { class: "small muted", text: label }),
     );
+  }
+
+  function notificationAttentionCount() {
+    const active = state.deliveries.filter(
+      (row) => row && (row.state === "retrying" || row.state === "queued"),
+    ).length;
+    return { total: state.failed.length + active, active };
+  }
+
+  function navAttention(tabId) {
+    if (!state.operator) return null;
+    if (tabId === "incidents" && state.openIncidents.length) {
+      return { count: state.openIncidents.length, kind: "bad" };
+    }
+    if (tabId === "notifications") {
+      const { total, active } = notificationAttentionCount();
+      if (!total) return null;
+      return { count: total, kind: active > 0 ? "bad" : "warn" };
+    }
+    return null;
   }
 
   /* A service can be up while its advisory feed is old. That is not a healthy shield. */
@@ -835,17 +910,25 @@
     const count = (status) =>
       running.filter((monitor) => monitor.status === status && !advisoryGap(monitor)).length;
     const paused = monitors.length - running.length;
+    const degraded = count("degraded") + count("misconfigured");
+    const advisory = running.filter(advisoryGap).length;
+    const down = count("down");
+    const unknown = count("unknown");
     const tiles = [
-      tile("ok", count("healthy"), "Healthy"),
-      tile("warn", count("degraded") + count("misconfigured"), "Degraded or misconfigured"),
-      tile("warn", running.filter(advisoryGap).length, "Stale advisories"),
-      tile("bad", count("down"), "Down"),
-      tile("", count("unknown"), "Unknown"),
-      tile("info", paused, "In maintenance"),
+      tile("ok", count("healthy"), "Healthy", () => navigate("monitors")),
+      tile("warn", degraded, "Degraded or misconfigured", () => navigate("monitors")),
+      tile("warn", advisory, "Stale advisories", () => navigate("security")),
+      tile("bad", down, "Down", () => navigate("monitors")),
+      tile("", unknown, "Unknown", () => navigate("monitors")),
+      tile("info", paused, "In maintenance", () => navigate("monitors")),
     ];
     if (state.operator) {
-      tiles.push(tile("bad", state.openIncidents.length, "Open incidents"));
-      tiles.push(tile("warn", state.failed.length, "Failed alerts"));
+      tiles.push(
+        tile("bad", state.openIncidents.length, "Open incidents", () => navigate("incidents")),
+      );
+      tiles.push(
+        tile("warn", state.failed.length, "Failed alerts", () => navigate("notifications")),
+      );
     }
     return el("div", { class: "tiles" }, tiles);
   }
@@ -1047,7 +1130,21 @@
     return rows;
   }
 
+  function monitorMatchesKind(monitor) {
+    const kind = state.monitorFilterKind;
+    if (kind === "all") return true;
+    if (kind === "down") return monitor.status === "down";
+    if (kind === "stale") return Boolean(monitor.stale);
+    if (kind === "maintenance") return Boolean(monitor.maintenance);
+    if (kind === "degraded") {
+      return monitor.status === "degraded" || monitor.status === "misconfigured";
+    }
+    if (kind === "security") return advisoryGap(monitor);
+    return true;
+  }
+
   function monitorMatches(monitor) {
+    if (!monitorMatchesKind(monitor)) return false;
     const q = state.monitorFilter.trim().toLowerCase();
     if (!q) return true;
     return (
@@ -1055,6 +1152,121 @@
       monitor.id.toLowerCase().includes(q) ||
       monitor.kind.toLowerCase().includes(q)
     );
+  }
+
+  function monitorFilterChips() {
+    return el(
+      "div",
+      { class: "chip-row", role: "group", "aria-label": "Filter monitors" },
+      MONITOR_QUICK_FILTERS.map(([id, label]) =>
+        el("button", {
+          type: "button",
+          class: "chip" + (state.monitorFilterKind === id ? " active" : ""),
+          "aria-pressed": state.monitorFilterKind === id ? "true" : "false",
+          "data-key": "chip:" + id,
+          text: label,
+          onclick: () => {
+            state.monitorFilterKind = id;
+            render();
+          },
+        }),
+      ),
+    );
+  }
+
+  function operatorHealth(overview, monitors) {
+    const running = monitors.filter((monitor) => monitor.enabled && !monitor.maintenance);
+    const down = running.filter((monitor) => monitor.status === "down").length;
+    const stale = running.filter((monitor) => monitor.stale).length;
+    const scheduler = overview.scheduler || {};
+    const { active } = notificationAttentionCount();
+    if (!overview.monitoringEnabled) {
+      return {
+        kind: "warn",
+        text: "Monitoring is off. Checks are not running until you enable them.",
+      };
+    }
+    if (down > 0) {
+      return {
+        kind: "bad",
+        text:
+          down +
+          " monitor" +
+          (down === 1 ? " is" : "s are") +
+          " down. Open Monitors to inspect checks and history.",
+      };
+    }
+    if (state.operator && state.openIncidents.length > 0) {
+      const count = state.openIncidents.length;
+      return {
+        kind: "bad",
+        text:
+          count +
+          " open incident" +
+          (count === 1 ? "" : "s") +
+          ". Review incidents and acknowledge or silence reminders.",
+      };
+    }
+    if (active > 0) {
+      return {
+        kind: "bad",
+        text:
+          active +
+          " alert" +
+          (active === 1 ? " is" : "s are") +
+          " still queued or retrying in the outbox.",
+      };
+    }
+    if (overview.monitoringEnabled && scheduler.state === "stale") {
+      return {
+        kind: "bad",
+        text: "The scheduler has not finished a successful check cycle recently. Open System for details.",
+      };
+    }
+    if (stale > 0) {
+      return {
+        kind: "warn",
+        text:
+          stale +
+          " monitor" +
+          (stale === 1 ? " lacks" : "s lack") +
+          " a recent check inside its window.",
+      };
+    }
+    const advisory = running.filter(advisoryGap).length;
+    if (advisory > 0) {
+      return {
+        kind: "warn",
+        text:
+          advisory +
+          " service" +
+          (advisory === 1 ? "" : "s") +
+          " lack complete vendor security coverage.",
+      };
+    }
+    if (state.operator && state.failed.length > 0) {
+      return {
+        kind: "warn",
+        text:
+          state.failed.length +
+          " terminal delivery failure" +
+          (state.failed.length === 1 ? "" : "s") +
+          " on record.",
+      };
+    }
+    return {
+      kind: "ok",
+      text: "No down monitor, open incident, or delivery problem is recorded right now.",
+    };
+  }
+
+  function operatorBanner(overview, monitors) {
+    const health = operatorHealth(overview, monitors);
+    return el("div", {
+      class: "banner " + health.kind,
+      role: "status",
+      text: health.text,
+    });
   }
 
   function navBar() {
@@ -1065,18 +1277,28 @@
     return el(
       "nav",
       { class: "nav", "aria-label": "Sections" },
-      links.map(([id, label]) =>
-        el("a", {
-          href: "#" + id,
-          class: id === tab ? "active" : "",
-          "aria-current": id === tab ? "page" : null,
-          text: label,
-          onclick: (event) => {
-            event.preventDefault();
-            navigate(id);
+      links.map(([id, label]) => {
+        const badge = navAttention(id);
+        return el(
+          "a",
+          {
+            href: "#" + id,
+            class: id === tab ? "active" : "",
+            "aria-current": id === tab ? "page" : null,
+            onclick: (event) => {
+              event.preventDefault();
+              navigate(id);
+            },
           },
-        }),
-      ),
+          label,
+          badge
+            ? el("span", {
+                class: "nav-badge " + badge.kind,
+                text: String(badge.count),
+              })
+            : null,
+        );
+      }),
     );
   }
 
@@ -1084,6 +1306,11 @@
     const running = monitors.filter((monitor) => monitor.enabled && !monitor.maintenance);
     const down = running.filter((monitor) => monitor.status === "down").length;
     const stale = running.filter((monitor) => monitor.stale).length;
+    const unknown = running.filter((monitor) => monitor.status === "unknown").length;
+    const notHealthy = running.filter(
+      (monitor) =>
+        monitor.status !== "healthy" && monitor.status !== "down" && monitor.status !== "unknown",
+    ).length;
     const advisory = running.filter((monitor) => advisoryGap(monitor)).length;
     const scheduler = overview.scheduler || {};
     const schedulerState = scheduler.state || "uninitialized";
@@ -1108,14 +1335,27 @@
         detail: overview.alertsEnabled ? "Operational routing is on" : "Alerts are paused",
       },
       {
-        kind: down === 0 && stale === 0 ? "ok" : down > 0 ? "bad" : "warn",
+        kind:
+          running.length === 0
+            ? "warn"
+            : down > 0
+              ? "bad"
+              : stale > 0 || unknown > 0 || notHealthy > 0
+                ? "warn"
+                : "ok",
         label: "Infrastructure",
         detail:
-          down > 0
-            ? down + " monitor(s) down"
-            : stale > 0
-              ? stale + " stale check(s)"
-              : running.length + " running monitor(s) current",
+          running.length === 0
+            ? "No enabled monitor is running"
+            : down > 0
+              ? down + " monitor(s) down"
+              : stale > 0
+                ? stale + " stale check(s)"
+                : unknown > 0
+                  ? unknown + " monitor(s) with unknown status"
+                  : notHealthy > 0
+                    ? notHealthy + " monitor(s) not healthy"
+                    : running.length + " running monitor(s) current",
       },
       {
         kind: advisory === 0 ? "ok" : "warn",
@@ -1127,13 +1367,23 @@
       },
     ];
     if (state.operator) {
+      const activeDelivery = state.deliveries.filter(
+        (row) => row && (row.state === "retrying" || row.state === "queued"),
+      ).length;
       rows.push({
-        kind: state.failed.length === 0 ? "ok" : "bad",
+        kind:
+          activeDelivery === 0 && state.failed.length === 0
+            ? "ok"
+            : activeDelivery > 0
+              ? "bad"
+              : "warn",
         label: "Delivery",
         detail:
-          state.failed.length === 0
-            ? "No terminal delivery failures in the outbox"
-            : state.failed.length + " alert(s) failed permanently",
+          activeDelivery > 0
+            ? activeDelivery + " alert(s) still retrying or queued"
+            : state.failed.length
+              ? state.failed.length + " terminal failure(s) on record"
+              : "No delivery problems in the outbox",
       });
       rows.push({
         kind: state.openIncidents.length === 0 ? "ok" : "bad",
@@ -1164,7 +1414,7 @@
         rows.map((row) =>
           el(
             "div",
-            { class: "posture-item" },
+            { class: "posture-item " + row.kind },
             el("span", { class: "pill " + row.kind, text: row.label }),
             el("p", { class: "small", text: row.detail }),
           ),
@@ -1209,7 +1459,7 @@
           incident.severity === "critical" ? "bad" : "warn",
           "Open incident on " + monitorName(incident.monitorId),
           incident.openReason || incident.kind,
-          () => navigate("incidents"),
+          () => navigate("monitors", incident.monitorId),
         ]);
       }
       for (const alert of state.failed.slice(0, 5)) {
@@ -1254,7 +1504,7 @@
     return el(
       "section",
       { class: "card" },
-      el("header", {}, el("h2", { text: "Needs attention" })),
+      el("header", {}, el("h2", { text: "Needs attention (" + items.length + ")" })),
       el(
         "div",
         { class: "body exception-list" },
@@ -1390,6 +1640,7 @@
               text: "Check history is off (CHECK_HISTORY=false).",
             }),
       ),
+      el("div", { class: "body filter-row" }, monitorFilterChips()),
       el(
         "div",
         { class: "body filter-row" },
@@ -1442,7 +1693,12 @@
           class: "pill " + (SEVERITY[incident.severity] || ""),
           text: incident.severity,
         }),
-        el("strong", { text: monitorName(incident.monitorId) }),
+        el("button", {
+          type: "button",
+          class: "link",
+          text: monitorName(incident.monitorId),
+          onclick: () => navigate("monitors", incident.monitorId),
+        }),
         el("span", {
           class: "muted small",
           text: incident.kind + ", open for " + duration(now - incident.openedAt),
@@ -1605,56 +1861,165 @@
           bars,
         ),
         incidents.map((incident) =>
-          el("div", {
-            class: "small",
-            text:
-              monitorName(incident.monitorId) +
-              " " +
-              incident.status +
-              ", opened " +
-              clock(incident.openedAt) +
-              (incident.openReason ? ". " + incident.openReason : ""),
-          }),
+          el(
+            "div",
+            { class: "timeline-row" },
+            el("button", {
+              type: "button",
+              class: "link",
+              text:
+                monitorName(incident.monitorId) +
+                " " +
+                incident.status +
+                ", opened " +
+                clock(incident.openedAt) +
+                (incident.openReason ? ". " + incident.openReason : ""),
+              onclick: () => navigate("monitors", incident.monitorId),
+            }),
+          ),
         ),
       ),
     );
   }
 
+  function deliveryRowKind(row) {
+    const stateName = row.state || "";
+    if (stateName === "retrying" || stateName === "queued") return "bad";
+    if (stateName === "failed" || stateName === "dead_letter") return "bad";
+    if (stateName === "relay_accepted") return "ok";
+    return "warn";
+  }
+
   function deliveryCard() {
+    const sorted = state.deliveries
+      .slice()
+      .sort((left, right) => (right.updatedAt || 0) - (left.updatedAt || 0));
     return el(
       "section",
       { class: "card" },
       el("header", {}, el("h2", { text: "Delivery" })),
       el("p", {
-        class: "small muted",
-        text: "These rows are the stored delivery words for each destination. A failed test alert stays in this list and does not start ordinary checks.",
+        class: "small muted body-pad",
+        text: "Stored delivery words for each destination. Queued and retrying rows still need a successful hand-off.",
       }),
-      state.deliveries.length === 0
+      sorted.length === 0
         ? el("p", { class: "empty", text: "No delivery is stored in the outbox." })
-        : state.deliveries.map((row) =>
-            el(
-              "div",
-              { class: "incident" },
-              el("div", {
-                class: "small",
-                text: monitorName(row.monitorId) + " \u00b7 " + row.destination,
-              }),
-              el("div", {
-                text: (row.words || []).map(wordLabel).join(", ") || row.state,
-              }),
-            ),
+        : el(
+            "div",
+            { class: "body delivery-list" },
+            sorted.map((row) => {
+              const meta =
+                (row.destination || "destination") +
+                (typeof row.updatedAt === "number" ? " \u00b7 " + clock(row.updatedAt) : "");
+              return el(
+                "div",
+                { class: "delivery-row" },
+                el("span", {
+                  class: "pill " + deliveryRowKind(row),
+                  text: (row.words || []).map(wordLabel).join(", ") || row.state || "unknown",
+                }),
+                el(
+                  "div",
+                  { class: "grow small" },
+                  el("button", {
+                    type: "button",
+                    class: "link",
+                    text: monitorName(row.monitorId),
+                    onclick: () => navigate("monitors", row.monitorId),
+                  }),
+                  el("span", { class: "muted", text: " \u00b7 " + meta }),
+                ),
+              );
+            }),
           ),
     );
   }
 
+  function incidentMatches(incident, now) {
+    const filter = state.incidentFilter;
+    if (filter === "critical" && incident.severity !== "critical") return false;
+    if (filter === "unacked" && typeof incident.ackedAt === "number") return false;
+    if (
+      filter === "silenced" &&
+      !(typeof incident.silencedUntil === "number" && incident.silencedUntil > now)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function incidentFilterChips() {
+    return el(
+      "div",
+      { class: "chip-row", role: "group", "aria-label": "Filter incidents" },
+      INCIDENT_QUICK_FILTERS.map(([id, label]) =>
+        el("button", {
+          type: "button",
+          class: "chip" + (state.incidentFilter === id ? " active" : ""),
+          "aria-pressed": state.incidentFilter === id ? "true" : "false",
+          "data-key": "incident-chip:" + id,
+          text: label,
+          onclick: () => {
+            state.incidentFilter = id;
+            render();
+          },
+        }),
+      ),
+    );
+  }
+
+  function incidentsTabIntro(now) {
+    const open = state.openIncidents.length;
+    const critical = state.openIncidents.filter((item) => item.severity === "critical").length;
+    const unacked = state.openIncidents.filter((item) => typeof item.ackedAt !== "number").length;
+    const silenced = state.openIncidents.filter(
+      (item) => typeof item.silencedUntil === "number" && item.silencedUntil > now,
+    ).length;
+    let kind = "ok";
+    let text = "No incident is open.";
+    if (open > 0) {
+      kind = critical > 0 ? "bad" : "warn";
+      text =
+        open +
+        " open incident" +
+        (open === 1 ? "" : "s") +
+        (critical ? ", " + critical + " critical" : "") +
+        (unacked ? ", " + unacked + " unacknowledged" : "") +
+        (silenced ? ", " + silenced + " silenced" : "") +
+        ".";
+    }
+    return el("div", { class: "banner " + kind, role: "status", text });
+  }
+
   function openIncidentsCard(now) {
+    const filtered = state.openIncidents.filter((incident) => incidentMatches(incident, now));
     return el(
       "section",
       { class: "card" },
-      el("header", {}, el("h2", { text: "Open incidents" })),
+      el(
+        "header",
+        {},
+        el("h2", {
+          class: "grow",
+          text:
+            filtered.length === state.openIncidents.length
+              ? "Open incidents (" + state.openIncidents.length + ")"
+              : "Open incidents (" + filtered.length + " of " + state.openIncidents.length + ")",
+        }),
+      ),
+      el("div", { class: "body filter-row" }, incidentFilterChips()),
       state.openIncidents.length === 0
         ? el("p", { class: "empty", text: "No incident is open." })
-        : state.openIncidents.map((incident) => incidentView(incident, now)),
+        : filtered.length === 0
+          ? el("p", {
+              class: "empty",
+              text: "No open incident matches this filter.",
+            })
+          : el(
+              "div",
+              { class: "body incident-list" },
+              filtered.map((incident) => incidentView(incident, now)),
+            ),
     );
   }
 
@@ -1668,7 +2033,12 @@
         INCIDENT_COLUMNS,
         state.closedIncidents.map((incident) =>
           tableRow(INCIDENT_COLUMNS, [
-            monitorName(incident.monitorId),
+            el("button", {
+              type: "button",
+              class: "link",
+              text: monitorName(incident.monitorId),
+              onclick: () => navigate("monitors", incident.monitorId),
+            }),
             el("span", {
               class: "pill " + (SEVERITY[incident.severity] || ""),
               text: incident.severity,
@@ -2235,16 +2605,24 @@
     const tab = state.tab;
     if (tab === "overview") {
       return [
+        operatorBanner(overview, enabled),
         postureSection(overview, enabled),
         exceptionsSection(overview, enabled),
+        el("h2", { class: "section-heading", text: "Monitor summary" }),
+        el("p", {
+          class: "small muted section-hint",
+          text: "Non-zero counts open their section. Press R to refresh when this tab is focused.",
+        }),
         summary(enabled),
       ];
     }
     if (tab === "monitors") return [monitorsCard(overview)];
     if (tab === "incidents" && state.operator) {
+      const now = overview.generatedAt;
       return [
-        openIncidentsCard(overview.generatedAt),
-        timelineCard(overview.generatedAt),
+        incidentsTabIntro(now),
+        openIncidentsCard(now),
+        timelineCard(now),
         closedIncidentsCard(),
       ].filter(Boolean);
     }
@@ -2260,10 +2638,41 @@
       ];
     }
     return [
+      operatorBanner(overview, enabled),
       postureSection(overview, enabled),
       exceptionsSection(overview, enabled),
       summary(enabled),
     ];
+  }
+
+  function installationPills(overview) {
+    const checks = overview.monitoringEnabled ? "Checks on" : "Checks off";
+    const alerts = overview.alertsEnabled ? "Alerts on" : "Alerts off";
+    return el(
+      "div",
+      { class: "row installation-pills" },
+      el("span", {
+        class: "pill plain " + (overview.monitoringEnabled ? "ok" : "warn"),
+        text: checks,
+      }),
+      el("span", {
+        class: "pill plain " + (overview.alertsEnabled ? "ok" : "warn"),
+        text: alerts,
+      }),
+    );
+  }
+
+  function loadingDashboard() {
+    return el(
+      "main",
+      { class: "dashboard-main", id: "dashboard-main", "aria-busy": "true" },
+      el("div", { class: "topbar" }, el("h1", { text: "Watchdog" })),
+      el("div", { class: "skeleton skeleton-nav" }),
+      el("div", { class: "skeleton skeleton-banner" }),
+      el("div", { class: "skeleton skeleton-card" }),
+      el("div", { class: "skeleton skeleton-card" }),
+      el("p", { class: "muted small", role: "status", text: "Loading dashboard\u2026" }),
+    );
   }
 
   function dashboardView() {
@@ -2278,8 +2687,14 @@
           el("h1", { text: "Watchdog" }),
           el("div", {
             class: "small muted",
-            text: "by NostrMash · Updated " + clock(overview.generatedAt),
+            text:
+              "by NostrMash · Updated " +
+              ago(overview.generatedAt, Date.now()) +
+              " (" +
+              clock(overview.generatedAt) +
+              ")",
           }),
+          installationPills(overview),
         ),
         state.busy ? el("span", { class: "small muted", text: "Refreshing\u2026" }) : null,
         el("button", {
@@ -2287,13 +2702,16 @@
           "data-key": "refresh",
           text: "Refresh",
           disabled: state.busy,
+          title: "Refresh (R)",
           onclick: () => refresh(true),
         }),
         el("button", { type: "button", text: "Sign out", onclick: () => signOut("") }),
       ),
       navBar(),
     ];
-    if (state.loadError) children.push(notice("warn", state.loadError));
+    if (state.loadError) {
+      children.push(el("p", { class: "notice warn", role: "alert", text: state.loadError }));
+    }
     if (state.message) {
       children.push(notice(state.message[0] + " pinned", state.message[1]));
     }
@@ -2306,7 +2724,15 @@
       );
     }
     children.push(...tabPanels(overview));
-    return children;
+    return el(
+      "main",
+      {
+        class: "dashboard-main",
+        id: "dashboard-main",
+        "aria-live": "polite",
+      },
+      children,
+    );
   }
 
   /* Redraws the dashboard and gives the focus back to the control that had it. */
@@ -2319,7 +2745,7 @@
       replace(app, form);
       form.querySelector("input").focus();
     } else if (!state.overview) {
-      replace(app, el("p", { class: "muted", role: "status", text: "Loading\u2026" }));
+      replace(app, loadingDashboard());
     } else replace(app, dashboardView());
     if (!key) return;
     for (const node of app.querySelectorAll("[data-key]")) {
@@ -2336,9 +2762,20 @@
     globalThis.addEventListener("hashchange", () => {
       syncRoute();
       render();
+      const { monitorId } = currentRoute();
+      if (monitorId) focusMonitorRow(monitorId);
     });
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && state.token) refresh(false);
+    });
+    document.addEventListener("keydown", (event) => {
+      if (!state.token || view === "public" || state.busy) return;
+      if (event.key !== "r" && event.key !== "R") return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const tag = document.activeElement && document.activeElement.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      event.preventDefault();
+      refresh(true);
     });
     render();
     refresh(true);

@@ -381,7 +381,7 @@ pub async fn scheduled(event: ScheduledEvent, env: Env) -> Result<()> {
     if hourly {
         // Four feeds, and a release list that has to be fetched again at a
         // smaller page, need more than one check timeout.
-        let deadline = started + 25_000;
+        let deadline = started + watchdog_engine::vendor_cycle_budget_ms(&settings, &get);
         if let Err(error) = run_update_cycle(
             &Engine {
                 store: &store,

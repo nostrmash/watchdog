@@ -24,6 +24,8 @@ use crate::{sql, OperationalStore};
 
 mod backup;
 pub use backup::OperationalRestoreReport;
+mod import;
+pub use import::{import_wrangler_sql_dump, operational_backup_from_wrangler_sql};
 mod catalog;
 pub use catalog::{CatalogSession, SealedCredentialRow};
 mod heartbeat;
@@ -149,6 +151,7 @@ impl SqliteStore {
 
     fn migrate(&self) -> Result<(), StoreError> {
         let mut conn = self.lock()?;
+        reconcile_wrangler_migration_ledger(&conn)?;
         let ledger_exists: bool = conn
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
@@ -629,6 +632,39 @@ fn refuse_production_database(path: &Path) -> Result<(), StoreError> {
         return Err(StoreError::Database(
             "upgrade refuses the production installation".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Wrangler records applied SQL in `d1_migrations`. The native store uses
+/// `schema_migrations` with the same ids without the `.sql` suffix. Importing a
+/// D1 export must not re-run migrations that already committed remotely.
+fn reconcile_wrangler_migration_ledger(conn: &Connection) -> Result<(), StoreError> {
+    let d1_table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'd1_migrations'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !d1_table {
+        return Ok(());
+    }
+    conn.execute_batch(sql::migration::CREATE_LEDGER)?;
+    let applied = applied_ids(conn)?;
+    let mut stmt = conn.prepare("SELECT name FROM d1_migrations ORDER BY id")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let name = row.map_err(StoreError::from)?;
+        let id = name.trim_end_matches(".sql");
+        if id.is_empty() || applied.iter().any(|existing| existing == id) {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations (id, applied_at) VALUES (?1, ?2)",
+            params![id, 0_i64],
+        )?;
     }
     Ok(())
 }

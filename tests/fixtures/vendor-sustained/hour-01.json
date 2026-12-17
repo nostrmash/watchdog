@@ -1,0 +1,20 @@
+{
+  "results": [
+    {
+      "monitor_id": "sfs-alby-hub",
+      "vendor": "getAlby/hub",
+      "coverage": "complete",
+      "error_code": null,
+      "releases_checked_at": 1700000000000,
+      "advisories_checked_at": 1700000000000
+    },
+    {
+      "monitor_id": "sfs-btcpay",
+      "vendor": "btcpayserver/btcpayserver",
+      "coverage": "complete",
+      "error_code": null,
+      "releases_checked_at": 1700000000000,
+      "advisories_checked_at": 1700000000000
+    }
+  ]
+}

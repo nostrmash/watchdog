@@ -41,5 +41,5 @@ pub use probes::{
     UNSUPPORTED,
 };
 pub use ui::{page, Page, PublicStatusCache, DAILY_DAYS, HTML_CONTENT_TYPE, PUBLIC_STATUS_TTL_MS};
-pub use updates::run_update_cycle;
+pub use updates::{run_update_cycle, vendor_cycle_budget_ms};
 pub use watchdog_core::webhook::WebhookRequest;

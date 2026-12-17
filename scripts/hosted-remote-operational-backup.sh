@@ -45,16 +45,33 @@ if [ "$execute" -eq 0 ]; then
   exit 0
 fi
 
-"$hosted_bin" d1-export "${common[@]}" --output "$sql" --execute"
-
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-db="$work/customer.sqlite"
+cleanup() {
+  rm -rf "$work"
+  if [ "${sql_keep:-0}" != 1 ] && [ -f "${sql_tmp:-}" ]; then
+    rm -f "$sql_tmp"
+  fi
+}
+trap cleanup EXIT
 
-if ! sqlite3 "$db" <"$sql"; then
+sql_tmp="$work/export.sql"
+"$hosted_bin" d1-export "${common[@]}" --output "$sql_tmp" --execute"
+
+db="$work/customer.sqlite"
+if ! sqlite3 "$db" <"$sql_tmp"; then
   echo "sqlite import failed" >&2
   exit 1
 fi
 
-"$hosted_bin" backup "${common[@]}" --database "$db" --out "$backup" --execute"
+"$hosted_bin" backup \
+  --customer "$customer" \
+  --name "$name" \
+  --database "$db" \
+  --out "$backup" \
+  --execute
+
+if [ "$sql_keep" = 1 ]; then
+  cp "$sql_tmp" "$sql"
+  chmod 600 "$sql" 2>/dev/null || true
+fi
 echo "wrote $backup"

@@ -36,6 +36,7 @@ jobs:
       - run: sh scripts/deploy-gate.test.sh
       - run: sh scripts/verify-production.test.sh
       - run: sh scripts/production-evidence.test.sh
+      - run: sh scripts/vendor-sustained.test.sh
       - run: sh scripts/check-migrations.sh
 
   rust:

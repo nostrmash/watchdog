@@ -1,0 +1,12 @@
+{
+  "results": [
+    {
+      "monitor_id": "sfs-alby-hub",
+      "coverage": "complete"
+    },
+    {
+      "monitor_id": "sfs-btcpay",
+      "coverage": "complete"
+    }
+  ]
+}

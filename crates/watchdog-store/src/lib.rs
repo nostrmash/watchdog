@@ -34,6 +34,6 @@ pub use seal::{open_secret, seal_secret};
 pub use sql::outbox::SETTLEMENT_PREDICATE;
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
-    apply_hosted_migration, read_migration_ids, CatalogSession, OperationalRestoreReport,
-    SealedCredentialRow, SqliteStore,
+    apply_hosted_migration, import_wrangler_sql_dump, operational_backup_from_wrangler_sql,
+    read_migration_ids, CatalogSession, OperationalRestoreReport, SealedCredentialRow, SqliteStore,
 };

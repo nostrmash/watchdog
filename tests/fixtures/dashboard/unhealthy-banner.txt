@@ -1,0 +1,3 @@
+When any enabled monitor is down, the Overview health banner should mention down monitors and point the operator to the Monitors section.
+
+When the operator token is in use and incidents are open, the banner should mention open incidents and point to acknowledging or silencing reminders.
