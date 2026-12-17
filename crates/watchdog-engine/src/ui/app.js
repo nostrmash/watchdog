@@ -2333,7 +2333,7 @@
   function startOperator() {
     state.token = storedToken();
     syncRoute();
-    window.addEventListener("hashchange", () => {
+    globalThis.addEventListener("hashchange", () => {
       syncRoute();
       render();
     });
