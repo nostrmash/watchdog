@@ -93,6 +93,12 @@ jobs:
           WATCHDOG_TEST_BINARY: target/release/nostr-watchdog
         run: sh tests/runtime/setup-browser.sh native
 
+      - name: Operator dashboard in a browser
+        env:
+          CHROME: ${{ steps.chrome.outputs.chrome-path }}
+          WATCHDOG_TEST_BINARY: target/release/nostr-watchdog
+        run: sh tests/runtime/dashboard-browser.sh
+
       - name: Install cargo-deny and cargo-audit
         uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
