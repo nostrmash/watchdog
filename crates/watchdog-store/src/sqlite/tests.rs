@@ -135,7 +135,9 @@ fn wrangler_sql_dump_imports_then_opens_the_store() {
     let count: i64 = store
         .lock()
         .unwrap()
-        .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| row.get(0))
+        .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
         .unwrap();
     assert!(count >= 1);
     let _ = std::fs::remove_dir_all(dir);
