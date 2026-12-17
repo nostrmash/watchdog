@@ -133,6 +133,86 @@ h3 {
   min-width: 0;
 }
 
+.nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 20px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.nav a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.nav a:hover {
+  color: var(--text);
+  background: var(--raised);
+}
+
+.nav a.active {
+  color: var(--text);
+  border-color: var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.posture-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 14px;
+}
+
+.posture-item p {
+  margin-top: 8px;
+}
+
+.exception-list {
+  display: grid;
+  gap: 10px;
+}
+
+.exception {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-left-width: 4px;
+  border-radius: 10px;
+  background: var(--raised);
+}
+
+.exception.bad {
+  border-color: var(--bad);
+}
+
+.exception.warn {
+  border-color: var(--warn);
+}
+
+.filter-row {
+  padding-top: 0;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.filter-row label.grow {
+  flex: 1;
+}
+
+.body-pad,
+.pad {
+  padding: 0 18px 14px;
+}
+
 .row {
   display: flex;
   flex-wrap: wrap;
