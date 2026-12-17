@@ -572,6 +572,14 @@ mod tests {
     }
 
     #[test]
+    fn the_operator_dashboard_uses_section_navigation() {
+        assert!(SCRIPT.contains("function navBar()"));
+        assert!(SCRIPT.contains("function postureSection("));
+        assert!(SCRIPT.contains("location.hash = tab + suffix"));
+        assert!(SCRIPT.contains(r#"class: "nav""#));
+    }
+
+    #[test]
     fn the_page_is_self_contained() {
         // An inline block ends at the first closing tag, whatever the
         // language around it says.
