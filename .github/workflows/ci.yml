@@ -70,6 +70,9 @@ jobs:
           cargo test --locked --workspace
           cargo test --locked -p watchdog-store --features sqlite --lib
 
+      - name: Hosted lifecycle qualification
+        run: sh tests/runtime/hosted-lifecycle.sh
+
       - name: Release binary
         run: cargo build --locked --release -p watchdog-native
 
