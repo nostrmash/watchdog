@@ -227,6 +227,70 @@ async function runDashboard(page) {
 
   await page.eval(`document.querySelector('nav a[href="#overview"]').click()`);
   await page.wait(`location.hash === "#overview"`);
+
+  await page.eval(`location.hash = "monitors"`);
+  await page.wait(`location.hash === "#monitors"`);
+  await page.eval(`(() => {
+    const input = document.querySelector('input[type="search"]');
+    input.focus();
+    input.value = "";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    for (const char of "sfs") {
+      input.value += char;
+      input.setSelectionRange(input.value.length, input.value.length);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  })()`);
+  await page.wait(`document.querySelector('input[type="search"]').value === "sfs"`);
+
+  for (const width of [360, 768, 1280]) {
+    await page.send("Emulation.setDeviceMetricsOverride", {
+      width,
+      height: 800,
+      deviceScaleFactor: 1,
+      mobile: width < 700,
+    });
+    const fits = await page.eval(
+      `document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1`,
+    );
+    if (!fits) throw new Error("page overflows at " + width);
+  }
+  await page.send("Emulation.clearDeviceMetricsOverride");
+
+  const started = await page.eval(`(async () => {
+    const token = sessionStorage.getItem("watchdog.token");
+    const response = await fetch("/v1/monitors/sfs-web/maintenance", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer " + token,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ minutes: 30 }),
+    });
+    return response.ok;
+  })()`);
+  if (!started) throw new Error("maintenance window was not started");
+  await page.eval(`location.hash = "monitors/sfs-web"`);
+  await page.wait(`document.querySelector('[data-key="toggle:sfs-web"]') !== null`);
+  await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
+  await page.wait(`document.querySelector('[data-key^="maintenance-end:"]') !== null`);
+  await page.eval(`document.querySelector('[data-key^="maintenance-end:"]').click()`);
+  await page.wait(
+    `document.getElementById("confirm-dialog") && document.getElementById("confirm-dialog").open`,
+  );
+  await page.eval(`document.querySelector('[data-key="confirm-cancel"]').click()`);
+  await page.wait(`document.querySelector('[data-key^="maintenance-end:"]') !== null`);
+
+  await page.eval(`location.hash = "admin"`);
+  await page.wait(`document.querySelector('[data-key="manage:roster"]') !== null`);
+  await page.eval(`(() => {
+    const box = document.querySelector('[data-key="manage:roster"]');
+    box.focus();
+    box.value = "npub1example";
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector('[data-key="refresh"]').click();
+  })()`);
+  await page.wait(`document.querySelector('[data-key="manage:roster"]').value === "npub1example"`);
 }
 
 try {
