@@ -16,8 +16,7 @@ use watchdog_core::hosted::{
     accept_offboard_export, customer_wrangler_toml, database_id_for_stack, plan_provision,
     plan_upgrade, require_applied_customer, restore_isolated, run_wrangler, status_provision,
     wrangler_d1_create, wrangler_d1_export, wrangler_d1_migrations_apply, wrangler_deploy,
-    CloudflareAccount,
-    HostedLedger, ProvisionPlan, RestoreTarget, SchemaTarget,
+    CloudflareAccount, HostedLedger, ProvisionPlan, RestoreTarget, SchemaTarget,
 };
 use watchdog_core::operational_backup::{
     backup_matches_live, is_operational_backup, OFFBOARD_BACKUP_MAX_AGE_MS,
@@ -1027,7 +1026,8 @@ mod tests {
 
     #[test]
     fn d1_export_prints_the_customer_command_and_refuses_production() {
-        let dir = std::env::temp_dir().join(format!("watchdog-hosted-export-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("watchdog-hosted-export-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let config = dir.join("customer.toml");

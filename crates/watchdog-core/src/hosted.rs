@@ -3217,18 +3217,16 @@ mod tests {
             "fbb00d08-4cd1-40a3-a4c5-437a439c1a09",
         );
         assert!(wrangler_d1_migrations_apply(&plan, "customer.toml", &production).is_err());
-        let sql = wrangler_d1_export(&plan, "customer.toml", &config, "/tmp/watchdog-ada.sql").unwrap();
+        let sql =
+            wrangler_d1_export(&plan, "customer.toml", &config, "/tmp/watchdog-ada.sql").unwrap();
         assert_eq!(sql.args[2], "watchdog-ada-db");
         assert!(sql.args.iter().any(|arg| arg == "--output"));
-        assert!(wrangler_d1_export(&plan, "wrangler.production.toml", &config, "/tmp/out.sql").is_err());
         assert!(
-            wrangler_d1_export(
-                &plan,
-                "customer.toml",
-                &production,
-                "/tmp/watchdog-ada.sql"
-            )
-            .is_err()
+            wrangler_d1_export(&plan, "wrangler.production.toml", &config, "/tmp/out.sql").is_err()
+        );
+        assert!(
+            wrangler_d1_export(&plan, "customer.toml", &production, "/tmp/watchdog-ada.sql")
+                .is_err()
         );
         let mut calls = 0;
         let blocked_command = WranglerCommand {
