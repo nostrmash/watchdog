@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `scripts/vendor_sustained_check.py` scores three consecutive complete vendor_cycles from hourly `vendor_checks` exports without calling GitHub.
+- The Incidents tab adds filters (critical, unacknowledged, silenced), a summary banner, and monitor deep links from closed incidents.
+- The operator dashboard adds a health banner, relative last-updated time, monitor quick filters, skeleton loading, delivery rows sorted by time, keyboard refresh, and clearer posture and installation cues.
+- `watchdog-hosted remote-restore` and Cloudflare offboarding via remote D1 export land on the production-verify branch with store import tests.
+- The operator dashboard shows incident and delivery counts on section navigation, turns non-zero summary tiles into deep links, and opens the monitor named in a hash route without leaving the row hidden behind search.
+- `watchdog-hosted remote-restore` verifies a version 2 operational backup and runs bounded Wrangler `d1 execute --remote --file` batches that reload retained rows without replaying credentials or monitoring.
+- Cloudflare destroy compares the offboarding export to a fresh remote D1 export through `--wrangler-config` instead of operator-supplied `--database`, and refresh syncs the ledger before provider deletion when monitoring is already off in Worker settings.
 - Deploy verification treats transport-health `degraded` and `unverified` as observational, not a missing Marmot route, so capacity warnings do not fail an otherwise healthy authority read.
 - The hourly vendor cycle budgets time per vendor on Workers and attempts later vendors with the remaining slice instead of reserving a full request timeout up front.
 - Imported customer D1 SQL reconciles Wrangler `d1_migrations` into `schema_migrations` before the native store opens, so operational backup export does not reapply SQL.

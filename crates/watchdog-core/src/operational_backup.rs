@@ -265,6 +265,126 @@ pub fn backup_matches_live(
     Ok(())
 }
 
+/// Upper bound for one `wrangler d1 execute --file` payload.
+pub const OPERATIONAL_RESTORE_SQL_BATCH_BYTES: usize = 512 * 1024;
+
+/// SQL batches that clear paused operational state and reload a version 2 backup
+/// into remote D1. Credentials, leases, and catalog publication stay cleared.
+pub fn operational_restore_sql_batches(
+    opened: &OpenedOperationalBackup,
+) -> Result<Vec<String>, String> {
+    if !opened.monitoring_paused {
+        return Err("restore would activate monitoring".into());
+    }
+    for table in &opened.tables {
+        if !ALLOWED_TABLES.contains(&table.name.as_str()) || !ident_ok(&table.name) {
+            return Err("backup contains a field the restore does not accept".into());
+        }
+        for column in &table.columns {
+            if !ident_ok(column) {
+                return Err("backup contains a field the restore does not accept".into());
+            }
+        }
+    }
+    let mut batches = Vec::new();
+    let mut current = String::new();
+    push_restore_line(&mut current, &mut batches, "PRAGMA foreign_keys=OFF;")?;
+    push_restore_line(
+        &mut current,
+        &mut batches,
+        "UPDATE catalog_head SET revision_id = NULL;",
+    )?;
+    push_restore_line(&mut current, &mut batches, "DELETE FROM scheduler_leases;")?;
+    push_restore_line(&mut current, &mut batches, "DELETE FROM heartbeat_nonces;")?;
+    push_restore_line(
+        &mut current,
+        &mut batches,
+        "DELETE FROM catalog_credentials;",
+    )?;
+    for name in ALLOWED_TABLES {
+        if opened.tables.iter().any(|table| table.name == *name) {
+            push_restore_line(
+                &mut current,
+                &mut batches,
+                &format!("DELETE FROM \"{name}\";"),
+            )?;
+        }
+    }
+    let mut tables = opened.tables.clone();
+    tables.sort_by(|left, right| left.name.cmp(&right.name));
+    for table in &tables {
+        for row in &table.rows {
+            push_restore_line(&mut current, &mut batches, &insert_sql(table, row)?)?;
+        }
+    }
+    push_restore_line(
+        &mut current,
+        &mut batches,
+        "INSERT INTO catalog_head (singleton, revision_id, generation) VALUES (1, NULL, 0) ON CONFLICT(singleton) DO UPDATE SET revision_id = NULL;",
+    )?;
+    push_restore_line(&mut current, &mut batches, "PRAGMA foreign_keys=ON;")?;
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    Ok(batches)
+}
+
+fn push_restore_line(
+    current: &mut String,
+    batches: &mut Vec<String>,
+    line: &str,
+) -> Result<(), String> {
+    let extra = if current.is_empty() {
+        line.len()
+    } else {
+        line.len() + 1
+    };
+    if !current.is_empty() && current.len() + extra > OPERATIONAL_RESTORE_SQL_BATCH_BYTES {
+        batches.push(std::mem::take(current));
+    }
+    if !current.is_empty() {
+        current.push('\n');
+    }
+    current.push_str(line);
+    Ok(())
+}
+
+fn insert_sql(table: &OperationalTable, row: &[serde_json::Value]) -> Result<String, String> {
+    if row.len() != table.columns.len() {
+        return Err("backup row is not a stored value".into());
+    }
+    let cols = table
+        .columns
+        .iter()
+        .map(|column| format!("\"{column}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let values = row
+        .iter()
+        .map(sql_literal)
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+    Ok(format!(
+        "INSERT INTO \"{}\" ({cols}) VALUES ({values});",
+        table.name
+    ))
+}
+
+fn sql_literal(value: &serde_json::Value) -> Result<String, String> {
+    match value {
+        serde_json::Value::Null => Ok("NULL".into()),
+        serde_json::Value::Number(number) => number
+            .as_i64()
+            .map(|item| item.to_string())
+            .ok_or_else(|| "backup row is not a stored value".into()),
+        serde_json::Value::String(text) => {
+            scan_text(text)?;
+            Ok(format!("'{}'", text.replace('\'', "''")))
+        }
+        _ => Err("backup row is not a stored value".into()),
+    }
+}
+
 fn tables_fingerprint(tables: &[OperationalTable]) -> String {
     let value = serde_json::Value::Array(tables.iter().map(table_value).collect());
     hex::encode(Sha256::digest(canonical(&value).as_bytes()))
@@ -722,6 +842,19 @@ mod tests {
         assert!(!is_operational_backup(
             r#"{"version":1,"catalog":"{}","checkHistoryCount":0,"schema":["0001_init"]}"#
         ));
+    }
+
+    #[test]
+    fn operational_restore_sql_clears_catalog_head_and_reloads_rows() {
+        let schema = ["0001_init", "0002_hardening"];
+        let document = seal_operational_backup(sample()).unwrap();
+        let opened = open_operational_backup(&document, "ada", &schema).unwrap();
+        let batches = operational_restore_sql_batches(&opened).unwrap();
+        assert!(!batches.is_empty());
+        let joined = batches.join("\n");
+        assert!(joined.contains("DELETE FROM scheduler_leases"));
+        assert!(joined.contains("INSERT INTO \"incidents\""));
+        assert!(joined.contains("revision_id = NULL"));
     }
 
     #[test]

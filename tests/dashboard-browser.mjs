@@ -175,6 +175,7 @@ async function signIn(page) {
     })()`,
     30000,
   );
+  await page.wait(`document.querySelector(".banner") !== null`);
 }
 
 async function runDashboard(page) {
@@ -199,6 +200,10 @@ async function runDashboard(page) {
 
   await page.eval(`location.hash = "monitors/sfs-web"`);
   await page.wait(`location.hash === "#monitors/sfs-web"`);
+  await page.wait(
+    `document.querySelector('[data-key="toggle:sfs-web"][aria-expanded="true"]') !== null`,
+    15000,
+  );
   const filtered = await page.eval(
     `(() => {
       const input = document.querySelector('input[type="search"]');
@@ -210,6 +215,15 @@ async function runDashboard(page) {
     })()`,
   );
   if (!filtered) throw new Error("monitor search input was not found\n" + (await page.text()));
+
+  await page.eval(`document.querySelector('nav a[href="#incidents"]').click()`);
+  await page.wait(`location.hash === "#incidents"`);
+  await page.wait(
+    `(() => {
+      const headings = [...document.querySelectorAll("h2")].map((node) => node.textContent);
+      return headings.some((text) => text.startsWith("Open incidents"));
+    })()`,
+  );
 
   await page.eval(`document.querySelector('nav a[href="#overview"]').click()`);
   await page.wait(`location.hash === "#overview"`);

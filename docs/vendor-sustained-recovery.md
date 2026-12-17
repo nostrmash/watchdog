@@ -49,6 +49,16 @@ Upstream cache rows (optional, no payloads in evidence notes) use keys such as `
 
 Record three successive hours where both monitors show complete coverage and the `updates` job finished without error. If any hour is partial, restart the count after the next fully complete hour.
 
+## Scoring exports offline
+
+Save one JSON file per hour from the `vendor_checks` query (D1 `results` shape is fine). Then run:
+
+```bash
+python3 scripts/vendor_sustained_check.py --dir ./hourly-exports --streak 3
+```
+
+The command exits 0 only when the longest consecutive complete streak in file name order reaches three. Fixture qualification: `scripts/vendor-sustained.test.sh`.
+
 ## When to update implementation progress
 
 After three consecutive complete cycles are recorded (timestamps only, no payloads), update [implementation-progress.md](implementation-progress.md) row **3.6 Vendor coverage** and the acceptance table **Operationally accepted** line with the observation date. Until then, sustained recovery remains **not verified**.

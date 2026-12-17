@@ -575,6 +575,8 @@ mod tests {
     fn the_operator_dashboard_uses_section_navigation() {
         assert!(SCRIPT.contains("function navBar()"));
         assert!(SCRIPT.contains("function postureSection("));
+        assert!(SCRIPT.contains("function operatorBanner("));
+        assert!(SCRIPT.contains("function incidentFilterChips("));
         assert!(SCRIPT.contains("location.hash = tab + suffix"));
         assert!(SCRIPT.contains(r#"class: "nav""#));
     }

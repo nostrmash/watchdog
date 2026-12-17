@@ -1271,13 +1271,14 @@ pub fn destroy_provision(
         (recorded, Some(bound)) if recorded == bound => {}
         _ => return Err("the stack belongs to a different cloudflare account".into()),
     }
-    if record.monitoring {
+    if account.bound_account().is_some() {
+        account.monitoring_inactive(&plan.worker_name)?;
+    } else if record.monitoring {
         return Err("monitoring is still active".into());
     }
     if !confirm {
         return Err("dry run does not delete Cloudflare resources".into());
     }
-    account.monitoring_inactive(&plan.worker_name)?;
     let owned = deletion_targets(plan, record)?;
     let mut present = Vec::new();
     for resource in &owned {
@@ -1927,6 +1928,45 @@ pub fn wrangler_d1_export(
             "--output".to_string(),
             output_path.to_string(),
             "--skip-confirmation".to_string(),
+        ],
+    };
+    if command.args.iter().any(|arg| production_marker(arg)) {
+        return Err(production_refusal());
+    }
+    Ok(command)
+}
+
+/// Wrangler command that runs a SQL file against the remote customer D1 named
+/// in the config. The production database is refused before any process starts.
+pub fn wrangler_d1_execute_file(
+    plan: &ProvisionPlan,
+    config_path: &str,
+    config_text: &str,
+    file_path: &str,
+) -> Result<WranglerCommand, String> {
+    fence_plan(plan)?;
+    if config_path.ends_with("wrangler.production.toml")
+        || production_marker(config_path)
+        || production_marker(config_text)
+        || production_marker(file_path)
+    {
+        return Err(production_refusal());
+    }
+    let database_id = database_id_in_config(config_text)?;
+    require_hosted_config(config_text, plan, &database_id)?;
+    if file_path.is_empty() {
+        return Err("execute file path is required".into());
+    }
+    let command = WranglerCommand {
+        args: vec![
+            "d1".to_string(),
+            "execute".to_string(),
+            plan.d1_name.clone(),
+            "--config".to_string(),
+            config_path.to_string(),
+            "--remote".to_string(),
+            "--file".to_string(),
+            file_path.to_string(),
         ],
     };
     if command.args.iter().any(|arg| production_marker(arg)) {
@@ -3228,6 +3268,22 @@ mod tests {
             wrangler_d1_export(&plan, "customer.toml", &production, "/tmp/watchdog-ada.sql")
                 .is_err()
         );
+        let execute = wrangler_d1_execute_file(
+            &plan,
+            "customer.toml",
+            &config,
+            "/tmp/watchdog-restore-ada.sql",
+        )
+        .unwrap();
+        assert!(execute.args.iter().any(|arg| arg == "--file"));
+        assert!(execute.args.iter().any(|arg| arg == "--remote"));
+        assert!(wrangler_d1_execute_file(
+            &plan,
+            "wrangler.production.toml",
+            &config,
+            "/tmp/watchdog-restore-ada.sql"
+        )
+        .is_err());
         let mut calls = 0;
         let blocked_command = WranglerCommand {
             args: vec!["d1".into(), "create".into(), "nostr-watchdog".into()],

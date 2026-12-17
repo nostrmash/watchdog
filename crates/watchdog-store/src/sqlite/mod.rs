@@ -24,6 +24,8 @@ use crate::{sql, OperationalStore};
 
 mod backup;
 pub use backup::OperationalRestoreReport;
+mod import;
+pub use import::{import_wrangler_sql_dump, operational_backup_from_wrangler_sql};
 mod catalog;
 pub use catalog::{CatalogSession, SealedCredentialRow};
 mod heartbeat;

@@ -15,14 +15,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use watchdog_core::hosted::{
     accept_offboard_export, customer_wrangler_toml, database_id_for_stack, plan_provision,
     plan_upgrade, require_applied_customer, restore_isolated, run_wrangler, status_provision,
-    wrangler_d1_create, wrangler_d1_export, wrangler_d1_migrations_apply, wrangler_deploy,
-    CloudflareAccount, HostedLedger, ProvisionPlan, RestoreTarget, SchemaTarget,
+    wrangler_d1_create, wrangler_d1_execute_file, wrangler_d1_export, wrangler_d1_migrations_apply,
+    wrangler_deploy, CloudflareAccount, HostedLedger, ProvisionPlan, RestoreTarget, SchemaTarget,
 };
 use watchdog_core::operational_backup::{
-    backup_matches_live, is_operational_backup, OFFBOARD_BACKUP_MAX_AGE_MS,
+    backup_matches_live, is_operational_backup, open_operational_backup,
+    operational_restore_sql_batches, OFFBOARD_BACKUP_MAX_AGE_MS,
 };
 use watchdog_native::cloudflare_provider::HttpCloudflareInvoker;
-use watchdog_store::{apply_hosted_migration, read_migration_ids, SqliteStore, MIGRATIONS};
+use watchdog_store::{
+    apply_hosted_migration, import_wrangler_sql_dump, read_migration_ids, SqliteStore, MIGRATIONS,
+};
 
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
@@ -69,11 +72,12 @@ fn run(args: Vec<String>) -> Result<String, String> {
         }
         "d1-migrations-apply" => d1_migrations_apply(&args),
         "d1-export" => d1_export(&args),
+        "remote-restore" => remote_restore(&args),
         "deploy" => deploy_worker(&args),
         "refresh" => refresh_stack(&args),
         "activate" => activate(&args),
         _ => Err(
-            "usage: watchdog-hosted plan|apply|status|deploy|refresh|activate|upgrade|backup|restore|destroy|wrangler-d1-create|d1-migrations-apply|d1-export"
+            "usage: watchdog-hosted plan|apply|status|deploy|refresh|activate|upgrade|backup|restore|remote-restore|destroy|wrangler-d1-create|d1-migrations-apply|d1-export"
                 .into(),
         ),
     }
@@ -210,7 +214,15 @@ fn d1_export(args: &[String]) -> Result<String, String> {
     if !flag(args, "--execute") {
         return Ok(format!("dry run: {}", command.args.join(" ")));
     }
-    run_wrangler(&command, true, &mut |argv| {
+    execute_wrangler(&command, "wrangler did not export the database")?;
+    Ok("exported".to_string())
+}
+
+fn execute_wrangler(
+    command: &watchdog_core::hosted::WranglerCommand,
+    failure: &str,
+) -> Result<(), String> {
+    run_wrangler(command, true, &mut |argv| {
         let status = std::process::Command::new("npx")
             .arg("wrangler")
             .args(argv)
@@ -219,10 +231,95 @@ fn d1_export(args: &[String]) -> Result<String, String> {
         if status.success() {
             Ok(())
         } else {
-            Err("wrangler did not export the database".into())
+            Err(failure.into())
         }
-    })?;
-    Ok("exported".to_string())
+    })
+}
+
+fn remote_restore(args: &[String]) -> Result<String, String> {
+    let plan = plan_from(args)?;
+    let backup = value(args, "--backup")?;
+    let config_path = wrangler_config_path(args)?;
+    let config_text = fs::read_to_string(&config_path)
+        .map_err(|_| "wrangler config could not be read".to_string())?;
+    let ledger = load(args)?;
+    let record = ledger.status(&plan)?;
+    require_applied_customer(&plan, &record)?;
+    let document =
+        fs::read_to_string(&backup).map_err(|_| "backup could not be read".to_string())?;
+    if !is_operational_backup(&document) {
+        return Err("backup version is not accepted".into());
+    }
+    let schema: Vec<&str> = MIGRATIONS.iter().map(|(id, _)| *id).collect();
+    let opened = open_operational_backup(&document, &plan.customer_id, &schema)?;
+    if !opened.monitoring_paused {
+        return Err("restore would activate monitoring".into());
+    }
+    let batches = operational_restore_sql_batches(&opened)?;
+    let work = std::env::temp_dir().join(format!(
+        "watchdog-remote-restore-{}-{}",
+        plan.customer_id,
+        std::process::id()
+    ));
+    fs::create_dir_all(&work).map_err(|_| "restore sql was not written".to_string())?;
+    let mut commands = Vec::with_capacity(batches.len());
+    for (index, batch) in batches.iter().enumerate() {
+        let file = work.join(format!("batch-{index}.sql"));
+        fs::write(&file, batch).map_err(|_| "restore sql was not written".to_string())?;
+        let path = file
+            .to_str()
+            .ok_or_else(|| "restore sql was not written".to_string())?;
+        let command = wrangler_d1_execute_file(&plan, &config_path, &config_text, path)?;
+        commands.push(command);
+    }
+    if !flag(args, "--execute") {
+        let joined = commands
+            .iter()
+            .map(|command| command.args.join(" "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Ok(format!("dry run: {joined}"));
+    }
+    for command in &commands {
+        execute_wrangler(command, "wrangler did not restore the database")?;
+    }
+    Ok(format!("restored {} batch(es)", batches.len()))
+}
+
+fn live_operational_export_from_remote(
+    plan: &ProvisionPlan,
+    args: &[String],
+    created_at: i64,
+) -> Result<String, String> {
+    if args.iter().any(|item| item == "--database") {
+        return Err(
+            "cloudflare destroy compares the export to a fresh remote D1 export, not --database"
+                .into(),
+        );
+    }
+    let config_path = wrangler_config_path(args)?;
+    let config_text = fs::read_to_string(&config_path)
+        .map_err(|_| "wrangler config could not be read".to_string())?;
+    let work = std::env::temp_dir().join(format!(
+        "watchdog-offboard-live-{}-{}",
+        plan.customer_id,
+        std::process::id()
+    ));
+    fs::create_dir_all(&work).map_err(|_| "remote database export failed".to_string())?;
+    let sql = work.join("export.sql");
+    let database = work.join("live.sqlite");
+    let sql_path = sql
+        .to_str()
+        .ok_or_else(|| "remote database export failed".to_string())?;
+    let command = wrangler_d1_export(plan, &config_path, &config_text, sql_path)?;
+    execute_wrangler(&command, "wrangler did not export the database")?;
+    import_wrangler_sql_dump(&database, &sql)
+        .map_err(|_| "remote database export did not import".to_string())?;
+    let store = SqliteStore::open(&database)
+        .map_err(|_| "remote database export did not import".to_string())?;
+    store
+        .export_operational_backup(&plan.customer_id, created_at)
+        .map_err(|_| "backup does not match the live database".to_string())
 }
 
 fn backup(args: &[String]) -> Result<String, String> {
@@ -303,16 +400,20 @@ fn destroy(args: &[String]) -> Result<String, String> {
         let schema: Vec<&str> = MIGRATIONS.iter().map(|(id, _)| *id).collect();
         accept_offboard_export(&plan, &export, &schema)?;
         if confirm {
-            let database = database_path(args)?;
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| "clock is unavailable".to_string())?
                 .as_millis() as i64;
-            let store = SqliteStore::open(Path::new(&database))
-                .map_err(|_| "operational database could not be opened".to_string())?;
-            let live = store
-                .export_operational_backup(&plan.customer_id, now)
-                .map_err(|_| "backup does not match the live database".to_string())?;
+            let live = if provider_name == "cloudflare" {
+                live_operational_export_from_remote(&plan, args, now)?
+            } else {
+                let database = database_path(args)?;
+                let store = SqliteStore::open(Path::new(&database))
+                    .map_err(|_| "operational database could not be opened".to_string())?;
+                store
+                    .export_operational_backup(&plan.customer_id, now)
+                    .map_err(|_| "backup does not match the live database".to_string())?
+            };
             backup_matches_live(
                 &export,
                 &live,
@@ -329,6 +430,7 @@ fn destroy(args: &[String]) -> Result<String, String> {
             let bound = account_id(args)?;
             let mut invoker = HttpCloudflareInvoker::from_env()?;
             let mut remote = CloudflareAccount::new(&bound, &mut invoker);
+            ledger.refresh_cloudflare(&plan, &mut remote)?;
             ledger.destroy_with(&plan, true, &mut remote)?;
         } else {
             ledger.destroy_with_export(&plan, confirm, &export, &schema)?;
@@ -1070,6 +1172,87 @@ mod tests {
             out.to_str().unwrap(),
         ]))
         .is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_restore_prints_wrangler_execute_batches() {
+        let dir =
+            std::env::temp_dir().join(format!("watchdog-hosted-restore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ledger = dir.join("ledger.json");
+        let database = dir.join("ada.sqlite");
+        let backup = dir.join("backup.json");
+        let config = dir.join("customer.toml");
+        let ledger = ledger.to_str().unwrap();
+        let database = database.to_str().unwrap();
+        let backup = backup.to_str().unwrap();
+        run(args(&[
+            "apply",
+            "--customer",
+            "ada",
+            "--name",
+            "Ada",
+            "--ledger",
+            ledger,
+            "--execute",
+        ]))
+        .unwrap();
+        let schema = "0001_init,0002_hardening";
+        run(args(&[
+            "upgrade",
+            "--customer",
+            "ada",
+            "--name",
+            "Ada",
+            "--ledger",
+            ledger,
+            "--schema",
+            schema,
+            "--database",
+            database,
+            "--execute",
+        ]))
+        .unwrap();
+        run(args(&[
+            "backup",
+            "--customer",
+            "ada",
+            "--name",
+            "Ada",
+            "--database",
+            database,
+            "--out",
+            backup,
+            "--execute",
+        ]))
+        .unwrap();
+        let generated = customer_wrangler_toml(
+            &plan_provision("ada", "Ada").unwrap(),
+            "0123456789abcdef0123456789abcdef",
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            false,
+        )
+        .unwrap();
+        fs::write(&config, generated).unwrap();
+        let printed = run(args(&[
+            "remote-restore",
+            "--customer",
+            "ada",
+            "--name",
+            "Ada",
+            "--ledger",
+            ledger,
+            "--backup",
+            backup,
+            "--wrangler-config",
+            config.to_str().unwrap(),
+        ]))
+        .unwrap();
+        assert!(printed.starts_with("dry run: d1 execute"));
+        assert!(printed.contains("--remote"));
+        assert!(printed.contains("--file"));
         let _ = fs::remove_dir_all(&dir);
     }
 

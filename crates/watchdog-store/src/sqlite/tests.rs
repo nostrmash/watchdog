@@ -115,6 +115,33 @@ fn telegram_delivery_evidence_is_stored_per_project() {
 }
 
 #[test]
+fn wrangler_sql_dump_imports_then_opens_the_store() {
+    let dir = std::env::temp_dir().join(format!("watchdog-import-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let sql_path = dir.join("export.sql");
+    let db_path = dir.join("customer.sqlite");
+    let (id, sql) = crate::schema::MIGRATIONS[0];
+    let dump = format!(
+        "{sql}\nCREATE TABLE IF NOT EXISTS d1_migrations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL
+        );
+        INSERT INTO d1_migrations (name) VALUES ('{id}.sql');
+        "
+    );
+    std::fs::write(&sql_path, dump).unwrap();
+    import_wrangler_sql_dump(&db_path, &sql_path).unwrap();
+    let store = SqliteStore::open(&db_path).unwrap();
+    let count: i64 = store
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| row.get(0))
+        .unwrap();
+    assert!(count >= 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn wrangler_migration_names_import_without_reapplying_sql() {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
