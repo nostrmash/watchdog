@@ -48,6 +48,15 @@ pub enum ApiRequest {
     },
     FailedOutbox {
         authorization: Option<String>,
+        dismissed: bool,
+    },
+    RestoreOutbox {
+        authorization: Option<String>,
+        id: String,
+    },
+    DismissOlder {
+        authorization: Option<String>,
+        body: Vec<u8>,
     },
     /// Recent outbox rows and the transport-state words already stored on them.
     DeliveryEvidence {
@@ -253,9 +262,17 @@ where
             authorization,
             project,
         } => marmot_diagnostic(store, get, authorization.as_deref(), &project, now).await,
-        ApiRequest::FailedOutbox { authorization } => {
-            failed(store, get, authorization.as_deref()).await
+        ApiRequest::FailedOutbox {
+            authorization,
+            dismissed,
+        } => failed(store, get, authorization.as_deref(), dismissed).await,
+        ApiRequest::RestoreOutbox { authorization, id } => {
+            restore_alert(store, get, authorization.as_deref(), &id).await
         }
+        ApiRequest::DismissOlder {
+            authorization,
+            body,
+        } => dismiss_older(store, get, authorization.as_deref(), &body, now).await,
         ApiRequest::DeliveryEvidence { authorization } => {
             delivery_evidence(store, get, authorization.as_deref()).await
         }
@@ -466,7 +483,8 @@ async fn heartbeat<S: OperationalStore>(
     if monitor.kind != watchdog_core::CheckKind::SignedHeartbeat {
         return json_response(404, json!({"error": "not_found"}));
     }
-    if get("HEARTBEAT_KEYS").trim().is_empty() {
+    let owned_key = get(&watchdog_core::operator::secret_key(monitor_id));
+    if owned_key.len() < 32 && get("HEARTBEAT_KEYS").trim().is_empty() {
         return json_response(503, json!({"error": "not_configured"}));
     }
     if body.len() > settings.max_body as usize {
@@ -485,7 +503,11 @@ async fn heartbeat<S: OperationalStore>(
     if (now - reported * 1000).abs() > settings.skew_seconds * 1000 {
         return json_response(401, json!({"error": "unauthorized"}));
     }
-    let current = key_for(&get("HEARTBEAT_KEYS"), &monitor.id);
+    let current = if owned_key.len() >= 32 {
+        KeyLookup::Value(owned_key)
+    } else {
+        key_for(&get("HEARTBEAT_KEYS"), &monitor.id)
+    };
     if current == KeyLookup::Invalid {
         return json_response(503, json!({"error": "not_configured"}));
     }
@@ -1090,6 +1112,7 @@ async fn export_dead_letters<S: OperationalStore>(
                         "messageAttempts": row.message_attempts,
                         "pushAttempts": row.push_attempts,
                         "updatedAt": row.updated_at,
+                        "dismissedAt": row.dismissed_at,
                         "errorCode": watchdog_core::marmot_failure::dead_letter_code(
                             row.last_error.as_deref()
                         ),
@@ -1169,29 +1192,90 @@ async fn delivery_evidence<S: OperationalStore>(
     )
 }
 
+fn failed_json(alert: watchdog_store::FailedAlert) -> Value {
+    json!({
+        "id": alert.id,
+        "monitorId": alert.monitor_id,
+        "destination": alert.destination,
+        "updatedAt": alert.updated_at,
+        "attemptCount": alert.attempt_count,
+        "incidentId": alert.incident_id,
+        "dismissedAt": alert.dismissed_at,
+        "lastError": watchdog_core::marmot_failure::public_error(alert.last_error.as_deref()),
+        "transportFailure": alert.last_error.as_deref().and_then(watchdog_core::marmot_failure::Failure::from_stored),
+    })
+}
+
 async fn failed<S: OperationalStore>(
     store: &S,
     get: &impl Fn(&str) -> String,
     authorization: Option<&str>,
+    dismissed: bool,
 ) -> ApiResponse {
     if let Some(response) = authorize(get, authorization, false) {
         return response;
     }
-    let Ok(alerts) = store.list_failed().await else {
+    let listed = if dismissed {
+        store.list_dismissed().await
+    } else {
+        store.list_failed().await
+    };
+    let Ok(alerts) = listed else {
+        return json_response(503, json!({"error": "outbox_unavailable"}));
+    };
+    let Ok((active, dismissed_count)) = store.failed_counts().await else {
         return json_response(503, json!({"error": "outbox_unavailable"}));
     };
     json_response(
         200,
         json!({
-            "alerts": alerts.into_iter().map(|alert| json!({
-                "id": alert.id,
-                "monitorId": alert.monitor_id,
-                "destination": alert.destination,
-                "lastError": watchdog_core::marmot_failure::public_error(alert.last_error.as_deref()),
-                "transportFailure": alert.last_error.as_deref().and_then(watchdog_core::marmot_failure::Failure::from_stored),
-            })).collect::<Vec<_>>(),
+            "alerts": alerts.into_iter().map(failed_json).collect::<Vec<_>>(),
+            "active": active,
+            "dismissed": dismissed_count,
         }),
     )
+}
+
+async fn restore_alert<S: OperationalStore>(
+    store: &S,
+    get: &impl Fn(&str) -> String,
+    authorization: Option<&str>,
+    id: &str,
+) -> ApiResponse {
+    if let Some(response) = authorize(get, authorization, false) {
+        return response;
+    }
+    match store.restore_alert(id).await {
+        Ok(true) => json_response(200, json!({"id": id, "dismissed": false})),
+        Ok(false) => json_response(404, json!({"error": "not_found"})),
+        Err(_) => json_response(500, json!({"error": "internal_error"})),
+    }
+}
+
+async fn dismiss_older<S: OperationalStore>(
+    store: &S,
+    get: &impl Fn(&str) -> String,
+    authorization: Option<&str>,
+    body: &[u8],
+    now: i64,
+) -> ApiResponse {
+    if let Some(response) = authorize(get, authorization, false) {
+        return response;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return json_response(400, json!({"error": "bad_request"}));
+    };
+    let Some(days) = value.get("olderThanDays").and_then(Value::as_i64) else {
+        return json_response(400, json!({"error": "bad_request"}));
+    };
+    if !(1..=30).contains(&days) {
+        return json_response(400, json!({"error": "bad_request"}));
+    }
+    let before = now - days * 86_400_000;
+    match store.dismiss_older(now, before).await {
+        Ok(count) => json_response(200, json!({"dismissed": count})),
+        Err(_) => json_response(500, json!({"error": "internal_error"})),
+    }
 }
 
 async fn retry<S: OperationalStore>(

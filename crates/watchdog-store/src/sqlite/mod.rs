@@ -349,6 +349,18 @@ impl OperationalStore for SqliteStore {
     async fn list_failed(&self) -> Result<Vec<FailedAlert>, StoreError> {
         SqliteStore::list_failed(self)
     }
+    async fn list_dismissed(&self) -> Result<Vec<FailedAlert>, StoreError> {
+        SqliteStore::list_dismissed(self)
+    }
+    async fn failed_counts(&self) -> Result<(i64, i64), StoreError> {
+        SqliteStore::failed_counts(self)
+    }
+    async fn restore_alert(&self, id: &str) -> Result<bool, StoreError> {
+        SqliteStore::restore_alert(self, id)
+    }
+    async fn dismiss_older(&self, now: i64, updated_before: i64) -> Result<usize, StoreError> {
+        SqliteStore::dismiss_older(self, now, updated_before)
+    }
     async fn list_delivery_evidence(&self) -> Result<Vec<DeliveryEvidence>, StoreError> {
         SqliteStore::list_delivery_evidence(self)
     }

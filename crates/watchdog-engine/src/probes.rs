@@ -200,6 +200,71 @@ struct AlbyHub<'a> {
     token: &'a str,
 }
 
+fn binding_suffix(id: &str) -> String {
+    id.chars()
+        .map(|character| {
+            if character == '-' {
+                '_'
+            } else {
+                character.to_ascii_uppercase()
+            }
+        })
+        .collect()
+}
+
+fn monitor_secret(id: &str, get: &impl Fn(&str) -> String, fallback: &str) -> String {
+    let owned = get(&format!("OPERATOR_SECRET_{}", binding_suffix(id)));
+    if owned.is_empty() {
+        get(fallback)
+    } else {
+        owned
+    }
+}
+
+fn monitor_setting(
+    id: &str,
+    get: &impl Fn(&str) -> String,
+    prefix: &str,
+    fallback: &str,
+) -> String {
+    let owned = get(&format!("{prefix}{}", binding_suffix(id)));
+    if owned.is_empty() {
+        get(fallback)
+    } else {
+        owned
+    }
+}
+
+/// Runs one probe and returns the result. The caller does not record a check.
+pub async fn try_probe<H: HttpClient>(
+    monitor: &MonitorDefinition,
+    get: &impl Fn(&str) -> String,
+    settings: &watchdog_core::settings::Settings,
+    http: &H,
+    now: i64,
+) -> CheckResult {
+    probe_monitor(
+        monitor,
+        get,
+        &ProbeContext {
+            private_network: settings.private_network,
+            budget: ProbeBudget {
+                default_timeout_ms: settings.timeout_ms,
+                cycle_remaining_ms: settings.timeout_ms,
+            },
+            now,
+            stale_seconds: settings.stale_seconds,
+            progress_seconds: settings.progress_seconds,
+            heartbeat: None,
+            dns_resolver: &settings.dns_resolver,
+            pins_dns: settings.pins_dns,
+            hosted: settings.hosted,
+        },
+        http,
+    )
+    .await
+}
+
 pub(crate) async fn probe_monitor<H: HttpClient>(
     monitor: &MonitorDefinition,
     get: &impl Fn(&str) -> String,
@@ -308,13 +373,30 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
             progress_seconds,
         ),
         watchdog_core::CheckKind::AlbyHub => {
+            let owned = monitor
+                .http
+                .as_ref()
+                .map(|spec| get(&spec.url_var))
+                .filter(|value| !value.is_empty());
+            let fallback = get("ALBY_BASE_URL");
+            let base_url = owned.as_deref().unwrap_or(fallback.as_str());
+            let token = monitor_secret(&monitor.id, get, "ALBY_AUTH_TOKEN");
+            let routing = monitor_setting(
+                &monitor.id,
+                get,
+                "OPERATOR_PROFILE_",
+                "ALBY_ROUTING_PROFILE",
+            );
+            let hub_name = monitor_setting(&monitor.id, get, "OPERATOR_HUB_", "ALBY_HUB_NAME");
+            let hub_region =
+                monitor_setting(&monitor.id, get, "OPERATOR_REGION_", "ALBY_HUB_REGION");
             run_alby(
                 &AlbyHub {
-                    base_url: &get("ALBY_BASE_URL"),
-                    routing_profile: &get("ALBY_ROUTING_PROFILE"),
-                    hub_name: &get("ALBY_HUB_NAME"),
-                    hub_region: &get("ALBY_HUB_REGION"),
-                    token: &get("ALBY_AUTH_TOKEN"),
+                    base_url,
+                    routing_profile: &routing,
+                    hub_name: &hub_name,
+                    hub_region: &hub_region,
+                    token: &token,
                 },
                 private_network,
                 timeout_ms,
@@ -323,9 +405,16 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
             .await
         }
         watchdog_core::CheckKind::Btcpay => {
+            let owned = monitor
+                .http
+                .as_ref()
+                .map(|spec| get(&spec.url_var))
+                .filter(|value| !value.is_empty());
+            let fallback = get("BTCPAY_BASE_URL");
+            let api_key = monitor_secret(&monitor.id, get, "BTCPAY_API_KEY");
             run_btcpay(
-                &get("BTCPAY_BASE_URL"),
-                &get("BTCPAY_API_KEY"),
+                owned.as_deref().unwrap_or(fallback.as_str()),
+                &api_key,
                 private_network,
                 timeout_ms,
                 http,

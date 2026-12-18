@@ -3,7 +3,7 @@
 //! this API. Nothing is loaded from another origin.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use serde_json::{json, Value};
 use watchdog_core::catalog::{monitors, projects};
@@ -18,7 +18,10 @@ use crate::http_api::{authorize, json_response, ApiResponse};
 use crate::maintenance_api::{window_json, MAX_LIVE_WINDOWS};
 
 const STYLE: &str = include_str!("ui/app.css");
-const SCRIPT: &str = include_str!("ui/app.js");
+const CORE: &str = include_str!("ui/core.js");
+const STATUS_SCRIPT: &str = include_str!("ui/status.js");
+const DASHBOARD_SCRIPT: &str = include_str!("ui/dashboard.js");
+const SETUP_SCRIPT: &str = include_str!("ui/setup.js");
 
 /// The `content-type` of both pages.
 pub const HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
@@ -60,17 +63,25 @@ fn escape_html(text: &str) -> String {
 
 /// The policy both pages are served under. Only the embedded style and script
 /// run, named by their hashes, and the page may call only its own origin.
-fn content_security_policy() -> &'static str {
-    static POLICY: OnceLock<String> = OnceLock::new();
-    POLICY.get_or_init(|| {
-        format!(
-            "default-src 'none'; script-src 'sha256-{}'; style-src 'sha256-{}'; \
-             connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; \
-             frame-ancestors 'none'",
-            sha256_base64(SCRIPT.as_bytes()),
-            sha256_base64(STYLE.as_bytes()),
-        )
-    })
+fn page_script(view: &str) -> &'static str {
+    if view == "public" {
+        STATUS_SCRIPT
+    } else if view == "setup" {
+        SETUP_SCRIPT
+    } else {
+        DASHBOARD_SCRIPT
+    }
+}
+
+fn content_security_policy(view: &str) -> String {
+    format!(
+        "default-src 'none'; script-src 'sha256-{}' 'sha256-{}'; style-src 'sha256-{}'; \
+         connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; \
+         frame-ancestors 'none'",
+        sha256_base64(CORE.as_bytes()),
+        sha256_base64(page_script(view).as_bytes()),
+        sha256_base64(STYLE.as_bytes()),
+    )
 }
 
 fn document(title: &str, view: &str, indexed: bool) -> String {
@@ -86,21 +97,28 @@ fn document(title: &str, view: &str, indexed: bool) -> String {
          <title>{title}</title>\n<link rel=\"icon\" href=\"data:,\">\n\
          <style>{STYLE}</style>\n</head>\n<body data-view=\"{view}\">\n\
          <noscript><p class=\"notice warn\">This page needs JavaScript.</p></noscript>\n\
-         <div id=\"app\"></div>\n<script>{SCRIPT}</script>\n</body>\n</html>\n",
+         <div id=\"app\"></div>\n<script>{CORE}</script>\n<script>{script}</script>\n</body>\n</html>\n",
+        script = page_script(view),
         title = escape_html(title),
     )
 }
 
 /// The HTML of one page, or 404 when the deployment has turned it off.
 pub fn page(settings: &Settings, page: Page) -> ApiResponse {
-    let (enabled, html) = match page {
-        Page::Dashboard => (settings.dashboard, document("Watchdog", "operator", false)),
+    let (enabled, view, html) = match page {
+        Page::Dashboard => (
+            settings.dashboard,
+            "operator",
+            document("Watchdog", "operator", false),
+        ),
         Page::Setup => (
             settings.dashboard,
+            "setup",
             document("Watchdog setup", "setup", false),
         ),
         Page::Status => (
             settings.public_status_page,
+            "public",
             document(&settings.public_status_title, "public", true),
         ),
     };
@@ -114,10 +132,7 @@ pub fn page(settings: &Settings, page: Page) -> ApiResponse {
         signature: None,
         content_type: HTML_CONTENT_TYPE,
         headers: vec![
-            (
-                "content-security-policy",
-                content_security_policy().to_string(),
-            ),
+            ("content-security-policy", content_security_policy(view)),
             ("x-content-type-options", "nosniff".to_string()),
             ("x-frame-options", "DENY".to_string()),
             ("referrer-policy", "no-referrer".to_string()),
@@ -552,12 +567,28 @@ mod tests {
         // changed without the other.
         let script = between(text, "<script>", "</script>");
         let style = between(text, "<style>", "</style>");
-        assert_eq!(script, SCRIPT);
+        assert_eq!(script, CORE);
         assert_eq!(style, STYLE);
+        assert!(policy.contains(&format!("'sha256-{}'", sha256_base64(CORE.as_bytes()))));
         assert!(policy.contains(&format!(
-            "script-src 'sha256-{}'",
-            sha256_base64(script.as_bytes())
+            "'sha256-{}'",
+            sha256_base64(DASHBOARD_SCRIPT.as_bytes())
         )));
+        assert!(!html(&page(
+            &settings(&[("PUBLIC_STATUS_PAGE", "true")]),
+            Page::Status
+        ))
+        .contains("function navBar()"));
+        let setup = page(&settings(&[]), Page::Setup);
+        let setup_html = html(&setup);
+        let setup_policy = header(&setup, "content-security-policy");
+        assert!(setup_html.contains("function startSetup()"));
+        assert!(!setup_html.contains("function navBar()"));
+        assert!(setup_policy.contains(&format!(
+            "'sha256-{}'",
+            sha256_base64(SETUP_SCRIPT.as_bytes())
+        )));
+        assert!(!html(&response).contains("function startSetup()"));
         assert!(policy.contains(&format!(
             "style-src 'sha256-{}'",
             sha256_base64(style.as_bytes())
@@ -573,26 +604,29 @@ mod tests {
 
     #[test]
     fn the_operator_dashboard_uses_section_navigation() {
-        assert!(SCRIPT.contains("function navBar()"));
-        assert!(SCRIPT.contains("function postureSection("));
-        assert!(SCRIPT.contains("function operatorBanner("));
-        assert!(SCRIPT.contains("function incidentFilterChips("));
-        assert!(SCRIPT.contains("location.hash = tab + suffix"));
-        assert!(SCRIPT.contains(r#"class: "nav""#));
+        assert!(DASHBOARD_SCRIPT.contains("function navBar()"));
+        assert!(DASHBOARD_SCRIPT.contains("function postureSection("));
+        assert!(DASHBOARD_SCRIPT.contains("function operatorBanner("));
+        assert!(DASHBOARD_SCRIPT.contains("function incidentFilterChips("));
+        assert!(DASHBOARD_SCRIPT.contains("location.hash = tab + suffix"));
+        assert!(DASHBOARD_SCRIPT.contains(r#"class: "nav""#));
     }
 
     #[test]
     fn the_page_is_self_contained() {
         // An inline block ends at the first closing tag, whatever the
         // language around it says.
-        assert!(!SCRIPT.to_ascii_lowercase().contains("</script"));
+        for script in [CORE, STATUS_SCRIPT, DASHBOARD_SCRIPT, SETUP_SCRIPT] {
+            assert!(!script.to_ascii_lowercase().contains("</script"));
+        }
         assert!(!STYLE.to_ascii_lowercase().contains("</style"));
         for response in [
             page(&settings(&[]), Page::Dashboard),
+            page(&settings(&[]), Page::Setup),
             page(&settings(&[("PUBLIC_STATUS_PAGE", "true")]), Page::Status),
         ] {
             let text = html(&response);
-            assert_eq!(text.matches("<script").count(), 1);
+            assert_eq!(text.matches("<script").count(), 2);
             assert_eq!(text.matches("<style").count(), 1);
             // Nothing is fetched from anywhere but this server.
             for needle in ["http://", "https://", "src=", "@import", "url("] {
@@ -619,19 +653,19 @@ mod tests {
     fn the_dashboard_page_stays_small() {
         // The page is one document with no build step. A redesign that
         // doubles it has left the budget that keeps first paint local.
-        assert!(
-            SCRIPT.len() + STYLE.len() < 220_000,
-            "script {} + style {}",
-            SCRIPT.len(),
-            STYLE.len()
-        );
+        let status = CORE.len() + STATUS_SCRIPT.len() + STYLE.len();
+        let dashboard = CORE.len() + DASHBOARD_SCRIPT.len() + STYLE.len();
+        let setup = CORE.len() + SETUP_SCRIPT.len() + STYLE.len();
+        assert!(status < 80_000, "status page {status}");
+        assert!(dashboard < 220_000, "dashboard page {dashboard}");
+        assert!(setup < 220_000, "setup page {setup}");
     }
 
     #[test]
     fn the_setup_poll_follows_settled_push_uncertainty_onto_monitoring() {
         // Native delivery records a settled push trigger as `unobservable`.
         // The page has to show the server's accepted word and leave Test alert.
-        let script = SCRIPT;
+        let script = SETUP_SCRIPT;
         let refresh = script
             .split("async function refreshDelivery()")
             .nth(1)

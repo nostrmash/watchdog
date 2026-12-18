@@ -106,6 +106,11 @@ pub trait OperationalStore {
         silence_until: Option<i64>,
     ) -> Result<Option<(String, bool)>, StoreError>;
     async fn list_failed(&self) -> Result<Vec<FailedAlert>, StoreError>;
+    async fn list_dismissed(&self) -> Result<Vec<FailedAlert>, StoreError>;
+    /// Active failed rows, then dismissed failed rows.
+    async fn failed_counts(&self) -> Result<(i64, i64), StoreError>;
+    async fn restore_alert(&self, id: &str) -> Result<bool, StoreError>;
+    async fn dismiss_older(&self, now: i64, updated_before: i64) -> Result<usize, StoreError>;
     /// Recent outbox rows, newest first, without payload text.
     async fn list_delivery_evidence(&self) -> Result<Vec<DeliveryEvidence>, StoreError>;
     /// The check scheduler's last success and the catalog revision on the newest check.

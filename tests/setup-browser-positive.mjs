@@ -233,26 +233,29 @@ async function reopen(page) {
 async function scenario(session) {
   const page = await session.open("/setup");
   await signIn(page);
-  await page.heading("Project");
+  await page.heading("Service");
   await page.fill("project", project.id);
   await page.fill("name", project.name);
   await page.click('[data-action="save-project"]');
-  await page.heading("Target");
+  await page.wait(`document.querySelector('[data-project="${project.id}"]')`);
+  await page.heading("Service");
   await page.fill("monitor", project.monitor);
   await page.fill("monitorName", project.monitorName);
   await page.fill("url", project.url);
   await page.click('[data-action="save-target"]');
-  await page.heading("Check");
+  await page.wait(`document.querySelector('[data-monitor="${project.monitor}"]')`);
+  await page.heading("Service");
   await page.fill("interval", "60");
   await page.fill("failure", "3");
   await page.fill("recovery", "2");
   await page.click('[data-action="save-check"]');
-  await page.heading("Sender");
+  await page.heading("Where alerts go");
   await page.click('[data-action="generate-sender"]');
-  await page.heading("Recipient", 40000);
+  await page.heading("Where alerts go", 40000);
   await page.fill("recipient", recipient);
   await page.click('[data-action="save-recipient"]');
-  await page.heading("Conversation");
+  await page.wait(`document.getElementById("app").textContent.includes("recipient public key is saved")`);
+  await page.heading("Where alerts go");
 
   let asked = false;
   for (let attempt = 0; attempt < 5; attempt += 1) {

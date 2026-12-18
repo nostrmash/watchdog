@@ -12,7 +12,9 @@ use serde_json::{json, Value};
 
 use crate::catalog::Runtime;
 use crate::domain::{
-    CheckKind, HttpCheckSpec, JsonPredicate, MonitorDefinition, ProjectDefinition, Severity,
+    BlossomSpec, ChainCheckSpec, CheckKind, DnsCheckSpec, DnsRecordType, ElectrumSpec, EsploraSpec,
+    HttpCheckSpec, JsonPredicate, LightningSpec, MonitorDefinition, NetCheckSpec, NostrRelaySpec,
+    ProjectDefinition, Severity, TcpCheckSpec, TlsCheckSpec, VendorId,
 };
 use crate::url_policy::{assert_operator_url, operator_host_is_name};
 
@@ -183,6 +185,10 @@ pub fn add_monitor(
             && existing.failure_threshold == draft.failure_threshold
             && existing.recovery_threshold == draft.recovery_threshold
             && existing.thresholds_set == draft.thresholds_set
+            && existing.kind == draft.kind
+            && existing.address == draft.address
+            && existing.probe_credential == draft.probe_credential
+            && existing.sha256 == draft.sha256
         {
             return finish(layer, runtime, trust);
         }
@@ -203,9 +209,7 @@ pub fn add_monitor(
     // A new monitor stays paused. Resume is the step that starts ordinary alerts.
     layer.paused.push(monitor.id.clone());
     layer.bindings.insert(on_key(&monitor.id), "false".into());
-    layer
-        .bindings
-        .insert(url_key(&monitor.id), monitor.url.clone());
+    write_target_bindings(&mut layer, &monitor);
     layer.monitors.push(monitor);
     check_layer(&layer, runtime, &[], trust)?;
     finish(layer, runtime, trust)
@@ -221,7 +225,29 @@ pub fn edit_monitor(
     let mut layer = parse(raw)?;
     let was_paused = layer.paused.iter().any(|id| id == draft.id);
     let previous_on = layer.bindings.get(&on_key(draft.id)).cloned();
-    let monitor = draft.into_monitor(runtime, trust)?;
+    let previous = layer
+        .monitors
+        .iter()
+        .find(|row| row.id == draft.id)
+        .cloned();
+    let mut monitor = draft.into_monitor(runtime, trust)?;
+    if let Some(previous) = previous {
+        if monitor.probe_credential.is_empty() {
+            monitor.probe_credential = previous.probe_credential;
+        }
+        if monitor.sha256.is_empty() {
+            monitor.sha256 = previous.sha256;
+        }
+        if monitor.routing_profile.is_empty() {
+            monitor.routing_profile = previous.routing_profile;
+        }
+        if monitor.hub_name.is_empty() {
+            monitor.hub_name = previous.hub_name;
+        }
+        if monitor.hub_region.is_empty() {
+            monitor.hub_region = previous.hub_region;
+        }
+    }
     if !base.monitors.contains_key(&monitor.id)
         && !layer.monitors.iter().any(|row| row.id == monitor.id)
     {
@@ -244,9 +270,7 @@ pub fn edit_monitor(
     layer
         .bindings
         .insert(on_key(&monitor.id), enabled.to_string());
-    layer
-        .bindings
-        .insert(url_key(&monitor.id), monitor.url.clone());
+    write_target_bindings(&mut layer, &monitor);
     layer.removed_monitors.retain(|id| id != &monitor.id);
     layer.monitors.push(monitor);
     check_layer(&layer, runtime, &[], trust)?;
@@ -311,6 +335,158 @@ pub fn remove_monitor(
     }
     layer.bindings.insert(on_key(id), "false".into());
     finish(layer, runtime, trust)
+}
+
+pub fn rename_project(
+    raw: &str,
+    id: &str,
+    name: &str,
+    runtime: Runtime,
+    trust: OperatorTrust,
+) -> Result<String, String> {
+    let mut layer = parse(raw)?;
+    if !name_ok(name) {
+        return Err("project is invalid".into());
+    }
+    let project = layer
+        .projects
+        .iter_mut()
+        .find(|project| project.id == id)
+        .ok_or_else(|| "project is missing".to_string())?;
+    project.name = name.to_string();
+    finish(layer, runtime, trust)
+}
+
+pub fn remove_project(
+    raw: &str,
+    id: &str,
+    runtime: Runtime,
+    trust: OperatorTrust,
+) -> Result<String, String> {
+    let mut layer = parse(raw)?;
+    if layer.monitors.iter().any(|monitor| monitor.project == id) {
+        return Err("project has monitors".into());
+    }
+    let before = layer.projects.len();
+    layer.projects.retain(|project| project.id != id);
+    if layer.projects.len() == before {
+        return Err("project is missing".into());
+    }
+    layer.routes.remove(id);
+    finish(layer, runtime, trust)
+}
+
+/// `None` leaves a switch alone. `true` removes the page override so the
+/// environment decides. `false` records an off switch. The caller rejects a
+/// request to turn on a switch the environment has forced off.
+pub fn set_switches(
+    raw: &str,
+    checks: Option<bool>,
+    alerts: Option<bool>,
+    runtime: Runtime,
+    trust: OperatorTrust,
+) -> Result<String, String> {
+    let mut layer = parse(raw)?;
+    apply_switch(&mut layer, "WATCHDOG_ENABLED", checks);
+    apply_switch(&mut layer, "ALERTS_ENABLED", alerts);
+    finish(layer, runtime, trust)
+}
+
+fn apply_switch(layer: &mut Layer, key: &str, value: Option<bool>) {
+    let Some(value) = value else {
+        return;
+    };
+    if value {
+        layer.bindings.remove(key);
+    } else {
+        layer.bindings.insert(key.to_string(), "false".into());
+    }
+}
+
+pub fn installation_view(
+    env_checks: bool,
+    env_alerts: bool,
+    raw: &str,
+    runtime: &str,
+    get: &impl Fn(&str) -> String,
+) -> Value {
+    let layer = parse(raw).unwrap_or_default();
+    let page_off = |key: &str| {
+        layer
+            .bindings
+            .get(key)
+            .is_some_and(|value| value == "false")
+    };
+    let checks_off = page_off("WATCHDOG_ENABLED");
+    let alerts_off = page_off("ALERTS_ENABLED");
+    let version = {
+        let id = crate::settings::build_id(&get("WATCHDOG_BUILD_ID"));
+        if id.is_empty() {
+            "unspecified".to_string()
+        } else {
+            id
+        }
+    };
+    let shown = |name: &str, secret: bool| {
+        let env = get(name);
+        let page = layer.bindings.get(name).cloned().unwrap_or_default();
+        let source = if !page.is_empty() {
+            "page"
+        } else if !env.is_empty() {
+            "environment"
+        } else {
+            "default"
+        };
+        let value = if secret {
+            if env.is_empty() && page.is_empty() {
+                "not set".to_string()
+            } else {
+                "set".to_string()
+            }
+        } else if !page.is_empty() {
+            page
+        } else if !env.is_empty() {
+            env
+        } else {
+            "default".to_string()
+        };
+        json!({"name": name, "value": value, "source": source})
+    };
+    json!({
+        "checks": {
+            "environment": env_checks,
+            "page": !checks_off,
+            "effective": env_checks && !checks_off,
+        },
+        "alerts": {
+            "environment": env_alerts,
+            "page": !alerts_off,
+            "effective": env_alerts && !alerts_off,
+        },
+        "hosted": false,
+        "runtime": runtime,
+        "version": version,
+        "retention": {
+            "failedAlertDays": 30,
+            "closedIncidentDays": 90,
+        },
+        "settings": [
+            shown("WATCHDOG_ENABLED", false),
+            shown("ALERTS_ENABLED", false),
+            shown("CHECK_TIMEOUT_MS", false),
+            shown("CHECK_HISTORY", false),
+            shown("DASHBOARD_ENABLED", false),
+            shown("PUBLIC_STATUS_PAGE", false),
+            shown("HEARTBEAT_STALE_SECONDS", false),
+            shown("OPERATOR_TOKEN", true),
+            shown("STATUS_READ_TOKEN", true),
+            shown("CATALOG_SEAL_KEY", true),
+        ],
+    })
+}
+
+fn optional_bool(body: &Value, key: &str) -> Option<bool> {
+    body.get(key).and_then(Value::as_bool)
 }
 
 pub fn set_route(
@@ -536,6 +712,21 @@ pub fn apply_change(
         "pause" => pause_monitor(&current, field(body, "id")?, base, runtime, trust),
         "resume" => resume_monitor(&current, field(body, "id")?, base, runtime, trust),
         "remove" => remove_monitor(&current, field(body, "id")?, base, runtime, trust),
+        "rename-project" => rename_project(
+            &current,
+            field(body, "id")?,
+            field(body, "name")?,
+            runtime,
+            trust,
+        ),
+        "remove-project" => remove_project(&current, field(body, "id")?, runtime, trust),
+        "settings" => set_switches(
+            &current,
+            optional_bool(body, "checks"),
+            optional_bool(body, "alerts"),
+            runtime,
+            trust,
+        ),
         "bind-test" => bind_test(
             &current,
             field(body, "project")?,
@@ -898,7 +1089,65 @@ fn monitor_draft(body: &Value) -> Result<MonitorDraft<'_>, String> {
         failure_threshold: optional_i64(body, "failureThreshold", 2)?,
         recovery_threshold: optional_i64(body, "recoveryThreshold", 2)?,
         thresholds_set: body.get("thresholdsSet") == Some(&Value::Bool(true)),
+        kind: text_or(body, "kind", "http"),
+        address: text_or(body, "address", ""),
+        record_type: text_or(body, "recordType", "A"),
+        expected: text_or(body, "expected", ""),
+        warn_days: optional_i64(body, "warnDays", 14)?,
+        body_contains: text_or(body, "bodyContains", ""),
+        max_latency_ms: optional_i64(body, "maxLatencyMs", 0)?,
+        expected_status: optional_i64(body, "expectedStatus", 200)?,
+        severity: text_or(body, "severity", "critical"),
+        public: body.get("public").and_then(Value::as_bool).unwrap_or(false),
+        probe_credential: text_or(body, "probeCredential", ""),
+        sha256: text_or(body, "sha256", ""),
+        routing_profile: text_or(body, "routingProfile", ""),
+        hub_name: text_or(body, "hubName", ""),
+        hub_region: text_or(body, "hubRegion", ""),
     })
+}
+
+/// Builds the monitor a try-once check will run. The draft is validated the
+/// same way a saved monitor is, and nothing is written.
+pub fn draft_definition(
+    body: &Value,
+    runtime: Runtime,
+    trust: OperatorTrust,
+) -> Result<MonitorDefinition, String> {
+    let draft = monitor_draft(body)?;
+    Ok(draft.into_monitor(runtime, trust)?.definition())
+}
+
+/// Values a try-once check reads in place of the catalog overlay.
+pub fn draft_lookup(body: &Value, key: &str) -> Option<String> {
+    let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+    if id.is_empty() {
+        return None;
+    }
+    let pairs = [
+        (url_key(id), "url"),
+        (addr_key(id), "address"),
+        (secret_key(id), "secret"),
+        (sha_key(id), "sha256"),
+        (profile_key(id), "routingProfile"),
+        (hub_key(id), "hubName"),
+        (region_key(id), "hubRegion"),
+    ];
+    for (binding, field) in pairs {
+        if key == binding {
+            let value = body.get(field).and_then(Value::as_str).unwrap_or("");
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+pub fn secret_key(id: &str) -> String {
+    format!("OPERATOR_SECRET_{}", binding_suffix(id))
+}
+
+fn text_or<'a>(body: &'a Value, key: &str, default: &'a str) -> &'a str {
+    body.get(key).and_then(Value::as_str).unwrap_or(default)
 }
 
 fn optional_i64(body: &Value, key: &str, default: i64) -> Result<i64, String> {
@@ -1105,6 +1354,21 @@ pub struct MonitorDraft<'a> {
     pub failure_threshold: i64,
     pub recovery_threshold: i64,
     pub thresholds_set: bool,
+    pub kind: &'a str,
+    pub address: &'a str,
+    pub record_type: &'a str,
+    pub expected: &'a str,
+    pub warn_days: i64,
+    pub body_contains: &'a str,
+    pub max_latency_ms: i64,
+    pub expected_status: i64,
+    pub severity: &'a str,
+    pub public: bool,
+    pub probe_credential: &'a str,
+    pub sha256: &'a str,
+    pub routing_profile: &'a str,
+    pub hub_name: &'a str,
+    pub hub_region: &'a str,
 }
 
 pub struct RouteDraft<'a> {
@@ -1129,19 +1393,28 @@ impl MonitorDraft<'_> {
         {
             return Err("check thresholds are invalid".into());
         }
-        accept_operator_target(self.url, runtime, trust)?;
-        let kind = if self.predicate.is_empty() {
-            "http".to_string()
-        } else if self.predicate.starts_with('/') && !self.predicate_equals.is_empty() {
-            "http_json".to_string()
-        } else {
-            return Err("check_kind_disabled".into());
-        };
+        let kind = canonical_kind(self.kind, self.predicate, self.predicate_equals)?;
+        if runtime == Runtime::Cloudflare && matches!(kind, "tls_expiry" | "electrum") {
+            return Err("check_kind_native_only".into());
+        }
+        if kind_needs_url(kind) {
+            accept_operator_target(self.url, runtime, trust)?;
+        }
+        if kind_needs_address(kind)
+            && (self.address.is_empty()
+                || self.address.len() > 253
+                || self
+                    .address
+                    .chars()
+                    .any(|character| character.is_whitespace()))
+        {
+            return Err("address is invalid".into());
+        }
         Ok(LayerMonitor {
             id: self.id.to_string(),
             project: self.project.to_string(),
             name: self.name.to_string(),
-            kind,
+            kind: kind.to_string(),
             url: self.url.to_string(),
             predicate: self.predicate.to_string(),
             predicate_equals: self.predicate_equals.to_string(),
@@ -1149,8 +1422,62 @@ impl MonitorDraft<'_> {
             failure_threshold: self.failure_threshold,
             recovery_threshold: self.recovery_threshold,
             thresholds_set: self.thresholds_set,
+            address: self.address.to_string(),
+            record_type: self.record_type.to_string(),
+            expected: self.expected.to_string(),
+            warn_days: self.warn_days,
+            body_contains: self.body_contains.to_string(),
+            max_latency_ms: self.max_latency_ms,
+            expected_status: self.expected_status,
+            severity: self.severity.to_string(),
+            public: self.public,
+            probe_credential: self.probe_credential.to_string(),
+            sha256: self.sha256.to_string(),
+            routing_profile: self.routing_profile.to_string(),
+            hub_name: self.hub_name.to_string(),
+            hub_region: self.hub_region.to_string(),
         })
     }
+}
+
+fn canonical_kind<'a>(
+    kind: &'a str,
+    predicate: &str,
+    predicate_equals: &str,
+) -> Result<&'a str, String> {
+    let kind = if kind.is_empty() { "http" } else { kind };
+    match kind {
+        "http" | "http_json" => {
+            if predicate.is_empty() {
+                Ok("http")
+            } else if predicate.starts_with('/') && !predicate_equals.is_empty() {
+                Ok("http_json")
+            } else {
+                Err("check_kind_disabled".into())
+            }
+        }
+        "tcp" | "dns" | "tls_expiry" | "signed_heartbeat" | "nostr_relay" | "blossom"
+        | "lightning" | "electrum" | "esplora" | "alby_hub" | "btcpay" | "primal_ws" => Ok(kind),
+        _ => Err("check_kind_disabled".into()),
+    }
+}
+
+fn kind_needs_url(kind: &str) -> bool {
+    matches!(
+        kind,
+        "http"
+            | "http_json"
+            | "nostr_relay"
+            | "blossom"
+            | "lightning"
+            | "esplora"
+            | "alby_hub"
+            | "btcpay"
+    )
+}
+
+fn kind_needs_address(kind: &str) -> bool {
+    matches!(kind, "tcp" | "dns" | "tls_expiry" | "electrum")
 }
 
 impl RouteDraft<'_> {
@@ -1337,10 +1664,20 @@ fn check_layer(
         {
             return Err("monitor is invalid".into());
         }
-        if monitor.kind != "http" && monitor.kind != "http_json" {
+        if canonical_kind(&monitor.kind, &monitor.predicate, &monitor.predicate_equals).is_err() {
             return Err("check_kind_disabled".into());
         }
-        accept_operator_target(&monitor.url, runtime, trust)?;
+        if runtime == Runtime::Cloudflare
+            && matches!(monitor.kind.as_str(), "tls_expiry" | "electrum")
+        {
+            return Err("check_kind_native_only".into());
+        }
+        if kind_needs_url(&monitor.kind) {
+            accept_operator_target(&monitor.url, runtime, trust)?;
+        }
+        if kind_needs_address(&monitor.kind) && monitor.address.is_empty() {
+            return Err("address is invalid".into());
+        }
         if !(60..=86_400).contains(&monitor.interval_seconds)
             || !(1..=10).contains(&monitor.failure_threshold)
             || !(1..=10).contains(&monitor.recovery_threshold)
@@ -1351,6 +1688,29 @@ fn check_layer(
             && (!monitor.predicate.starts_with('/') || monitor.predicate_equals.is_empty())
         {
             return Err("monitor is invalid".into());
+        }
+        if monitor.kind == "blossom"
+            && (monitor.sha256.len() != 64
+                || !monitor.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            return Err("blossom digest is invalid".into());
+        }
+        if monitor.probe_credential.contains("nsec1")
+            || monitor.sha256.contains("nsec1")
+            || monitor.routing_profile.contains("nsec1")
+        {
+            return Err("catalog document contains a credential secret".into());
+        }
+        if !monitor.probe_credential.is_empty()
+            && !known.is_empty()
+            && !known.iter().any(|credential| {
+                credential.usable
+                    && credential.purpose == "probe"
+                    && credential.id == monitor.probe_credential
+                    && credential.project_id == monitor.project
+            })
+        {
+            return Err("probe credential is missing".into());
         }
     }
     for (project, route) in &layer.routes {
@@ -1456,6 +1816,64 @@ fn url_key(id: &str) -> String {
     format!("OPERATOR_URL_{}", binding_suffix(id))
 }
 
+fn addr_key(id: &str) -> String {
+    format!("OPERATOR_ADDR_{}", binding_suffix(id))
+}
+
+fn write_target_bindings(layer: &mut Layer, monitor: &LayerMonitor) {
+    if kind_needs_url(&monitor.kind) {
+        layer
+            .bindings
+            .insert(url_key(&monitor.id), monitor.url.clone());
+    }
+    if kind_needs_address(&monitor.kind) {
+        layer
+            .bindings
+            .insert(addr_key(&monitor.id), monitor.address.clone());
+    }
+    if !monitor.probe_credential.is_empty() {
+        layer
+            .bindings
+            .insert(secret_key(&monitor.id), monitor.probe_credential.clone());
+    }
+    if !monitor.sha256.is_empty() {
+        layer
+            .bindings
+            .insert(sha_key(&monitor.id), monitor.sha256.clone());
+    }
+    if !monitor.routing_profile.is_empty() {
+        layer
+            .bindings
+            .insert(profile_key(&monitor.id), monitor.routing_profile.clone());
+    }
+    if !monitor.hub_name.is_empty() {
+        layer
+            .bindings
+            .insert(hub_key(&monitor.id), monitor.hub_name.clone());
+    }
+    if !monitor.hub_region.is_empty() {
+        layer
+            .bindings
+            .insert(region_key(&monitor.id), monitor.hub_region.clone());
+    }
+}
+
+fn sha_key(id: &str) -> String {
+    format!("OPERATOR_SHA_{}", binding_suffix(id))
+}
+
+fn profile_key(id: &str) -> String {
+    format!("OPERATOR_PROFILE_{}", binding_suffix(id))
+}
+
+fn hub_key(id: &str) -> String {
+    format!("OPERATOR_HUB_{}", binding_suffix(id))
+}
+
+fn region_key(id: &str) -> String {
+    format!("OPERATOR_REGION_{}", binding_suffix(id))
+}
+
 fn binding_suffix(id: &str) -> String {
     id.chars()
         .map(|character| {
@@ -1517,13 +1935,225 @@ fn email_ok(value: &str) -> bool {
     }
 }
 
+type MonitorParts = (
+    CheckKind,
+    Option<HttpCheckSpec>,
+    Option<NetCheckSpec>,
+    Option<NostrRelaySpec>,
+    Option<BlossomSpec>,
+    Option<ChainCheckSpec>,
+    Option<EsploraSpec>,
+    Option<VendorId>,
+);
+
 impl LayerMonitor {
     fn definition(&self) -> MonitorDefinition {
-        let kind = if self.kind == "http_json" {
-            CheckKind::HttpJson
-        } else {
-            CheckKind::Http
-        };
+        let (kind, http, net, nostr, blossom, chain, esplora, vendor) = self.parts();
+        MonitorDefinition {
+            id: self.id.clone().into(),
+            project_id: self.project.clone().into(),
+            kind,
+            display_name: self.name.clone().into(),
+            enable_var: on_key(&self.id).into(),
+            interval_seconds: self.interval_seconds,
+            failure_threshold: self.failure_threshold,
+            recovery_threshold: self.recovery_threshold,
+            unknown_threshold: 2,
+            severity: if self.severity == "warning" {
+                Severity::Warning
+            } else {
+                Severity::Critical
+            },
+            incident_on_degraded: matches!(self.kind.as_str(), "signed_heartbeat" | "tls_expiry"),
+            runbook_path: format!("/{}", self.project).into(),
+            http,
+            net,
+            nostr,
+            blossom,
+            chain,
+            esplora,
+            version_vendor: vendor,
+            public: self.public,
+        }
+    }
+
+    fn parts(&self) -> MonitorParts {
+        let http = self.http_spec();
+        match self.kind.as_str() {
+            "http_json" => (
+                CheckKind::HttpJson,
+                http,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            "tcp" => (
+                CheckKind::Tcp,
+                None,
+                Some(NetCheckSpec::Tcp(TcpCheckSpec {
+                    address_var: addr_key(&self.id).into(),
+                    timeout_ms: None,
+                })),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            "dns" => (
+                CheckKind::Dns,
+                None,
+                Some(NetCheckSpec::Dns(DnsCheckSpec {
+                    name_var: addr_key(&self.id).into(),
+                    record_type: dns_record(&self.record_type),
+                    expected: if self.expected.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![self.expected.clone().into()]
+                    },
+                })),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            "tls_expiry" => (
+                CheckKind::TlsExpiry,
+                None,
+                Some(NetCheckSpec::TlsExpiry(TlsCheckSpec {
+                    address_var: addr_key(&self.id).into(),
+                    warn_days: if self.warn_days > 0 {
+                        self.warn_days
+                    } else {
+                        14
+                    },
+                })),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            "signed_heartbeat" => (
+                CheckKind::SignedHeartbeat,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            "nostr_relay" => (
+                CheckKind::NostrRelay,
+                None,
+                None,
+                Some(NostrRelaySpec {
+                    url_var: url_key(&self.id).into(),
+                    require_nips: Vec::new(),
+                    max_latency_ms: positive(self.max_latency_ms),
+                    expect_auth: None,
+                    active: false,
+                    identity_var: String::new().into(),
+                }),
+                None,
+                None,
+                None,
+                None,
+            ),
+            "blossom" => (
+                CheckKind::Blossom,
+                None,
+                None,
+                None,
+                Some(BlossomSpec {
+                    url_var: url_key(&self.id).into(),
+                    sha256_var: sha_key(&self.id).into(),
+                    max_bytes: 65_536,
+                    upload: false,
+                    identity_var: String::new().into(),
+                }),
+                None,
+                None,
+                None,
+            ),
+            "lightning" => (
+                CheckKind::Lightning,
+                None,
+                None,
+                None,
+                None,
+                Some(ChainCheckSpec::Lightning(LightningSpec {
+                    url_var: url_key(&self.id).into(),
+                    macaroon_var: secret_key(&self.id).into(),
+                })),
+                None,
+                None,
+            ),
+            "electrum" => (
+                CheckKind::Electrum,
+                None,
+                None,
+                None,
+                None,
+                Some(ChainCheckSpec::Electrum(ElectrumSpec {
+                    address_var: addr_key(&self.id).into(),
+                })),
+                None,
+                None,
+            ),
+            "esplora" => (
+                CheckKind::Esplora,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(EsploraSpec {
+                    url_var: url_key(&self.id).into(),
+                    max_tip_age_seconds: 90 * 60,
+                }),
+                None,
+            ),
+            "alby_hub" => (
+                CheckKind::AlbyHub,
+                http,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(VendorId::AlbyHub),
+            ),
+            "btcpay" => (
+                CheckKind::Btcpay,
+                http,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(VendorId::BtcpayServer),
+            ),
+            "primal_ws" => (
+                CheckKind::PrimalWs,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            _ => (CheckKind::Http, http, None, None, None, None, None, None),
+        }
+    }
+
+    fn http_spec(&self) -> Option<HttpCheckSpec> {
         let predicates = if self.predicate.is_empty() {
             Vec::new()
         } else {
@@ -1543,42 +2173,53 @@ impl LayerMonitor {
                 }
             })
             .unwrap_or_else(|| "/".to_string());
-        MonitorDefinition {
-            id: self.id.clone().into(),
-            project_id: self.project.clone().into(),
-            kind,
-            display_name: self.name.clone().into(),
-            enable_var: on_key(&self.id).into(),
-            interval_seconds: self.interval_seconds,
-            failure_threshold: self.failure_threshold,
-            recovery_threshold: self.recovery_threshold,
-            unknown_threshold: 2,
-            severity: Severity::Critical,
-            incident_on_degraded: false,
-            runbook_path: format!("/{}", self.project).into(),
-            http: Some(HttpCheckSpec {
-                url_var: url_key(&self.id).into(),
-                expected_path: path.into(),
-                expected_statuses: vec![200],
-                predicates,
-                max_bytes: 65_536,
-                bearer_secret: None,
-                status_from_body: None,
-                timeout_ms: None,
-                liveness: None,
-                dependencies: Vec::new(),
-                service: None,
-                body_contains: None,
-                max_latency_ms: None,
-            }),
-            net: None,
-            nostr: None,
-            blossom: None,
-            chain: None,
-            esplora: None,
-            version_vendor: None,
-            public: false,
-        }
+        let status = if (100..=599).contains(&self.expected_status) {
+            self.expected_status as u16
+        } else {
+            200
+        };
+        Some(HttpCheckSpec {
+            url_var: url_key(&self.id).into(),
+            expected_path: path.into(),
+            expected_statuses: vec![status],
+            predicates,
+            max_bytes: 65_536,
+            bearer_secret: if self.probe_credential.is_empty() {
+                None
+            } else {
+                Some(secret_key(&self.id).into())
+            },
+            status_from_body: None,
+            timeout_ms: None,
+            liveness: None,
+            dependencies: Vec::new(),
+            service: None,
+            body_contains: if self.body_contains.is_empty() {
+                None
+            } else {
+                Some(self.body_contains.clone().into())
+            },
+            max_latency_ms: positive(self.max_latency_ms),
+        })
+    }
+}
+
+fn positive(value: i64) -> Option<i64> {
+    if value > 0 {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+fn dns_record(value: &str) -> DnsRecordType {
+    match value {
+        "AAAA" => DnsRecordType::Aaaa,
+        "CNAME" => DnsRecordType::Cname,
+        "MX" => DnsRecordType::Mx,
+        "NS" => DnsRecordType::Ns,
+        "TXT" => DnsRecordType::Txt,
+        _ => DnsRecordType::A,
     }
 }
 
@@ -1648,6 +2289,42 @@ struct LayerMonitor {
     recovery_threshold: i64,
     #[serde(default)]
     thresholds_set: bool,
+    #[serde(default)]
+    address: String,
+    #[serde(default)]
+    record_type: String,
+    #[serde(default)]
+    expected: String,
+    #[serde(default = "default_warn_days")]
+    warn_days: i64,
+    #[serde(default)]
+    body_contains: String,
+    #[serde(default)]
+    max_latency_ms: i64,
+    #[serde(default = "default_status")]
+    expected_status: i64,
+    #[serde(default)]
+    severity: String,
+    #[serde(default)]
+    public: bool,
+    #[serde(default)]
+    probe_credential: String,
+    #[serde(default)]
+    sha256: String,
+    #[serde(default)]
+    routing_profile: String,
+    #[serde(default)]
+    hub_name: String,
+    #[serde(default)]
+    hub_region: String,
+}
+
+fn default_warn_days() -> i64 {
+    14
+}
+
+fn default_status() -> i64 {
+    200
 }
 
 fn default_interval() -> i64 {
@@ -1731,6 +2408,21 @@ mod tests {
                 failure_threshold: 2,
                 recovery_threshold: 2,
                 thresholds_set: false,
+                kind: "http",
+                address: "",
+                record_type: "A",
+                expected: "",
+                warn_days: 14,
+                body_contains: "",
+                max_latency_ms: 0,
+                expected_status: 200,
+                severity: "critical",
+                public: false,
+                probe_credential: "",
+                sha256: "",
+                routing_profile: "",
+                hub_name: "",
+                hub_region: "",
             },
             &index(),
             Runtime::Cloudflare,
@@ -1780,6 +2472,21 @@ mod tests {
                     failure_threshold: 2,
                     recovery_threshold: 2,
                     thresholds_set: false,
+                    kind: "http",
+                    address: "",
+                    record_type: "A",
+                    expected: "",
+                    warn_days: 14,
+                    body_contains: "",
+                    max_latency_ms: 0,
+                    expected_status: 200,
+                    severity: "critical",
+                    public: false,
+                    probe_credential: "",
+                    sha256: "",
+                    routing_profile: "",
+                    hub_name: "",
+                    hub_region: "",
                 },
                 &index(),
                 Runtime::Native,
@@ -1801,6 +2508,21 @@ mod tests {
                 failure_threshold: 2,
                 recovery_threshold: 2,
                 thresholds_set: false,
+                kind: "http",
+                address: "",
+                record_type: "A",
+                expected: "",
+                warn_days: 14,
+                body_contains: "",
+                max_latency_ms: 0,
+                expected_status: 200,
+                severity: "critical",
+                public: false,
+                probe_credential: "",
+                sha256: "",
+                routing_profile: "",
+                hub_name: "",
+                hub_region: "",
             },
             &index(),
             Runtime::Cloudflare,
@@ -1820,6 +2542,21 @@ mod tests {
                 failure_threshold: 2,
                 recovery_threshold: 2,
                 thresholds_set: false,
+                kind: "http",
+                address: "",
+                record_type: "A",
+                expected: "",
+                warn_days: 14,
+                body_contains: "",
+                max_latency_ms: 0,
+                expected_status: 200,
+                severity: "critical",
+                public: false,
+                probe_credential: "",
+                sha256: "",
+                routing_profile: "",
+                hub_name: "",
+                hub_region: "",
             },
             &index(),
             Runtime::Cloudflare,
@@ -1842,6 +2579,21 @@ mod tests {
                 failure_threshold: 2,
                 recovery_threshold: 2,
                 thresholds_set: false,
+                kind: "http",
+                address: "",
+                record_type: "A",
+                expected: "",
+                warn_days: 14,
+                body_contains: "",
+                max_latency_ms: 0,
+                expected_status: 200,
+                severity: "critical",
+                public: false,
+                probe_credential: "",
+                sha256: "",
+                routing_profile: "",
+                hub_name: "",
+                hub_region: "",
             },
             &index(),
             Runtime::Native,
@@ -1861,6 +2613,21 @@ mod tests {
                 failure_threshold: 2,
                 recovery_threshold: 2,
                 thresholds_set: false,
+                kind: "http",
+                address: "",
+                record_type: "A",
+                expected: "",
+                warn_days: 14,
+                body_contains: "",
+                max_latency_ms: 0,
+                expected_status: 200,
+                severity: "critical",
+                public: false,
+                probe_credential: "",
+                sha256: "",
+                routing_profile: "",
+                hub_name: "",
+                hub_region: "",
             },
             &index(),
             Runtime::Native,
@@ -1891,6 +2658,21 @@ mod tests {
                 failure_threshold: 2,
                 recovery_threshold: 2,
                 thresholds_set: false,
+                kind: "http",
+                address: "",
+                record_type: "A",
+                expected: "",
+                warn_days: 14,
+                body_contains: "",
+                max_latency_ms: 0,
+                expected_status: 200,
+                severity: "critical",
+                public: false,
+                probe_credential: "",
+                sha256: "",
+                routing_profile: "",
+                hub_name: "",
+                hub_region: "",
                 predicate: "nostr_relay",
                 predicate_equals: "",
             },
@@ -1926,6 +2708,21 @@ mod tests {
                 failure_threshold: 2,
                 recovery_threshold: 2,
                 thresholds_set: false,
+                kind: "http",
+                address: "",
+                record_type: "A",
+                expected: "",
+                warn_days: 14,
+                body_contains: "",
+                max_latency_ms: 0,
+                expected_status: 200,
+                severity: "critical",
+                public: false,
+                probe_credential: "",
+                sha256: "",
+                routing_profile: "",
+                hub_name: "",
+                hub_region: "",
             },
             &index(),
             Runtime::Native,
@@ -2162,6 +2959,21 @@ mod tests {
             failure_threshold: 3,
             recovery_threshold: 2,
             thresholds_set: true,
+            kind: "http",
+            address: "",
+            record_type: "A",
+            expected: "",
+            warn_days: 14,
+            body_contains: "",
+            max_latency_ms: 0,
+            expected_status: 200,
+            severity: "critical",
+            public: false,
+            probe_credential: "",
+            sha256: "",
+            routing_profile: "",
+            hub_name: "",
+            hub_region: "",
         }
     }
 
@@ -2388,6 +3200,35 @@ mod tests {
         assert_eq!(evidenced["test"]["phone"], "not_observed");
         assert_eq!(evidenced["test"]["relay"], "accepted");
         assert_eq!(evidenced["test"]["push"], "accepted");
+    }
+
+    #[test]
+    fn installation_view_reports_sources_and_hides_secrets() {
+        let view = installation_view(true, false, "", "native", &|key| {
+            if key == "OPERATOR_TOKEN" {
+                "super-secret-token".into()
+            } else if key == "CHECK_TIMEOUT_MS" {
+                "8000".into()
+            } else {
+                String::new()
+            }
+        });
+        let text = view.to_string();
+        assert!(!text.contains("super-secret-token"));
+        assert_eq!(view["runtime"], "native");
+        assert_eq!(view["retention"]["failedAlertDays"], 30);
+        let settings = view["settings"].as_array().unwrap();
+        let token = settings
+            .iter()
+            .find(|row| row["name"] == "OPERATOR_TOKEN")
+            .unwrap();
+        assert_eq!(token["value"], "set");
+        let timeout = settings
+            .iter()
+            .find(|row| row["name"] == "CHECK_TIMEOUT_MS")
+            .unwrap();
+        assert_eq!(timeout["value"], "8000");
+        assert_eq!(timeout["source"], "environment");
     }
 
     #[test]

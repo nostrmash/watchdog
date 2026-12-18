@@ -42,7 +42,7 @@ pub(super) async fn handle(
         None => return json_error("not_found", 404),
     };
     let url = req.url().map(|url| url.to_string()).unwrap_or_default();
-    let request = if req.method() == Method::Get {
+    let mut request = if req.method() == Method::Get {
         if action == "onboarding" {
             json!({"project": query_value(&url, "project")})
         } else {
@@ -84,6 +84,27 @@ pub(super) async fn handle(
             return operator_error(&error);
         }
     }
+    if action == "settings" {
+        if request.get("checks") == Some(&json!(true)) && env_false(env, "WATCHDOG_ENABLED") {
+            return json_error("checks_forced_off", 400);
+        }
+        if request.get("alerts") == Some(&json!(true)) && env_false(env, "ALERTS_ENABLED") {
+            return json_error("alerts_forced_off", 400);
+        }
+    }
+    let mut shown_key = None;
+    if action == "monitor" || action == "monitor-edit" {
+        match seal_monitor_secret(&mut loaded, &mut request) {
+            Ok(key) => shown_key = key,
+            Err(error) => return operator_error(&error),
+        }
+    }
+    if action == "try" {
+        return match try_check(env, &loaded, &request, trust).await {
+            Ok(value) => Response::from_json(&value),
+            Err(error) => operator_error(&error),
+        };
+    }
     if action == "resume" {
         let store = d1_store::D1Store::new(db);
         let notifier = super::authority_notifier(env, db).await;
@@ -96,6 +117,16 @@ pub(super) async fn handle(
         Ok(value) => value,
         Err(error) => return operator_error(&error),
     };
+    if action == "settings-read" {
+        let vars = super::process_vars(env);
+        value = operator::installation_view(
+            !env_false(env, "WATCHDOG_ENABLED"),
+            !env_false(env, "ALERTS_ENABLED"),
+            loaded.book.export_document().unwrap_or(""),
+            "cloudflare",
+            &|key| vars.get(key).cloned().unwrap_or_default(),
+        );
+    }
     if action == "onboarding" {
         let project = request.get("project").and_then(Value::as_str).unwrap_or("");
         let notifier = super::authority_notifier(env, db).await;
@@ -110,13 +141,142 @@ pub(super) async fn handle(
     }
     if !matches!(
         action,
-        "catalog" | "revisions" | "credentials" | "onboarding"
+        "catalog" | "revisions" | "credentials" | "onboarding" | "settings-read"
     ) {
         if let Err(error) = d1_store::commit_book(db, &key, &loaded).await {
             return store_error(error);
         }
     }
+    if let Some(key) = shown_key {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("heartbeatKey".into(), json!(key));
+        }
+    }
     Response::from_json(&value)
+}
+
+fn seal_monitor_secret(
+    loaded: &mut LoadedBook,
+    request: &mut Value,
+) -> Result<Option<String>, String> {
+    let Some(object) = request.as_object_mut() else {
+        return Ok(None);
+    };
+    let secret = object
+        .remove("secret")
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let kind = object
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("http")
+        .to_string();
+    let project = object
+        .get("project")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let existing = object
+        .get("probeCredential")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut material = secret;
+    let mut shown = None;
+    if material.is_empty() && kind == "signed_heartbeat" && existing.is_empty() {
+        let saved = loaded
+            .book
+            .export_document()
+            .and_then(|document| serde_json::from_str::<Value>(document).ok())
+            .and_then(|document| {
+                document
+                    .get("monitors")
+                    .and_then(Value::as_array)
+                    .and_then(|monitors| {
+                        monitors.iter().find(|monitor| {
+                            monitor.get("id").and_then(Value::as_str) == Some(id.as_str())
+                        })
+                    })
+                    .and_then(|monitor| {
+                        monitor
+                            .get("probeCredential")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+            })
+            .unwrap_or_default();
+        if saved.is_empty() {
+            let (_, token) = generate_operational_token()?;
+            material = token.clone();
+            shown = Some(token);
+        } else {
+            object.insert("probeCredential".into(), json!(saved));
+            return Ok(None);
+        }
+    }
+    if material.is_empty() {
+        return Ok(None);
+    }
+    if material.starts_with("nsec1") || material.len() > 512 || material.len() < 8 {
+        return Err("probe secret is invalid".into());
+    }
+    let digest = watchdog_core::crypto::sha256_hex(material.as_bytes());
+    let mut entropy = [0u8; 32];
+    for (index, byte) in entropy.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16).unwrap_or(0);
+    }
+    let credential =
+        loaded
+            .book
+            .import_material(&project, "probe", &material, &entropy, now_ms())?;
+    object.insert("probeCredential".into(), json!(credential));
+    Ok(shown)
+}
+
+async fn try_check(
+    env: &Env,
+    loaded: &LoadedBook,
+    request: &Value,
+    trust: OperatorTrust,
+) -> Result<Value, String> {
+    let monitor = operator::draft_definition(request, Runtime::Cloudflare, trust)?;
+    let vars = super::process_vars(env);
+    let secrets = loaded.book.opened_secrets();
+    let body = request.clone();
+    let get = |key: &str| {
+        if let Some(value) = operator::draft_lookup(&body, key) {
+            if !value.is_empty() {
+                return value;
+            }
+        }
+        operator::resolve_setting(
+            key,
+            &|name| vars.get(name).cloned().unwrap_or_default(),
+            &watchdog_core::catalog::overlay_map(),
+            &secrets,
+        )
+    };
+    let settings = watchdog_core::settings::load_settings(get);
+    let result = watchdog_engine::try_probe(
+        &monitor,
+        &get,
+        &settings,
+        &super::http::WorkerHttp,
+        now_ms(),
+    )
+    .await;
+    Ok(json!({
+        "status": result.status.as_str(),
+        "summary": result.summary,
+        "latencyMs": result.latency_ms,
+        "errorClass": result.error_class,
+        "recorded": false,
+    }))
 }
 
 fn dispatch(
@@ -128,6 +288,7 @@ fn dispatch(
     policy: &watchdog_core::trust::RuntimePolicy,
 ) -> Result<Value, String> {
     match action {
+        "settings-read" => Ok(json!({})),
         "catalog" => Ok(json!({
             "revision": loaded.book.active_id(),
             "document": loaded.book.export_document(),
@@ -694,6 +855,7 @@ fn action_for(req: &Request) -> Option<&'static str> {
     ) {
         (Method::Post, "/v1/operator/projects") => Some("project"),
         (Method::Post, "/v1/operator/monitors") => Some("monitor"),
+        (Method::Post, "/v1/operator/monitors/try") => Some("try"),
         (Method::Post, "/v1/operator/monitors/edit") => Some("monitor-edit"),
         (Method::Post, "/v1/operator/monitors/pause") => Some("pause"),
         (Method::Post, "/v1/operator/monitors/resume") => Some("resume"),
@@ -712,8 +874,18 @@ fn action_for(req: &Request) -> Option<&'static str> {
         (Method::Post, "/v1/operator/credentials/backup") => Some("backup"),
         (Method::Post, "/v1/operator/credentials/recover") => Some("recover"),
         (Method::Get, "/v1/operator/onboarding") => Some("onboarding"),
+        (Method::Get, "/v1/operator/settings") => Some("settings-read"),
+        (Method::Post, "/v1/operator/settings") => Some("settings"),
+        (Method::Post, "/v1/operator/projects/rename") => Some("rename-project"),
+        (Method::Post, "/v1/operator/projects/remove") => Some("remove-project"),
         _ => None,
     }
+}
+
+fn env_false(env: &Env, key: &str) -> bool {
+    env.var(key)
+        .ok()
+        .is_some_and(|value| value.to_string() == "false")
 }
 
 fn query_value(path: &str, key: &str) -> String {

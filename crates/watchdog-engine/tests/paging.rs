@@ -395,6 +395,7 @@ async fn storage_read_failures_are_reported_without_manufacturing_observations()
         vars,
         ApiRequest::FailedOutbox {
             authorization: Some("Bearer fixture".into()),
+            dismissed: false,
         },
         1_000,
     )
