@@ -873,6 +873,7 @@ impl GithubGate {
         }
     }
 
+    #[cfg(test)]
     fn closed_for(&self, auth: &str) -> bool {
         if auth == "anon" {
             self.anon_closed
@@ -1022,19 +1023,17 @@ where
         .as_ref()
         .and_then(|row| row.rate_limited_until)
         .filter(|until| *until > now);
-    let try_anon_instead =
-        !token.is_empty() && gate.blocked(identity, now) && !gate.closed_for(identity);
-    if own_until.is_some()
-        || (gate.blocked(identity, now) && !try_anon_instead)
-        || (try_anon_instead && gate.blocked("anon", now))
-    {
+    // A configured token stays on its own quota. The anonymous GitHub limit is
+    // shared by the Worker egress address, so spending it after a token miss
+    // turns a failed read into a rate limit and holds the feed past the next cycle.
+    if own_until.is_some() || gate.blocked(identity, now) {
         if let Some(until) = own_until {
             gate.note_until(identity, until);
             persist_limit(store, identity, Some(until), now, true).await?;
         }
         return Ok(rate_limited_feed(&cache));
     }
-    let fetch_token = if try_anon_instead { "" } else { token };
+    let fetch_token = token;
     if deadline_ms.saturating_sub(clock.unix_ms()) < settings.timeout_ms {
         // Do not start a request that cannot finish inside this invocation.
         // The cached feed stays visible and is not described as fresh.
@@ -1148,10 +1147,13 @@ where
             })
         }
         Github::RateLimited(hold) => {
-            // Anonymous exhaustion after a rejected token is not the token's
-            // rate limit. Retry the configured credential next cycle.
+            // An anonymous retry is not the token's rate limit. Keep the cache
+            // and retry the configured credential next cycle.
             if fetched.credential_rejected {
                 return Ok(kept_cache(&cache, "permission_denied"));
+            }
+            if fetched.auth == "anon" && !token.is_empty() {
+                return Ok(kept_cache(&cache, "unavailable"));
             }
             let retry_at = later_hold(
                 hold_deadline(hold, now),
@@ -1366,17 +1368,13 @@ async fn request_github<H: HttpClient, C: Clock>(
             limit,
         };
     }
-    // A token call that never produced a document (transport rejection, 5xx,
-    // or a body we cannot read) is not a reason to skip the public list.
-    // The public request does not send the token or the token's validator.
+    // A token call that never produced a document is retried once with the
+    // same token. An anonymous retry would use the shared public quota.
     if matches!(result, Github::Unavailable)
         && !token.is_empty()
-        && !gate.blocked("anon", now)
         && deadline_ms.saturating_sub(clock.unix_ms()) >= timeout_ms
     {
-        auth = "anon";
-        (result, limit) =
-            request_github_once(api_base, &path, "", anon_etag, timeout_ms, http).await;
+        (result, limit) = request_github_once(api_base, &path, token, etag, timeout_ms, http).await;
         if fetch_stop(&result, limit) {
             return GithubFetch {
                 result,
@@ -3462,16 +3460,18 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(http.calls.get(), 2);
+        assert_eq!(http.calls.get(), 1);
         assert!(
             !gate.closed_for("token"),
             "a successful exhausted response must not close the token gate"
         );
-        let advisory = store
-            .read_upstream("advisories:getAlby/hub")
-            .unwrap()
-            .unwrap();
-        assert_eq!(advisory.fetched_at, 1_700_000_000_000);
+        assert!(
+            store
+                .read_upstream("advisories:getAlby/hub")
+                .unwrap()
+                .is_none(),
+            "an exhausted token must not spend the anonymous quota"
+        );
     }
 
     struct QuotaThenAnon {
@@ -3482,36 +3482,27 @@ mod tests {
         async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
             let call = self.calls.get();
             self.calls.set(call + 1);
-            let authed = request.headers.contains_key("authorization");
-            if call == 0 {
-                assert!(authed);
-                assert!(request.url.contains("releases"));
-                return Ok(ProbeResponse {
-                    status: 200,
-                    headers: HashMap::from([
-                        ("etag".into(), r#"W/"quota-1""#.into()),
-                        ("x-ratelimit-remaining".into(), "0".into()),
-                        ("x-ratelimit-reset".into(), "1700000060".into()),
-                    ]),
-                    body: br#"[{"tag_name":"v2.0.0","html_url":"https://github.com/getAlby/hub/releases/tag/v2.0.0","prerelease":false,"draft":false,"name":"","body":""}]"#.to_vec(),
-                    too_large: false,
-                });
-            }
             assert!(
-                !authed,
-                "later feeds must use the public credential when the token quota is exhausted"
+                request.headers.contains_key("authorization"),
+                "an exhausted token must not fall back to the public credential"
             );
+            assert_eq!(call, 0);
+            assert!(request.url.contains("releases"));
             Ok(ProbeResponse {
                 status: 200,
-                headers: HashMap::from([("etag".into(), r#"W/"anon-adv""#.into())]),
-                body: b"[]".to_vec(),
+                headers: HashMap::from([
+                    ("etag".into(), r#"W/"quota-1""#.into()),
+                    ("x-ratelimit-remaining".into(), "0".into()),
+                    ("x-ratelimit-reset".into(), "1700000060".into()),
+                ]),
+                body: br#"[{"tag_name":"v2.0.0","html_url":"https://github.com/getAlby/hub/releases/tag/v2.0.0","prerelease":false,"draft":false,"name":"","body":""}]"#.to_vec(),
                 too_large: false,
             })
         }
     }
 
     #[tokio::test]
-    async fn an_exhausted_token_success_still_refreshes_sibling_feeds_anonymously() {
+    async fn an_exhausted_token_success_does_not_refresh_sibling_feeds_anonymously() {
         let store = SqliteStore::memory().unwrap();
         let monitor = watchdog_core::catalog::monitor_by_id("sfs-alby-hub").unwrap();
         let http = QuotaThenAnon {
@@ -3538,15 +3529,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(http.calls.get(), 2);
+        assert_eq!(http.calls.get(), 1);
         assert_eq!(outcome.releases_state, "fresh");
-        assert_eq!(outcome.advisories_state, "fresh");
-        let advisory = store
+        assert_ne!(outcome.advisories_state, "fresh");
+        assert!(store
             .read_upstream("advisories:getAlby/hub")
             .unwrap()
-            .unwrap();
-        assert_eq!(advisory.fetched_at, now);
-        assert_eq!(advisory.payload_json.as_deref(), Some("[]"));
+            .is_none());
     }
 
     struct TokenTransportThenPublic {
@@ -3556,34 +3545,29 @@ mod tests {
     impl HttpClient for TokenTransportThenPublic {
         async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
             self.calls.set(self.calls.get() + 1);
-            if request.headers.contains_key("authorization") {
-                return Err("probe_failed".to_string());
-            }
             assert!(
-                !request.headers.contains_key("if-none-match"),
-                "the public retry must not send the token validator"
+                request.headers.contains_key("authorization"),
+                "a failed token read must be retried with the same token"
             );
-            if request.url.contains("security-advisories") {
-                return Ok(ProbeResponse {
-                    status: 200,
-                    headers: HashMap::from([("etag".into(), r#""adv-public""#.into())]),
-                    body: b"[]".to_vec(),
-                    too_large: false,
-                });
-            }
-            Ok(ProbeResponse {
-                status: 200,
-                headers: HashMap::from([("etag".into(), r#"W/"rel-public""#.into())]),
-                body: br#"[{"tag_name":"v2.0.0","html_url":"https://github.com/getAlby/hub/releases/tag/v2.0.0","prerelease":false,"draft":false,"name":"","body":""}]"#.to_vec(),
-                too_large: false,
-            })
+            Err("probe_failed".to_string())
         }
     }
 
     #[tokio::test]
-    async fn a_failed_token_transport_still_stores_the_public_feeds() {
+    async fn a_failed_token_transport_is_retried_once_and_keeps_the_cache() {
         let store = SqliteStore::memory().unwrap();
         let monitor = watchdog_core::catalog::monitor_by_id("sfs-alby-hub").unwrap();
+        store
+            .write_upstream(
+                "advisories:getAlby/hub",
+                &UpstreamRow {
+                    etag: Some("b1\ttoken\t30\t\"old\"".into()),
+                    payload_json: Some("[]".into()),
+                    fetched_at: 1_000,
+                    rate_limited_until: None,
+                },
+            )
+            .unwrap();
         let http = TokenTransportThenPublic {
             calls: std::cell::Cell::new(0),
         };
@@ -3609,19 +3593,81 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(http.calls.get(), 4);
-        assert_eq!(outcome.releases_state, "fresh");
-        assert_eq!(outcome.advisories_state, "fresh");
-        assert_eq!(outcome.coverage, "incomplete");
-        let release = store
-            .read_upstream("releases:getAlby/hub")
+        assert_eq!(outcome.error_code, Some("unavailable"));
+        assert_ne!(outcome.coverage, "complete");
+        let advisory = store
+            .read_upstream("advisories:getAlby/hub")
             .unwrap()
             .unwrap();
-        assert_eq!(release.fetched_at, now);
-        assert!(release
-            .etag
-            .as_deref()
-            .is_some_and(|etag| etag.contains("anon")));
-        assert!(!release.etag.as_deref().unwrap_or("").contains("token"));
+        assert_eq!(advisory.fetched_at, 1_000);
+        assert_eq!(advisory.rate_limited_until, None);
+        assert_eq!(advisory.payload_json.as_deref(), Some("[]"));
+    }
+
+    struct TokenFailsThenSucceeds {
+        calls: std::cell::Cell<u32>,
+    }
+
+    impl HttpClient for TokenFailsThenSucceeds {
+        async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            assert!(request.headers.contains_key("authorization"));
+            if call == 0 {
+                return Ok(ProbeResponse {
+                    status: 503,
+                    headers: HashMap::new(),
+                    body: b"unavailable".to_vec(),
+                    too_large: false,
+                });
+            }
+            let body: Vec<u8> = if request.url.contains("security-advisories") {
+                b"[]".to_vec()
+            } else {
+                br#"[{"tag_name":"v2.0.0","html_url":"https://github.com/getAlby/hub/releases/tag/v2.0.0","prerelease":false,"draft":false,"name":"","body":""}]"#.to_vec()
+            };
+            Ok(ProbeResponse {
+                status: 200,
+                headers: HashMap::new(),
+                body,
+                too_large: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_read_that_fails_once_is_retried_with_the_token() {
+        let store = SqliteStore::memory().unwrap();
+        let monitor = watchdog_core::catalog::monitor_by_id("sfs-alby-hub").unwrap();
+        install_alby(&store, &monitor);
+        let http = TokenFailsThenSucceeds {
+            calls: std::cell::Cell::new(0),
+        };
+        let get = |key: &str| match key {
+            "GITHUB_TOKEN" => "fixture-github-token".into(),
+            _ => String::new(),
+        };
+        let settings = load_settings(get);
+        let now = 1_700_000_000_000;
+        let mut gate = GithubGate::default();
+        let outcome = check_vendor(
+            &store,
+            &settings,
+            &get,
+            &http,
+            &monitor,
+            VendorId::AlbyHub,
+            now,
+            &mut gate,
+            &watchdog_core::clock::ManualClock::new(now),
+            i64::MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(http.calls.get(), 3);
+        assert_eq!(outcome.releases_state, "fresh");
+        assert_eq!(outcome.advisories_state, "fresh");
+        assert_eq!(outcome.coverage, "complete");
     }
 
     #[tokio::test]
