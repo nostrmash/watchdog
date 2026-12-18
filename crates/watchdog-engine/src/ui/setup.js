@@ -538,28 +538,38 @@
       await advance(result);
     }
     async function generateSender() {
-      if (box.busy) return;
+      if (box.senderRunning) return;
+      box.senderRunning = true;
       box.busy = true;
-      const result = await call("/v1/operator/credentials/generate", {
-        project: box.projectId,
-        purpose: "nostr_sender",
-        attach: true,
-        operationId: "setup:" + box.projectId + ":sender",
-      });
-      box.busy = false;
-      if (result.ok && result.data && result.data.reused === true) {
-        box.note = "The existing sender was kept.";
-        box.noteKind = "";
-      } else if (result.ok) {
-        box.note = "A dedicated sender is ready. Its private key stays on this server.";
-        box.noteKind = "";
-      }
-      if (result.ok) {
-        await loadStatus(false);
-        box.step = furthest(box.status);
-        box.focusStep = true;
-      }
       draw();
+      let queued;
+      try {
+        const result = await call("/v1/operator/credentials/generate", {
+          project: box.projectId,
+          purpose: "nostr_sender",
+          attach: true,
+          operationId: "setup:" + box.projectId + ":sender",
+        });
+        if (result.ok && result.data && result.data.reused === true) {
+          box.note = "The existing sender was kept.";
+          box.noteKind = "";
+        } else if (result.ok) {
+          box.note = "A dedicated sender is ready. Its private key stays on this server.";
+          box.noteKind = "";
+        }
+        if (result.ok) {
+          await loadStatus(false);
+          box.step = furthest(box.status);
+          box.focusStep = true;
+        }
+      } finally {
+        box.senderRunning = false;
+        box.busy = false;
+        queued = box.queuedRecipient === true;
+        box.queuedRecipient = false;
+        draw();
+      }
+      if (queued) await saveRecipient();
     }
     async function importSender() {
       if (box.busy) return;
@@ -593,8 +603,12 @@
       });
     }
     async function saveRecipient() {
-      if (box.busy) return;
+      if (box.busy || box.senderRunning) {
+        box.queuedRecipient = true;
+        return;
+      }
       box.busy = true;
+      draw();
       const result = await saveRoute();
       box.busy = false;
       await advance(result);
@@ -889,6 +903,7 @@
             type: "button",
             "data-action": "generate-sender",
             text: "Generate a dedicated sender",
+            disabled: box.busy,
             onclick: generateSender,
           }),
           el(
@@ -952,6 +967,7 @@
             type: "button",
             "data-action": "save-recipient",
             text: "Save recipient",
+            disabled: box.busy,
             onclick: saveRecipient,
           }),
           el("p", {
@@ -1054,6 +1070,19 @@
       ];
     }
     function draw() {
+      if (
+        box.token &&
+        box.status &&
+        box.status.thresholdsSet === true &&
+        box.status.sender !== true &&
+        !box.senderAsked &&
+        !box.senderRunning &&
+        !box.busy
+      ) {
+        box.senderAsked = true;
+        box.busy = true;
+        box.startSender = true;
+      }
       const limit = box.status ? rank(furthest(box.status)) : 0;
       const children = [
         el("h1", { text: "Set up a project" }),
@@ -1134,17 +1163,6 @@
           ),
         );
       }
-      if (
-        box.token &&
-        box.status &&
-        box.status.thresholdsSet === true &&
-        box.status.sender !== true &&
-        !box.senderAsked &&
-        !box.busy
-      ) {
-        box.senderAsked = true;
-        generateSender();
-      }
       if (box.status && box.status.summary) {
         children.push(
           el(
@@ -1174,6 +1192,7 @@
                     : "",
             "data-project": (box.status && box.status.project && box.projectId) || "",
             "data-monitor": (box.status && box.status.monitorId) || "",
+            "data-busy": box.busy ? "true" : "false",
           },
           el("div", { class: "body" }, children),
         ),
@@ -1188,6 +1207,10 @@
         box.step === "test" && (lines.relay === "waiting" || lines.push === "waiting");
       if (waiting) armPoll();
       else if (box.step !== "test") stopPoll();
+      if (box.startSender && !box.senderRunning) {
+        box.startSender = false;
+        generateSender();
+      }
     }
     function heading(step) {
       const stage = stageOf(step);

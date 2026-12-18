@@ -455,13 +455,21 @@ async function scenario(session) {
 
   await page.click('[data-step="sender"]');
   await page.heading("Where alerts go");
+  await page.wait(
+    `document.querySelector('[data-action="generate-sender"]') && !document.querySelector('[data-action="generate-sender"]').disabled`,
+    40000,
+  );
   await page.click('[data-action="generate-sender"]');
   await page.heading("Where alerts go", 40000);
   await page.click('[data-step="sender"]');
   await page.heading("Where alerts go");
+  await page.wait(
+    `document.querySelector('[data-action="generate-sender"]') && !document.querySelector('[data-action="generate-sender"]').disabled`,
+    40000,
+  );
   await page.click('[data-action="generate-sender"]');
   await page.wait(
-    `document.getElementById("setup-heading").textContent === "Where alerts go" && document.getElementById("app").textContent.includes("The existing sender was kept.")`,
+    `document.getElementById("setup-heading").textContent === "Where alerts go" && document.querySelector('.setup-card').getAttribute('data-busy') !== 'true' && document.getElementById("app").textContent.includes("The existing sender was kept.")`,
     40000,
   );
   await page.fill("recipient", direct.recipient);
@@ -509,9 +517,13 @@ async function scenario(session) {
   await saveProject(page, grouped);
   await saveTarget(page, grouped);
   await saveCheck(page, 90);
+  await page.wait(
+    `document.querySelector('[data-action="generate-sender"]') && !document.querySelector('[data-action="generate-sender"]').disabled`,
+    40000,
+  );
   await page.click('[data-action="generate-sender"]');
   await page.wait(
-    `document.getElementById("setup-heading").textContent === "Where alerts go" && document.getElementById("app").textContent.includes("The existing sender was kept.")`,
+    `document.getElementById("setup-heading").textContent === "Where alerts go" && document.querySelector('.setup-card').getAttribute('data-busy') !== 'true' && document.getElementById("app").textContent.includes("The existing sender was kept.")`,
     40000,
   );
   await page.eval(
