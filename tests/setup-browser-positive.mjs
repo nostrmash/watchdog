@@ -250,8 +250,16 @@ async function scenario(session) {
   await page.fill("recovery", "2");
   await page.click('[data-action="save-check"]');
   await page.heading("Where alerts go");
+  const senderReady = await page.eval(
+    `document.getElementById("app").textContent.includes("A dedicated sender is ready. Its private key stays on this server.") || document.getElementById("app").textContent.includes("The existing sender was kept.")`,
+  );
   await page.click('[data-action="generate-sender"]');
-  await page.heading("Where alerts go", 40000);
+  await page.wait(
+    senderReady
+      ? `document.getElementById("app").textContent.includes("The existing sender was kept.")`
+      : `document.getElementById("app").textContent.includes("A dedicated sender is ready. Its private key stays on this server.") || document.getElementById("app").textContent.includes("The existing sender was kept.")`,
+    40000,
+  );
   await page.fill("recipient", recipient);
   await page.click('[data-action="save-recipient"]');
   await page.wait(`document.getElementById("app").textContent.includes("recipient public key is saved")`);
