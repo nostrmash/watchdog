@@ -335,6 +335,7 @@ impl D1Store<'_> {
                 push_attempts: as_i64(&row["push_attempts"]),
                 updated_at: as_i64(&row["updated_at"]),
                 last_error: row["last_error"].as_str().map(str::to_string),
+                dismissed_at: as_opt_i64(&row["operator_ack_at"]),
             })
             .collect())
     }
@@ -359,7 +360,42 @@ impl D1Store<'_> {
     }
 
     pub(crate) async fn list_failed(&self) -> Result<Vec<FailedAlert>, StoreError> {
-        let rows = self.all(sql::outbox::LIST_FAILED, &[]).await?;
+        self.failed_rows(sql::outbox::LIST_FAILED).await
+    }
+
+    pub(crate) async fn list_dismissed(&self) -> Result<Vec<FailedAlert>, StoreError> {
+        self.failed_rows(sql::outbox::LIST_FAILED_DISMISSED).await
+    }
+
+    pub(crate) async fn failed_counts(&self) -> Result<(i64, i64), StoreError> {
+        let row = self.first(sql::outbox::COUNT_FAILED, &[]).await?;
+        let Some(row) = row else {
+            return Ok((0, 0));
+        };
+        Ok((
+            as_opt_i64(&row["active"]).unwrap_or(0),
+            as_opt_i64(&row["dismissed"]).unwrap_or(0),
+        ))
+    }
+
+    pub(crate) async fn restore_alert(&self, id: &str) -> Result<bool, StoreError> {
+        Ok(self.run(sql::outbox::RESTORE_ALERT, &[text(id)]).await? > 0)
+    }
+
+    pub(crate) async fn dismiss_older(
+        &self,
+        now: i64,
+        updated_before: i64,
+    ) -> Result<usize, StoreError> {
+        self.run(
+            sql::outbox::DISMISS_OLDER,
+            &[number(now), number(updated_before)],
+        )
+        .await
+    }
+
+    async fn failed_rows(&self, statement: &str) -> Result<Vec<FailedAlert>, StoreError> {
+        let rows = self.all(statement, &[]).await?;
         Ok(rows
             .into_iter()
             .map(|row| FailedAlert {
@@ -367,6 +403,10 @@ impl D1Store<'_> {
                 monitor_id: as_text(&row["monitor_id"]),
                 destination: as_text(&row["destination"]),
                 last_error: row["last_error"].as_str().map(str::to_string),
+                updated_at: as_i64(&row["updated_at"]),
+                attempt_count: as_i64(&row["attempt_count"]),
+                incident_id: row["incident_id"].as_str().map(str::to_string),
+                dismissed_at: as_opt_i64(&row["operator_ack_at"]),
             })
             .collect())
     }

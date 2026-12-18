@@ -79,8 +79,19 @@ pub(super) async fn api_request(
                 monitor_id: (*monitor_id).to_string(),
             })
         }
-        (Method::Get, ["v1", "outbox", "failed"]) => {
-            Some(ApiRequest::FailedOutbox { authorization })
+        (Method::Get, ["v1", "outbox", "failed"]) => Some(ApiRequest::FailedOutbox {
+            authorization,
+            dismissed: raw_query(req).contains("dismissed=true"),
+        }),
+        (Method::Post, ["v1", "outbox", "failed", "dismiss"]) => {
+            let body = match read_limited(req, 2_048).await {
+                Ok(body) => body,
+                Err(error) => return Some(ApiRequest::Rejected { status: 413, error }),
+            };
+            Some(ApiRequest::DismissOlder {
+                authorization,
+                body,
+            })
         }
         (Method::Get, ["v1", "outbox", "evidence"]) => {
             Some(ApiRequest::DeliveryEvidence { authorization })
@@ -156,6 +167,10 @@ pub(super) async fn api_request(
         (Method::Post, ["a", token]) => Some(ApiRequest::AckLink {
             token: (*token).to_string(),
             post: true,
+        }),
+        (Method::Post, ["v1", "outbox", id, "restore"]) => Some(ApiRequest::RestoreOutbox {
+            authorization,
+            id: (*id).to_string(),
         }),
         (Method::Post, ["v1", "outbox", id, "ack"]) => Some(ApiRequest::AcknowledgeAlert {
             authorization,

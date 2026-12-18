@@ -1,498 +1,32 @@
 (() => {
   "use strict";
-
-  const DAY = 86400000;
-  const TOKEN_KEY = "watchdog.token";
-  const view = document.body.dataset.view;
-  const app = document.getElementById("app");
-
-  /* A description of a node. The page patches these onto the existing DOM,
-     so a field the operator is typing in is reused instead of rebuilt.
-     Every server value becomes a text node or an attribute. Nothing is
-     parsed as HTML. */
-  function el(tag, props, ...children) {
-    const source = props || {};
-    const next = {};
-    const kids = [];
-    for (const name of Object.keys(source)) {
-      if (name === "text") {
-        if (source.text !== undefined && source.text !== null && source.text !== false) {
-          kids.push(String(source.text));
-        }
-      } else next[name] = source[name];
-    }
-    for (const child of children.flat()) {
-      if (child === null || child === undefined || child === false) continue;
-      kids.push(child);
-    }
-    return {
-      tag: tag,
-      props: next,
-      children: kids,
-      key: next.key || next["data-key"] || "",
-      ns: "",
-    };
-  }
-
-  function mount(vnode) {
-    if (typeof vnode === "string" || typeof vnode === "number") {
-      return document.createTextNode(String(vnode));
-    }
-    const node = vnode.ns
-      ? document.createElementNS(vnode.ns, vnode.tag)
-      : document.createElement(vnode.tag);
-    node.__props = {};
-    node.__vnode = vnode;
-    applyProps(node, vnode.props, {});
-    for (const child of vnode.children) node.appendChild(mount(child));
-    applyValue(node, vnode.props);
-    return node;
-  }
-
-  function applyValue(node, props) {
-    if (!props || props.value === undefined || props.value === null || props.value === false)
-      return;
-    const tag = node.tagName;
-    if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT" && tag !== "OPTION") return;
-    const text = String(props.value);
-    if (node.value === text) return;
-    const start = document.activeElement === node ? node.selectionStart : null;
-    const end = document.activeElement === node ? node.selectionEnd : null;
-    node.value = text;
-    if (start !== null && node.setSelectionRange) {
-      try {
-        node.setSelectionRange(start, end);
-      } catch {
-        /* Number inputs have no selection. */
-      }
-    }
-  }
-
-  function applyProps(node, props, old) {
-    for (const name of Object.keys(old)) {
-      if (name in props) continue;
-      if (name.startsWith("on") && typeof old[name] === "function") {
-        node.removeEventListener(name.slice(2), old[name]);
-      } else if (name === "disabled") node.disabled = false;
-      else if (name === "checked") node.checked = false;
-      else if (name !== "key" && name !== "value") node.removeAttribute(name);
-    }
-    for (const name of Object.keys(old)) {
-      if (name.startsWith("on") && typeof old[name] === "function" && props[name] !== old[name]) {
-        node.removeEventListener(name.slice(2), old[name]);
-      }
-    }
-    for (const name of Object.keys(props)) {
-      const value = props[name];
-      if (name === "key" || name === "value") continue;
-      if (name.startsWith("on")) {
-        if (typeof value === "function" && value !== old[name]) {
-          node.addEventListener(name.slice(2), value);
-        }
-        continue;
-      }
-      if (name === "checked" || name === "selected") {
-        node[name] = Boolean(value);
-        continue;
-      }
-      if (name === "disabled") {
-        node.disabled = value !== false && value !== null && value !== undefined;
-        continue;
-      }
-      if (value === null || value === undefined || value === false) {
-        node.removeAttribute(name);
-        continue;
-      }
-      node.setAttribute(name, value === true ? "" : String(value));
-    }
-    node.__props = props;
-  }
-
-  function update(node, vnode) {
-    node.__vnode = vnode;
-    applyProps(node, vnode.props, node.__props || {});
-    patchChildren(node, vnode.children);
-    applyValue(node, vnode.props);
-  }
-
-  function sameNode(node, vnode) {
-    const previous = node.__vnode;
-    if (!previous || node.nodeType !== 1) return false;
-    if (previous.tag !== vnode.tag || previous.ns !== vnode.ns) return false;
-    if (vnode.key || previous.key) return vnode.key === previous.key;
-    return true;
-  }
-
-  function patchChildren(parent, next) {
-    const pool = [];
-    for (const child of parent.childNodes) pool.push(child);
-    const fresh = [];
-    for (const vnode of next) {
-      let node = null;
-      const textual = typeof vnode === "string" || typeof vnode === "number";
-      for (let index = 0; index < pool.length; index += 1) {
-        const candidate = pool[index];
-        if (!candidate) continue;
-        if (textual) {
-          if (candidate.nodeType === 3) {
-            node = candidate;
-            pool[index] = null;
-            if (node.nodeValue !== String(vnode)) node.nodeValue = String(vnode);
-            break;
-          }
-          continue;
-        }
-        if (sameNode(candidate, vnode)) {
-          node = candidate;
-          pool[index] = null;
-          break;
-        }
-      }
-      if (!node) node = mount(vnode);
-      else if (!textual) update(node, vnode);
-      fresh.push(node);
-    }
-    for (const node of fresh) parent.appendChild(node);
-    for (const node of pool) {
-      if (node) node.remove();
-    }
-  }
-
-  function replace(parent, ...children) {
-    const next = [];
-    for (const child of children.flat()) {
-      if (child !== null && child !== undefined && child !== false) next.push(child);
-    }
-    patchChildren(parent, next);
-  }
-
-  function percent(ratio) {
-    if (typeof ratio !== "number") return "\u2014";
-    return (Math.floor(ratio * 10000 + 1e-6) / 100).toFixed(2) + "%";
-  }
-
-  function duration(ms) {
-    const seconds = Math.max(0, Math.round(ms / 1000));
-    if (seconds < 60) return seconds + " s";
-    const minutes = Math.floor(seconds / 60);
-    if (minutes < 60) return minutes + " min";
-    const hours = Math.floor(minutes / 60);
-    const spareMinutes = minutes % 60;
-    if (hours < 48) return spareMinutes ? hours + " h " + spareMinutes + " min" : hours + " h";
-    const days = Math.floor(hours / 24);
-    const spareHours = hours % 24;
-    return spareHours ? days + " d " + spareHours + " h" : days + " d";
-  }
-
-  function countPhrase(count, one, many) {
-    return count + " " + (count === 1 ? one : many);
-  }
-
-  function ago(at, now) {
-    if (typeof at !== "number") return "never";
-    const age = now - at;
-    return age < 5000 ? "just now" : duration(age) + " ago";
-  }
-
-  function clock(at) {
-    return typeof at === "number" ? new Date(at).toLocaleString() : "\u2014";
-  }
-
-  function utcDate(at) {
-    return new Date(at).toISOString().slice(0, 10);
-  }
-
-  function latency(ms) {
-    return typeof ms === "number" ? ms + " ms" : "\u2014";
-  }
-
-  /* The SVG namespace is an identifier. The page does not request it. */
-  const SVG = "htt" + "p://www.w3.org/2000/svg";
-  const TRANSPORT_WORD = {
-    published: "published",
-    push_trigger_accepted: "push trigger",
-    failed: "failed",
-    dead_letter: "dead letter",
-    queued: "queued",
-    retrying: "retrying",
-    relay_accepted: "relay accepted",
-  };
-
-  function wordLabel(word) {
-    return TRANSPORT_WORD[word] || word;
-  }
-
-  function svgEl(tag, props, ...children) {
-    const node = el(tag, props, ...children);
-    node.ns = SVG;
-    return node;
-  }
-
-  function latencyChart(checks) {
-    const points = checks.filter((check) => typeof check.latencyMs === "number").reverse();
-    if (points.length < 2) return null;
-    const width = 640;
-    const height = 72;
-    const pad = 4;
-    const peak = Math.max.apply(
-      null,
-      points.map((check) => check.latencyMs),
-    );
-    const coords = points
-      .map((check, index) => {
-        const x = pad + (index / (points.length - 1)) * (width - pad * 2);
-        const y = height - pad - (check.latencyMs / Math.max(peak, 1)) * (height - pad * 2);
-        return x.toFixed(1) + "," + y.toFixed(1);
-      })
-      .join(" ");
-    return svgEl(
-      "svg",
-      {
-        class: "chart",
-        viewBox: "0 0 " + width + " " + height,
-        role: "img",
-        "aria-label": "Latency of the last " + points.length + " checks, peak " + peak + " ms",
-      },
-      svgEl("polyline", {
-        points: coords,
-        fill: "none",
-        stroke: "currentColor",
-        "stroke-width": "2",
-      }),
-      svgEl("text", { x: "4", y: "12", class: "axis" }, "peak " + peak + " ms"),
-    );
-  }
-
-  function uptimeChart(days) {
-    if (!Array.isArray(days) || days.length === 0) return null;
-    const width = 640;
-    const height = 72;
-    const bar = width / days.length;
-    const recorded = days.filter((day) => typeof day.uptime === "number");
-    if (recorded.length === 0) return null;
-    return svgEl(
-      "svg",
-      {
-        class: "chart",
-        viewBox: "0 0 " + width + " " + height,
-        role: "img",
-        "aria-label": "Daily uptime from the history route",
-      },
-      days.map((day, index) => {
-        const missing = typeof day.uptime !== "number";
-        const ratio = missing ? 0 : day.uptime;
-        const barHeight = missing ? 2 : ratio * (height - 8);
-        const fill = missing
-          ? "var(--none)"
-          : ratio >= 1
-            ? "var(--ok)"
-            : ratio >= 0.98
-              ? "var(--warn)"
-              : "var(--bad)";
-        return svgEl("rect", {
-          x: (index * bar + 1).toFixed(1),
-          y: (height - 4 - barHeight).toFixed(1),
-          width: Math.max(bar - 2, 1).toFixed(1),
-          height: Math.max(barHeight, ratio > 0 ? 1 : 0).toFixed(1),
-          fill: fill,
-        });
-      }),
-    );
-  }
-
-  function dayClass(ratio) {
-    if (typeof ratio !== "number") return "";
-    if (ratio >= 1) return "ok";
-    return ratio >= 0.98 ? "warn" : "bad";
-  }
-
-  function bars(firstDay, daily) {
-    const days = Array.isArray(daily) ? daily : [];
-    const failed = days.filter((ratio) => typeof ratio === "number" && ratio < 1).length;
-    const recorded = days.filter((ratio) => typeof ratio === "number").length;
-    return el(
-      "div",
-      {
-        class: "bars",
-        role: "img",
-        "aria-label":
-          "Daily uptime for the last " +
-          days.length +
-          " days. " +
-          recorded +
-          " days have data and " +
-          failed +
-          " of them had failed checks.",
-      },
-      days.map((ratio, index) =>
-        el("span", {
-          class: "bar " + (dayClass(ratio) || "empty"),
-          title:
-            utcDate(firstDay + index * DAY) +
-            ": " +
-            (typeof ratio === "number" ? percent(ratio) : "no data"),
-        }),
-      ),
-    );
-  }
-
-  function notice(kind, text) {
-    return el("p", { class: "notice " + kind, role: "status", text });
-  }
-
-  /* A table whose cells carry the name of their column, so that a narrow
-     screen can show each row as a labelled list. `columns` holds
-     [label, class] pairs and a cell is text, a node or a list of nodes. */
-  function tableRow(columns, cells) {
-    return el(
-      "tr",
-      {},
-      cells.map((content, index) => {
-        const [label, kind] = columns[index];
-        const props = { class: kind, "data-label": label || null };
-        return typeof content === "string"
-          ? el("td", { ...props, text: content })
-          : el("td", props, content);
-      }),
-    );
-  }
-
-  function table(columns, rows) {
-    return el(
-      "div",
-      { class: "scroll" },
-      el(
-        "table",
-        { class: "stack" },
-        el(
-          "thead",
-          {},
-          el(
-            "tr",
-            {},
-            columns.map(([label, kind]) => el("th", { class: kind, text: label })),
-          ),
-        ),
-        el("tbody", {}, rows),
-      ),
-    );
-  }
-
-  /* ---------------------------------------------------------------- */
-  /* Public status page                                                */
-  /* ---------------------------------------------------------------- */
-
-  const PUBLIC_STATUS = {
-    operational: ["ok", "Operational"],
-    degraded: ["warn", "Degraded"],
-    outage: ["bad", "Outage"],
-    maintenance: ["info", "Maintenance"],
-    unknown: ["", "No data"],
-  };
-
-  const PUBLIC_BANNER = {
-    operational: "All services are operational",
-    degraded: "Some services are degraded",
-    outage: "Some services are down",
-    maintenance: "Some services are under maintenance",
-    unknown: "Current status is not known",
-  };
-
-  function publicService(firstDay, monitor) {
-    const [kind, label] = PUBLIC_STATUS[monitor.status] || PUBLIC_STATUS.unknown;
-    const days = Array.isArray(monitor.dailyUptime) ? monitor.dailyUptime.length : 0;
-    return el(
-      "div",
-      { class: "service" },
-      el(
-        "div",
-        { class: "row" },
-        el("strong", { class: "grow", text: monitor.name }),
-        el("span", { class: "pill " + kind, text: label }),
-      ),
-      bars(firstDay, monitor.dailyUptime),
-      el(
-        "div",
-        { class: "legend small muted" },
-        el("span", { class: "wide", text: days + " days ago" }),
-        el("span", { class: "narrow", text: Math.min(days, 30) + " days ago" }),
-        el("span", {
-          class: "num",
-          text: percent(monitor.uptime && monitor.uptime["90d"]) + " over 90 days",
-        }),
-        el("span", { text: "Today" }),
-      ),
-    );
-  }
-
-  function renderPublic(data, failure) {
-    const title = (data && data.title) || document.title;
-    const children = [el("div", { class: "topbar" }, el("h1", { class: "grow", text: title }))];
-    if (failure) children.push(notice("warn", failure));
-    if (data) {
-      const overall = PUBLIC_STATUS[data.status] ? data.status : "unknown";
-      children.push(
-        el("div", {
-          class: "banner " + PUBLIC_STATUS[overall][0],
-          role: "status",
-          text: PUBLIC_BANNER[overall],
-        }),
-      );
-      const groups = Array.isArray(data.groups) ? data.groups : [];
-      if (groups.length === 0) {
-        children.push(
-          el(
-            "section",
-            { class: "card" },
-            el("p", { class: "empty", text: "No services are published on this page." }),
-          ),
-        );
-      }
-      for (const group of groups) {
-        children.push(
-          el(
-            "section",
-            { class: "card" },
-            el("header", {}, el("h2", { text: group.name })),
-            group.monitors.map((monitor) => publicService(data.firstDay, monitor)),
-          ),
-        );
-      }
-      children.push(
-        el("footer", {
-          text:
-            "Updated " +
-            clock(data.generatedAt) +
-            ". Uptime is the share of checks that passed. Each bar is one UTC day.",
-        }),
-      );
-    }
-    replace(app, children);
-  }
-
-  async function loadPublic(previous) {
-    let data = previous;
-    let failure = null;
-    try {
-      const response = await fetch("/v1/public/status", { credentials: "omit" });
-      if (response.ok) data = await response.json();
-      else if (response.status === 404) {
-        data = null;
-        failure = "The status page is not enabled on this server.";
-      } else failure = "The status could not be loaded. This page retries every minute.";
-    } catch {
-      failure = "The status could not be loaded. This page retries every minute.";
-    }
-    renderPublic(data, failure);
-    return data;
-  }
-
-  async function startPublic() {
-    let data = await loadPublic(null);
-    setInterval(async () => {
-      if (!document.hidden) data = await loadPublic(data);
-    }, 60000);
-  }
+  const {
+    DAY,
+    TOKEN_KEY,
+    view,
+    app,
+    el,
+    replace,
+    percent,
+    duration,
+    countPhrase,
+    ago,
+    clock,
+    utcDate,
+    latency,
+    deliveryWords,
+    checkTypes,
+    typePicker,
+    explain,
+    explainNode,
+    svgEl,
+    latencyChart,
+    uptimeChart,
+    bars,
+    notice,
+    tableRow,
+    table,
+  } = document.watchdogUi;
 
   /* ---------------------------------------------------------------- */
   /* Operator dashboard                                                */
@@ -563,6 +97,10 @@
   const state = {
     token: "",
     signInError: "",
+    signingIn: false,
+    tokenVisible: false,
+    publicStatus: false,
+    settingsSection: "services",
     operator: true,
     overview: null,
     daily: {},
@@ -570,6 +108,8 @@
     openIncidents: [],
     closedIncidents: [],
     failed: [],
+    dismissed: [],
+    failedCounts: { active: 0, dismissed: 0 },
     deliveries: [],
     expanded: {},
     detail: {},
@@ -590,6 +130,7 @@
       note: "",
       archiveText: "",
       draft: {},
+      fieldErrors: {},
       error: "",
       rosterPhase: "",
     },
@@ -598,6 +139,11 @@
     monitorFilterKind: "all",
     incidentFilter: "all",
     confirm: null,
+    confirmReturn: "",
+    focusHeading: false,
+    undoIds: [],
+    dismissPick: {},
+    alertReady: {},
     maintenanceNote: {},
     system: null,
     deliveryFilter: "all",
@@ -626,7 +172,7 @@
     ["security", "Security"],
     ["notifications", "Notifications"],
     ["system", "System"],
-    ["admin", "Admin"],
+    ["settings", "Settings"],
   ];
 
   function currentRoute() {
@@ -636,11 +182,17 @@
     const query = queryAt === -1 ? "" : raw.slice(queryAt + 1);
     const parts = path.split("/").filter(Boolean);
     const tab = parts[0] || "overview";
-    const allowed = DASHBOARD_TABS.some(([id]) => id === tab);
+    const allowed = DASHBOARD_TABS.some(([id]) => id === tab) || tab === "admin";
     const params = new URLSearchParams(query);
     return {
-      tab: allowed ? tab : "overview",
-      monitorId: parts[1] || "",
+      tab: !allowed ? "overview" : tab === "admin" ? "settings" : tab,
+      monitorId: tab === "settings" || tab === "admin" ? "" : parts[1] || "",
+      settingsSection:
+        tab === "admin"
+          ? "alerts"
+          : ["services", "alerts", "credentials", "installation", "history"].indexOf(parts[1]) >= 0
+            ? parts[1]
+            : "services",
       state: params.get("state") || "",
       q: params.get("q") || "",
     };
@@ -661,6 +213,11 @@
       if (!state.detail[route.monitorId]) loadDetail(route.monitorId);
     }
     if (route.tab === "system") loadSystem();
+    if (route.tab === "settings") {
+      state.settingsSection = route.settingsSection;
+      loadInstallation();
+      if (route.settingsSection === "alerts") loadAlertReadiness();
+    }
   }
 
   function focusMonitorRow(monitorId) {
@@ -675,11 +232,17 @@
     if (!monitorId && filter && filter !== "all") suffix += "?state=" + filter;
     location.hash = tab + suffix;
     syncRoute();
+    state.focusHeading = true;
     render();
     if (monitorId) focusMonitorRow(monitorId);
   }
 
   function askConfirm(title, body, label, action) {
+    const active = document.activeElement;
+    if (active && app.contains(active)) {
+      if (!active.dataset.key) active.setAttribute("data-key", "confirm-return");
+      state.confirmReturn = active.dataset.key || "confirm-return";
+    }
     state.confirm = { title: title, body: body, label: label, action: action };
     render();
   }
@@ -731,6 +294,8 @@
       openIncidents: [],
       closedIncidents: [],
       failed: [],
+      dismissed: [],
+      failedCounts: { active: 0, dismissed: 0 },
       deliveries: [],
       expanded: {},
       detail: {},
@@ -749,6 +314,7 @@
       note: "",
       archiveText: "",
       draft: {},
+      fieldErrors: {},
       error: "",
       rosterPhase: "",
     };
@@ -763,7 +329,7 @@
       const wantDaily = withDaily || state.refreshes % DAILY_EVERY === 0;
       const overview = await api("/v1/monitors" + (wantDaily ? "?days=90" : ""));
       if (overview.status === 401) {
-        signOut("That token was not accepted.");
+        signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
         return;
       }
       if (overview.status === 503 && overview.data.error === "not_configured") {
@@ -790,10 +356,11 @@
       /* The read token cannot ask for the rest. */
       state.operator = overview.data.operator === true;
       if (state.operator) {
-        const [open, closed, failed, deliveries] = await Promise.all([
+        const [open, closed, failed, dismissed, deliveries] = await Promise.all([
           api("/v1/incidents?status=open&limit=100"),
           api("/v1/incidents?status=closed&limit=20"),
           api("/v1/outbox/failed"),
+          api("/v1/outbox/failed?dismissed=true"),
           api("/v1/outbox/evidence"),
         ]);
         const partial = [];
@@ -801,8 +368,14 @@
         else if (state.openIncidents.length) partial.push("open incidents");
         if (closed.ok) state.closedIncidents = closed.data.incidents || [];
         else if (state.closedIncidents.length) partial.push("closed incidents");
-        if (failed.ok) state.failed = failed.data.alerts || [];
-        else if (state.failed.length) partial.push("delivery failures");
+        if (failed.ok) {
+          state.failed = failed.data.alerts || [];
+          state.failedCounts = {
+            active: failed.data.active || 0,
+            dismissed: failed.data.dismissed || 0,
+          };
+        } else if (state.failed.length) partial.push("delivery failures");
+        if (dismissed.ok) state.dismissed = dismissed.data.alerts || [];
         if (deliveries.ok) state.deliveries = deliveries.data.deliveries || [];
         else if (state.deliveries.length) partial.push("delivery evidence");
         if (partial.length) {
@@ -812,13 +385,21 @@
             "). Showing the last result.";
         }
         await loadManage();
+        if (state.tab === "settings" && state.settingsSection === "alerts") {
+          await loadAlertReadiness();
+        }
       }
       if (state.tab === "system") await loadSystem(true);
       if (withDaily) Object.keys(state.expanded).forEach((id) => loadDetail(id));
     } catch {
+      if (!state.overview) {
+        signOut("The server could not be reached. Nothing was signed in.");
+        return;
+      }
       state.loadError = "The server could not be reached. Showing the last result.";
     } finally {
       state.busy = false;
+      state.signingIn = false;
       render();
     }
   }
@@ -896,6 +477,13 @@
   }
 
   /* A test alert is stored under `test-` and its project id. */
+  function projectName(id) {
+    const project = ((state.overview && state.overview.projects) || []).find(
+      (item) => item.id === id,
+    );
+    return project ? project.name : id || "";
+  }
+
   function monitorName(id) {
     const overview = state.overview || { monitors: [], projects: [] };
     const monitor = overview.monitors.find((item) => item.id === id);
@@ -905,21 +493,24 @@
   }
 
   async function act(label, done, path, body) {
-    if (state.acting) return;
+    if (state.acting) return false;
     state.acting = true;
     state.message = null;
     render();
+    let ok = false;
     try {
       const result = await api(path, { method: "POST", body });
+      ok = result.ok;
       if (result.status === 401) {
         state.message = ["bad", label + " needs the operator token."];
       } else if (result.ok) {
         state.message = ["ok", done];
+        if (path.indexOf("/ack") !== -1) {
+          const id = path.split("/").slice(-2)[0];
+          state.undoIds = [decodeURIComponent(id)];
+        }
       } else {
-        state.message = [
-          "bad",
-          label + " failed: " + (result.data.error || "HTTP " + result.status) + ".",
-        ];
+        state.message = ["bad", label + " failed: ", result.data.error || "HTTP " + result.status];
       }
     } catch {
       state.message = ["bad", label + " failed: the server could not be reached."];
@@ -937,6 +528,7 @@
       state.acting = false;
       render();
     }
+    return ok;
   }
 
   function testOutcome(id, delivery) {
@@ -1021,6 +613,7 @@
               }
               state.token = token;
               state.signInError = "";
+              state.signingIn = true;
               storeToken(token);
               refresh(true);
             },
@@ -1028,19 +621,35 @@
           el(
             "label",
             { class: "field" },
-            "Operator or read token",
+            "Operator token or read token",
             el("input", {
-              type: "password",
+              type: state.tokenVisible ? "text" : "password",
               name: "token",
-              autocomplete: "off",
+              autocomplete: "current-password",
               required: true,
               spellcheck: "false",
             }),
           ),
-          el("button", { class: "primary", type: "submit", text: "Sign in" }),
+          el("button", {
+            type: "button",
+            text: state.tokenVisible ? "Hide token" : "Show token",
+            onclick: () => {
+              state.tokenVisible = !state.tokenVisible;
+              render();
+            },
+          }),
+          el("button", {
+            class: "primary",
+            type: "submit",
+            disabled: state.signingIn,
+            text: state.signingIn ? "Signing in" : "Sign in",
+          }),
+          state.publicStatus
+            ? el("p", { class: "small" }, el("a", { href: "/status", text: "Public status" }))
+            : null,
           el("p", {
             class: "small muted",
-            text: "The token stays in this tab until you sign out or close it, and is sent only to this server.",
+            text: "Paste OPERATOR_TOKEN, or STATUS_READ_TOKEN for a read-only view. It stays in this tab until you sign out or close it, and is sent only to this server.",
           }),
         ),
       ),
@@ -1892,7 +1501,9 @@
                 return el(
                   "div",
                   { class: "exception" },
-                  el("strong", { text: project.projectId || project.name || "Project" }),
+                  el("strong", {
+                    text: projectName(project.projectId) || project.name || "Project",
+                  }),
                   sample ? el("p", { class: "small muted", text: sample }) : null,
                   deliveries.length === 0
                     ? el("p", {
@@ -1934,9 +1545,13 @@
                     class: "small muted",
                     text:
                       "Last heartbeat " +
-                      ago(monitor.heartbeat.receivedAt, now) +
+                      (typeof monitor.heartbeat.receivedAt === "number"
+                        ? ago(monitor.heartbeat.receivedAt, now)
+                        : "not received yet") +
                       ". Progress changed " +
-                      ago(monitor.heartbeat.progressChangedAt, now) +
+                      (typeof monitor.heartbeat.progressChangedAt === "number"
+                        ? ago(monitor.heartbeat.progressChangedAt, now)
+                        : "not received yet") +
                       ".",
                   }),
                 ),
@@ -2152,10 +1767,7 @@
       rows.map((row) =>
         el("span", {
           class: "pill " + deliveryRowKind(row),
-          text:
-            row.destination +
-            ": " +
-            ((row.words || []).map(wordLabel).join(", ") || row.state || "unknown"),
+          text: row.destination + ": " + deliveryWords(row.words, row.state),
         }),
       ),
     );
@@ -2294,19 +1906,23 @@
     const seen = {};
     for (const alert of state.failed) failedIds[alert.id] = alert;
     for (const row of state.deliveries) seen[row.id] = true;
-    const orphans = state.failed
-      .filter((alert) => !seen[alert.id])
+    const orphans = (state.deliveryFilter === "dismissed" ? state.dismissed : state.failed)
+      .filter((alert) => state.deliveryFilter === "dismissed" || !seen[alert.id])
       .map((alert) => ({
         id: alert.id,
         monitorId: alert.monitorId,
         destination: alert.destination,
-        state: "failed",
+        state: state.deliveryFilter === "dismissed" ? "dismissed" : "failed",
         words: ["failed"],
-        updatedAt: 0,
+        updatedAt: alert.updatedAt || 0,
+        lastError: alert.lastError || "",
+        attemptCount: alert.attemptCount || 0,
+        incidentId: alert.incidentId || "",
       }));
-    const sorted = state.deliveries
-      .concat(orphans)
-      .filter(deliveryVisible)
+    const sorted = (
+      state.deliveryFilter === "dismissed" ? orphans : state.deliveries.concat(orphans)
+    )
+      .filter((row) => state.deliveryFilter === "dismissed" || deliveryVisible(row))
       .sort((left, right) => (right.updatedAt || 0) - (left.updatedAt || 0));
     return el(
       "section",
@@ -2321,7 +1937,8 @@
           [
             ["all", "All"],
             ["problem", "Needs attention"],
-            ["accepted", "Accepted"],
+            ["accepted", "Delivered or in progress"],
+            ["dismissed", "Dismissed"],
           ].map(([id, label]) =>
             el("button", {
               type: "button",
@@ -2338,23 +1955,99 @@
       ),
       el("p", {
         class: "small muted body-pad",
-        text: "Stored delivery words for each destination. Queued and retrying rows still need a successful hand-off. Relay acceptance is not phone delivery.",
+        text: "Stored delivery words for each destination. Queued and retrying rows still need a successful hand-off. Relay acceptance is not phone delivery. Dismissed failures leave the badge and are removed 30 days after they failed.",
       }),
+      el(
+        "div",
+        { class: "row" },
+        el("button", {
+          type: "button",
+          text: "Dismiss failures older than 7 days",
+          disabled: state.acting,
+          onclick: () => {
+            const cutoff = Date.now() - 7 * 86400000;
+            const older = state.failed.filter((alert) => (alert.updatedAt || 0) <= cutoff);
+            askConfirm(
+              "Dismiss old failures",
+              older.length +
+                " failure" +
+                (older.length === 1 ? "" : "s") +
+                " older than 7 days leave the badge. They stay under Dismissed and can be restored.",
+              "Dismiss old failures",
+              async () => {
+                const ids = older.map((alert) => alert.id);
+                const done = await act(
+                  "Dismiss",
+                  "Old failures dismissed.",
+                  "/v1/outbox/failed/dismiss",
+                  { olderThanDays: 7 },
+                );
+                if (done) state.undoIds = ids;
+              },
+            );
+          },
+        }),
+        el("button", {
+          type: "button",
+          text: "Dismiss selected",
+          disabled: state.acting,
+          onclick: () => {
+            const ids = Object.keys(state.dismissPick).filter((id) => state.dismissPick[id]);
+            if (ids.length === 0) return;
+            askConfirm(
+              "Dismiss selected failures",
+              ids.length +
+                " selected failure" +
+                (ids.length === 1 ? "" : "s") +
+                " leave the badge. They stay under Dismissed and can be restored.",
+              "Dismiss selected",
+              async () => {
+                for (const id of ids) {
+                  await act(
+                    "Dismiss",
+                    "Selected failures dismissed.",
+                    "/v1/outbox/" + encodeURIComponent(id) + "/ack",
+                  );
+                }
+                state.undoIds = ids;
+                state.dismissPick = {};
+              },
+            );
+          },
+        }),
+      ),
       sorted.length === 0
         ? el("p", { class: "empty", text: "No delivery is stored in the outbox." })
         : el(
             "div",
             { class: "body delivery-list" },
             sorted.map((row) => {
-              const meta =
-                (row.destination || "destination") +
-                (typeof row.updatedAt === "number" ? " \u00b7 " + clock(row.updatedAt) : "");
+              const failed = failedIds[row.id];
+              const reason = row.lastError || (failed && failed.lastError) || "";
+              const attempts = row.attemptCount || (failed && failed.attemptCount) || 0;
+              const updated = row.updatedAt || 0;
+              const daysLeft = updated
+                ? Math.max(0, 30 - Math.floor((Date.now() - updated) / 86400000))
+                : 30;
+              const incidentId = row.incidentId || (failed && failed.incidentId) || "";
+              const closed = state.closedIncidents.some((item) => item.id === incidentId);
+              const old = updated && Date.now() - updated > 86400000 && closed;
               return el(
                 "div",
-                { class: "delivery-row" },
+                { class: "delivery-row" + (old ? " muted" : "") },
+                row.state === "failed"
+                  ? el("input", {
+                      type: "checkbox",
+                      "aria-label": "Select " + monitorName(row.monitorId),
+                      checked: state.dismissPick[row.id] ? true : false,
+                      onchange: (event) => {
+                        state.dismissPick[row.id] = event.target.checked;
+                      },
+                    })
+                  : null,
                 el("span", {
                   class: "pill " + deliveryRowKind(row),
-                  text: (row.words || []).map(wordLabel).join(", ") || row.state || "unknown",
+                  text: deliveryWords(row.words, row.state),
                 }),
                 el(
                   "div",
@@ -2365,22 +2058,67 @@
                     text: monitorName(row.monitorId),
                     onclick: () => navigate("monitors", row.monitorId),
                   }),
-                  el("span", { class: "muted", text: " \u00b7 " + meta }),
+                  el(
+                    "div",
+                    { class: "delivery-facts muted" },
+                    el("span", { text: row.destination || "destination" }),
+                    updated ? el("span", { text: clock(updated) }) : null,
+                    attempts
+                      ? el("span", {
+                          text: attempts === 1 ? "1 attempt" : attempts + " attempts",
+                        })
+                      : null,
+                    row.state === "failed" || row.state === "dismissed"
+                      ? el("span", {
+                          text: "Removed automatically in " + daysLeft + " days",
+                        })
+                      : null,
+                    reason ? el("span", { class: "delivery-reason", text: explain(reason) }) : null,
+                  ),
                 ),
-                failedIds[row.id]
-                  ? el("button", {
-                      type: "button",
-                      "data-key": "retry:" + row.id,
-                      text: "Retry",
-                      disabled: state.acting,
-                      onclick: () =>
-                        act(
-                          "Retry",
-                          "Alert queued again. It returns to this list if delivery fails again.",
-                          "/v1/outbox/" + encodeURIComponent(row.id) + "/retry",
-                        ),
-                    })
-                  : null,
+                row.state === "dismissed"
+                  ? rowActions([
+                      el("button", {
+                        type: "button",
+                        "data-key": "restore:" + row.id,
+                        text: "Restore",
+                        disabled: state.acting,
+                        onclick: () =>
+                          act(
+                            "Restore",
+                            "The failure is back in Needs attention.",
+                            "/v1/outbox/" + encodeURIComponent(row.id) + "/restore",
+                          ),
+                      }),
+                    ])
+                  : failedIds[row.id]
+                    ? rowActions([
+                        el("button", {
+                          type: "button",
+                          "data-key": "retry:" + row.id,
+                          text: "Retry",
+                          disabled: state.acting,
+                          onclick: () =>
+                            act(
+                              "Retry",
+                              "Alert queued again. It returns to this list if delivery fails again.",
+                              "/v1/outbox/" + encodeURIComponent(row.id) + "/retry",
+                            ),
+                        }),
+                        el("button", {
+                          type: "button",
+                          "data-key": "dismiss:" + row.id,
+                          text: "Dismiss",
+                          disabled: state.acting,
+                          onclick: () =>
+                            act(
+                              "Dismiss",
+                              "Dismissed. It stays under Dismissed and is removed 30 days after it failed.",
+                              "/v1/outbox/" + encodeURIComponent(row.id) + "/ack",
+                            ),
+                        }),
+                      ])
+                    : null,
               );
             }),
           ),
@@ -2575,6 +2313,40 @@
     );
   }
 
+  function alertProjects() {
+    const layer =
+      state.manage.layer && Array.isArray(state.manage.layer.projects)
+        ? state.manage.layer.projects
+        : [];
+    const seen = {};
+    const projects = [];
+    for (const project of layer) {
+      seen[project.id] = true;
+      projects.push(project);
+    }
+    const overview = (state.overview && state.overview.projects) || [];
+    for (const project of overview) {
+      if (!seen[project.id]) projects.push(project);
+    }
+    return projects;
+  }
+
+  async function loadAlertReadiness() {
+    const projects = alertProjects();
+    const next = {};
+    for (const project of projects) {
+      try {
+        const result = await api(
+          "/v1/operator/onboarding?project=" + encodeURIComponent(project.id),
+        );
+        if (result.ok) next[project.id] = result.data;
+      } catch {
+        /* The alerts card says readiness could not be read. */
+      }
+    }
+    state.alertReady = next;
+  }
+
   async function loadManage() {
     try {
       const [catalog, revisions, credentials] = await Promise.all([
@@ -2698,15 +2470,19 @@
     try {
       const result = await operatorWrite(path, body);
       if (result.status === 401) state.manage.note = "That action needs the operator token.";
-      else if (result.ok) state.manage.note = done;
-      else if (!state.manage.note) {
+      else if (result.ok) {
+        state.manage.note = done;
+        state.manage.noteKind = "ok";
+      } else if (!state.manage.note) {
         state.manage.note = (result.data && result.data.error) || "The change was rejected.";
+        state.manage.noteKind = "bad";
       }
     } catch {
       state.manage.note = "The server could not be reached.";
     }
     try {
       await refresh(false);
+      if (path === "/v1/operator/settings") await loadInstallation();
     } finally {
       state.acting = false;
       render();
@@ -2754,20 +2530,63 @@
     );
   }
 
+  function manageProblem(key, raw) {
+    const text = (raw || "").trim();
+    if (!text) return "";
+    if (key === "monitorId" && !/^[a-z][a-z0-9-]{0,63}$/.test(text)) {
+      return "A monitor id starts with a letter and then uses lowercase letters, digits and hyphens.";
+    }
+    if (key === "monitorUrl" && text.indexOf("https:" + "//") !== 0) {
+      return "The address has to use HTTPS.";
+    }
+    if (key === "monitorInterval") {
+      const parsed = Number(text);
+      if (!Number.isFinite(parsed) || parsed < 60 || parsed > 86400) {
+        return "The interval is 60 to 86400 seconds.";
+      }
+    }
+    if (key === "monitorFailure" || key === "monitorRecovery") {
+      const parsed = Number(text);
+      if (!Number.isFinite(parsed) || parsed < 1 || parsed > 10) {
+        return "Enter a whole number from 1 to 10.";
+      }
+    }
+    return "";
+  }
+
+  function manageNote() {
+    if (!state.manage.note) return null;
+    return notice(state.manage.noteKind || "warn", explainNode(state.manage.note));
+  }
+
   function manageField(key, label) {
+    const problem = (state.manage.fieldErrors && state.manage.fieldErrors[key]) || "";
+    const id = "manage-" + key;
     return el(
       "label",
-      { class: "field" },
+      { class: "field", for: id },
       label,
       el("input", {
+        id: id,
         "data-key": "manage:" + key,
         type: "text",
         autocomplete: "off",
         value: state.manage.draft[key] || "",
+        "aria-invalid": problem ? "true" : "false",
+        "aria-describedby": problem ? id + "-error" : "",
         oninput: (event) => {
           state.manage.draft[key] = event.target.value;
+          const previous = (state.manage.fieldErrors && state.manage.fieldErrors[key]) || "";
+          const next = manageProblem(key, event.target.value);
+          if (!state.manage.fieldErrors) state.manage.fieldErrors = {};
+          if (next) state.manage.fieldErrors[key] = next;
+          else delete state.manage.fieldErrors[key];
+          if (next !== previous) render();
         },
       }),
+      problem
+        ? el("span", { id: id + "-error", class: "small", role: "alert", text: problem })
+        : null,
     );
   }
 
@@ -2795,184 +2614,594 @@
     render();
   }
 
-  function manageCard() {
-    const layer = state.manage.layer || { projects: [], monitors: [], removedMonitors: [] };
-    const projects = Array.isArray(layer.projects) ? layer.projects : [];
-    const monitors = Array.isArray(layer.monitors) ? layer.monitors : [];
-    const removed = Array.isArray(layer.removedMonitors) ? layer.removedMonitors : [];
-    const draft = state.manage.draft;
+  async function loadInstallation() {
+    if (!state.token || state.installationLoading) return;
+    state.installationLoading = true;
+    try {
+      const result = await api("/v1/operator/settings");
+      if (result.ok) state.installation = result.data;
+    } catch {
+      /* The settings card says it could not be read. */
+    }
+    state.installationLoading = false;
+    render();
+  }
+
+  function switchButton(name, label, current) {
+    const next = !current.effective;
+    return el("button", {
+      type: "button",
+      class: current.effective ? "" : "danger",
+      text: current.effective ? "Turn " + label + " off" : "Turn " + label + " on",
+      disabled: state.acting || (!current.environment && next),
+      onclick: () => {
+        const body = {};
+        body[name] = next;
+        askConfirm(
+          (next ? "Turn on " : "Turn off ") + label,
+          next
+            ? "The page allows " + label + ". The server setting can still force them off."
+            : "The page turns " +
+                label +
+                " off until you turn them on again. This is a catalog revision.",
+          next ? "Turn on" : "Turn off",
+          () =>
+            manageChange(
+              "/v1/operator/settings",
+              body,
+              label + (next ? " allowed by the page." : " turned off from the page."),
+            ),
+        );
+      },
+    });
+  }
+
+  function installationCard() {
+    const view = state.installation;
+    if (!view) {
+      return el(
+        "section",
+        { class: "card" },
+        el("header", {}, el("h2", { id: "section-heading", tabindex: "-1", text: "Installation" })),
+        el("p", { class: "empty", text: "Reading installation settings\u2026" }),
+      );
+    }
+    const rows = Array.isArray(view.settings) ? view.settings : [];
     return el(
       "section",
       { class: "card" },
-      el("header", {}, el("h2", { text: "Catalog" })),
-      el("p", {
-        class: "small muted",
-        text: "Ordinary checks stay paused until the recipient has joined and a push token is ready. Resume is refused until then. A conflict reloads the current revision and tries once.",
-      }),
-      state.manage.error
-        ? notice(
-            "warn",
-            state.manage.error === "seal_unconfigured"
-              ? "The catalog seal key is not configured, so projects and credentials cannot be read or changed."
-              : "The catalog could not be read (" + state.manage.error + ").",
-          )
-        : null,
-      state.manage.note ? notice("warn", state.manage.note) : null,
-      projects.length === 0
-        ? el("p", { class: "empty", text: "No operator project is saved." })
-        : projects.map((project) =>
-            el("div", {
-              class: "small",
-              text: project.name + " \u00b7 " + project.id,
+      el("header", {}, el("h2", { id: "section-heading", tabindex: "-1", text: "Installation" })),
+      el(
+        "div",
+        { class: "body" },
+        el("p", {
+          class: "small",
+          text:
+            "Runtime " +
+            (view.runtime || "unknown") +
+            ". Version " +
+            (view.version || "unspecified") +
+            ". Failed alerts are kept " +
+            ((view.retention && view.retention.failedAlertDays) || 30) +
+            " days. Closed incidents are kept " +
+            ((view.retention && view.retention.closedIncidentDays) || 90) +
+            " days.",
+        }),
+        el("p", {
+          class: "small",
+          text:
+            "Checks are " +
+            (view.checks.effective ? "on" : "off") +
+            ". The server " +
+            (view.checks.environment ? "allows" : "forces off") +
+            " checks through WATCHDOG_ENABLED.",
+        }),
+        switchButton("checks", "checks", view.checks),
+        el("p", {
+          class: "small",
+          text:
+            "Alerts are " +
+            (view.alerts.effective ? "on" : "off") +
+            ". The server " +
+            (view.alerts.environment ? "allows" : "forces off") +
+            " alerts through ALERTS_ENABLED.",
+        }),
+        switchButton("alerts", "alerts", view.alerts),
+        el("h3", { text: "Read-only settings" }),
+        rows.length === 0
+          ? el("p", { class: "empty", text: "No setting list was returned." })
+          : table(
+              [
+                ["Setting", "mono"],
+                ["Value", ""],
+                ["Source", ""],
+              ],
+              rows.map((row) =>
+                tableRow(
+                  [
+                    ["Setting", "mono"],
+                    ["Value", ""],
+                    ["Source", ""],
+                  ],
+                  [row.name, row.value, row.source],
+                ),
+              ),
+            ),
+      ),
+    );
+  }
+
+  function rowActions(buttons) {
+    return [
+      el("span", { class: "row-actions" }, buttons),
+      el("details", { class: "row-menu" }, el("summary", { text: "Actions" }), buttons),
+    ];
+  }
+
+  function monitorPaused(id) {
+    const layer = state.manage.layer || {};
+    const paused = Array.isArray(layer.paused) ? layer.paused : [];
+    if (paused.indexOf(id) !== -1) return true;
+    const overview = (state.overview && state.overview.monitors) || [];
+    const live = overview.find((monitor) => monitor.id === id);
+    return live ? live.enabled === false : false;
+  }
+
+  function fillMonitor(monitor) {
+    const draft = state.manage.draft;
+    draft.monitorId = monitor.id || "";
+    draft.monitorProject = monitor.project || "";
+    draft.monitorName = monitor.name || "";
+    draft.monitorKind = monitor.kind || "http";
+    draft.monitorUrl = monitor.url || "";
+    draft.monitorAddress = monitor.address || "";
+    draft.monitorPredicate = monitor.predicate || "";
+    draft.monitorEquals = monitor.predicateEquals || "";
+    draft.monitorBody = monitor.bodyContains || "";
+    draft.monitorStatus = String(monitor.expectedStatus || 200);
+    draft.monitorLatency = String(monitor.maxLatencyMs || 0);
+    draft.monitorRecord = monitor.recordType || "A";
+    draft.monitorExpected = monitor.expected || "";
+    draft.monitorWarn = String(monitor.warnDays || 14);
+    draft.monitorSha = monitor.sha256 || "";
+    draft.monitorProfile = monitor.routingProfile || "";
+    draft.monitorHub = monitor.hubName || "";
+    draft.monitorRegion = monitor.hubRegion || "";
+    draft.monitorInterval = String(monitor.intervalSeconds || 60);
+    draft.monitorFailure = String(monitor.failureThreshold || 2);
+    draft.monitorRecovery = String(monitor.recoveryThreshold || 2);
+    draft.monitorSeverity = monitor.severity || "critical";
+    draft.monitorPublic = monitor.public ? "yes" : "";
+    draft.monitorSecret = "";
+    render();
+  }
+
+  function settingsTypeFields() {
+    const draft = state.manage.draft;
+    const kind = draft.monitorKind || "http";
+    const fields = [];
+    if (
+      kind === "http" ||
+      kind === "http_json" ||
+      kind === "nostr_relay" ||
+      kind === "blossom" ||
+      kind === "lightning" ||
+      kind === "esplora" ||
+      kind === "alby_hub" ||
+      kind === "btcpay"
+    ) {
+      fields.push(manageField("monitorUrl", "HTTPS URL"));
+    }
+    if (kind === "tcp" || kind === "dns" || kind === "tls_expiry" || kind === "electrum") {
+      fields.push(manageField("monitorAddress", kind === "dns" ? "DNS name" : "Host and port"));
+    }
+    if (kind === "http_json") {
+      fields.push(manageField("monitorPredicate", "JSON field, starting with /"));
+      fields.push(manageField("monitorEquals", "Expected value"));
+    }
+    if (kind === "http") {
+      fields.push(manageField("monitorBody", "Text the body must contain"));
+      fields.push(manageField("monitorStatus", "Expected status"));
+      fields.push(manageField("monitorLatency", "Latency limit in milliseconds"));
+    }
+    if (kind === "dns") {
+      fields.push(manageField("monitorRecord", "Record type"));
+      fields.push(manageField("monitorExpected", "Expected answer"));
+    }
+    if (kind === "tls_expiry")
+      fields.push(manageField("monitorWarn", "Warn this many days before expiry"));
+    if (kind === "blossom") fields.push(manageField("monitorSha", "Expected SHA-256 digest"));
+    if (kind === "lightning" || kind === "alby_hub" || kind === "btcpay" || kind === "http") {
+      fields.push(
+        manageField(
+          "monitorSecret",
+          kind === "lightning" ? "Read-only macaroon" : "API key or token",
+        ),
+      );
+    }
+    if (kind === "alby_hub") {
+      fields.push(manageField("monitorProfile", "Routing profile"));
+      fields.push(manageField("monitorHub", "Hub name"));
+      fields.push(manageField("monitorRegion", "Hub region"));
+    }
+    fields.push(manageField("monitorInterval", "Check interval in seconds"));
+    fields.push(manageField("monitorFailure", "Failures before an alert"));
+    fields.push(manageField("monitorRecovery", "Successes before recovery"));
+    return fields;
+  }
+
+  function monitorDraftBody() {
+    const draft = state.manage.draft;
+    const number = (key, fallback) => {
+      const parsed = Number((draft[key] || "").trim());
+      return Number.isFinite(parsed) ? Math.trunc(parsed) : fallback;
+    };
+    return {
+      id: (draft.monitorId || "").trim(),
+      project: (draft.monitorProject || "").trim(),
+      name: (draft.monitorName || "").trim(),
+      url: (draft.monitorUrl || "").trim(),
+      kind: (draft.monitorKind || "http").trim(),
+      address: (draft.monitorAddress || "").trim(),
+      predicate: (draft.monitorPredicate || "").trim(),
+      predicateEquals: (draft.monitorEquals || "").trim(),
+      bodyContains: (draft.monitorBody || "").trim(),
+      expectedStatus: number("monitorStatus", 200),
+      maxLatencyMs: number("monitorLatency", 0),
+      recordType: (draft.monitorRecord || "A").trim(),
+      expected: (draft.monitorExpected || "").trim(),
+      warnDays: number("monitorWarn", 14),
+      sha256: (draft.monitorSha || "").trim(),
+      secret: (draft.monitorSecret || "").trim(),
+      routingProfile: (draft.monitorProfile || "").trim(),
+      hubName: (draft.monitorHub || "").trim(),
+      hubRegion: (draft.monitorRegion || "").trim(),
+      intervalSeconds: number("monitorInterval", 60),
+      failureThreshold: number("monitorFailure", 2),
+      recoveryThreshold: number("monitorRecovery", 2),
+      thresholdsSet: true,
+      severity: (draft.monitorSeverity || "critical").trim(),
+      public: draft.monitorPublic === "yes",
+    };
+  }
+
+  function servicesCard() {
+    const layer = state.manage.layer || { projects: [], monitors: [] };
+    const projects = Array.isArray(layer.projects) ? layer.projects : [];
+    const monitors = Array.isArray(layer.monitors) ? layer.monitors : [];
+    const overview = (state.overview && state.overview.monitors) || [];
+    const draft = state.manage.draft;
+    const builtIn = overview.filter((monitor) => !monitors.some((row) => row.id === monitor.id));
+    const types = state.installation ? checkTypes(state.installation.runtime === "cloudflare") : [];
+    let kind = draft.monitorKind || "http";
+    if (!types.some((item) => item[0] === kind)) {
+      kind = "http";
+      draft.monitorKind = "http";
+    }
+    return el(
+      "section",
+      { class: "card" },
+      el("header", {}, el("h2", { id: "section-heading", tabindex: "-1", text: "Services" })),
+      manageNote(),
+      el(
+        "div",
+        { class: "body" },
+        el("p", { class: "small" }, el("a", { href: "/setup", text: "Add a service" })),
+        projects.map((project) =>
+          el(
+            "div",
+            {},
+            el(
+              "div",
+              { class: "row" },
+              el("h3", { class: "grow", text: project.name }),
+              rowActions([
+                el("button", {
+                  type: "button",
+                  text: "Rename",
+                  disabled: state.acting,
+                  onclick: () =>
+                    manageChange(
+                      "/v1/operator/projects/rename",
+                      {
+                        id: project.id,
+                        name: (draft["rename:" + project.id] || "").trim() || project.name,
+                      },
+                      "Project renamed.",
+                    ),
+                }),
+                el("button", {
+                  type: "button",
+                  class: "danger",
+                  text: "Remove project",
+                  disabled: state.acting,
+                  onclick: () =>
+                    askConfirm(
+                      "Remove " + project.name,
+                      "This removes the project only when it has no monitors.",
+                      "Remove project",
+                      () =>
+                        manageChange(
+                          "/v1/operator/projects/remove",
+                          { id: project.id },
+                          "Project removed.",
+                        ),
+                    ),
+                }),
+              ]),
+            ),
+            manageField("rename:" + project.id, "New name for " + project.name),
+            monitors
+              .filter((monitor) => monitor.project === project.id)
+              .map((monitor) => {
+                const live = overview.find((row) => row.id === monitor.id);
+                const paused = monitorPaused(monitor.id);
+                return el(
+                  "div",
+                  { class: "row" },
+                  el("span", {
+                    class: "grow",
+                    text:
+                      monitor.name +
+                      " · " +
+                      (paused ? "paused" : (live && live.status) || "on") +
+                      " · " +
+                      (monitor.kind || "http") +
+                      " · " +
+                      (monitor.url || monitor.address || "") +
+                      " · every " +
+                      (monitor.intervalSeconds || 60) +
+                      " s",
+                  }),
+                  rowActions([
+                    el("button", {
+                      type: "button",
+                      text: "Edit",
+                      disabled: state.acting,
+                      onclick: () => fillMonitor(monitor),
+                    }),
+                    el("button", {
+                      type: "button",
+                      text: paused ? "Resume" : "Pause",
+                      disabled: state.acting,
+                      onclick: () =>
+                        manageChange(
+                          paused ? "/v1/operator/monitors/resume" : "/v1/operator/monitors/pause",
+                          { id: monitor.id },
+                          paused ? "Monitor resumed." : "Monitor paused.",
+                        ),
+                    }),
+                    el("button", {
+                      type: "button",
+                      class: "danger",
+                      text: "Remove",
+                      disabled: state.acting,
+                      onclick: () =>
+                        askConfirm(
+                          "Remove " + monitor.name,
+                          "Stored checks stay as history.",
+                          "Remove",
+                          () =>
+                            manageChange(
+                              "/v1/operator/monitors/remove",
+                              { id: monitor.id },
+                              "Monitor removed.",
+                            ),
+                        ),
+                    }),
+                  ]),
+                );
+              }),
+          ),
+        ),
+        builtIn.length ? el("h3", { text: "Built-in monitors" }) : null,
+        builtIn.map((monitor) =>
+          el(
+            "div",
+            { class: "row" },
+            el("span", {
+              class: "grow",
+              text:
+                monitor.name +
+                " · built-in · " +
+                (monitor.enabled ? "on" : "paused") +
+                " · " +
+                (monitor.kind || "http"),
+            }),
+            el("button", {
+              type: "button",
+              text: monitor.enabled ? "Pause" : "Resume",
+              disabled: state.acting,
+              onclick: () =>
+                manageChange(
+                  monitor.enabled ? "/v1/operator/monitors/pause" : "/v1/operator/monitors/resume",
+                  { id: monitor.id },
+                  monitor.enabled ? "Monitor paused." : "Monitor resumed.",
+                ),
             }),
           ),
-      el(
-        "div",
-        { class: "row" },
-        manageField("projectId", "Project id"),
-        manageField("projectName", "Project name"),
-        el("button", {
-          type: "button",
-          text: "Save project",
-          disabled: state.acting,
-          onclick: () =>
-            manageChange(
-              "/v1/operator/projects",
-              {
-                id: (draft.projectId || "").trim(),
-                name: (draft.projectName || "").trim(),
-              },
-              "Project saved. An existing project with the same name is left as it is.",
-            ),
-        }),
-      ),
-      monitors.map((monitor) =>
-        el(
-          "div",
-          { class: "row" },
-          el("span", {
-            class: "grow",
-            text: monitor.name + " \u00b7 " + monitor.id + " \u00b7 " + monitor.project,
-          }),
-          el("button", {
-            type: "button",
-            text: "Pause",
-            disabled: state.acting,
-            onclick: () =>
-              manageChange(
-                "/v1/operator/monitors/pause",
-                { id: monitor.id },
-                "Monitor paused. Ordinary checks stay off.",
-              ),
-          }),
-          el("button", {
-            type: "button",
-            text: "Resume",
-            disabled: state.acting,
-            onclick: () =>
-              manageChange(
-                "/v1/operator/monitors/resume",
-                { id: monitor.id },
-                "Monitor resumed. Ordinary checks start on the next cycle.",
-              ),
-          }),
-          el("button", {
-            type: "button",
-            text: "Edit",
-            disabled: state.acting,
-            onclick: () => {
-              draft.monitorId = monitor.id;
-              draft.monitorProject = monitor.project || "";
-              draft.monitorName = monitor.name || "";
-              draft.monitorUrl = monitor.url || "";
-              render();
-            },
-          }),
-          el("button", {
-            type: "button",
-            class: "danger",
-            text: "Remove",
-            disabled: state.acting,
-            onclick: () =>
-              askConfirm(
-                "Remove " + monitor.name,
-                "Stored checks for this id stay available as history. Ordinary checks stop.",
-                "Remove",
-                () =>
-                  manageChange(
-                    "/v1/operator/monitors/remove",
-                    { id: monitor.id },
-                    "Monitor removed. Stored checks for this id stay available as history.",
-                  ),
-              ),
-          }),
         ),
-      ),
-      el(
-        "div",
-        { class: "row" },
+        el("h3", { text: draft.monitorId ? "Edit a monitor" : "Monitor" }),
         manageField("monitorId", "Monitor id"),
         manageProjectField("monitorProject", "Project"),
         manageField("monitorName", "Monitor name"),
-        manageField("monitorUrl", "HTTPS URL"),
+        types.length
+          ? typePicker("manage:monitorKind", kind, types, (next) => {
+              draft.monitorKind = next;
+              render();
+            })
+          : el("p", {
+              class: "small muted",
+              text: "Reading which check types this server can run.",
+            }),
+        settingsTypeFields(),
+        el("button", {
+          type: "button",
+          text: "Try this check",
+          disabled: state.acting,
+          onclick: async () => {
+            const result = await api("/v1/operator/monitors/try", {
+              method: "POST",
+              body: monitorDraftBody(),
+            });
+            state.manage.note = result.ok
+              ? "This check was tried once and was not saved. Result: " +
+                ((result.data && result.data.status) || "unknown") +
+                "."
+              : (result.data && result.data.error) || "The check was not tried.";
+            state.manage.noteKind = result.ok ? "ok" : "bad";
+            render();
+          },
+        }),
         el("button", {
           type: "button",
           text: "Save monitor",
           disabled: state.acting,
           onclick: () => {
-            const id = (draft.monitorId || "").trim();
-            const url = (draft.monitorUrl || "").trim();
-            const secure = "https:" + "//";
-            if (!/^[a-z][a-z0-9-]{0,63}$/.test(id)) {
-              state.manage.note =
-                "A monitor id starts with a letter and then uses lowercase letters, digits and hyphens.";
+            const body = monitorDraftBody();
+            const errors = {};
+            if (!body.id) errors.monitorId = "Enter a monitor id.";
+            else {
+              const idProblem = manageProblem("monitorId", body.id);
+              if (idProblem) errors.monitorId = idProblem;
+            }
+            if (!body.name) errors.monitorName = "Enter a monitor name.";
+            if (!body.project) errors.monitorProject = "Choose a project.";
+            const urlProblem = manageProblem("monitorUrl", body.url);
+            if (urlProblem) errors.monitorUrl = urlProblem;
+            const intervalProblem = manageProblem("monitorInterval", draft.monitorInterval || "");
+            if (intervalProblem) errors.monitorInterval = intervalProblem;
+            const failureProblem = manageProblem("monitorFailure", draft.monitorFailure || "");
+            if (failureProblem) errors.monitorFailure = failureProblem;
+            const recoveryProblem = manageProblem("monitorRecovery", draft.monitorRecovery || "");
+            if (recoveryProblem) errors.monitorRecovery = recoveryProblem;
+            if (Object.keys(errors).length) {
+              state.manage.fieldErrors = errors;
+              state.manage.note = "Fix the marked fields. Nothing was saved.";
+              state.manage.noteKind = "bad";
               render();
               return;
             }
-            if (url && url.indexOf(secure) !== 0) {
-              state.manage.note = "The monitor address has to use HTTPS.";
-              render();
-              return;
-            }
-            const existing = monitors.some((monitor) => monitor.id === id);
+            state.manage.fieldErrors = {};
+            const existing = monitors.some((monitor) => monitor.id === body.id);
             return manageChange(
               existing ? "/v1/operator/monitors/edit" : "/v1/operator/monitors",
-              {
-                id: id,
-                project: (draft.monitorProject || "").trim(),
-                name: (draft.monitorName || "").trim(),
-                url: url,
-              },
-              existing
-                ? "Monitor updated. A paused monitor stays paused."
-                : "Monitor saved and paused until configuration is ready.",
+              body,
+              "Monitor saved.",
             );
           },
         }),
       ),
-      el("h3", { text: "Credentials" }),
-      state.manage.credentials.length === 0
-        ? el("p", { class: "empty", text: "No credential is stored." })
-        : state.manage.credentials.map((row) =>
-            el("div", {
-              class: "small",
-              text:
-                (row.projectId || "") +
-                " \u00b7 " +
-                (row.purpose || "") +
-                " \u00b7 " +
-                (row.usable ? "usable" : "not usable") +
-                " \u00b7 " +
-                (row.id || ""),
-            }),
-          ),
-      el("h3", { text: "Notification route" }),
+    );
+  }
+
+  function channelLine(label, ready, missing, transport, projectId) {
+    return el(
+      "div",
+      { class: "row" },
       el(
         "div",
-        { class: "row" },
+        { class: "grow" },
+        el("span", { text: label }),
+        el("span", {
+          class: "pill " + (ready ? "ok" : "warn"),
+          text: ready ? "Ready" : "Not ready",
+        }),
+        ready
+          ? null
+          : el(
+              "p",
+              { class: "small muted channel-missing" },
+              missing,
+              transport === "nip17" || transport === "marmot"
+                ? [" ", el("a", { href: "/setup", text: "Set up a project" })]
+                : null,
+            ),
+      ),
+      el("button", {
+        type: "button",
+        text: "Send test",
+        disabled: state.acting || !ready,
+        onclick: () => {
+          state.test.projectId = projectId;
+          state.test.transport = transport;
+          sendTest();
+        },
+      }),
+    );
+  }
+
+  function alertsCard() {
+    const layer = state.manage.layer || { projects: [], routes: {} };
+    const projects = alertProjects();
+    const routes = layer.routes || {};
+    const draft = state.manage.draft;
+    return el(
+      "section",
+      { class: "card" },
+      el("header", {}, el("h2", { id: "section-heading", tabindex: "-1", text: "Alerts" })),
+      manageNote(),
+      state.test.result ? notice(state.test.result[0], state.test.result[1]) : null,
+      el(
+        "div",
+        { class: "body" },
+        projects.length === 0
+          ? el("p", { class: "empty", text: "No operator project is saved." })
+          : projects.map((project) => {
+              const route = routes[project.id] || {};
+              const ready = state.alertReady[project.id] || {};
+              const nostrReady = ready.join === "joined" && ready.recipientTokenReady === true;
+              const nostrMissing =
+                ready.join !== "joined"
+                  ? "The recipient has not joined the conversation."
+                  : "The recipient has no push token yet.";
+              return el(
+                "div",
+                {},
+                el("h3", { text: project.name }),
+                channelLine(
+                  route.conversation === "group" ? "Nostr group" : "Nostr direct",
+                  nostrReady,
+                  nostrMissing,
+                  route.conversation === "group" ? "marmot" : "nip17",
+                  project.id,
+                ),
+                channelLine(
+                  "Telegram",
+                  Boolean(route.telegramCredential && route.telegramChat),
+                  !route.telegramCredential
+                    ? "Add a Telegram credential id in the route below."
+                    : "Add a Telegram chat id in the route below.",
+                  "telegram",
+                  project.id,
+                ),
+                channelLine(
+                  "Webhook",
+                  Boolean(route.webhookUrl),
+                  "Add a webhook URL in the route below.",
+                  "webhook",
+                  project.id,
+                ),
+                channelLine(
+                  "Email",
+                  Boolean(route.emailCredential && (route.emailRecipients || []).length),
+                  !route.emailCredential
+                    ? "Add an email credential id in the route below."
+                    : "Add at least one email recipient in the route below.",
+                  "email",
+                  project.id,
+                ),
+              );
+            }),
+        el("h3", { text: "Notification route" }),
         manageProjectField("routeProject", "Project"),
         manageField("recipient", "Recipient public key"),
         manageField("groupName", "Group name"),
+        manageField("webhookUrl", "Webhook URL"),
+        manageField("telegramCredential", "Telegram credential id"),
+        manageField("telegramChat", "Telegram chat id"),
+        manageField("emailCredential", "Email credential id"),
+        manageField("emailRecipients", "Email recipients, comma separated"),
         el(
           "label",
           { class: "small" },
@@ -2998,151 +3227,299 @@
                 recipient: (draft.recipient || "").trim(),
                 conversation: draft.group ? "group" : "direct",
                 groupName: (draft.groupName || "").trim(),
+                webhookUrl: (draft.webhookUrl || "").trim(),
+                telegramCredential: (draft.telegramCredential || "").trim(),
+                telegramChat: (draft.telegramChat || "").trim(),
+                emailCredential: (draft.emailCredential || "").trim(),
+                emailRecipients: (draft.emailRecipients || "")
+                  .split(",")
+                  .map((item) => item.trim())
+                  .filter(Boolean),
               },
               "Notification route saved. Direct conversation is the default.",
             ),
         }),
-      ),
-      el("h3", { text: "Group roster" }),
-      el(
-        "ol",
-        { class: "setup-steps" },
-        ["prepare", "qualified", "committed"].map((phase, index) =>
-          el(
-            "li",
-            {},
-            el("span", {
-              class: "pill " + (state.manage.rosterPhase === phase ? "info" : "plain"),
-              text:
-                index +
-                1 +
-                ". " +
-                (phase === "qualified"
-                  ? "Qualification"
-                  : phase.charAt(0).toUpperCase() + phase.slice(1)),
-            }),
+        el("h3", { text: "Group roster" }),
+        el(
+          "ol",
+          { class: "setup-steps" },
+          ["prepare", "qualified", "committed"].map((phase, index) =>
+            el(
+              "li",
+              {},
+              el("span", {
+                class: "pill " + (state.manage.rosterPhase === phase ? "info" : "plain"),
+                text:
+                  index +
+                  1 +
+                  ". " +
+                  (phase === "qualified"
+                    ? "Qualification"
+                    : phase.charAt(0).toUpperCase() + phase.slice(1)),
+              }),
+            ),
           ),
         ),
-      ),
-      el("p", {
-        class: "small",
-        text: "Prepare opens a new conversation for the whole roster. The current conversation stays active until you commit. A direct conversation is refused. A removed account keeps messages it already decrypted. Saving the notification route does not change the conversation.",
-      }),
-      el(
-        "label",
-        { class: "small" },
-        "Roster, one public key per line",
-        el("textarea", {
-          "data-key": "manage:roster",
-          rows: "4",
-          autocomplete: "off",
-          value: state.manage.draft.roster || "",
-          oninput: (event) => {
-            state.manage.draft.roster = event.target.value;
-          },
+        el("p", {
+          class: "small",
+          text: "Prepare opens a new conversation for the whole roster. The current conversation stays active until you commit. A direct conversation is refused. A removed account keeps messages it already decrypted. Saving the notification route does not change the conversation.",
         }),
-      ),
-      manageField("rosterOperation", "Transition id"),
-      el(
-        "div",
-        { class: "row" },
-        el("button", {
-          type: "button",
-          text: "Prepare",
-          disabled: state.acting,
-          onclick: () => changeRoster("prepare"),
-        }),
-        el("button", {
-          type: "button",
-          text: "Send qualification",
-          disabled: state.acting,
-          onclick: () => changeRoster("test"),
-        }),
-        el("button", {
-          type: "button",
-          class: "danger",
-          text: "Commit",
-          disabled: state.acting,
-          onclick: () =>
-            askConfirm(
-              "Commit the roster",
-              "The new conversation becomes active. A removed account keeps messages it already decrypted.",
-              "Commit",
-              () => changeRoster("commit"),
-            ),
-        }),
-        el("button", {
-          type: "button",
-          text: "Cancel",
-          disabled: state.acting,
-          onclick: () => changeRoster("cancel"),
-        }),
-      ),
-      el("h3", { text: "Revisions" }),
-      state.manage.revisions.length === 0
-        ? el("p", { class: "empty", text: "No catalog revision is stored." })
-        : state.manage.revisions.map((row) =>
-            el(
-              "div",
-              { class: "row" },
-              el("span", {
-                class: "grow",
-                text: "Revision " + row.id + " by " + (row.author || "") + " at " + clock(row.at),
-              }),
-              row.id === state.manage.revision
-                ? el("span", { class: "small muted", text: "current" })
-                : el("button", {
-                    type: "button",
-                    text: "Roll back",
-                    disabled: state.acting,
-                    onclick: () =>
-                      askConfirm(
-                        "Roll back to revision " + row.id,
-                        "The running catalog updates on the next cycle.",
-                        "Roll back",
-                        () =>
-                          manageChange(
-                            "/v1/catalog/rollback",
-                            { revision: row.id },
-                            "Rolled back to revision " +
-                              row.id +
-                              ". The running catalog updates on the next cycle.",
-                          ),
-                      ),
-                  }),
-            ),
-          ),
-      el("h3", { text: "Archived monitor history" }),
-      el("p", {
-        class: "small muted",
-        text: "A removed monitor keeps the checks already stored for its id.",
-      }),
-      removed.map((id) =>
+        el(
+          "label",
+          { class: "small" },
+          "Roster, one public key per line",
+          el("textarea", {
+            "data-key": "manage:roster",
+            rows: "4",
+            autocomplete: "off",
+            value: state.manage.draft.roster || "",
+            oninput: (event) => {
+              state.manage.draft.roster = event.target.value;
+            },
+          }),
+        ),
+        manageField("rosterOperation", "Transition id"),
         el(
           "div",
           { class: "row" },
-          el("span", { class: "mono grow", text: id }),
+          el("button", {
+            type: "button",
+            text: "Prepare",
+            disabled: state.acting,
+            onclick: () => changeRoster("prepare"),
+          }),
+          el("button", {
+            type: "button",
+            text: "Send qualification",
+            disabled: state.acting,
+            onclick: () => changeRoster("test"),
+          }),
+          el("button", {
+            type: "button",
+            class: "danger",
+            text: "Commit",
+            disabled: state.acting,
+            onclick: () =>
+              askConfirm(
+                "Commit the roster",
+                "The new conversation becomes active. A removed account keeps messages it already decrypted.",
+                "Commit",
+                () => changeRoster("commit"),
+              ),
+          }),
+          el("button", {
+            type: "button",
+            text: "Cancel",
+            disabled: state.acting,
+            onclick: () => changeRoster("cancel"),
+          }),
+        ),
+      ),
+    );
+  }
+
+  function historyCard() {
+    const layer = state.manage.layer || { removedMonitors: [] };
+    const removed = Array.isArray(layer.removedMonitors) ? layer.removedMonitors : [];
+    const draft = state.manage.draft;
+    return el(
+      "section",
+      { class: "card" },
+      el("header", {}, el("h2", { id: "section-heading", tabindex: "-1", text: "History" })),
+      manageNote(),
+      el(
+        "div",
+        { class: "body" },
+        el("h3", { text: "Revisions" }),
+        state.manage.revisions.length === 0
+          ? el("p", { class: "empty", text: "No catalog revision is stored." })
+          : state.manage.revisions.map((row) =>
+              el(
+                "div",
+                { class: "row" },
+                el("span", {
+                  class: "grow",
+                  text: "Revision " + row.id + " by " + (row.author || "") + " at " + clock(row.at),
+                }),
+                row.id === state.manage.revision
+                  ? el("span", { class: "small muted", text: "current" })
+                  : el("button", {
+                      type: "button",
+                      text: "Roll back",
+                      disabled: state.acting,
+                      onclick: () =>
+                        askConfirm(
+                          "Roll back to revision " + row.id,
+                          "The running catalog updates on the next cycle.",
+                          "Roll back",
+                          () =>
+                            manageChange(
+                              "/v1/catalog/rollback",
+                              { revision: row.id },
+                              "Rolled back to revision " +
+                                row.id +
+                                ". The running catalog updates on the next cycle.",
+                            ),
+                        ),
+                    }),
+              ),
+            ),
+        el("h3", { text: "Archived monitor history" }),
+        el("p", {
+          class: "small muted",
+          text: "A removed monitor keeps the checks already stored for its id.",
+        }),
+        removed.map((id) =>
+          el(
+            "div",
+            { class: "row" },
+            el("span", { class: "mono grow", text: id }),
+            el("button", {
+              type: "button",
+              text: "Show history",
+              disabled: state.acting,
+              onclick: () => showHistory(id),
+            }),
+          ),
+        ),
+        el(
+          "div",
+          { class: "row" },
+          manageField("archiveId", "Monitor id"),
           el("button", {
             type: "button",
             text: "Show history",
             disabled: state.acting,
-            onclick: () => showHistory(id),
+            onclick: () => showHistory(draft.archiveId),
           }),
         ),
+        state.manage.archiveText ? el("p", { text: state.manage.archiveText }) : null,
       ),
-      el(
-        "div",
-        { class: "row" },
-        manageField("archiveId", "Monitor id"),
-        el("button", {
-          type: "button",
-          text: "Show history",
-          disabled: state.acting,
-          onclick: () => showHistory(draft.archiveId),
+    );
+  }
+
+  function settingsNav() {
+    const section = state.settingsSection || "services";
+    return el(
+      "nav",
+      { class: "nav", "aria-label": "Settings" },
+      [
+        ["services", "Services"],
+        ["alerts", "Alerts"],
+        ["credentials", "Credentials"],
+        ["installation", "Installation"],
+        ["history", "History"],
+      ].map(([id, label]) =>
+        el("a", {
+          href: "#settings/" + id,
+          text: label,
+          "aria-current": section === id ? "page" : false,
         }),
       ),
-      state.manage.archiveText ? el("p", { text: state.manage.archiveText }) : null,
     );
+  }
+
+  function credentialsCard() {
+    const rows = state.manage.credentials || [];
+    return el(
+      "section",
+      { class: "card" },
+      el("header", {}, el("h2", { id: "section-heading", tabindex: "-1", text: "Credentials" })),
+      manageNote(),
+      el(
+        "div",
+        { class: "body" },
+        rows.length === 0
+          ? el("p", { class: "empty", text: "No credential is stored." })
+          : rows.map((row) =>
+              el(
+                "div",
+                { class: "row" },
+                el("span", {
+                  class: "grow",
+                  text:
+                    (row.projectId || "") +
+                    " · " +
+                    (row.purpose || "") +
+                    " · " +
+                    (row.usable ? "usable" : "not usable"),
+                }),
+                rowActions([
+                  el("button", {
+                    type: "button",
+                    text: "Rotate",
+                    onclick: () =>
+                      askConfirm(
+                        "Rotate this credential",
+                        "The previous secret stops working.",
+                        "Rotate",
+                        () =>
+                          manageChange(
+                            "/v1/operator/credentials/rotate",
+                            { id: row.id },
+                            "Credential rotated.",
+                          ),
+                      ),
+                  }),
+                  el("button", {
+                    type: "button",
+                    text: "Revoke",
+                    onclick: () =>
+                      askConfirm(
+                        "Revoke this credential",
+                        "It can no longer be used.",
+                        "Revoke",
+                        () =>
+                          manageChange(
+                            "/v1/operator/credentials/revoke",
+                            { id: row.id },
+                            "Credential revoked.",
+                          ),
+                      ),
+                  }),
+                  el("button", {
+                    type: "button",
+                    class: "danger",
+                    text: "Delete",
+                    onclick: () =>
+                      askConfirm(
+                        "Delete this credential",
+                        "The sealed secret is removed.",
+                        "Delete",
+                        () =>
+                          manageChange(
+                            "/v1/operator/credentials/delete",
+                            { id: row.id },
+                            "Credential deleted.",
+                          ),
+                      ),
+                  }),
+                ]),
+              ),
+            ),
+        el("button", {
+          type: "button",
+          text: "Download credential backup",
+          onclick: () =>
+            manageChange(
+              "/v1/operator/credentials/backup",
+              {},
+              "Backup prepared. It does not include plaintext.",
+            ),
+        }),
+      ),
+    );
+  }
+
+  function settingsPanel() {
+    const section = state.settingsSection || "services";
+    const panels = [settingsNav()];
+    if (section === "installation") panels.push(installationCard());
+    else if (section === "credentials") panels.push(credentialsCard());
+    else if (section === "services") panels.push(servicesCard());
+    else if (section === "history") panels.push(historyCard());
+    else panels.push(alertsCard());
+    return panels;
   }
 
   function tabPanels(overview) {
@@ -3150,6 +3527,19 @@
     const tab = state.tab;
     if (tab === "overview") {
       return [
+        overview.monitors.length === 0
+          ? el(
+              "section",
+              { class: "card" },
+              el(
+                "div",
+                { class: "body" },
+                el("h2", { text: "Add your first service" }),
+                el("p", { text: "No monitor is configured yet." }),
+                el("a", { href: "/setup", text: "Set up a project" }),
+              ),
+            )
+          : null,
         operatorBanner(overview, enabled),
         postureSection(overview, enabled),
         exceptionsSection(overview, enabled),
@@ -3170,11 +3560,8 @@
       return [deliveryCard(), testCard(overview)];
     }
     if (tab === "system") return [systemPanel(overview)];
-    if (tab === "admin" && state.operator) {
-      return [
-        manageCard(),
-        el("p", { class: "small pad" }, el("a", { href: "/setup", text: "Set up a project" })),
-      ];
+    if (tab === "settings" && state.operator) {
+      return settingsPanel();
     }
     return [
       operatorBanner(overview, enabled),
@@ -3251,7 +3638,44 @@
       children.push(el("p", { class: "notice warn", role: "alert", text: state.loadError }));
     }
     if (state.message) {
-      children.push(notice(state.message[0] + " pinned", state.message[1]));
+      if (state.message.length > 2) {
+        children.push(
+          el(
+            "p",
+            { class: "notice bad pinned", role: "alert" },
+            state.message[1],
+            explainNode(state.message[2]),
+            ".",
+          ),
+        );
+      } else {
+        children.push(notice(state.message[0] + " pinned", state.message[1]));
+      }
+    }
+    if (state.undoIds.length) {
+      children.push(
+        el(
+          "p",
+          { class: "notice ok", role: "status" },
+          "Dismissed. ",
+          el("button", {
+            type: "button",
+            "data-key": "undo-dismiss",
+            text: "Undo",
+            onclick: async () => {
+              const ids = state.undoIds.slice();
+              state.undoIds = [];
+              for (const id of ids) {
+                await api("/v1/outbox/" + encodeURIComponent(id) + "/restore", {
+                  method: "POST",
+                  body: {},
+                });
+              }
+              await refresh(false);
+            },
+          }),
+        ),
+      );
     }
     if (!state.operator) {
       children.push(
@@ -3286,7 +3710,16 @@
     if (!pending) return null;
     return el(
       "dialog",
-      { id: "confirm-dialog", class: "confirm" },
+      {
+        id: "confirm-dialog",
+        class: "confirm",
+        oncancel: (event) => {
+          event.preventDefault();
+          state.confirm = null;
+          state.focusReturn = state.confirmReturn;
+          render();
+        },
+      },
       el("h2", { text: pending.title }),
       el("p", { text: pending.body }),
       el(
@@ -3298,6 +3731,7 @@
           text: "Cancel",
           onclick: () => {
             state.confirm = null;
+            state.focusReturn = state.confirmReturn;
             render();
           },
         }),
@@ -3309,6 +3743,7 @@
           onclick: () => {
             const action = pending.action;
             state.confirm = null;
+            state.focusReturn = state.confirmReturn;
             render();
             action();
           },
@@ -3334,7 +3769,29 @@
       if (input && document.activeElement !== input) input.focus();
     }
     const dialog = document.getElementById("confirm-dialog");
-    if (state.confirm && dialog && !dialog.open) dialog.showModal();
+    const moveHeading = state.focusHeading && !state.confirm;
+    const back = state.focusReturn;
+    state.focusHeading = false;
+    state.focusReturn = "";
+    if (state.confirm && dialog && !dialog.open) {
+      dialog.showModal();
+      const accept = dialog.querySelector('[data-key="confirm-accept"]');
+      if (accept) accept.focus();
+      return;
+    }
+    if (back) {
+      const node = app.querySelector('[data-key="' + back + '"]');
+      if (node) node.focus();
+      return;
+    }
+    if (moveHeading) {
+      const heading = app.querySelector("#section-heading") || app.querySelector("h2");
+      if (heading) {
+        heading.setAttribute("tabindex", "-1");
+        heading.focus();
+      }
+      return;
+    }
     if (!key) return;
     for (const node of app.querySelectorAll("[data-key]")) {
       if (node.dataset.key !== key) continue;
@@ -3355,6 +3812,7 @@
     syncRoute();
     globalThis.addEventListener("hashchange", () => {
       syncRoute();
+      state.focusHeading = true;
       render();
       const { monitorId } = currentRoute();
       if (monitorId) focusMonitorRow(monitorId);
@@ -3373,6 +3831,13 @@
     });
     render();
     refresh(true);
+    fetch("/status", { credentials: "omit" }).then(
+      (response) => {
+        state.publicStatus = response.ok;
+        if (!state.token) render();
+      },
+      () => {},
+    );
     setInterval(() => {
       const choosing =
         app.contains(document.activeElement) && document.activeElement.tagName === "SELECT";
@@ -3385,924 +3850,5 @@
     }, 60000);
   }
 
-  const SETUP_KEY = "watchdog.setup";
-  const SETUP_STEPS = [
-    ["project", "Project"],
-    ["target", "Target"],
-    ["check", "Check"],
-    ["sender", "Sender"],
-    ["recipient", "Recipient"],
-    ["conversation", "Conversation"],
-    ["acceptance", "Acceptance"],
-    ["test", "Test alert"],
-    ["enable", "Monitoring"],
-  ];
-
-  function readProgress() {
-    try {
-      const raw = sessionStorage.getItem(SETUP_KEY);
-      const parsed = raw ? JSON.parse(raw) : {};
-      return parsed && typeof parsed === "object" ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-
-  function writeProgress(progress) {
-    try {
-      sessionStorage.setItem(SETUP_KEY, JSON.stringify(progress));
-    } catch {
-      /* The server catalog remains the record if this tab cannot store one. */
-    }
-  }
-
-  function startSetup() {
-    const remembered = readProgress();
-    const requested = new URLSearchParams(location.search).get("project") || "";
-    const box = {
-      token: storedToken(),
-      revision: null,
-      note: "",
-      noteKind: "",
-      status: null,
-      step: "project",
-      projectId: requested || remembered.projectId || "",
-      fields: {},
-      alertId: "",
-      polling: 0,
-      override: false,
-      busy: false,
-      focusStep: false,
-    };
-    function remember(extra) {
-      const saved = readProgress();
-      writeProgress(
-        Object.assign({}, saved, { projectId: box.projectId, revision: box.revision }, extra || {}),
-      );
-    }
-    function field(key, label, type, extra) {
-      const id = "setup-" + key;
-      return el(
-        "label",
-        { class: "field", for: id },
-        label,
-        el(
-          "input",
-          Object.assign(
-            {
-              id: id,
-              "data-key": key,
-              type: type || "text",
-              autocomplete: "off",
-              spellcheck: "false",
-              value: box.fields[key] || "",
-              oninput: (event) => {
-                box.fields[key] = event.target.value;
-                if (key === "nsec" || key === "token") return;
-                const saved = readProgress();
-                const draft = Object.assign({}, saved.draft || {});
-                draft[key] = event.target.value;
-                writeProgress(
-                  Object.assign({}, saved, {
-                    projectId: box.projectId,
-                    revision: box.revision,
-                    draft: draft,
-                  }),
-                );
-              },
-            },
-            extra || {},
-          ),
-        ),
-      );
-    }
-    function value(key) {
-      return (box.fields[key] || "").trim();
-    }
-    function integer(key, fallback) {
-      const parsed = Number(value(key));
-      return Number.isFinite(parsed) ? Math.trunc(parsed) : fallback;
-    }
-    function rank(name) {
-      return SETUP_STEPS.findIndex((item) => item[0] === name);
-    }
-    function furthest(status) {
-      if (!status || status.project !== true) return "project";
-      if (status.target !== true) return "target";
-      if (status.thresholdsSet !== true) return "check";
-      if (status.sender !== true) return "sender";
-      if (status.recipient !== true) return "recipient";
-      if (status.join === "invitation_cancelled") return "acceptance";
-      if (status.conversationAuthority !== "established") return "conversation";
-      if (status.join !== "joined" || status.recipientTokenReady !== true) return "acceptance";
-      const test = status.test || {};
-      if (test.relay !== "accepted" || test.push !== "accepted") return "test";
-      return "enable";
-    }
-    function fillFields(status) {
-      const saved = readProgress();
-      const draft = saved.revision === box.revision && saved.draft ? saved.draft : {};
-      const pick = (key, server) =>
-        draft[key] !== undefined && String(draft[key]) !== "" ? String(draft[key]) : server || "";
-      box.fields.project = box.projectId || "";
-      box.fields.name = pick("name", status && status.projectName);
-      box.fields.monitor = pick("monitor", status && status.monitorId);
-      box.fields.monitorName = pick("monitorName", status && status.monitorName);
-      box.fields.url = pick("url", status && status.url);
-      box.fields.interval = pick("interval", String((status && status.intervalSeconds) || 60));
-      box.fields.failure = pick("failure", String((status && status.failureThreshold) || 2));
-      box.fields.recovery = pick("recovery", String((status && status.recoveryThreshold) || 2));
-      box.fields.recipient = pick("recipient", status && status.recipientKey);
-      box.fields.groupName = pick("groupName", status && status.groupName);
-      box.fields.conversation = pick("conversation", (status && status.conversation) || "direct");
-      if (box.fields.conversation !== "group") box.fields.conversation = "direct";
-    }
-    async function loadStatus(discardDraft) {
-      state.token = box.token;
-      if (!box.projectId) {
-        box.status = null;
-        return;
-      }
-      let catalog;
-      let status;
-      try {
-        catalog = await api("/v1/operator/catalog");
-        status = await api("/v1/operator/onboarding?project=" + encodeURIComponent(box.projectId));
-      } catch {
-        box.note = "The server could not be reached. Nothing was changed.";
-        box.noteKind = "warn";
-        return;
-      }
-      if (catalog.ok && typeof catalog.data.revision === "number") {
-        box.revision = catalog.data.revision;
-      }
-      if (!status.ok) {
-        box.note = (status.data && status.data.error) || "The project could not be read.";
-        box.noteKind = "bad";
-        return;
-      }
-      if (discardDraft) {
-        const saved = readProgress();
-        writeProgress({
-          projectId: box.projectId,
-          revision: box.revision,
-          alertId: saved.alertId || "",
-          alertSender: saved.alertSender || "",
-          alertRecipient: saved.alertRecipient || "",
-        });
-      }
-      box.status = status.data;
-      fillFields(status.data);
-      const saved = readProgress();
-      if (
-        !status.data.testAlertId &&
-        saved.alertId &&
-        saved.alertSender === status.data.senderCredential &&
-        saved.alertRecipient === status.data.recipientKey
-      ) {
-        const bound = await call(
-          "/v1/operator/setup/test",
-          { project: box.projectId, alertId: saved.alertId },
-          true,
-        );
-        if (bound.ok) {
-          const again = await api(
-            "/v1/operator/onboarding?project=" + encodeURIComponent(box.projectId),
-          );
-          if (again.ok) {
-            box.status = again.data;
-            if (typeof again.data.revision === "number") box.revision = again.data.revision;
-          }
-        }
-      }
-    }
-    async function call(path, body, quiet) {
-      state.token = box.token;
-      let result;
-      try {
-        result = await api(path, {
-          method: "POST",
-          body: Object.assign({ expectedRevision: box.revision }, body),
-        });
-      } catch {
-        box.note = "The server could not be reached. Nothing was changed.";
-        box.noteKind = "warn";
-        return { ok: false, status: 0, data: {} };
-      }
-      if (result.status === 409) {
-        if (!quiet) {
-          box.note =
-            "The catalog changed in another session. This page is showing that revision. The edit was not applied.";
-          box.noteKind = "warn";
-          await loadStatus(true);
-        }
-        return result;
-      }
-      if (!result.ok) {
-        box.note = (result.data && result.data.error) || "The change was rejected.";
-        box.noteKind = "bad";
-      } else if (!quiet) {
-        box.note = "";
-        box.noteKind = "";
-      }
-      if (result.data && typeof result.data.revision === "number") {
-        box.revision = result.data.revision;
-      }
-      return result;
-    }
-    async function advance(result) {
-      if (!result.ok) return draw();
-      await loadStatus(true);
-      box.step = furthest(box.status);
-      box.focusStep = true;
-      draw();
-    }
-    function phaseWord(value, overall) {
-      if (
-        value === "relay_accepted" ||
-        value === "push_trigger_accepted" ||
-        value === "accepted" ||
-        value === "message_accepted" ||
-        value === "published"
-      ) {
-        return "accepted";
-      }
-      // A relay-accepted message whose push trigger settled as unobservable
-      // is accepted. The server uses the same rule for the onboarding words.
-      if (
-        (value === "unobservable" || value === "push_unobservable") &&
-        overall === "relay_accepted"
-      ) {
-        return "accepted";
-      }
-      if (
-        overall === "failed" ||
-        value === "failed" ||
-        value === "rejected" ||
-        value === "terminal_failure"
-      ) {
-        return "failed";
-      }
-      if (value || overall === "queued" || overall === "retrying" || overall === "relay_accepted") {
-        return "waiting";
-      }
-      return "not sent";
-    }
-    function pushWord(message, push, overall) {
-      const messageReady =
-        message === "relay_accepted" ||
-        message === "push_trigger_accepted" ||
-        message === "accepted" ||
-        message === "message_accepted" ||
-        message === "published";
-      if (messageReady && (push === "unobservable" || push === "push_unobservable")) {
-        return "accepted";
-      }
-      return phaseWord(push, overall);
-    }
-    function shownPhase(word) {
-      if (word === "not_sent" || !word) return "not sent";
-      return word;
-    }
-    function deliveryLines() {
-      const test = (box.status && box.status.test) || {};
-      // The onboarding payload is the acceptance record. A raw outbox row
-      // still says "unobservable" after that push has settled.
-      if (test.relay || test.push) {
-        return { relay: shownPhase(test.relay), push: shownPhase(test.push) };
-      }
-      const row = box.delivery || {};
-      return {
-        relay: phaseWord(row.messageState, row.state),
-        push: pushWord(row.messageState, row.pushState, row.state),
-      };
-    }
-    function stopPoll() {
-      if (!box.polling) return;
-      clearInterval(box.polling);
-      box.polling = 0;
-    }
-    async function refreshDelivery() {
-      const id = (box.status && box.status.testAlertId) || box.alertId;
-      if (!id) return;
-      try {
-        const row = await api("/v1/outbox/" + encodeURIComponent(id));
-        if (row.ok) box.delivery = row.data;
-        const status = await api(
-          "/v1/operator/onboarding?project=" + encodeURIComponent(box.projectId),
-        );
-        if (status.ok) box.status = status.data;
-      } catch {
-        box.note = "The server could not be reached. The test alert was not sent again.";
-        box.noteKind = "warn";
-      }
-      const next = furthest(box.status);
-      if (box.step === "test" && rank(next) > rank(box.step)) {
-        box.step = next;
-        box.focusStep = true;
-      }
-      draw();
-    }
-    function armPoll() {
-      if (box.polling) return;
-      box.polling = setInterval(() => {
-        if (box.step !== "test") {
-          stopPoll();
-          return;
-        }
-        refreshDelivery();
-      }, 3000);
-    }
-    function monitorBody(thresholdsSet) {
-      const status = box.status || {};
-      return {
-        id: value("monitor") || status.monitorId,
-        project: box.projectId,
-        name: value("monitorName") || status.monitorName,
-        url: value("url") || status.url,
-        intervalSeconds: thresholdsSet ? integer("interval", 60) : status.intervalSeconds || 60,
-        failureThreshold: thresholdsSet ? integer("failure", 2) : status.failureThreshold || 2,
-        recoveryThreshold: thresholdsSet ? integer("recovery", 2) : status.recoveryThreshold || 2,
-        thresholdsSet: thresholdsSet,
-      };
-    }
-    async function saveProject() {
-      if (box.busy) return;
-      box.busy = true;
-      box.projectId = value("project");
-      const result = await call("/v1/operator/projects", {
-        id: box.projectId,
-        name: value("name"),
-      });
-      box.busy = false;
-      await advance(result);
-    }
-    async function saveTarget() {
-      if (box.busy) return;
-      box.busy = true;
-      const path =
-        box.status && box.status.target ? "/v1/operator/monitors/edit" : "/v1/operator/monitors";
-      const result = await call(path, monitorBody(false));
-      box.busy = false;
-      await advance(result);
-    }
-    async function saveCheck() {
-      if (box.busy) return;
-      box.busy = true;
-      const path =
-        box.status && box.status.target ? "/v1/operator/monitors/edit" : "/v1/operator/monitors";
-      const result = await call(path, monitorBody(true));
-      box.busy = false;
-      await advance(result);
-    }
-    async function generateSender() {
-      if (box.busy) return;
-      box.busy = true;
-      const result = await call("/v1/operator/credentials/generate", {
-        project: box.projectId,
-        purpose: "nostr_sender",
-        attach: true,
-        operationId: "setup:" + box.projectId + ":sender",
-      });
-      box.busy = false;
-      if (result.ok && result.data && result.data.reused === true) {
-        box.note = "The existing sender was kept.";
-        box.noteKind = "";
-      } else if (result.ok) {
-        box.note = "A dedicated sender is ready. Its private key stays on this server.";
-        box.noteKind = "";
-      }
-      if (result.ok) {
-        await loadStatus(true);
-        box.step = furthest(box.status);
-        box.focusStep = true;
-      }
-      draw();
-    }
-    async function importSender() {
-      if (box.busy) return;
-      box.busy = true;
-      const secret = value("nsec");
-      box.fields.nsec = "";
-      const result = await call("/v1/operator/credentials/import", {
-        project: box.projectId,
-        purpose: "nostr_sender",
-        sender: secret,
-        attach: true,
-      });
-      box.busy = false;
-      if (result.ok) {
-        box.note =
-          "The dedicated sender was imported. The private key is not shown again. A previous test no longer counts.";
-        box.noteKind = "";
-        await loadStatus(true);
-        box.step = furthest(box.status);
-        box.focusStep = true;
-      }
-      draw();
-    }
-    async function saveRoute() {
-      const conversation = box.fields.conversation === "group" ? "group" : "direct";
-      return call("/v1/operator/routes", {
-        project: box.projectId,
-        recipient: value("recipient"),
-        conversation: conversation,
-        groupName: conversation === "group" ? value("groupName") : "",
-      });
-    }
-    async function saveRecipient() {
-      if (box.busy) return;
-      box.busy = true;
-      const result = await saveRoute();
-      box.busy = false;
-      await advance(result);
-    }
-    async function establish() {
-      if (box.busy) return;
-      if (box.status && box.status.join === "invitation_cancelled") {
-        box.note =
-          "The invitation was cancelled. Setup does not open another conversation. Ordinary alerts stay paused.";
-        box.noteKind = "warn";
-        draw();
-        return;
-      }
-      box.busy = true;
-      const saved = await saveRoute();
-      if (!saved.ok) {
-        box.busy = false;
-        draw();
-        return;
-      }
-      await loadStatus(true);
-      const mode = box.status && box.status.conversation === "group" ? "group" : "direct";
-      let opened;
-      try {
-        opened = await api("/v1/diagnostics/marmot/onboard", {
-          method: "POST",
-          body: {
-            projectId: box.projectId,
-            operationId:
-              mode === "group" ? "initial:" + box.projectId + ":group" : "initial:" + box.projectId,
-            replace: false,
-          },
-        });
-      } catch {
-        box.busy = false;
-        box.note = "The server could not be reached. The conversation was not opened.";
-        box.noteKind = "warn";
-        draw();
-        return;
-      }
-      await loadStatus(false);
-      box.busy = false;
-      const authority = box.status && box.status.conversationAuthority;
-      if (!opened.ok || (opened.data && opened.data.connected === false)) {
-        box.note =
-          mode === "group"
-            ? "The authority did not establish the group. A group saved only here is not ready. Ordinary alerts stay paused."
-            : "The authority did not establish the conversation. Ordinary alerts stay paused.";
-        box.noteKind = "warn";
-      } else if (authority === "local_only") {
-        box.note =
-          "A group is saved only on this server. The authority has not established it. Ordinary alerts stay paused.";
-        box.noteKind = "warn";
-      } else if (authority === "established") {
-        box.note =
-          "The conversation is established on the authority. Ask the recipient to accept it in WhiteNoise.";
-        box.noteKind = "";
-      } else if (authority === "cancelled") {
-        box.note =
-          "The invitation was cancelled. Setup does not open another conversation. Ordinary alerts stay paused.";
-        box.noteKind = "warn";
-      } else {
-        box.note =
-          "The authority was asked. It has not confirmed the conversation yet. Ordinary alerts stay paused.";
-        box.noteKind = "warn";
-      }
-      box.step = furthest(box.status);
-      box.focusStep = true;
-      draw();
-    }
-    async function sendTest() {
-      if (box.busy) return;
-      box.busy = true;
-      let result;
-      try {
-        result = await api("/v1/diagnostics/test-alert", {
-          method: "POST",
-          body: { projectId: box.projectId, transport: "marmot" },
-        });
-      } catch {
-        box.busy = false;
-        box.note = "The server could not be reached. The test alert was not sent.";
-        box.noteKind = "warn";
-        draw();
-        return;
-      }
-      box.busy = false;
-      if (result.status !== 202) {
-        box.note =
-          result.status === 429
-            ? "Not sent. A project may send three test alerts an hour, and this one has used them."
-            : "The test alert was refused: " +
-              ((result.data && result.data.error) || "HTTP " + result.status) +
-              ".";
-        box.noteKind = "bad";
-        draw();
-        return;
-      }
-      box.alertId = (result.data && result.data.alertId) || "";
-      remember({
-        alertId: box.alertId,
-        alertSender: box.status && box.status.senderCredential,
-        alertRecipient: box.status && box.status.recipientKey,
-        draft: {},
-      });
-      const bound = await call("/v1/operator/setup/test", {
-        project: box.projectId,
-        alertId: box.alertId,
-      });
-      if (bound.ok) {
-        box.note =
-          "The test alert was sent because you asked. Relay acceptance and push-trigger acceptance are below. Physical phone delivery is separate and was not observed.";
-        box.noteKind = "";
-      }
-      await refreshDelivery();
-      armPoll();
-    }
-    async function enableMonitoring(override) {
-      if (box.busy) return;
-      if (box.status && box.status.monitoring === "enabled") {
-        location.assign("/dashboard");
-        return;
-      }
-      if (override && !box.override) {
-        box.note = "Check the warning before enabling monitoring without an accepted test.";
-        box.noteKind = "warn";
-        draw();
-        return;
-      }
-      box.busy = true;
-      const body = { id: box.status && box.status.monitorId };
-      if (override) body.overrideAcknowledgement = "enable-without-accepted-test";
-      const result = await call("/v1/operator/monitors/resume", body);
-      box.busy = false;
-      if (!result.ok) {
-        if (!box.note) {
-          box.note = (result.data && result.data.error) || "Monitoring stayed paused.";
-          box.noteKind = "warn";
-        }
-        draw();
-        return;
-      }
-      location.assign("/dashboard");
-    }
-    function acceptanceCopy(status) {
-      if (!status) return "Readiness could not be summarized.";
-      if (status.join === "invitation_cancelled") {
-        return "The invitation was cancelled. Setup does not open another conversation. Ordinary alerts stay paused.";
-      }
-      if (status.join === "joined" && status.recipientTokenReady === true) {
-        return "The recipient has joined and a push token is ready.";
-      }
-      if (status.join === "tokens_missing") {
-        return "The recipient has joined, and no push token is ready. Ordinary alerts stay paused.";
-      }
-      if (status.join === "invited") {
-        return "An invitation was sent. Ask the recipient to accept it in WhiteNoise. Ordinary alerts stay paused.";
-      }
-      if (status.conversationAuthority === "not_observed") {
-        return "The conversation authority could not be read. This is not treated as joined or as not joined.";
-      }
-      return "The authority has not seen the recipient join. Ordinary alerts stay paused.";
-    }
-    function stepPanel() {
-      const status = box.status;
-      if (box.step === "project") {
-        return [
-          field("project", "Project id"),
-          field("name", "Project name"),
-          el("button", {
-            type: "button",
-            "data-action": "save-project",
-            text: "Save project",
-            onclick: saveProject,
-          }),
-        ];
-      }
-      if (box.step === "target") {
-        return [
-          field("monitor", "Monitor id"),
-          field("monitorName", "Monitor name"),
-          field("url", "HTTPS URL", "url"),
-          el("button", {
-            type: "button",
-            "data-action": "save-target",
-            text: "Save target",
-            onclick: saveTarget,
-          }),
-        ];
-      }
-      if (box.step === "check") {
-        return [
-          field("interval", "Check interval in seconds", "number", { min: "60", max: "86400" }),
-          field("failure", "Failures before an alert", "number", { min: "1", max: "10" }),
-          field("recovery", "Successes before recovery", "number", { min: "1", max: "10" }),
-          el("p", {
-            class: "small muted",
-            text: "The monitor stays paused. Saving these thresholds does not start ordinary alerts.",
-          }),
-          el("button", {
-            type: "button",
-            "data-action": "save-check",
-            text: "Save check",
-            onclick: saveCheck,
-          }),
-        ];
-      }
-      if (box.step === "sender") {
-        return [
-          el("p", {
-            class: "small",
-            text:
-              status && status.sender
-                ? "A dedicated sender is already saved. Generating again keeps that sender."
-                : "Generate a dedicated sender here, or import one. Do not paste a personal Nostr private key.",
-          }),
-          el("button", {
-            type: "button",
-            "data-action": "generate-sender",
-            text: "Generate a dedicated sender",
-            onclick: generateSender,
-          }),
-          field("nsec", "Import a dedicated sender", "password"),
-          el("button", {
-            type: "button",
-            "data-action": "import-sender",
-            text: "Import dedicated sender",
-            onclick: importSender,
-          }),
-        ];
-      }
-      if (box.step === "recipient") {
-        return [
-          field("recipient", "Recipient Nostr public key"),
-          el(
-            "fieldset",
-            {},
-            el("legend", { class: "small", text: "Conversation" }),
-            el(
-              "label",
-              { class: "small" },
-              el("input", {
-                type: "radio",
-                name: "conversation",
-                value: "direct",
-                checked: box.fields.conversation !== "group",
-                onchange: () => {
-                  box.fields.conversation = "direct";
-                  draw();
-                },
-              }),
-              " Direct conversation",
-            ),
-            el(
-              "label",
-              { class: "small" },
-              el("input", {
-                type: "radio",
-                name: "conversation",
-                value: "group",
-                checked: box.fields.conversation === "group",
-                onchange: () => {
-                  box.fields.conversation = "group";
-                  draw();
-                },
-              }),
-              " Explicit group",
-            ),
-          ),
-          box.fields.conversation === "group" ? field("groupName", "Group name") : null,
-          el("button", {
-            type: "button",
-            "data-action": "save-recipient",
-            text: "Save recipient",
-            onclick: saveRecipient,
-          }),
-        ];
-      }
-      if (box.step === "conversation") {
-        const cancelled = status && status.join === "invitation_cancelled";
-        return [
-          el("p", {
-            text: cancelled
-              ? "The invitation was cancelled. Setup does not open another conversation."
-              : status && status.conversation === "group"
-                ? "Establish the group on the authority. A group name saved only here is not a conversation."
-                : "Establish the direct conversation on the authority.",
-          }),
-          cancelled
-            ? null
-            : el("button", {
-                type: "button",
-                "data-action": "establish",
-                text: "Establish the conversation",
-                onclick: establish,
-              }),
-        ];
-      }
-      if (box.step === "acceptance") {
-        return [
-          el("p", { text: acceptanceCopy(status) }),
-          el("p", {
-            class: "small",
-            text: "Push readiness is shown separately from whether the recipient has joined.",
-          }),
-          el("p", {
-            text:
-              status && status.recipientTokenReady === true
-                ? "A push token is ready."
-                : "No push token is ready.",
-          }),
-        ];
-      }
-      if (box.step === "test") {
-        const lines = deliveryLines();
-        const established = status && status.conversationAuthority === "established";
-        return [
-          el("p", {
-            text: "The test alert is sent only when you press the button. It does not enable monitoring.",
-          }),
-          el("button", {
-            type: "button",
-            "data-action": "send-test",
-            text: "Send the test alert",
-            disabled: established ? false : true,
-            onclick: sendTest,
-          }),
-          el("p", { "data-delivery": "relay", text: "Relay acceptance: " + lines.relay + "." }),
-          el("p", {
-            "data-delivery": "push",
-            text: "Push-trigger acceptance: " + lines.push + ".",
-          }),
-          el("p", {
-            "data-delivery": "phone",
-            text: "Physical phone delivery is separate and was not observed.",
-          }),
-        ];
-      }
-      const lines = deliveryLines();
-      const accepted = lines.relay === "accepted" && lines.push === "accepted";
-      return [
-        el("p", {
-          text: "Ordinary alerts stay paused until you enable monitoring. Relay acceptance and push-trigger acceptance are not phone delivery.",
-        }),
-        el("p", { text: "Relay acceptance: " + lines.relay + "." }),
-        el("p", { text: "Push-trigger acceptance: " + lines.push + "." }),
-        el("p", { text: "Physical phone delivery is separate and was not observed." }),
-        el("button", {
-          type: "button",
-          "data-action": "enable",
-          text:
-            status && status.monitoring === "enabled"
-              ? "Open the project dashboard"
-              : "Enable monitoring",
-          disabled: status && status.monitoring === "enabled" ? false : !accepted,
-          onclick: () => enableMonitoring(false),
-        }),
-        el("p", {
-          class: "notice warn",
-          text: "Enabling monitoring without an accepted test can page the recipient before a relay and a push trigger have accepted a test alert. Physical phone delivery is still separate.",
-        }),
-        el(
-          "label",
-          { class: "small" },
-          el("input", {
-            type: "checkbox",
-            "data-action": "override",
-            checked: box.override,
-            onchange: (event) => {
-              box.override = event.target.checked;
-              draw();
-            },
-          }),
-          " I understand and want to enable monitoring without an accepted test",
-        ),
-        el("button", {
-          type: "button",
-          "data-action": "enable-override",
-          text: "Enable without an accepted test",
-          disabled: box.override ? false : true,
-          onclick: () => enableMonitoring(true),
-        }),
-      ];
-    }
-    function draw() {
-      const limit = box.status ? rank(furthest(box.status)) : 0;
-      const children = [
-        el("h1", { text: "Set up a project" }),
-        el("p", {
-          class: "small muted",
-          text: "Direct conversation is the default. A group is used only when you ask for one, and only the authority can establish it. This page does not send a test alert until you press Send the test alert. It does not enable monitoring until you press Enable monitoring. Saving again keeps the same sender. Physical phone delivery is separate.",
-        }),
-      ];
-      if (!box.token) {
-        children.push(
-          field("token", "Operator token", "password"),
-          el("button", {
-            type: "button",
-            "data-action": "continue",
-            text: "Continue",
-            onclick: async () => {
-              box.token = value("token");
-              storeToken(box.token);
-              state.token = box.token;
-              await loadStatus(false);
-              box.step = furthest(box.status);
-              draw();
-            },
-          }),
-        );
-      } else {
-        children.push(
-          el(
-            "ol",
-            { class: "setup-steps" },
-            SETUP_STEPS.map((item, index) =>
-              el(
-                "li",
-                {},
-                el("button", {
-                  type: "button",
-                  text: index + 1 + ". " + item[1],
-                  "data-step": item[0],
-                  "aria-current": box.step === item[0] ? "step" : false,
-                  "aria-disabled": index > limit ? "true" : "false",
-                  onclick: () => {
-                    box.step = item[0];
-                    box.focusStep = true;
-                    draw();
-                  },
-                }),
-              ),
-            ),
-          ),
-          el("h2", { id: "setup-heading", tabindex: "-1", text: heading(box.step) }),
-          ...stepPanel(),
-        );
-      }
-      if (box.note) {
-        children.push(
-          el("p", {
-            class: box.noteKind === "bad" ? "notice bad" : "notice warn",
-            role: "status",
-            "aria-live": "polite",
-            text: box.note,
-          }),
-        );
-      }
-      if (box.status && box.status.summary) {
-        children.push(
-          el(
-            "details",
-            {},
-            el("summary", { text: "Technical detail" }),
-            el("p", { text: box.status.summary }),
-          ),
-        );
-      }
-      children.push(
-        el("p", { class: "small" }, el("a", { href: "/dashboard", text: "Dashboard" })),
-      );
-      replace(
-        app,
-        el("section", { class: "card setup-card" }, el("div", { class: "body" }, children)),
-      );
-      if (box.focusStep) {
-        const headingNode = document.getElementById("setup-heading");
-        if (headingNode) headingNode.focus();
-        box.focusStep = false;
-      }
-      const lines = deliveryLines();
-      const waiting =
-        box.step === "test" && (lines.relay === "waiting" || lines.push === "waiting");
-      if (waiting) armPoll();
-      else if (box.step !== "test") stopPoll();
-    }
-    function heading(step) {
-      const found = SETUP_STEPS.find((item) => item[0] === step);
-      return found ? found[1] : "Set up a project";
-    }
-    state.token = box.token;
-    if (box.token) {
-      loadStatus(false).then(() => {
-        box.step = furthest(box.status);
-        draw();
-      }, draw);
-    } else draw();
-  }
-
-  if (view === "public") startPublic();
-  else if (view === "setup") startSetup();
-  else startOperator();
+  if (view === "operator") startOperator();
 })();

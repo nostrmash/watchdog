@@ -345,6 +345,7 @@ impl SqliteStore {
                     push_attempts: row.get(5)?,
                     updated_at: row.get(6)?,
                     last_error: row.get(7)?,
+                    dismissed_at: row.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -372,8 +373,41 @@ impl SqliteStore {
     }
 
     pub fn list_failed(&self) -> Result<Vec<FailedAlert>, StoreError> {
+        self.list_failed_query(sql::outbox::LIST_FAILED)
+    }
+
+    pub fn list_dismissed(&self) -> Result<Vec<FailedAlert>, StoreError> {
+        self.list_failed_query(sql::outbox::LIST_FAILED_DISMISSED)
+    }
+
+    pub fn failed_counts(&self) -> Result<(i64, i64), StoreError> {
+        let row = self
+            .lock()?
+            .query_row(sql::outbox::COUNT_FAILED, [], |row| {
+                Ok((
+                    row.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                    row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                ))
+            })?;
+        Ok(row)
+    }
+
+    pub fn restore_alert(&self, id: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .lock()?
+            .execute(sql::outbox::RESTORE_ALERT, params![id])?
+            > 0)
+    }
+
+    pub fn dismiss_older(&self, now: i64, updated_before: i64) -> Result<usize, StoreError> {
+        Ok(self
+            .lock()?
+            .execute(sql::outbox::DISMISS_OLDER, params![now, updated_before])?)
+    }
+
+    fn list_failed_query(&self, statement: &str) -> Result<Vec<FailedAlert>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(sql::outbox::LIST_FAILED)?;
+        let mut stmt = conn.prepare(statement)?;
         let rows = stmt
             .query_map([], |row| {
                 Ok(FailedAlert {
@@ -381,6 +415,10 @@ impl SqliteStore {
                     monitor_id: row.get(1)?,
                     destination: row.get(2)?,
                     last_error: row.get(3)?,
+                    updated_at: row.get(4)?,
+                    attempt_count: row.get(5)?,
+                    incident_id: row.get(6)?,
+                    dismissed_at: row.get(7)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

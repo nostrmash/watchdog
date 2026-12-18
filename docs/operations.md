@@ -8,7 +8,13 @@
 | `GET /v1/status`                           | operator or read-only bearer | Operational contract `watchdog-status-v1`. HTTP 200 only when `status` is `healthy`. Other states return 503. The body is signed when `STATUS_SIGNING_SECRET` is set              |
 | `GET /v1/status/transports`                | operator bearer              | Per-project transport and storage health with evidence timestamps                                                                                                                 |
 | `GET /v1/diagnostics/monitors`             | operator bearer              | Effective enable flags, latest monitor results and signed heartbeat timing                                                                                                        |
-| `GET /v1/outbox/failed`                    | operator bearer              | Up to 50 dead letters with sanitized diagnostics                                                                                                                                  |
+| `GET /v1/outbox/failed`                    | operator bearer              | Up to 50 undismissed dead letters. `?dismissed=true` lists dismissed failures. The body includes `active` and `dismissed` counts.                                                 |
+| `POST /v1/outbox/:id/ack`                  | operator bearer              | Dismisses one failed alert. The row stays until 30 days after it failed.                                                                                                          |
+| `POST /v1/outbox/:id/restore`              | operator bearer              | Returns a dismissed failure to the active list.                                                                                                                                   |
+| `POST /v1/outbox/failed/dismiss`           | operator bearer              | JSON `{ "olderThanDays": n }` with `n` from 1 to 30. Dismisses older failures.                                                                                                    |
+| `GET /v1/operator/settings`                | operator bearer              | Checks and alerts switches, runtime, version, retention, and a fixed list of non-secret settings. Tokens and keys are reported only as set or not set.                            |
+| `POST /v1/operator/settings`               | operator bearer              | JSON `{ "checks": false }` or `{ "alerts": false }`. The page cannot turn on what the environment turned off.                                                                     |
+| `POST /v1/operator/monitors/try`           | operator bearer              | Runs one draft check and returns the result. It does not record a check, an incident, or an alert.                                                                                |
 | `GET /v1/outbox/:id/authority`             | operator bearer              | Read-only authenticated Marmot admission and publication evidence                                                                                                                 |
 | `POST /v1/outbox/:id/retry`                | operator bearer              | Requeues one `failed` row and keeps its signed envelope. The id matches `alt_` plus hex                                                                                           |
 | `POST /v1/heartbeats/:monitorId`           | HMAC                         | `{ "status": "ok" }` or a generic error                                                                                                                                           |
@@ -122,23 +128,25 @@ On Cloudflare each check writes two more D1 rows than before, one in `check_hist
 
 ## Dashboard and status page
 
-Both pages are built into the binary and the Worker. Each is one HTML document with its style and script inside it. It loads nothing from another host, and its data comes from the JSON routes above.
+The dashboard, setup, and status pages are built into the binary and the Worker. Each is one HTML document with its style and two scripts inside it. Setup has its own page script. The pages load nothing from another host, and their data comes from the JSON routes above.
 
 ### Operator dashboard
 
-Open `/dashboard` and paste a token. Sections are `#overview`, `#monitors`, `#incidents`, `#security`, `#notifications`, `#system` and `#admin`. A monitor link is `#monitors/<id>`, and `#monitors?state=down` keeps a filter. Overview shows one health banner, a posture strip and a single list of what needs attention. The monitors table sorts trouble first, marks a stale monitor as stale, and a name opens recent checks. With the operator token the page also lists incidents and deliveries, and it can:
+Open `/dashboard` and paste a token. Sections are `#overview`, `#monitors`, `#incidents`, `#security`, `#notifications`, `#system` and `#settings`. Settings has `#settings/services`, `#settings/alerts`, `#settings/credentials`, `#settings/installation` and `#settings/history`. `#admin` opens Settings, Alerts. A monitor link is `#monitors/<id>`, and `#monitors?state=down` keeps a filter. Overview shows one health banner, a posture strip and a single list of what needs attention. The monitors table sorts trouble first, marks a stale monitor as stale, and a name opens recent checks. With the operator token the page also lists incidents and deliveries, and it can:
 
 - acknowledge an open incident, or silence it for 1 hour, 4 hours, 24 hours or 7 days
 - start a [maintenance window](#maintenance-windows) of 30 minutes, 1 hour, 4 hours or 24 hours from a monitor's detail, with an optional note, and end it early after a confirmation
-- requeue a failed alert from the delivery list
-- remove a monitor, roll the catalog back, or commit a roster change, each after a confirmation
+- requeue a failed alert, dismiss it, or restore it. A dismissed failure leaves the badge, stays under Dismissed, and is removed 30 days after it failed. Dismiss shows Undo. Failures older than 7 days can be dismissed together after a confirmation that states the count
+- edit a monitor with the same check type and fields as Setup, pause or resume it, rename or remove a project, rotate or delete a credential, roll the catalog back, or commit a roster change, each dangerous change after a confirmation
 - send a test alert for a project on one transport
+
+`/setup` is four stages: the service and check type, where alerts go, a test the operator sends, and turning monitoring on. The check type is a list with one sentence each. TLS expiry and Electrum are offered on the native build and hidden on Cloudflare. Fields are checked as they are typed. A check can be tried once before it is saved. Nothing is sent until Send is pressed, and monitoring stays paused until Enable is pressed. Relay acceptance is not phone delivery. A channel that is not ready says what is missing, and Send test stays off until it is ready.
 
 With `STATUS_READ_TOKEN` the page shows the monitors only and says so.
 
 The token stays in that browser tab's session storage until you sign out or close the tab. It is sent as an `Authorization` header and never in a URL or a cookie. Serve the dashboard over HTTPS, and do not paste the operator token on a shared computer. The page itself is public and holds no data, so a reverse proxy or Cloudflare Access can restrict `/dashboard` without affecting the API. Set `DASHBOARD_ENABLED=false` to stop serving it. The API routes stay.
 
-The page refreshes once a minute while its tab is visible, and it waits while a menu, the search box, a text field or a confirmation is open. Typing, focus and a half-filled admin form survive that refresh. A test alert that the page reports as accepted was accepted by a relay or a service. That does not prove it reached a phone. Uptime bars use height as well as colour. Admin catalog changes need `CATALOG_SEAL_KEY`; without it the section says the seal is not configured.
+The page refreshes once a minute while its tab is visible, and it waits while a menu, the search box, a text field or a confirmation is open. Typing, focus and a half-filled settings form survive that refresh. A test alert that the page reports as accepted was accepted by a relay or a service. That does not prove it reached a phone. Uptime bars use height as well as colour. Catalog changes need `CATALOG_SEAL_KEY`; without it Settings says the seal is not configured. The page can turn checks or alerts off. It cannot turn on a switch the environment has set to false.
 
 ### Public status page
 

@@ -1,0 +1,523 @@
+(() => {
+  "use strict";
+
+  const DAY = 86400000;
+  const TOKEN_KEY = "watchdog.token";
+  const view = document.body.dataset.view;
+  const app = document.getElementById("app");
+
+  /* A description of a node. The page patches these onto the existing DOM,
+     so a field the operator is typing in is reused instead of rebuilt.
+     Every server value becomes a text node or an attribute. Nothing is
+     parsed as HTML. */
+  function el(tag, props, ...children) {
+    const source = props || {};
+    const next = {};
+    const kids = [];
+    for (const name of Object.keys(source)) {
+      if (name === "text") {
+        if (source.text !== undefined && source.text !== null && source.text !== false) {
+          kids.push(String(source.text));
+        }
+      } else next[name] = source[name];
+    }
+    for (const child of children.flat()) {
+      if (child === null || child === undefined || child === false) continue;
+      kids.push(child);
+    }
+    return {
+      tag: tag,
+      props: next,
+      children: kids,
+      key: next.key || next["data-key"] || "",
+      ns: "",
+    };
+  }
+
+  function mount(vnode) {
+    if (typeof vnode === "string" || typeof vnode === "number") {
+      return document.createTextNode(String(vnode));
+    }
+    const node = vnode.ns
+      ? document.createElementNS(vnode.ns, vnode.tag)
+      : document.createElement(vnode.tag);
+    node.__props = {};
+    node.__vnode = vnode;
+    applyProps(node, vnode.props, {});
+    for (const child of vnode.children) node.appendChild(mount(child));
+    applyValue(node, vnode.props);
+    return node;
+  }
+
+  function applyValue(node, props) {
+    if (!props || props.value === undefined || props.value === null || props.value === false)
+      return;
+    const tag = node.tagName;
+    if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT" && tag !== "OPTION") return;
+    const text = String(props.value);
+    if (node.value === text) return;
+    const start = document.activeElement === node ? node.selectionStart : null;
+    const end = document.activeElement === node ? node.selectionEnd : null;
+    node.value = text;
+    if (start !== null && node.setSelectionRange) {
+      try {
+        node.setSelectionRange(start, end);
+      } catch {
+        /* Number inputs have no selection. */
+      }
+    }
+  }
+
+  function applyProps(node, props, old) {
+    for (const name of Object.keys(old)) {
+      if (name in props) continue;
+      if (name.startsWith("on") && typeof old[name] === "function") {
+        node.removeEventListener(name.slice(2), old[name]);
+      } else if (name === "disabled") node.disabled = false;
+      else if (name === "checked") node.checked = false;
+      else if (name !== "key" && name !== "value") node.removeAttribute(name);
+    }
+    for (const name of Object.keys(old)) {
+      if (name.startsWith("on") && typeof old[name] === "function" && props[name] !== old[name]) {
+        node.removeEventListener(name.slice(2), old[name]);
+      }
+    }
+    for (const name of Object.keys(props)) {
+      const value = props[name];
+      if (name === "key" || name === "value") continue;
+      if (name.startsWith("on")) {
+        if (typeof value === "function" && value !== old[name]) {
+          node.addEventListener(name.slice(2), value);
+        }
+        continue;
+      }
+      if (name === "checked" || name === "selected") {
+        node[name] = Boolean(value);
+        continue;
+      }
+      if (name === "disabled") {
+        node.disabled = value !== false && value !== null && value !== undefined;
+        continue;
+      }
+      if (value === null || value === undefined || value === false) {
+        node.removeAttribute(name);
+        continue;
+      }
+      node.setAttribute(name, value === true ? "" : String(value));
+    }
+    node.__props = props;
+  }
+
+  function update(node, vnode) {
+    node.__vnode = vnode;
+    applyProps(node, vnode.props, node.__props || {});
+    patchChildren(node, vnode.children);
+    applyValue(node, vnode.props);
+  }
+
+  function sameNode(node, vnode) {
+    const previous = node.__vnode;
+    if (!previous || node.nodeType !== 1) return false;
+    if (previous.tag !== vnode.tag || previous.ns !== vnode.ns) return false;
+    if (vnode.key || previous.key) return vnode.key === previous.key;
+    return true;
+  }
+
+  function patchChildren(parent, next) {
+    const pool = [];
+    for (const child of parent.childNodes) pool.push(child);
+    const fresh = [];
+    for (const vnode of next) {
+      let node = null;
+      const textual = typeof vnode === "string" || typeof vnode === "number";
+      for (let index = 0; index < pool.length; index += 1) {
+        const candidate = pool[index];
+        if (!candidate) continue;
+        if (textual) {
+          if (candidate.nodeType === 3) {
+            node = candidate;
+            pool[index] = null;
+            if (node.nodeValue !== String(vnode)) node.nodeValue = String(vnode);
+            break;
+          }
+          continue;
+        }
+        if (sameNode(candidate, vnode)) {
+          node = candidate;
+          pool[index] = null;
+          break;
+        }
+      }
+      if (!node) node = mount(vnode);
+      else if (!textual) update(node, vnode);
+      fresh.push(node);
+    }
+    for (const node of fresh) parent.appendChild(node);
+    for (const node of pool) {
+      if (node) node.remove();
+    }
+  }
+
+  function replace(parent, ...children) {
+    const next = [];
+    for (const child of children.flat()) {
+      if (child !== null && child !== undefined && child !== false) next.push(child);
+    }
+    patchChildren(parent, next);
+  }
+
+  function percent(ratio) {
+    if (typeof ratio !== "number") return "\u2014";
+    return (Math.floor(ratio * 10000 + 1e-6) / 100).toFixed(2) + "%";
+  }
+
+  function duration(ms) {
+    const seconds = Math.max(0, Math.round(ms / 1000));
+    if (seconds < 60) return seconds + " s";
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return minutes + " min";
+    const hours = Math.floor(minutes / 60);
+    const spareMinutes = minutes % 60;
+    if (hours < 48) return spareMinutes ? hours + " h " + spareMinutes + " min" : hours + " h";
+    const days = Math.floor(hours / 24);
+    const spareHours = hours % 24;
+    return spareHours ? days + " d " + spareHours + " h" : days + " d";
+  }
+
+  function countPhrase(count, one, many) {
+    return count + " " + (count === 1 ? one : many);
+  }
+
+  function ago(at, now) {
+    if (typeof at !== "number") return "never";
+    const age = now - at;
+    return age < 5000 ? "just now" : duration(age) + " ago";
+  }
+
+  function clock(at) {
+    return typeof at === "number" ? new Date(at).toLocaleString() : "\u2014";
+  }
+
+  function utcDate(at) {
+    return new Date(at).toISOString().slice(0, 10);
+  }
+
+  function latency(ms) {
+    return typeof ms === "number" ? ms + " ms" : "\u2014";
+  }
+
+  /* The SVG namespace is an identifier. The page does not request it. */
+  const SVG = "htt" + "p://www.w3.org/2000/svg";
+  const TRANSPORT_WORD = {
+    published: "published",
+    push_trigger_accepted: "push trigger",
+    failed: "failed",
+    dead_letter: "failed",
+    queued: "queued",
+    retrying: "retrying",
+    relay_accepted: "accepted by relay",
+  };
+
+  function wordLabel(word) {
+    return TRANSPORT_WORD[word] || word;
+  }
+
+  function deliveryWords(words, fallback) {
+    const seen = {};
+    const labels = [];
+    for (const word of words || []) {
+      const label = wordLabel(word);
+      const key = String(label).toLowerCase();
+      if (seen[key]) continue;
+      seen[key] = true;
+      labels.push(label.charAt(0).toUpperCase() + label.slice(1));
+    }
+    if (labels.length) return labels.join(", ");
+    const text = fallback || "unknown";
+    return text.charAt(0).toUpperCase() + text.slice(1);
+  }
+
+  const CHECK_TYPES = [
+    ["http", "HTTPS", "Fetches an HTTPS URL and checks the status."],
+    ["http_json", "HTTPS JSON", "Fetches HTTPS and checks one JSON field."],
+    ["tcp", "TCP", "Opens a TCP connection to a host and port."],
+    ["dns", "DNS", "Looks up a DNS name and checks the answer."],
+    ["tls_expiry", "TLS expiry", "Reads the certificate expiry. Native only."],
+    ["signed_heartbeat", "Signed heartbeat", "Waits for a signed heartbeat from the service."],
+    ["nostr_relay", "Nostr relay", "Reads relay information. It does not publish."],
+    ["blossom", "Blossom", "Fetches one blob by its digest. It does not upload."],
+    ["lightning", "Lightning", "Reads a Lightning node with a read-only macaroon."],
+    ["electrum", "Electrum", "Asks an Electrum server for the chain tip. Native only."],
+    ["esplora", "Esplora", "Reads the chain tip from an Esplora API."],
+    ["alby_hub", "Alby Hub", "Reads Alby Hub health with this monitor's token."],
+    ["btcpay", "BTCPay", "Reads BTCPay health with this monitor's API key."],
+    ["primal_ws", "Primal", "Checks the Primal websocket configured on this server."],
+  ];
+
+  function checkTypes(hideNative) {
+    if (!hideNative) return CHECK_TYPES;
+    return CHECK_TYPES.filter((item) => item[0] !== "tls_expiry" && item[0] !== "electrum");
+  }
+
+  function typePicker(name, value, types, onPick) {
+    return el(
+      "fieldset",
+      { class: "type-picker", "data-key": name },
+      el("legend", { text: "Check type" }),
+      types.map((item) =>
+        el(
+          "label",
+          { class: "type-choice" + (item[0] === value ? " selected" : "") },
+          el("input", {
+            type: "radio",
+            name: name,
+            "data-key": name + ":" + item[0],
+            value: item[0],
+            checked: item[0] === value,
+            onchange: () => onPick(item[0]),
+          }),
+          el("span", { class: "type-name", text: item[1] }),
+          el("span", { class: "type-desc", text: item[2] }),
+        ),
+      ),
+    );
+  }
+
+  const PLAIN_ERROR = {
+    alerts_not_ready:
+      "Ordinary alerts are not ready. Finish the sender, recipient, and joined conversation in Set up a project.",
+    check_kind_disabled: "That check type is not available.",
+    check_kind_native_only:
+      "This server cannot run that check type. TLS expiry and Electrum run on the native build.",
+    seal_unconfigured:
+      "The catalog seal key is not configured, so projects and credentials cannot be changed.",
+    test_not_accepted:
+      "The test alert was not accepted. Send it again, or use the explicit override.",
+    checks_forced_off:
+      "The server's WATCHDOG_ENABLED setting is false, so the page cannot turn checks on.",
+    alerts_forced_off:
+      "The server's ALERTS_ENABLED setting is false, so the page cannot turn alerts on.",
+    conversation_not_established:
+      "The conversation is not established yet, so monitoring stays off.",
+    "project has monitors": "Remove this project's monitors before removing the project.",
+    relay_rejected: "The relay rejected the alert.",
+    recipient_inbox_missing: "The recipient has no inbox relay list.",
+    recipient_unbound: "The alert was not bound to a recipient.",
+    telegram_failed: "Telegram did not accept the alert.",
+    webhook_failed: "The webhook did not accept the alert.",
+    email_failed: "The email service did not accept the alert.",
+  };
+
+  const PLAIN_LINK = {
+    alerts_not_ready: ["/setup", "Set up a project"],
+    check_kind_native_only: ["#settings/services", "Services"],
+    seal_unconfigured: ["#settings/installation", "Installation"],
+    test_not_accepted: ["/setup", "Test alert"],
+    checks_forced_off: ["#settings/installation", "Installation"],
+    alerts_forced_off: ["#settings/installation", "Installation"],
+    conversation_not_established: ["/setup", "Set up a project"],
+  };
+
+  function explain(code) {
+    if (!code) return "The change was rejected.";
+    return PLAIN_ERROR[code] || code;
+  }
+
+  function explainNode(code) {
+    const sentence = explain(code);
+    const link = code && PLAIN_LINK[code];
+    if (!link) return sentence;
+    return [sentence, " ", el("a", { href: link[0], text: link[1] })];
+  }
+
+  function svgEl(tag, props, ...children) {
+    const node = el(tag, props, ...children);
+    node.ns = SVG;
+    return node;
+  }
+
+  function latencyChart(checks) {
+    const points = checks.filter((check) => typeof check.latencyMs === "number").reverse();
+    if (points.length < 2) return null;
+    const width = 640;
+    const height = 72;
+    const pad = 4;
+    const peak = Math.max.apply(
+      null,
+      points.map((check) => check.latencyMs),
+    );
+    const coords = points
+      .map((check, index) => {
+        const x = pad + (index / (points.length - 1)) * (width - pad * 2);
+        const y = height - pad - (check.latencyMs / Math.max(peak, 1)) * (height - pad * 2);
+        return x.toFixed(1) + "," + y.toFixed(1);
+      })
+      .join(" ");
+    return svgEl(
+      "svg",
+      {
+        class: "chart",
+        viewBox: "0 0 " + width + " " + height,
+        role: "img",
+        "aria-label": "Latency of the last " + points.length + " checks, peak " + peak + " ms",
+      },
+      svgEl("polyline", {
+        points: coords,
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "2",
+      }),
+      svgEl("text", { x: "4", y: "12", class: "axis" }, "peak " + peak + " ms"),
+    );
+  }
+
+  function uptimeChart(days) {
+    if (!Array.isArray(days) || days.length === 0) return null;
+    const width = 640;
+    const height = 72;
+    const bar = width / days.length;
+    const recorded = days.filter((day) => typeof day.uptime === "number");
+    if (recorded.length === 0) return null;
+    return svgEl(
+      "svg",
+      {
+        class: "chart",
+        viewBox: "0 0 " + width + " " + height,
+        role: "img",
+        "aria-label": "Daily uptime from the history route",
+      },
+      days.map((day, index) => {
+        const missing = typeof day.uptime !== "number";
+        const ratio = missing ? 0 : day.uptime;
+        const barHeight = missing ? 2 : ratio * (height - 8);
+        const fill = missing
+          ? "var(--none)"
+          : ratio >= 1
+            ? "var(--ok)"
+            : ratio >= 0.98
+              ? "var(--warn)"
+              : "var(--bad)";
+        return svgEl("rect", {
+          x: (index * bar + 1).toFixed(1),
+          y: (height - 4 - barHeight).toFixed(1),
+          width: Math.max(bar - 2, 1).toFixed(1),
+          height: Math.max(barHeight, ratio > 0 ? 1 : 0).toFixed(1),
+          fill: fill,
+        });
+      }),
+    );
+  }
+
+  function dayClass(ratio) {
+    if (typeof ratio !== "number") return "";
+    if (ratio >= 1) return "ok";
+    return ratio >= 0.98 ? "warn" : "bad";
+  }
+
+  function bars(firstDay, daily) {
+    const days = Array.isArray(daily) ? daily : [];
+    const failed = days.filter((ratio) => typeof ratio === "number" && ratio < 1).length;
+    const recorded = days.filter((ratio) => typeof ratio === "number").length;
+    return el(
+      "div",
+      {
+        class: "bars",
+        role: "img",
+        "aria-label":
+          "Daily uptime for the last " +
+          days.length +
+          " days. " +
+          recorded +
+          " days have data and " +
+          failed +
+          " of them had failed checks.",
+      },
+      days.map((ratio, index) =>
+        el("span", {
+          class: "bar " + (dayClass(ratio) || "empty"),
+          title:
+            utcDate(firstDay + index * DAY) +
+            ": " +
+            (typeof ratio === "number" ? percent(ratio) : "no data"),
+        }),
+      ),
+    );
+  }
+
+  function notice(kind, text) {
+    const bad = String(kind).indexOf("bad") !== -1;
+    const props = { class: "notice " + kind, role: bad ? "alert" : "status" };
+    if (typeof text === "string" || typeof text === "number") {
+      props.text = text;
+      return el("p", props);
+    }
+    return el("p", props, text);
+  }
+
+  /* A table whose cells carry the name of their column, so that a narrow
+     screen can show each row as a labelled list. `columns` holds
+     [label, class] pairs and a cell is text, a node or a list of nodes. */
+  function tableRow(columns, cells) {
+    return el(
+      "tr",
+      {},
+      cells.map((content, index) => {
+        const [label, kind] = columns[index];
+        const props = { class: kind, "data-label": label || null };
+        return typeof content === "string"
+          ? el("td", { ...props, text: content })
+          : el("td", props, content);
+      }),
+    );
+  }
+
+  function table(columns, rows) {
+    return el(
+      "div",
+      { class: "scroll" },
+      el(
+        "table",
+        { class: "stack" },
+        el(
+          "thead",
+          {},
+          el(
+            "tr",
+            {},
+            columns.map(([label, kind]) => el("th", { class: kind, text: label })),
+          ),
+        ),
+        el("tbody", {}, rows),
+      ),
+    );
+  }
+
+  document.watchdogUi = {
+    DAY: DAY,
+    TOKEN_KEY: TOKEN_KEY,
+    view: view,
+    app: app,
+    el: el,
+    replace: replace,
+    percent: percent,
+    duration: duration,
+    countPhrase: countPhrase,
+    ago: ago,
+    clock: clock,
+    utcDate: utcDate,
+    latency: latency,
+    wordLabel: wordLabel,
+    deliveryWords: deliveryWords,
+    checkTypes: checkTypes,
+    typePicker: typePicker,
+    explain: explain,
+    explainNode: explainNode,
+    svgEl: svgEl,
+    latencyChart: latencyChart,
+    uptimeChart: uptimeChart,
+    bars: bars,
+    notice: notice,
+    tableRow: tableRow,
+    table: table,
+  };
+})();

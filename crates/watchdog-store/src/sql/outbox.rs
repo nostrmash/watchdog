@@ -121,7 +121,7 @@ WHERE id = ?3 AND claim_token = ?4 AND envelope_json IS NULL
     /// submission and counts attempts from zero.
     REQUEUE_DEAD_LETTER = "UPDATE alert_outbox
 SET state = 'queued', next_attempt_at = ?1, claim_until = NULL, claim_token = NULL,
-    claim_owner = NULL, settled_at = NULL, updated_at = ?1,
+    claim_owner = NULL, settled_at = NULL, operator_ack_at = NULL, updated_at = ?1,
     attempt_count = CASE
       WHEN destination = 'nostr' AND envelope_json IS NULL THEN 0
       ELSE attempt_count END,
@@ -131,7 +131,14 @@ SET state = 'queued', next_attempt_at = ?1, claim_until = NULL, claim_token = NU
 WHERE id = ?2 AND state = 'failed'";
 
     /// The most recent failed rows.
-    LIST_FAILED = "SELECT id, monitor_id, destination, last_error FROM alert_outbox WHERE state = 'failed' ORDER BY updated_at DESC LIMIT 50";
+    LIST_FAILED = "SELECT id, monitor_id, destination, last_error, updated_at, attempt_count, incident_id, operator_ack_at
+FROM alert_outbox WHERE state = 'failed' AND operator_ack_at IS NULL ORDER BY updated_at DESC LIMIT 50";
+    LIST_FAILED_DISMISSED = "SELECT id, monitor_id, destination, last_error, updated_at, attempt_count, incident_id, operator_ack_at
+FROM alert_outbox WHERE state = 'failed' AND operator_ack_at IS NOT NULL ORDER BY operator_ack_at DESC LIMIT 50";
+    COUNT_FAILED = "SELECT
+       SUM(CASE WHEN operator_ack_at IS NULL THEN 1 ELSE 0 END) AS active,
+       SUM(CASE WHEN operator_ack_at IS NOT NULL THEN 1 ELSE 0 END) AS dismissed
+FROM alert_outbox WHERE state = 'failed'";
 
     /// Recent delivery rows without payload text, newest first.
     LIST_EVIDENCE = "SELECT id, incident_id, monitor_id, destination, state, message_state, push_state, updated_at
@@ -144,7 +151,7 @@ FROM alert_outbox ORDER BY updated_at DESC LIMIT 40";
     LATEST_PROJECT = "SELECT state, last_error, updated_at FROM alert_outbox WHERE destination = ?1 AND project_id = ?2 ORDER BY updated_at DESC LIMIT 1";
 
     /// Failed rows without alert text, envelopes, tokens, or keys.
-    EXPORT_FAILED = "SELECT destination, state, message_state, attempt_count, message_attempts, push_attempts, updated_at, last_error FROM alert_outbox WHERE state = 'failed' ORDER BY updated_at DESC LIMIT 200";
+    EXPORT_FAILED = "SELECT destination, state, message_state, attempt_count, message_attempts, push_attempts, updated_at, last_error, operator_ack_at FROM alert_outbox WHERE state = 'failed' ORDER BY updated_at DESC LIMIT 200";
 
     /// Removes delivered rows older than the cutoff.
     PRUNE_ACCEPTED = "DELETE FROM alert_outbox WHERE state = 'relay_accepted' AND updated_at < ?1";
@@ -167,8 +174,14 @@ WHERE destination = ?2 AND state IN ('queued', 'retrying')
   AND next_attempt_at > ?1";
 
     /// Records that the operator has seen one alert.
-    ACKNOWLEDGE = "UPDATE alert_outbox SET operator_ack_at = ?1, updated_at = ?1
-WHERE id = ?2 AND operator_ack_at IS NULL";
+    /// Dismissal does not move `updated_at`, so the 30-day removal still counts from the failure.
+    ACKNOWLEDGE = "UPDATE alert_outbox SET operator_ack_at = ?1
+WHERE id = ?2 AND state = 'failed' AND operator_ack_at IS NULL";
+    RESTORE_ALERT = "UPDATE alert_outbox SET operator_ack_at = NULL
+WHERE id = ?1 AND state = 'failed' AND operator_ack_at IS NOT NULL";
+    /// `?1` is now. `?2` is the newest `updated_at` that is old enough to dismiss.
+    DISMISS_OLDER = "UPDATE alert_outbox SET operator_ack_at = ?1
+WHERE state = 'failed' AND operator_ack_at IS NULL AND updated_at <= ?2";
 
     /// Ends a claimed row whose stored names could not be parsed, so one bad row cannot stop the
     /// rows behind it. Parameters: now, id, claim token.

@@ -63,7 +63,7 @@ pub async fn handle(
             Json(json!({"error":"unauthorized"})),
         );
     }
-    let request = if body.is_empty() {
+    let mut request = if body.is_empty() {
         Value::Null
     } else {
         match serde_json::from_slice::<Value>(&body) {
@@ -106,6 +106,24 @@ pub async fn handle(
             return operator_error(&error);
         }
     }
+    if action == "settings" {
+        if let Err(error) = switches_allowed(&state.vars, &request) {
+            return operator_error(error);
+        }
+    }
+    let mut shown_key = None;
+    if action == "monitor" || action == "monitor-edit" {
+        match seal_monitor_secret(&mut session, &mut request) {
+            Ok(key) => shown_key = key,
+            Err(error) => return operator_error(&error),
+        }
+    }
+    if action == "try" {
+        return match try_check(&state, &session, &request, &policy).await {
+            Ok(value) => (StatusCode::OK, Json(value)),
+            Err(error) => operator_error(&error),
+        };
+    }
     let outcome = match action {
         "catalog" => Ok(json!({
             "revision": session.book.active_id(),
@@ -114,6 +132,13 @@ pub async fn handle(
         "revisions" => Ok(revisions(&session.book)),
         "credentials" => Ok(json!({"credentials": public_credentials(&session.book)})),
         "onboarding" => Ok(onboarding_body(&state, &session.book, &request).await),
+        "settings-read" => Ok(operator::installation_view(
+            state.vars.get("WATCHDOG_ENABLED").map(String::as_str) != Some("false"),
+            state.vars.get("ALERTS_ENABLED").map(String::as_str) != Some("false"),
+            session.book.export_document().unwrap_or(""),
+            "native",
+            &|key| state.vars.get(key).cloned().unwrap_or_default(),
+        )),
         "backup" => backup(&state.store, &mut session, &key),
         "recover" => recover(&mut session, &key, &request),
         "generate" => generate(&mut session, &request),
@@ -123,13 +148,18 @@ pub async fn handle(
         "delete" => delete_credential(&mut session, &request),
         _ => publish_change(&mut session, action, &request, &policy),
     };
-    let value = match outcome {
+    let mut value = match outcome {
         Ok(value) => value,
         Err(error) => return operator_error(&error),
     };
+    if let Some(key) = shown_key {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("heartbeatKey".into(), json!(key));
+        }
+    }
     if !matches!(
         action,
-        "catalog" | "revisions" | "credentials" | "onboarding"
+        "catalog" | "revisions" | "credentials" | "onboarding" | "settings-read"
     ) {
         if let Err(error) = state.store.commit_catalog(&key, &session) {
             return failure(error);
@@ -142,6 +172,123 @@ pub async fn handle(
         }
     }
     (StatusCode::OK, Json(value))
+}
+
+fn seal_monitor_secret(
+    session: &mut CatalogSession,
+    request: &mut Value,
+) -> Result<Option<String>, String> {
+    let Some(object) = request.as_object_mut() else {
+        return Ok(None);
+    };
+    let secret = object
+        .remove("secret")
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let kind = object
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("http")
+        .to_string();
+    let project = object
+        .get("project")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let existing = object
+        .get("probeCredential")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut material = secret;
+    let mut shown = None;
+    if material.is_empty() && kind == "signed_heartbeat" && existing.is_empty() {
+        let saved = session
+            .book
+            .export_document()
+            .and_then(|document| serde_json::from_str::<Value>(document).ok())
+            .and_then(|document| {
+                document
+                    .get("monitors")
+                    .and_then(Value::as_array)
+                    .and_then(|monitors| {
+                        monitors.iter().find(|monitor| {
+                            monitor.get("id").and_then(Value::as_str) == Some(id.as_str())
+                        })
+                    })
+                    .and_then(|monitor| {
+                        monitor
+                            .get("probeCredential")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+            })
+            .unwrap_or_default();
+        if saved.is_empty() {
+            let (_, token) = generate_operational_token()?;
+            material = token.clone();
+            shown = Some(token);
+        } else {
+            object.insert("probeCredential".into(), json!(saved));
+            return Ok(None);
+        }
+    }
+    if material.is_empty() {
+        return Ok(None);
+    }
+    if material.starts_with("nsec1") || material.len() > 512 || material.len() < 8 {
+        return Err("probe secret is invalid".into());
+    }
+    let digest = watchdog_core::crypto::sha256_hex(material.as_bytes());
+    let mut entropy = [0u8; 32];
+    for (index, byte) in entropy.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16).unwrap_or(0);
+    }
+    let credential =
+        session
+            .book
+            .import_material(&project, "probe", &material, &entropy, now_ms())?;
+    object.insert("probeCredential".into(), json!(credential));
+    Ok(shown)
+}
+
+async fn try_check(
+    state: &AppState,
+    session: &CatalogSession,
+    request: &Value,
+    policy: &watchdog_core::trust::RuntimePolicy,
+) -> Result<Value, String> {
+    let trust = if policy.hosted {
+        OperatorTrust::Hosted
+    } else {
+        OperatorTrust::Trusted
+    };
+    let monitor = operator::draft_definition(request, Runtime::Native, trust)?;
+    let secrets = opened_secrets(&state.store, &state.vars);
+    let body = request.clone();
+    let get = |key: &str| {
+        if let Some(value) = operator::draft_lookup(&body, key) {
+            if !value.is_empty() {
+                return value;
+            }
+        }
+        resolve(&state.vars, &secrets, key)
+    };
+    let settings = watchdog_core::settings::load_settings(get);
+    let result = watchdog_engine::try_probe(&monitor, &get, &settings, &state.http, now_ms()).await;
+    let _ = session;
+    Ok(json!({
+        "status": result.status.as_str(),
+        "summary": result.summary,
+        "latencyMs": result.latency_ms,
+        "errorClass": result.error_class,
+        "recorded": false,
+    }))
 }
 
 fn publish_change(
@@ -773,6 +920,20 @@ fn failure(error: StoreError) -> (StatusCode, Json<Value>) {
         StatusCode::BAD_REQUEST
     };
     (status, Json(json!({"error": error.to_string()})))
+}
+
+fn switches_allowed(vars: &HashMap<String, String>, request: &Value) -> Result<(), &'static str> {
+    if request.get("checks") == Some(&json!(true))
+        && vars.get("WATCHDOG_ENABLED").map(String::as_str) == Some("false")
+    {
+        return Err("checks_forced_off");
+    }
+    if request.get("alerts") == Some(&json!(true))
+        && vars.get("ALERTS_ENABLED").map(String::as_str) == Some("false")
+    {
+        return Err("alerts_forced_off");
+    }
+    Ok(())
 }
 
 fn operator_error(error: &str) -> (StatusCode, Json<Value>) {

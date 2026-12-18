@@ -319,6 +319,22 @@ impl OperationalStore for D1Store<'_> {
         D1Store::list_failed(self).await
     }
 
+    async fn list_dismissed(&self) -> Result<Vec<FailedAlert>, StoreError> {
+        D1Store::list_dismissed(self).await
+    }
+
+    async fn failed_counts(&self) -> Result<(i64, i64), StoreError> {
+        D1Store::failed_counts(self).await
+    }
+
+    async fn restore_alert(&self, id: &str) -> Result<bool, StoreError> {
+        D1Store::restore_alert(self, id).await
+    }
+
+    async fn dismiss_older(&self, now: i64, updated_before: i64) -> Result<usize, StoreError> {
+        D1Store::dismiss_older(self, now, updated_before).await
+    }
+
     async fn list_delivery_evidence(
         &self,
     ) -> Result<Vec<watchdog_store::DeliveryEvidence>, StoreError> {

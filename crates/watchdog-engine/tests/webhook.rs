@@ -366,6 +366,7 @@ async fn a_target_that_fails_the_outbound_policy_is_never_contacted() {
         },
         ApiRequest::FailedOutbox {
             authorization: Some("Bearer operator-token-for-webhook-tests-0001".into()),
+            dismissed: false,
         },
         now,
     )

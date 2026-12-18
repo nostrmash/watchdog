@@ -10,6 +10,7 @@ statements! {
 
     /// Outbox rows counted per destination and state.
     OUTBOX_COUNTS = "SELECT destination, state, COUNT(*) AS count FROM alert_outbox
+WHERE NOT (state = 'failed' AND operator_ack_at IS NOT NULL)
 GROUP BY destination, state";
 
     /// The last run of every scheduled job.
@@ -34,6 +35,7 @@ GROUP BY destination, state";
     /// Delivery errors on rows that are retrying or failed, counted per monitor.
     DELIVERY_ERRORS = "SELECT monitor_id, last_error, COUNT(*) AS count
     FROM alert_outbox WHERE state IN ('retrying', 'failed') AND last_error IS NOT NULL
+      AND operator_ack_at IS NULL
     GROUP BY monitor_id, last_error";
 
     /// Outbox rows counted per monitor and state, with the age of the oldest critical alert still
@@ -44,5 +46,6 @@ GROUP BY destination, state";
                      AND alert_class <> 'test'
                 THEN MIN(created_at, COALESCE(operation_started_at, created_at)) END) AS oldest_critical_pending_at
 FROM alert_outbox
+WHERE NOT (state = 'failed' AND operator_ack_at IS NOT NULL)
 GROUP BY monitor_id, state, transport_project";
 }

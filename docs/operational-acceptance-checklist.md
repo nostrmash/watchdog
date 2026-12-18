@@ -6,17 +6,18 @@ Published baseline stays **v0.4.0** at `67b7a1e` until a new tag is deliberately
 
 ## Automatable (CI and scripts)
 
-| Gate                          | Command or workflow                                                                                 | Required for v0.5.0             |
-| ----------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------- |
-| Local automatable bundle      | `sh scripts/operational-acceptance.sh` (add `OPERATIONAL_ACCEPTANCE_HOSTED=1` for hosted lifecycle) | Yes (subset); CI still required |
-| Full CI on `main`             | GitHub Actions `CI` (all jobs)                                                                      | Yes                             |
-| Secret scan                   | `Gitleaks`                                                                                          | Yes                             |
-| Hosted operator CLI lifecycle | `tests/runtime/hosted-lifecycle.sh` in `rust`                                                       | Yes                             |
-| Setup page (native)           | `tests/runtime/setup-browser.sh native` in `native-marmot`                                          | Yes                             |
-| Operator dashboard (native)   | `tests/runtime/dashboard-browser.sh` in `native-marmot`                                             | Yes                             |
-| Setup page (Worker)           | `tests/runtime/setup-browser.sh worker` in `cloudflare-marmot`                                      | Yes                             |
-| Production deploy             | `Deploy production` after merge; `correctness: pass` on the live revision                           | Yes                             |
-| Hosted Worker grants          | `tests/runtime/hosted-worker-grants.sh` in `workerd`                                                | Yes                             |
+| Gate                            | Command or workflow                                                                                 | Required for v0.5.0             |
+| ------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------- |
+| Local automatable bundle        | `sh scripts/operational-acceptance.sh` (add `OPERATIONAL_ACCEPTANCE_HOSTED=1` for hosted lifecycle) | Yes (subset); CI still required |
+| Full CI on `main`               | GitHub Actions `CI` (all jobs)                                                                      | Yes                             |
+| Secret scan                     | `Gitleaks`                                                                                          | Yes                             |
+| Hosted operator CLI lifecycle   | `tests/runtime/hosted-lifecycle.sh` in `rust`                                                       | Yes                             |
+| Setup page (native)             | `tests/runtime/setup-browser.sh native` in `native-marmot`                                          | Yes                             |
+| Operator dashboard (native)     | `tests/runtime/dashboard-browser.sh` in `native-marmot`                                             | Yes                             |
+| Settings, notifications, widths | Dashboard browser walk of `#settings/alerts` roster, plus no sideways scroll at 360, 768 and 1280   | Yes                             |
+| Setup page (Worker)             | `tests/runtime/setup-browser.sh worker` in `cloudflare-marmot`                                      | Yes                             |
+| Production deploy               | `Deploy production` after merge; `correctness: pass` on the live revision                           | Yes                             |
+| Hosted Worker grants            | `tests/runtime/hosted-worker-grants.sh` in `workerd`                                                | Yes                             |
 
 Do not relax a check to ship. A skipped deploy workflow run is not an upload.
 

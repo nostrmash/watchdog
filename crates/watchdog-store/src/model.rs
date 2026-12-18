@@ -82,6 +82,10 @@ pub struct FailedAlert {
     pub monitor_id: String,
     pub destination: String,
     pub last_error: Option<String>,
+    pub updated_at: i64,
+    pub attempt_count: i64,
+    pub incident_id: Option<String>,
+    pub dismissed_at: Option<i64>,
 }
 
 /// One outbox row the dashboard can show. The payload is not included.
@@ -117,6 +121,7 @@ pub struct DeadLetterExport {
     pub push_attempts: i64,
     pub updated_at: i64,
     pub last_error: Option<String>,
+    pub dismissed_at: Option<i64>,
 }
 
 /// The four closed vocabularies of an outbox row, parsed where the row is read.

@@ -32,10 +32,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/diagnostics/marmot", get(marmot))
         .route("/v1/diagnostics/relays", get(relays))
         .route("/v1/outbox/failed", get(failed))
+        .route("/v1/outbox/failed/dismiss", post(dismiss_older))
         .route("/v1/outbox/evidence", get(delivery_evidence))
         .route("/v1/outbox/dead-letters", get(dead_letters))
         .route("/v1/outbox/{id}", get(alert_status))
         .route("/v1/outbox/{id}/ack", post(ack_alert))
+        .route("/v1/outbox/{id}/restore", post(restore_alert))
         .route("/a/{token}", get(ack_link).post(ack_link))
         .route("/v1/outbox/{id}/retry", post(retry_outbox))
         .route("/v1/diagnostics/marmot/onboard", post(onboard))
@@ -53,7 +55,20 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/catalog", post(publish_catalog))
         .route("/v1/catalog/rollback", post(rollback_catalog))
         .route("/v1/operator/projects", post(operator_project))
+        .route(
+            "/v1/operator/projects/rename",
+            post(operator_rename_project),
+        )
+        .route(
+            "/v1/operator/projects/remove",
+            post(operator_remove_project),
+        )
+        .route(
+            "/v1/operator/settings",
+            get(operator_settings).post(operator_settings_save),
+        )
         .route("/v1/operator/monitors", post(operator_monitor))
+        .route("/v1/operator/monitors/try", post(operator_monitor_try))
         .route("/v1/operator/monitors/edit", post(operator_monitor_edit))
         .route("/v1/operator/monitors/pause", post(operator_pause))
         .route("/v1/operator/monitors/resume", post(operator_resume))
@@ -213,6 +228,37 @@ async fn rollback_catalog(
     }
 }
 
+async fn operator_settings(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, Bytes::new(), "settings-read").await
+}
+
+async fn operator_settings_save(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "settings").await
+}
+
+async fn operator_rename_project(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "rename-project").await
+}
+
+async fn operator_remove_project(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "remove-project").await
+}
+
 async fn operator_project(
     state: State<Arc<AppState>>,
     headers: HeaderMap,
@@ -227,6 +273,14 @@ async fn operator_monitor(
     body: Bytes,
 ) -> (StatusCode, Json<Value>) {
     crate::operator::handle(state, headers, body, "monitor").await
+}
+
+async fn operator_monitor_try(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "try").await
 }
 
 async fn operator_monitor_edit(
@@ -832,11 +886,53 @@ async fn delivery_evidence(
 async fn failed(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    RawQuery(query): RawQuery,
 ) -> (StatusCode, Json<Value>) {
     let response = dispatch(
         &state,
         ApiRequest::FailedOutbox {
             authorization: header(&headers, "authorization"),
+            dismissed: query.unwrap_or_default().contains("dismissed=true"),
+        },
+        None,
+    )
+    .await;
+    (
+        StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(response.body),
+    )
+}
+
+async fn restore_alert(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    let response = dispatch(
+        &state,
+        ApiRequest::RestoreOutbox {
+            authorization: header(&headers, "authorization"),
+            id,
+        },
+        None,
+    )
+    .await;
+    (
+        StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(response.body),
+    )
+}
+
+async fn dismiss_older(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    let response = dispatch(
+        &state,
+        ApiRequest::DismissOlder {
+            authorization: header(&headers, "authorization"),
+            body: body.to_vec(),
         },
         None,
     )
@@ -891,8 +987,9 @@ async fn incident(
 }
 
 async fn dispatch(state: &AppState, request: ApiRequest, _body: Option<Bytes>) -> ApiResponse {
-    let settings = load_settings(|key| state.vars.get(key).cloned().unwrap_or_default());
-    let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
+    let secrets = crate::operator::opened_secrets(&state.store, &state.vars);
+    let settings = load_settings(|key| crate::operator::resolve(&state.vars, &secrets, key));
+    let get = |key: &str| crate::operator::resolve(&state.vars, &secrets, key);
     let notifier = NativeNotifier {
         vars: state.vars.clone(),
         store: state.store.clone(),
