@@ -10,8 +10,11 @@ name: Dashboard visual evidence
 on:
   pull_request:
     paths:
+      - frontend/**
       - crates/watchdog-engine/src/ui/**
       - crates/watchdog-engine/src/ui.rs
+      - crates/watchdog-engine/build.rs
+      - scripts/build-console.sh
       - tests/dashboard-*.mjs
       - tests/fixtures/dashboard/**
       - tests/support/**
@@ -50,16 +53,28 @@ jobs:
         with:
           chrome-version: stable
 
-      # The same fixtures are drawn by the interface of the base commit, so
-      # the index can show each view before and after in one environment.
-      - name: Check out the interface of the base commit
+      # The same fixtures are drawn by an independently built interface of
+      # the base commit, so the index can show each view before and after.
+      # A React base is compiled from that commit's frontend sources. A
+      # legacy base still uses the previous inline dashboard sources.
+      - name: Build the interface of the base commit
         if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           mkdir -p "$RUNNER_TEMP/before"
-          git archive "$BASE_SHA" crates/watchdog-engine/src/ui | tar -x -C "$RUNNER_TEMP/before"
-          echo "BEFORE_UI_DIR=$RUNNER_TEMP/before/crates/watchdog-engine/src/ui" >> "$GITHUB_ENV"
+          if git cat-file -e "$BASE_SHA:frontend/package.json"; then
+            git archive "$BASE_SHA" frontend crates/watchdog-engine/ui-assets scripts/build-console.sh package.json pnpm-lock.yaml .nvmrc | tar -x -C "$RUNNER_TEMP/before"
+            (
+              cd "$RUNNER_TEMP/before"
+              pnpm --dir frontend install --frozen-lockfile
+              pnpm --dir frontend build
+            )
+            echo "BEFORE_UI_DIR=$RUNNER_TEMP/before/crates/watchdog-engine/ui-dist" >> "$GITHUB_ENV"
+          else
+            git archive "$BASE_SHA" crates/watchdog-engine/src/ui | tar -x -C "$RUNNER_TEMP/before"
+            echo "BEFORE_UI_DIR=$RUNNER_TEMP/before/crates/watchdog-engine/src/ui" >> "$GITHUB_ENV"
+          fi
           echo "BEFORE_LABEL=base $BASE_SHA" >> "$GITHUB_ENV"
 
       - name: Screenshot matrix

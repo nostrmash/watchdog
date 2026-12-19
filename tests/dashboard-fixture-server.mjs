@@ -32,8 +32,16 @@ export function pageSources(uiDir) {
   return { style, core, dashboard };
 }
 
-function consoleManifest() {
-  const file = join(root, "crates/watchdog-engine/ui-dist/.vite/manifest.json");
+function compiledConsoleDir(uiDir) {
+  if (uiDir && existsSync(join(uiDir, ".vite/manifest.json"))) return uiDir;
+  if (uiDir) return null;
+  return join(root, "crates/watchdog-engine/ui-dist");
+}
+
+function consoleManifest(uiDir) {
+  const dir = compiledConsoleDir(uiDir);
+  if (!dir) return null;
+  const file = join(dir, ".vite/manifest.json");
   if (!existsSync(file)) return null;
   const manifest = JSON.parse(readFileSync(file, "utf8"));
   const entry = manifest["index.html"];
@@ -42,7 +50,7 @@ function consoleManifest() {
     script: "/assets/console/" + entry.file,
     style: "/assets/console/" + entry.css[0],
     styles: entry.css.map((file) => "/assets/console/" + file),
-    dir: join(root, "crates/watchdog-engine/ui-dist"),
+    dir,
   };
 }
 
@@ -64,7 +72,7 @@ function consoleContentType(name) {
 }
 
 export function pageHtml(uiDir) {
-  const compiled = uiDir ? null : consoleManifest();
+  const compiled = consoleManifest(uiDir);
   if (compiled) {
     const policy =
       "default-src 'none'; script-src 'sha256-" +
@@ -199,7 +207,7 @@ export function startFixtureServer(options) {
       return;
     }
     if (url.pathname.startsWith("/assets/console/")) {
-      const compiled = consoleManifest();
+      const compiled = consoleManifest(uiDir);
       const name = consoleAssetName(url.pathname);
       const file = compiled && name ? join(compiled.dir, name) : "";
       if (

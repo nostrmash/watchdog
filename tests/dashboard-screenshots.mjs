@@ -557,7 +557,9 @@ try {
 
   const index = {
     commit: git(["rev-parse", "HEAD"]),
-    dirty: git(["status", "--porcelain", "--", "crates/watchdog-engine/src/ui", "tests"]) !== "",
+    dirty:
+      git(["status", "--porcelain", "--", "frontend", "crates/watchdog-engine/src/ui", "tests"]) !==
+      "",
     before: beforeDir ? process.env.BEFORE_LABEL || beforeDir : "",
     browser: launched.version,
     clock: "2026-12-19T12:00:00Z",
