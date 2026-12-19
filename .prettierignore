@@ -6,3 +6,6 @@ pnpm-lock.yaml
 target
 **/build
 **/target
+
+# Preserve the approved brand kit and its original checksums.
+/brand/

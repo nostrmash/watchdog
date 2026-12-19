@@ -17,3 +17,13 @@ Do not add a homemade MLS, NIP-44, or push-token implementation. If MDK needs a 
 Keep Wrangler secrets, `.dev.vars`, `.setup-secrets.json`, and operational backups out of Git and logs.
 
 The license is the Unlicense. Do not add a dependency whose license `deny.toml` rejects without explaining the exception.
+
+## Brand assets
+
+The approved Octant + Geist artwork and the Precision Console guidelines are in [`brand/`](brand/) and [`brand/BRANDING.md`](brand/BRANDING.md). Files in that directory are the canonical, unmodified v1.0 kit; `SHA256SUMS` records the packaged files. The `dark` and `light` suffixes refer to the target UI theme, not the artwork color.
+
+Use the endorsed `svg/watchdog-lockup-{dark,light}.svg` for dashboard and setup headers and documentation, and `svg/watchdog-compact-{dark,light}.svg` for tight navigation. Use `favicon/favicon.svg` for an adaptive favicon or the matching fixed-theme SVG and ICO for an explicit theme; the kit also contains the legacy ICO, Apple touch, PWA-compatible and maskable icon assets. The 16px micro mark intentionally omits the inner octagonal band. Do not redraw approved artwork in CSS or approximate it with generic icons.
+
+The SVG wordmarks contain outlined glyphs and need no runtime font loading. The original Geist and Geist Mono variable fonts and their respective SIL Open Font License documents are in `brand/source/`. Each font is distributed under its own OFL; the project's Unlicense does not replace those licenses. Any runtime derivatives, such as WOFF2 fonts, must retain provenance and be reproducible from the canonical fonts.
+
+Only regenerate artwork when the owner explicitly approves a future change. Copy `brand/` outside the repository and run `python source/build_brand.py` from that copy with Python, FontTools, Pillow, Inkscape and a HarfBuzz shared library installed. The generator rewrites assets and creates a `qa/` directory; review the results against the original geometry specification and obtain approval before replacing canonical files or updating checksums.
