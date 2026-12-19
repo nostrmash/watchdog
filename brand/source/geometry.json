@@ -1,0 +1,37 @@
+{
+  "version": "1.0.0",
+  "font": "Geist Version 1.800",
+  "font_sha256": "73894e0448cae90a92b6c2f8732b7bb9acb7b94c418bff559dad4a18e1de9659",
+  "wordmark_weight": 650,
+  "wordmark_tracking_units": -8,
+  "endorsement_weight": 400,
+  "master_viewbox": [
+    0,
+    0,
+    64,
+    64
+  ],
+  "master_visible_bounds": [
+    4,
+    4,
+    60,
+    60
+  ],
+  "micro_variant": "At 16px, omit the inner band; keep outer quadrants and center dot",
+  "outer_band": 7,
+  "inner_band": 5,
+  "ring_cut": 6,
+  "central_dot_diameter": 9.5,
+  "endorsed_lockup": {
+    "visible_mark_height": 48,
+    "wordmark_height": 30,
+    "endorsement_height": 11.5,
+    "mark_wordmark_gap": 12
+  },
+  "colors": {
+    "dark_ink": "#EFEDE8",
+    "dark_background": "#191918",
+    "light_ink": "#24231F",
+    "light_background": "#E8E7E2"
+  }
+}

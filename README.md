@@ -100,6 +100,7 @@ The MDK helper and the compile probe are outside the workspace. The helper needs
 
 ## Documentation
 
+- [Official brand kit and implementation guidance](brand/BRANDING.md) ([assets](brand/); [contributor handoff](CONTRIBUTING.md#brand-assets))
 - [Architecture](docs/architecture.md)
 - [Delivery states](docs/delivery-states.md)
 - [Engineering records](docs/internal/README.md)
