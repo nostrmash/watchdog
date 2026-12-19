@@ -214,7 +214,7 @@ The tree ships sample monitors with every enable flag set to `false`. Their URLs
 | `EMAIL_PROVIDER`               | email                          | Empty or `generic` for the JSON submission contract. `resend` posts to `https://api.resend.com/emails` and accepts only an HTTP 200 that contains an email id         |
 | `SECONDARY_WEBHOOKS`           | a secondary route              | JSON object of project id to the webhook target paged when a critical incident stays unacknowledged                                                                   |
 | `PROBE_PEER_TOKEN`             | peers repeat failed checks     | Shared bearer of at least 32 characters for `POST /v1/probe/<monitorId>`. Set the same value on every peer. Unset removes the route                                   |
-| `GITHUB_TOKEN`                 | optional                       | Raises the GitHub API rate limit. Empty uses the anonymous limit                                                                                                      |
+| `GITHUB_TOKEN`                 | optional                       | Raises the GitHub API rate limit. Empty uses the anonymous limit. A set token is retried once after a failed read and is not replaced by an anonymous request.        |
 
 `secrets.required` makes Wrangler refuse to start when a name is missing. An empty value is still present. Heartbeats fail closed when `HEARTBEAT_KEYS` is empty. Vendor calls that need a token report `misconfigured` instead of healthy.
 

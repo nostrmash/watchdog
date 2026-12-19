@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Nothing yet.
+- A configured GitHub token is retried once when a vendor read returns no document. That read is not repeated anonymously, and an anonymous rate limit is not stored on the feed, so the next cycle can use the token again.
 
 ## 0.5.0 - 2026-12-17
 
