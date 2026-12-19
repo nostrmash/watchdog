@@ -2,7 +2,7 @@ import type { Delivery, FailedAlert, Overview } from "./types";
 import * as L from "../model/model";
 import { countPhrase, explain, notice, tableCells, table, icon, fieldValue } from "../ui/core";
 import { card, chips, deliveryModel, ev, fact, kpi, pill, stamp, status } from "./pieces";
-import { ATTEMPT_LIMIT, TRANSPORTS, act, askConfirm, render, sendTest, state } from "./store";
+import { ATTEMPT_LIMIT, TRANSPORTS, act, askConfirm, sendTest, state, update } from "./store";
 
 /* ---------------------------------------------------------------- */
 /* Notifications                                                     */
@@ -162,7 +162,11 @@ export function dismissOlder() {
       const done = await act("Dismiss", "Old failures dismissed.", "/v1/outbox/failed/dismiss", {
         olderThanDays: 7,
       });
-      if (done) state.undoIds = ids;
+      if (done) {
+        update((draft) => {
+          draft.undoIds = ids;
+        });
+      }
     },
   );
 }
@@ -181,8 +185,10 @@ export function dismissSelected(ids: string[]) {
           "/v1/outbox/" + encodeURIComponent(id) + "/ack",
         );
       }
-      state.undoIds = ids;
-      state.dismissPick = {};
+      update((draft) => {
+        draft.undoIds = ids;
+        draft.dismissPick = {};
+      });
     },
   );
 }
@@ -276,8 +282,10 @@ export function deliveryCard() {
               aria-label={"Select the failed alert for " + item.origin.name}
               checked={Boolean(state.dismissPick[item.id])}
               onChange={(event) => {
-                state.dismissPick[item.id] = event.target.checked;
-                render();
+                const checked = event.target.checked;
+                update((draft) => {
+                  draft.dismissPick[item.id] = checked;
+                });
               }}
             />
           ) : (
@@ -292,8 +300,9 @@ export function deliveryCard() {
               aria-expanded={open ? "true" : "false"}
               aria-label={"Details of the alert for " + item.origin.name}
               onClick={() => {
-                state.expandedDelivery[item.id] = !open;
-                render();
+                update((draft) => {
+                  draft.expandedDelivery[item.id] = !open;
+                });
               }}
             >
               {icon("chevron", "chev")}
@@ -411,8 +420,9 @@ export function deliveryCard() {
         DELIVERY_FILTERS.map(([id, label]) => [id, label, count(id)]),
         filter,
         (id) => {
-          state.deliveryFilter = id;
-          render();
+          update((draft) => {
+            draft.deliveryFilter = id;
+          });
         },
       )}
     </div>,
@@ -432,9 +442,10 @@ export function deliveryCard() {
             data-key="pick-all"
             onClick={() => {
               const next = picked.length !== selectable.length;
-              state.dismissPick = {};
-              if (next) for (const item of selectable) state.dismissPick[item.id] = true;
-              render();
+              update((draft) => {
+                draft.dismissPick = {};
+                if (next) for (const item of selectable) draft.dismissPick[item.id] = true;
+              });
             }}
           >
             {picked.length === selectable.length
@@ -497,7 +508,10 @@ export function testCard(overview: Overview) {
         key={"test-" + key}
         data-key={"test-" + key}
         onChange={(event) => {
-          state.test[key === "project" ? "projectId" : "transport"] = fieldValue(event);
+          const value = fieldValue(event);
+          update((draft) => {
+            draft.test[key === "project" ? "projectId" : "transport"] = value;
+          });
         }}
       >
         {options.map(([value, label]) => (

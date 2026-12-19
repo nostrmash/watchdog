@@ -25,8 +25,8 @@ import {
   monitorsHash,
   navigate,
   projectName,
-  render,
   state,
+  update,
 } from "./store";
 
 /* ---------------------------------------------------------------- */
@@ -423,8 +423,9 @@ export function exceptionsSection(overview: Overview, monitors: Monitor[]) {
         {textLink(
           state.attentionAll ? "Show fewer" : "Show " + Math.min(items.length, 50),
           () => {
-            state.attentionAll = !state.attentionAll;
-            render();
+            update((draft) => {
+              draft.attentionAll = !draft.attentionAll;
+            });
           },
           "attention-more",
         )}

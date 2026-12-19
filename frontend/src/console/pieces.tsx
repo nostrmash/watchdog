@@ -12,10 +12,11 @@ import {
   currentRoute,
   navigate,
   refresh,
-  render,
   state,
   storeToken,
+  update,
 } from "./store";
+import { useOperator } from "./operator";
 
 /* ---------------------------------------------------------------- */
 /* Shared pieces                                                     */
@@ -283,9 +284,10 @@ export function ThemeButton() {
           data-key={"theme:" + value}
           aria-pressed={theme.theme === value ? "true" : "false"}
           onClick={() => {
-            state.theme = value;
+            update((draft) => {
+              draft.theme = value;
+            });
             theme.setTheme(value);
-            render();
           }}
         >
           {value === "system" ? "System" : value === "light" ? "Light" : "Dark"}
@@ -296,6 +298,7 @@ export function ThemeButton() {
 }
 
 export function SignInView() {
+  const { state } = useOperator();
   return (
     <div className="signin-shell">
       <section className="card signin">
@@ -312,13 +315,16 @@ export function SignInView() {
               const token = input ? input.value.trim() : "";
               /* A header value cannot carry anything else. */
               if (!/^[\x21-\x7e]+$/.test(token)) {
-                state.signInError = "A token has no spaces and only ASCII characters.";
-                render();
+                update((draft) => {
+                  draft.signInError = "A token has no spaces and only ASCII characters.";
+                });
                 return;
               }
-              state.token = token;
-              state.signInError = "";
-              state.signingIn = true;
+              update((draft) => {
+                draft.token = token;
+                draft.signInError = "";
+                draft.signingIn = true;
+              });
               storeToken(token);
               beginSession();
               refresh(true);
@@ -339,8 +345,9 @@ export function SignInView() {
                 type="button"
                 className="quiet"
                 onClick={() => {
-                  state.tokenVisible = !state.tokenVisible;
-                  render();
+                  update((draft) => {
+                    draft.tokenVisible = !draft.tokenVisible;
+                  });
                 }}
               >
                 {state.tokenVisible ? "Hide token" : "Show token"}

@@ -39,6 +39,10 @@ export function currentGeneration() {
   return refreshGeneration;
 }
 
+export function currentState() {
+  return snapshot;
+}
+
 export function beginSession() {
   sessionSerial += 1;
   sessionId = "s" + sessionSerial;
@@ -69,6 +73,9 @@ function captureFocus() {
 }
 
 export function update(recipe: (draft: OperatorState) => void) {
+  if (rendering) {
+    throw new Error("Operator state cannot be written while the console is rendering");
+  }
   captureFocus();
   const draft = cloneOperatorState(snapshot);
   recipe(draft);
@@ -79,39 +86,8 @@ export function update(recipe: (draft: OperatorState) => void) {
   };
   draft.focusHeading = false;
   draft.focusReturn = "";
-  snapshot = draft;
-  commit?.(draft);
-}
-
-export function publish() {
-  /* A later paint must not recapture focus and drop a restore that a write
-     already scheduled. Resize and other non-state redraws use this path. */
+  snapshot = unwrap(draft) as OperatorState;
   commit?.(snapshot);
-}
-
-function readPath(path: PropertyKey[]) {
-  let current: unknown = snapshot;
-  for (const key of path) {
-    if (!current || typeof current !== "object") return undefined;
-    current = (current as Record<PropertyKey, unknown>)[key];
-  }
-  return current;
-}
-
-function writePath(path: PropertyKey[], value: unknown) {
-  if (rendering) {
-    throw new Error("Operator state cannot be written while the console is rendering");
-  }
-  update((draft) => {
-    let current: Record<PropertyKey, unknown> = draft as unknown as Record<PropertyKey, unknown>;
-    for (let index = 0; index < path.length - 1; index += 1) {
-      const key = path[index] as PropertyKey;
-      const next = current[key];
-      if (!next || typeof next !== "object") return;
-      current = next as Record<PropertyKey, unknown>;
-    }
-    current[path[path.length - 1] as PropertyKey] = unwrap(value);
-  });
 }
 
 function clonePlain(value: unknown): unknown {
@@ -136,20 +112,20 @@ function unwrap(value: unknown): unknown {
   return copy;
 }
 
-function deletePath(path: PropertyKey[]) {
-  if (rendering) {
-    throw new Error("Operator state cannot be written while the console is rendering");
+export function publish() {
+  /* A later paint must not recapture focus and drop a restore that a write
+     already scheduled. Resize and other non-state redraws use this path.
+     The snapshot is cloned so React cannot bail out of an unchanged reference. */
+  commit?.(cloneOperatorState(snapshot));
+}
+
+function readPath(path: PropertyKey[]) {
+  let current: unknown = snapshot;
+  for (const key of path) {
+    if (!current || typeof current !== "object") return undefined;
+    current = (current as Record<PropertyKey, unknown>)[key];
   }
-  update((draft) => {
-    let current: Record<PropertyKey, unknown> = draft as unknown as Record<PropertyKey, unknown>;
-    for (let index = 0; index < path.length - 1; index += 1) {
-      const key = path[index] as PropertyKey;
-      const next = current[key];
-      if (!next || typeof next !== "object") return;
-      current = next as Record<PropertyKey, unknown>;
-    }
-    delete current[path[path.length - 1] as PropertyKey];
-  });
+  return current;
 }
 
 function live(path: PropertyKey[]): unknown {
@@ -164,13 +140,11 @@ function live(path: PropertyKey[]): unknown {
         }
         return value;
       },
-      set(_, key, value) {
-        writePath(path.concat(key), value);
-        return true;
+      set() {
+        throw new Error("Operator state is read-only; write it with update()");
       },
-      deleteProperty(_, key) {
-        deletePath(path.concat(key));
-        return true;
+      deleteProperty() {
+        throw new Error("Operator state is read-only; write it with update()");
       },
       has(_, key) {
         const value = readPath(path);

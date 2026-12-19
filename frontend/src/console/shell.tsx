@@ -31,7 +31,17 @@ import {
 import { securityPanel } from "./security";
 import { settingsPanel } from "./settings";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { DASHBOARD_TABS, api, bootFailed, navigate, refresh, render, signOut, state } from "./store";
+import {
+  DASHBOARD_TABS,
+  api,
+  bootFailed,
+  navigate,
+  refresh,
+  signOut,
+  state,
+  update,
+} from "./store";
+import { useOperator } from "./operator";
 import { systemPanel } from "./system";
 
 /* ---------------------------------------------------------------- */
@@ -124,6 +134,7 @@ export function installationPills(overview: Overview) {
 export { bootFailed };
 
 export function LoadingDashboard() {
+  const { state } = useOperator();
   return (
     <main className="page" id="dashboard-main" aria-busy={state.bootError ? "false" : "true"}>
       {brand("compact")}
@@ -194,7 +205,9 @@ export function pageNotices() {
           data-key="undo-dismiss"
           onClick={async () => {
             const ids = state.undoIds.slice();
-            state.undoIds = [];
+            update((draft) => {
+              draft.undoIds = [];
+            });
             for (const id of ids) {
               await api("/v1/outbox/" + encodeURIComponent(id) + "/restore", {
                 method: "POST",
@@ -233,6 +246,7 @@ export function pageNotices() {
 }
 
 export function DashboardView() {
+  const { state } = useOperator();
   const overview = state.overview;
   if (!overview) return <LoadingDashboard />;
   const home = (kind: string, ...marks: import("react").ReactNode[]) => (
@@ -264,8 +278,9 @@ export function DashboardView() {
             aria-expanded={state.collapsed ? "false" : "true"}
             aria-label={state.collapsed ? "Expand sidebar" : "Collapse sidebar"}
             onClick={() => {
-              state.collapsed = !state.collapsed;
-              render();
+              update((draft) => {
+                draft.collapsed = !draft.collapsed;
+              });
             }}
           >
             {icon(state.collapsed ? "expand" : "collapse")}

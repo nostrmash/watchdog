@@ -4,7 +4,7 @@ import { useForm } from "react-hook-form";
 import { checkTypes, notice, typePicker } from "../ui/core";
 import { monitorDefaults, monitorFormSchema, type MonitorFormValues } from "../forms/schemas";
 import { card, ev } from "./pieces";
-import { projectName, render, state } from "./store";
+import { projectName, state, update } from "./store";
 import type { Monitor } from "./types";
 
 function Field({
@@ -87,11 +87,13 @@ export function MonitorForm({
 
   useEffect(() => {
     const subscription = form.watch((values) => {
-      state.manage.dirty = true;
-      for (const [key, value] of Object.entries(values)) {
-        if (key === "monitorPublic") state.manage.draft.monitorPublic = value ? "yes" : "";
-        else if (typeof value === "string") state.manage.draft[key] = value;
-      }
+      update((draft) => {
+        draft.manage.dirty = true;
+        for (const [key, value] of Object.entries(values)) {
+          if (key === "monitorPublic") draft.manage.draft.monitorPublic = value ? "yes" : "";
+          else if (typeof value === "string") draft.manage.draft[key] = value;
+        }
+      });
     });
     return () => subscription.unsubscribe();
   }, [form]);
@@ -315,7 +317,6 @@ export function MonitorForm({
         {types.length ? (
           typePicker("manage:monitorKind", kind, types, (next) => {
             form.setValue("monitorKind", next, { shouldDirty: true });
-            render();
           })
         ) : (
           <p className="small muted">
@@ -375,9 +376,9 @@ export function MonitorForm({
         </label>,
       )}
       {state.manage.tried ? notice(state.manage.tried[0], state.manage.tried[1]) : null}
-      {form.formState.isSubmitted && !form.formState.isValid ? (
-        notice("bad", "Fix the marked fields. Nothing was saved.")
-      ) : null}
+      {form.formState.isSubmitted && !form.formState.isValid
+        ? notice("bad", "Fix the marked fields. Nothing was saved.")
+        : null}
       <div className="form-actions">
         <button
           key={"monitor-save"}

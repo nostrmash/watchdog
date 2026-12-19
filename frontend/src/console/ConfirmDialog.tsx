@@ -1,7 +1,7 @@
-import { state } from "./store";
-import { update } from "./operator";
+import { update, useOperator } from "./operator";
 
 export function ConfirmDialog() {
+  const { state } = useOperator();
   const pending = state.confirm;
   if (!pending) return null;
   const close = () => {

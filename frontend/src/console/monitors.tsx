@@ -31,9 +31,9 @@ import {
   loadDetail,
   monitorsHash,
   projectName,
-  render,
   state,
   toggle,
+  update,
 } from "./store";
 
 /* ---------------------------------------------------------------- */
@@ -311,7 +311,9 @@ export function maintenanceView(monitor: Monitor) {
               key={"maintenance-for:" + monitor.id}
               data-key={"maintenance-for:" + monitor.id}
               onChange={(event) => {
-                state.maintenance[monitor.id] = Number(fieldValue(event));
+                update((draft) => {
+                  draft.maintenance[monitor.id] = Number(fieldValue(event));
+                });
               }}
             >
               {MAINTENANCE_CHOICES.map(([value, label]) => (
@@ -331,7 +333,10 @@ export function maintenanceView(monitor: Monitor) {
               maxLength={200}
               onInput={(event) => {
                 if (event.currentTarget instanceof HTMLInputElement) {
-                  state.maintenanceNote[monitor.id] = event.currentTarget.value;
+                  const value = event.currentTarget.value;
+                  update((draft) => {
+                    draft.maintenanceNote[monitor.id] = value;
+                  });
                 }
               }}
             />
@@ -378,7 +383,9 @@ export function historyView(monitor: Monitor, now: number) {
       <p className="muted span">
         {detail.error + " "}
         {textLink("Try again", () => {
-          delete state.detail[id];
+          update((draft) => {
+            delete draft.detail[id];
+          });
           loadDetail(id);
         })}
       </p>
@@ -566,11 +573,13 @@ export function monitorFilterBar(overview: Overview, shown: number) {
         placeholder="Search name, id, type or project"
         onInput={(event) => {
           if (event.currentTarget instanceof HTMLInputElement) {
-            state.monitorFilter = event.currentTarget.value;
+            const value = event.currentTarget.value;
+            update((draft) => {
+              draft.monitorFilter = value;
+            });
           }
           /* Typing rewrites the address in place. It does not add history. */
           globalThis.history.replaceState(null, "", "#" + monitorsHash());
-          render();
         }}
       />
       {overview.projects.length > 1 ? (

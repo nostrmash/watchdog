@@ -1,4 +1,3 @@
-import { api as request } from "../api/client";
 import type { JsonObject } from "../api/contracts";
 import { overviewSchema, parseBody } from "../api/schemas";
 import * as L from "../model/model";
@@ -16,6 +15,7 @@ import {
   OperatorAuthError,
 } from "../query/fetchers";
 import { operatorKeys } from "../query/keys";
+import { api } from "./api";
 import {
   beginSession as openSession,
   currentGeneration,
@@ -27,7 +27,8 @@ import {
   update,
 } from "./operator";
 import { freshEvidence, freshManage } from "./operator-state";
-import { loadAlertReadiness, loadInstallation, loadManage } from "./settings";
+import { mark } from "./evidence";
+import { loadAlertReadiness, loadInstallation, loadManage } from "./settings-data";
 import type {
   Delivery,
   FailedAlert,
@@ -37,7 +38,8 @@ import type {
   Overview,
 } from "./types";
 
-export { currentGeneration, currentSession, restoreFocus, state };
+export { currentGeneration, currentSession, restoreFocus, state, update };
+export { api } from "./api";
 
 let messageTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -224,24 +226,26 @@ export function currentRoute() {
 
 export function syncRoute() {
   const route = currentRoute();
-  state.tab = route.tab;
-  if (route.tab === "monitors" && !route.monitorId) {
-    state.monitorFilterKind = route.state || "all";
-    state.monitorFilter = route.q;
-    state.monitorProject = route.project;
-  }
-  if (route.tab === "incidents" && route.state) state.incidentFilter = route.state;
-  if (route.tab === "notifications" && route.state) state.deliveryFilter = route.state;
-  if (route.monitorId) {
-    state.monitorFilterKind = "all";
-    state.monitorFilter = "";
-    state.monitorProject = "";
-    state.expanded[route.monitorId] = true;
-    if (!state.detail[route.monitorId]) loadDetail(route.monitorId);
-  }
+  update((draft) => {
+    draft.tab = route.tab;
+    if (route.tab === "monitors" && !route.monitorId) {
+      draft.monitorFilterKind = route.state || "all";
+      draft.monitorFilter = route.q;
+      draft.monitorProject = route.project;
+    }
+    if (route.tab === "incidents" && route.state) draft.incidentFilter = route.state;
+    if (route.tab === "notifications" && route.state) draft.deliveryFilter = route.state;
+    if (route.monitorId) {
+      draft.monitorFilterKind = "all";
+      draft.monitorFilter = "";
+      draft.monitorProject = "";
+      draft.expanded[route.monitorId] = true;
+    }
+    if (route.tab === "settings") draft.settingsSection = route.settingsSection;
+  });
+  if (route.monitorId && !state.detail[route.monitorId]) loadDetail(route.monitorId);
   if (route.tab === "system") loadSystem();
   if (route.tab === "settings") {
-    state.settingsSection = route.settingsSection;
     loadInstallation();
     if (route.settingsSection === "alerts") loadAlertReadiness();
   }
@@ -274,20 +278,24 @@ export function navigate(tab: string, monitorId?: string, filter?: string) {
   if (!monitorId && filter && filter !== "all") suffix += "?state=" + filter;
   location.hash = tab + suffix;
   syncRoute();
-  state.focusHeading = true;
-  render();
+  update((draft) => {
+    draft.focusHeading = true;
+  });
   if (monitorId) focusMonitorRow(monitorId);
 }
 
 export function askConfirm(title: string, body: string, label: string, action: () => void) {
   const active = document.activeElement;
   const root = document.getElementById("app");
+  let confirmReturn = "confirm-return";
   if (active instanceof HTMLElement && root && root.contains(active)) {
     if (!active.dataset.key) active.setAttribute("data-key", "confirm-return");
-    state.confirmReturn = active.dataset.key || "confirm-return";
+    confirmReturn = active.dataset.key || "confirm-return";
   }
-  state.confirm = { title: title, body: body, label: label, action: action };
-  render();
+  update((draft) => {
+    draft.confirmReturn = confirmReturn;
+    draft.confirm = { title: title, body: body, label: label, action: action };
+  });
 }
 
 export function storedToken() {
@@ -307,68 +315,55 @@ export function storeToken(token: string) {
   }
 }
 
-export async function api(
-  path: string,
-  options?: { method?: string; body?: unknown },
-): Promise<{ status: number; ok: boolean; data: JsonObject }> {
-  const result = await request(path, state.token, {
-    method: options?.method || "GET",
-    body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
-  return { status: result.status, ok: result.ok, data: result.data };
-}
-
 export function signOut(reason?: string) {
   storeToken("");
   endSession();
   resetOperatorQueries();
-  Object.assign(state, {
-    token: "",
-    signInError: reason || "",
-    bootError: "",
-    signingIn: false,
-    overview: null,
-    daily: {},
-    openIncidents: [],
-    closedIncidents: [],
-    closedTruncated: false,
-    failed: [],
-    dismissed: [],
-    failedCounts: { active: 0, dismissed: 0 },
-    deliveries: [],
-    evidence: freshEvidence(),
-    readiness: {},
-    system: { transports: null, diagnostics: null },
-    installation: null,
-    installationError: "",
-    installationLoading: false,
-    readinessLoading: false,
-    systemLoading: false,
-    busy: false,
-    acting: false,
-    expanded: {},
-    expandedDelivery: {},
-    expandedSecurity: {},
-    dismissPick: {},
-    undoIds: [],
-    detail: {},
-    message: null,
-    refreshes: 0,
-    monitorFilterKind: "all",
-    monitorFilter: "",
-    monitorProject: "",
-    incidentFilter: "all",
-    manage: freshManage(),
-    confirm: null,
+  update((draft) => {
+    Object.assign(draft, {
+      token: "",
+      signInError: reason || "",
+      bootError: "",
+      signingIn: false,
+      overview: null,
+      daily: {},
+      openIncidents: [],
+      closedIncidents: [],
+      closedTruncated: false,
+      failed: [],
+      dismissed: [],
+      failedCounts: { active: 0, dismissed: 0 },
+      deliveries: [],
+      evidence: freshEvidence(),
+      readiness: {},
+      system: { transports: null, diagnostics: null },
+      installation: null,
+      installationError: "",
+      installationLoading: false,
+      readinessLoading: false,
+      systemLoading: false,
+      busy: false,
+      acting: false,
+      expanded: {},
+      expandedDelivery: {},
+      expandedSecurity: {},
+      dismissPick: {},
+      undoIds: [],
+      detail: {},
+      message: null,
+      refreshes: 0,
+      monitorFilterKind: "all",
+      monitorFilter: "",
+      monitorProject: "",
+      incidentFilter: "all",
+      manage: freshManage(),
+      confirm: null,
+    });
   });
   clearMessageTimer();
-  render();
 }
 
-export function mark(name: keyof OperatorState["evidence"], ok: boolean) {
-  state.evidence[name] = L.applyEvidence(state.evidence[name], { ok: ok }, Date.now());
-  return ok;
-}
+export { mark } from "./evidence";
 
 /* Reads one source. A request that cannot be made is a failed read of
      that source, not a failure of the whole refresh. */
@@ -397,11 +392,13 @@ export function markAllFailed() {
   for (const name of Object.keys(SOURCES) as Array<keyof OperatorState["evidence"]>) {
     if (state.evidence[name].tried || name === "overview") mark(name, false);
   }
-  for (const id of Object.keys(state.readiness)) {
-    const slot = state.readiness[id];
-    if (!slot) continue;
-    slot.evidence = L.applyEvidence(slot.evidence, { ok: false }, Date.now());
-  }
+  update((draft) => {
+    for (const id of Object.keys(draft.readiness)) {
+      const slot = draft.readiness[id];
+      if (!slot) continue;
+      slot.evidence = L.applyEvidence(slot.evidence, { ok: false }, Date.now());
+    }
+  });
 }
 
 async function readQuery<T>(
@@ -429,8 +426,9 @@ async function readQuery<T>(
 
 export async function refresh(withDaily?: boolean) {
   if (!state.token || state.busy) return;
-  state.busy = true;
-  if (withDaily) render();
+  update((draft) => {
+    draft.busy = true;
+  });
   const generation = currentGeneration();
   const sessionId = currentSession();
   try {
@@ -458,23 +456,25 @@ export async function refresh(withDaily?: boolean) {
       return;
     }
     if (generation !== currentGeneration()) return;
-    state.bootError = "";
-    mark("overview", true);
-    state.refreshes += 1;
-    state.overview = held;
-    if (wantDaily) {
-      state.firstDay = held.firstDay || 0;
-      state.daily = {};
-      for (const monitor of held.monitors) {
-        state.daily[monitor.id] = { uptime: monitor.uptime, days: monitor.dailyUptime };
+    update((draft) => {
+      draft.bootError = "";
+      draft.evidence.overview = L.applyEvidence(draft.evidence.overview, { ok: true }, Date.now());
+      draft.refreshes += 1;
+      draft.overview = held;
+      if (wantDaily && held) {
+        draft.firstDay = held.firstDay || 0;
+        draft.daily = {};
+        for (const monitor of held.monitors) {
+          draft.daily[monitor.id] = { uptime: monitor.uptime, days: monitor.dailyUptime };
+        }
       }
-    }
-    if (!state.test.projectId && held.projects.length > 0) {
-      const first = held.projects[0];
-      if (first) state.test.projectId = first.id;
-    }
-    /* The read token cannot ask for the rest. */
-    state.operator = held.operator === true;
+      if (!draft.test.projectId && held && held.projects.length > 0) {
+        const first = held.projects[0];
+        if (first) draft.test.projectId = first.id;
+      }
+      /* The read token cannot ask for the rest. */
+      draft.operator = held?.operator === true;
+    });
     if (state.operator) {
       await Promise.all([
         readQuery(
@@ -482,8 +482,10 @@ export async function refresh(withDaily?: boolean) {
           operatorKeys.incidents(currentSession(), "open"),
           (signal) => fetchIncidents(state.token, "open", 100, signal),
           (data) => {
-            state.openIncidents = data.incidents as Incident[];
-            state.openTruncated = data.truncated;
+            update((draft) => {
+              draft.openIncidents = data.incidents as Incident[];
+              draft.openTruncated = data.truncated;
+            });
           },
         ),
         readQuery(
@@ -491,8 +493,10 @@ export async function refresh(withDaily?: boolean) {
           operatorKeys.incidents(currentSession(), "closed"),
           (signal) => fetchIncidents(state.token, "closed", CLOSED_LIMIT, signal),
           (data) => {
-            state.closedIncidents = data.incidents as Incident[];
-            state.closedTruncated = data.truncated;
+            update((draft) => {
+              draft.closedIncidents = data.incidents as Incident[];
+              draft.closedTruncated = data.truncated;
+            });
           },
         ),
         readQuery(
@@ -500,8 +504,10 @@ export async function refresh(withDaily?: boolean) {
           operatorKeys.failed(currentSession(), false),
           (signal) => fetchFailed(state.token, false, signal),
           (data) => {
-            state.failed = data.alerts as FailedAlert[];
-            state.failedCounts = { active: data.active, dismissed: data.dismissed };
+            update((draft) => {
+              draft.failed = data.alerts as FailedAlert[];
+              draft.failedCounts = { active: data.active, dismissed: data.dismissed };
+            });
           },
         ),
         readQuery(
@@ -509,7 +515,9 @@ export async function refresh(withDaily?: boolean) {
           operatorKeys.failed(currentSession(), true),
           (signal) => fetchFailed(state.token, true, signal),
           (data) => {
-            state.dismissed = data.alerts as FailedAlert[];
+            update((draft) => {
+              draft.dismissed = data.alerts as FailedAlert[];
+            });
           },
         ),
         readQuery(
@@ -517,7 +525,9 @@ export async function refresh(withDaily?: boolean) {
           operatorKeys.deliveries(currentSession()),
           (signal) => fetchDeliveries(state.token, signal),
           (data) => {
-            state.deliveries = data.deliveries as Delivery[];
+            update((draft) => {
+              draft.deliveries = data.deliveries as Delivery[];
+            });
           },
         ),
       ]);
@@ -540,25 +550,31 @@ export async function refresh(withDaily?: boolean) {
     if (!state.overview) bootFailed("The server could not be reached.");
     else markAllFailed();
   } finally {
-    state.busy = false;
-    state.signingIn = false;
-    render();
+    if (generation === currentGeneration()) {
+      update((draft) => {
+        draft.busy = false;
+        draft.signingIn = false;
+      });
+    }
   }
 }
 
 export async function loadDetail(id: string, before?: number) {
   const held = state.detail[id];
   if (!held) {
-    state.detail[id] = { loading: true };
-    render();
+    update((draft) => {
+      draft.detail[id] = { loading: true };
+    });
   }
   const older = Boolean(before);
   const failed = () => {
     if (older) return;
-    const previous = state.detail[id] || {};
-    state.detail[id] = previous.windows
-      ? Object.assign({}, previous, { stale: true })
-      : { error: "The history could not be loaded." };
+    update((draft) => {
+      const previous = draft.detail[id] || {};
+      draft.detail[id] = previous.windows
+        ? Object.assign({}, previous, { stale: true })
+        : { error: "The history could not be loaded." };
+    });
   };
   try {
     const generation = currentGeneration();
@@ -579,28 +595,31 @@ export async function loadDetail(id: string, before?: number) {
     ]);
     if (generation !== currentGeneration()) return;
     if (history && (older || uptime)) {
-      const previous = state.detail[id] || {};
-      state.detail[id] = {
-        windows: older ? previous.windows : (uptime?.windows as MonitorDetail["windows"]),
-        checks: older ? (previous.checks || []).concat(history.checks) : history.checks,
-        days: older ? previous.days : (uptime?.days as MonitorDetail["days"]),
-        nextBefore: typeof history.nextBefore === "number" ? history.nextBefore : null,
-        loadedAt: older ? previous.loadedAt : Date.now(),
-      };
+      update((draft) => {
+        const previous = draft.detail[id] || {};
+        draft.detail[id] = {
+          windows: older ? previous.windows : (uptime?.windows as MonitorDetail["windows"]),
+          checks: older ? (previous.checks || []).concat(history.checks) : history.checks,
+          days: older ? previous.days : (uptime?.days as MonitorDetail["days"]),
+          nextBefore: typeof history.nextBefore === "number" ? history.nextBefore : null,
+          loadedAt: older ? previous.loadedAt : Date.now(),
+        };
+      });
     } else failed();
   } catch {
     failed();
   }
-  render();
 }
 
 /* Transport health and heartbeat diagnostics are two reads. One can fail
      while the other is current. */
-export async function loadSystem(quiet?: boolean) {
+export async function loadSystem(_quiet?: boolean) {
   if (!state.token || !state.operator || state.systemLoading) return;
   const generation = currentGeneration();
   const session = currentSession();
-  state.systemLoading = true;
+  update((draft) => {
+    draft.systemLoading = true;
+  });
   await Promise.all([
     readQuery(
       "transports",
@@ -608,7 +627,9 @@ export async function loadSystem(quiet?: boolean) {
       (signal) => fetchTransports(state.token, signal),
       (data) => {
         if (!stillCurrent(generation, session)) return;
-        state.system.transports = data;
+        update((draft) => {
+          draft.system.transports = data;
+        });
       },
     ),
     readQuery(
@@ -617,26 +638,32 @@ export async function loadSystem(quiet?: boolean) {
       (signal) => fetchDiagnostics(state.token, signal),
       (data) => {
         if (!stillCurrent(generation, session)) return;
-        state.system.diagnostics = data;
+        update((draft) => {
+          draft.system.diagnostics = data;
+        });
       },
     ),
   ]);
   if (!stillCurrent(generation, session)) return;
-  state.systemLoading = false;
-  if (!quiet) render();
+  update((draft) => {
+    draft.systemLoading = false;
+  });
 }
 
 export function toggle(id: string) {
   if (state.expanded[id]) {
-    delete state.expanded[id];
+    update((draft) => {
+      delete draft.expanded[id];
+    });
     if (state.tab === "monitors" && currentRoute().monitorId === id) {
       location.hash = monitorsHash();
     }
   } else {
-    state.expanded[id] = true;
+    update((draft) => {
+      draft.expanded[id] = true;
+    });
     loadDetail(id);
   }
-  render();
 }
 
 export function projectName(id?: string) {
@@ -661,45 +688,56 @@ export function monitorName(id?: string) {
 
 export async function act(label: string, done: string, path: string, body?: unknown) {
   if (state.acting) return false;
-  state.acting = true;
-  state.message = null;
-  render();
+  update((draft) => {
+    draft.acting = true;
+    draft.message = null;
+  });
   let ok = false;
   try {
     const result = await api(path, { method: "POST", body });
     ok = result.ok;
     if (result.status === 401) {
-      state.message = ["bad", label + " needs the operator token."];
+      update((draft) => {
+        draft.message = ["bad", label + " needs the operator token."];
+      });
     } else if (result.ok) {
-      state.message = ["ok", done];
-      if (path.indexOf("/ack") !== -1) {
-        const id = path.split("/").slice(-2)[0] || "";
-        state.undoIds = [decodeURIComponent(id)];
-      }
+      update((draft) => {
+        draft.message = ["ok", done];
+        if (path.indexOf("/ack") !== -1) {
+          const id = path.split("/").slice(-2)[0] || "";
+          draft.undoIds = [decodeURIComponent(id)];
+        }
+      });
     } else {
-      state.message = [
-        "bad",
-        label + " failed: ",
-        typeof result.data.error === "string" ? result.data.error : "HTTP " + result.status,
-      ];
+      update((draft) => {
+        draft.message = [
+          "bad",
+          label + " failed: ",
+          typeof result.data.error === "string" ? result.data.error : "HTTP " + result.status,
+        ];
+      });
     }
   } catch {
-    state.message = ["bad", label + " failed: the server could not be reached."];
+    update((draft) => {
+      draft.message = ["bad", label + " failed: the server could not be reached."];
+    });
   }
   const shown = state.message;
   clearMessageTimer();
   messageTimer = setTimeout(() => {
     messageTimer = null;
     if (state.message === shown) {
-      state.message = null;
-      render();
+      update((draft) => {
+        draft.message = null;
+      });
     }
   }, 8000);
   try {
     await refresh(false);
   } finally {
-    state.acting = false;
-    render();
+    update((draft) => {
+      draft.acting = false;
+    });
   }
   return ok;
 }
@@ -729,36 +767,46 @@ export function testOutcome(id: unknown, delivery: unknown): [string, string] {
 
 export async function sendTest() {
   if (state.test.sending) return;
-  state.test.result = null;
-  state.test.sending = true;
-  render();
+  update((draft) => {
+    draft.test.result = null;
+    draft.test.sending = true;
+  });
   try {
     const result = await api("/v1/diagnostics/test-alert", {
       method: "POST",
       body: { projectId: state.test.projectId, transport: state.test.transport },
     });
     if (result.status === 202) {
-      state.test.result = testOutcome(result.data.alertId, result.data.deliveryState);
+      update((draft) => {
+        draft.test.result = testOutcome(result.data.alertId, result.data.deliveryState);
+      });
     } else if (result.status === 429) {
-      state.test.result = [
-        "bad",
-        "Not sent. A project may send three test alerts an hour, and this one has used them.",
-      ];
+      update((draft) => {
+        draft.test.result = [
+          "bad",
+          "Not sent. A project may send three test alerts an hour, and this one has used them.",
+        ];
+      });
     } else {
-      state.test.result = [
-        "bad",
-        "The test alert was refused: " +
-          explain(
-            typeof result.data.error === "string" ? result.data.error : "HTTP " + result.status,
-          ),
-      ];
+      update((draft) => {
+        draft.test.result = [
+          "bad",
+          "The test alert was refused: " +
+            explain(
+              typeof result.data.error === "string" ? result.data.error : "HTTP " + result.status,
+            ),
+        ];
+      });
     }
   } catch {
-    state.test.result = ["bad", "The server could not be reached. No test alert was sent."];
+    update((draft) => {
+      draft.test.result = ["bad", "The server could not be reached. No test alert was sent."];
+    });
   }
-  state.test.sending = false;
+  update((draft) => {
+    draft.test.sending = false;
+  });
   await refresh(false);
-  render();
 }
 
 export function render() {
@@ -766,13 +814,16 @@ export function render() {
 }
 
 export function startOperator() {
-  state.token = storedToken();
+  update((draft) => {
+    draft.token = storedToken();
+  });
   if (state.token) beginSession();
   syncRoute();
   const onHash = () => {
     syncRoute();
-    state.focusHeading = true;
-    render();
+    update((draft) => {
+      draft.focusHeading = true;
+    });
     const { monitorId } = currentRoute();
     if (monitorId) focusMonitorRow(monitorId);
   };
@@ -800,13 +851,13 @@ export function startOperator() {
   globalThis.addEventListener("resize", onResize);
   document.addEventListener("visibilitychange", onVisible);
   document.addEventListener("keydown", onKey);
-  render();
   refresh(true);
   const status = new AbortController();
   fetch("/status", { credentials: "omit", signal: status.signal }).then(
     (response) => {
-      state.publicStatus = response.ok;
-      if (!state.token) render();
+      update((draft) => {
+        draft.publicStatus = response.ok;
+      });
     },
     () => {},
   );

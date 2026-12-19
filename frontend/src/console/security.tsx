@@ -4,7 +4,7 @@ import * as L from "../model/model";
 import { tableCells, table, icon } from "../ui/core";
 import { availabilityStatus } from "./monitors";
 import { card, ev, fact, kpi, pill, since, status, textLink } from "./pieces";
-import { navigate, projectName, render, state } from "./store";
+import { navigate, projectName, state, update } from "./store";
 
 /* ---------------------------------------------------------------- */
 /* Security                                                          */
@@ -89,8 +89,9 @@ export function securityPanel(overview: Overview) {
               data-key={"security-toggle:" + monitor.id}
               aria-expanded={open ? "true" : "false"}
               onClick={() => {
-                state.expandedSecurity[monitor.id] = !open;
-                render();
+                update((draft) => {
+                  draft.expandedSecurity[monitor.id] = !open;
+                });
               }}
             >
               {icon("chevron", "chev")}

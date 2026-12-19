@@ -4,7 +4,7 @@ import { useForm } from "react-hook-form";
 import { fieldValue } from "../ui/core";
 import { routeDefaults, routeFormSchema, type RouteFormValues } from "../forms/schemas";
 import { card, status } from "./pieces";
-import { askConfirm, render, state } from "./store";
+import { askConfirm, state, update } from "./store";
 import type { Project } from "./types";
 
 export function RouteForm({
@@ -26,24 +26,27 @@ export function RouteForm({
 
   useEffect(() => {
     const subscription = form.watch((values) => {
-      state.manage.dirty = true;
-      state.manage.draft.recipient = values.recipient || "";
-      state.manage.draft.group = values.group ? "yes" : "";
-      state.manage.draft.groupName = values.groupName || "";
-      state.manage.draft.webhookUrl = values.webhookUrl || "";
-      state.manage.draft.telegramCredential = values.telegramCredential || "";
-      state.manage.draft.telegramChat = values.telegramChat || "";
-      state.manage.draft.emailCredential = values.emailCredential || "";
-      state.manage.draft.emailRecipients = values.emailRecipients || "";
+      update((draft) => {
+        draft.manage.dirty = true;
+        draft.manage.draft.recipient = values.recipient || "";
+        draft.manage.draft.group = values.group ? "yes" : "";
+        draft.manage.draft.groupName = values.groupName || "";
+        draft.manage.draft.webhookUrl = values.webhookUrl || "";
+        draft.manage.draft.telegramCredential = values.telegramCredential || "";
+        draft.manage.draft.telegramChat = values.telegramChat || "";
+        draft.manage.draft.emailCredential = values.emailCredential || "";
+        draft.manage.draft.emailRecipients = values.emailRecipients || "";
+      });
     });
     return () => subscription.unsubscribe();
   }, [form]);
 
   const close = () => {
-    state.manage.editingRoute = "";
-    state.manage.dirty = false;
-    state.focusReturn = "route:" + project.id;
-    render();
+    update((draft) => {
+      draft.manage.editingRoute = "";
+      draft.manage.dirty = false;
+      draft.focusReturn = "route:" + project.id;
+    });
   };
   const section = (title: string, note: string, ...fields: import("react").ReactNode[]) => (
     <fieldset className="form-section">
@@ -182,7 +185,10 @@ export function RouteForm({
               spellCheck="false"
               value={draft.roster || ""}
               onInput={(event) => {
-                draft.roster = fieldValue(event);
+                const value = fieldValue(event);
+                update((next) => {
+                  next.manage.draft.roster = value;
+                });
               }}
             />
           </label>
@@ -192,7 +198,10 @@ export function RouteForm({
               data-key="manage:rosterOperation"
               value={draft.rosterOperation || ""}
               onInput={(event) => {
-                draft.rosterOperation = fieldValue(event);
+                const value = fieldValue(event);
+                update((next) => {
+                  next.manage.draft.rosterOperation = value;
+                });
               }}
             />
           </label>

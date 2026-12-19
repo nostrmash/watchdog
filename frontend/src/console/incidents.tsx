@@ -27,8 +27,8 @@ import {
   monitorName,
   navigate,
   projectName,
-  render,
   state,
+  update,
 } from "./store";
 
 /* ---------------------------------------------------------------- */
@@ -59,8 +59,9 @@ export function incidentFilterChips(now: number) {
     }),
     state.incidentFilter,
     (id) => {
-      state.incidentFilter = id;
-      render();
+      update((draft) => {
+        draft.incidentFilter = id;
+      });
     },
   );
 }
@@ -200,7 +201,9 @@ export function incidentView(incident: Incident, now: number) {
           aria-label="Silence for"
           data-key={"silence-for:" + incident.id}
           onChange={(event) => {
-            state.silence[incident.id] = Number(fieldValue(event));
+            update((draft) => {
+              draft.silence[incident.id] = Number(fieldValue(event));
+            });
           }}
         >
           {SILENCE_CHOICES.map(([value, label]) => (
@@ -531,8 +534,9 @@ export function timelineCard(now: number) {
           data-key="timeline-all"
           checked={state.timelineAll}
           onChange={(event) => {
-            state.timelineAll = event.target.checked;
-            render();
+            update((draft) => {
+              draft.timelineAll = event.target.checked;
+            });
           }}
         />
         Unaffected monitors
@@ -547,8 +551,9 @@ export function timelineCard(now: number) {
         ],
         range,
         (id) => {
-          state.timelineRange = id;
-          render();
+          update((draft) => {
+            draft.timelineRange = id;
+          });
         },
       ),
     ],
@@ -695,8 +700,9 @@ export function closedIncidentsCard() {
         ? textLink(
             "Show 20 more",
             () => {
-              state.closedShown += 20;
-              render();
+              update((draft) => {
+                draft.closedShown += 20;
+              });
             },
             "closed-more",
           )
