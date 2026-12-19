@@ -17,10 +17,11 @@ cargo build -p watchdog-native
 ## Architecture
 
 - `frontend/src/App.tsx` is the shell. It renders sign-in, loading, or the current section from the operator session.
-- `frontend/src/console/operator.tsx` owns the React session state. Views still write through a compatibility proxy while the remaining section modules are converted to ordinary React updates.
+- `frontend/src/console/operator.tsx` owns the React session state. Views read a snapshot and write through `update()`.
 - `frontend/src/console/session.tsx` owns the theme preference.
 - `frontend/src/console/store.tsx` owns the refresh cycle and operator actions.
-- `frontend/src/console/` holds one module per operator section.
+- `frontend/src/console/settings-data.ts` owns the catalog, readiness and installation reads, so Settings views do not import the refresh cycle.
+- `frontend/src/console/` holds one module per operator section. Settings is split into services, alerts, credentials, installation and history, with the writes in `settings-actions.ts`.
 - `frontend/src/model/` is the typed presentation model. It decides what evidence means. It does not fetch.
 - `frontend/src/api/schemas.ts` validates critical API bodies before the page treats them as evidence.
 - `frontend/src/query/` reads those validated bodies through TanStack Query, with session-scoped cache keys.
@@ -29,7 +30,7 @@ cargo build -p watchdog-native
 - `frontend/src/ui/icon.tsx` is the Lucide icon set used by the console chrome.
 - The Rust API remains authoritative for monitoring, incidents, authorization and delivery.
 
-A refresh notifies React. It does not rebuild the document underneath a field the operator is editing. Writes during render are rejected. Last-known nested evidence is stored as plain data, so a failed refresh cannot leave a proxy in the snapshot.
+A refresh notifies React. It does not rebuild the document underneath a field the operator is editing. The snapshot is read-only. Writes during render are rejected. Last-known nested evidence is stored as plain data, so a failed refresh cannot leave a proxy in the snapshot. `render()` remains only for a non-state redraw such as the incident timeline resize.
 
 ## Policy
 
@@ -45,9 +46,9 @@ Zod validates critical operator responses at runtime. A missing collection or a 
 
 The compiled console is judged by gzip transfer size. About 200 kB gzip is the initial target. 300 kB gzip is the architecture-review threshold.
 
-Radix dialogs were evaluated and not adopted: the current confirmation control is a native `<dialog>`, and Radix injected an inline style that the dashboard `style-src` policy blocks. TanStack Table and TanStack Virtual remain unused. A 500-monitor inventory currently renders about 57,000 DOM nodes, and a search of that inventory still completes in about 32 ms. Virtualization would reduce the DOM, but it would also need a CSP-safe positioning model and the same keyboard access the current table already has.
+Radix dialogs were evaluated and not adopted: the current confirmation control is a native `<dialog>`, and Radix injected an inline style that the dashboard `style-src` policy blocks. TanStack Table and TanStack Virtual remain unused. A 500-monitor inventory currently renders about 57,000 DOM nodes, and a search of that inventory still completes in about 42 ms. Virtualization would reduce the DOM, but it would also need a CSP-safe positioning model and the same keyboard access the current table already has.
 
-The operator store is only partly replaced. Section views still read and write the compatibility proxy, and `render()` remains as a redraw hook for cases such as the incident timeline resize. Completing that conversion is remaining work.
+Section views still read the session snapshot through a compatibility accessor. They no longer write that snapshot or call `render()` after an interaction. Settings reads live in `settings-data.ts`, and each settings section is its own view module.
 
 ## Decision
 
