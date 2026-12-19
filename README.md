@@ -40,6 +40,8 @@ Install the [Worker build prerequisites](docs/deployment.md#cloudflare-install),
 ## Native quick start
 
 ```bash
+pnpm --dir frontend install --frozen-lockfile
+pnpm --dir frontend build
 cargo run -p watchdog-native
 ```
 
@@ -81,6 +83,8 @@ Every monitor stays off until its `ENABLE_*` flag is `true` and its URL or key i
 ## Checks
 
 `sh scripts/check-all.sh` runs every check below across the main workspace, the Marmot Worker workspace and the Marmot helper, then prints which steps passed, failed or were skipped. A step is skipped when its tool is missing, such as `ODIN` for the helper. Add `--integration` to also run the two workerd suites. The individual commands are:
+
+`pnpm --dir frontend install --frozen-lockfile && pnpm --dir frontend build`
 
 `cargo fmt --all -- --check`
 

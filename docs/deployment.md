@@ -7,6 +7,8 @@ The Rust watchdog runs as a native executable or as one Cloudflare Worker. Both 
 ```bash
 export ODIN="$HOME/.local/odin-dev-2026-10/odin"
 "$ODIN" version
+pnpm --dir frontend install --frozen-lockfile
+pnpm --dir frontend build
 cargo build --locked --release -p watchdog-native
 cargo build --locked --release --manifest-path crates/watchdog-marmot/Cargo.toml
 ```

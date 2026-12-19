@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const frontend = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -16,26 +16,36 @@ function walk(dir, files = []) {
   return files;
 }
 
+function posixRelative(path) {
+  return relative(frontend, path).split(sep).join("/");
+}
+
+const lock = join(frontend, "pnpm-lock.yaml");
+try {
+  statSync(lock);
+} catch {
+  console.error("frontend/pnpm-lock.yaml is missing; the operator console build is not locked");
+  process.exit(1);
+}
+
 const inputs = [
   join(frontend, "index.html"),
   join(frontend, "package.json"),
   join(frontend, "tsconfig.json"),
   join(frontend, "vite.config.ts"),
   join(frontend, "vitest.config.ts"),
+  lock,
   ...walk(join(frontend, "src")),
   ...walk(join(frontend, "scripts")),
-];
-const lock = join(frontend, "pnpm-lock.yaml");
-try {
-  statSync(lock);
-  inputs.push(lock);
-} catch {
-  /* The lockfile is written by the first install. */
-}
+].sort((left, right) => {
+  const a = posixRelative(left);
+  const b = posixRelative(right);
+  return a < b ? -1 : a > b ? 1 : 0;
+});
 
 const hash = createHash("sha256");
-for (const path of inputs.sort()) {
-  hash.update(relative(frontend, path));
+for (const path of inputs) {
+  hash.update(posixRelative(path));
   hash.update("\0");
   hash.update(readFileSync(path));
   hash.update("\0");

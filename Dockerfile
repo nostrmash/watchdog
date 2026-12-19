@@ -57,6 +57,10 @@ RUN pnpm --dir frontend install --frozen-lockfile && pnpm --dir frontend build
 
 FROM chef AS build
 COPY --from=planner /tmp/recipe-main.json /tmp/recipe-main.json
+# The engine build script validates a prebuilt console. Copy those files
+# before cargo-chef compiles the workspace crate, and never install Node here.
+COPY frontend ./frontend
+COPY --from=console /src/crates/watchdog-engine/ui-dist ./crates/watchdog-engine/ui-dist
 RUN cargo chef cook --release --locked --package watchdog-native --recipe-path /tmp/recipe-main.json
 # Build the helper from the real tree. A dummy core compiled into the helper
 # target directory is reused after the real sources are copied, and the release

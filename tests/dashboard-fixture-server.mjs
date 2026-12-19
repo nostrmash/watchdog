@@ -41,8 +41,26 @@ function consoleManifest() {
   return {
     script: "/assets/console/" + entry.file,
     style: "/assets/console/" + entry.css[0],
+    styles: entry.css.map((file) => "/assets/console/" + file),
     dir: join(root, "crates/watchdog-engine/ui-dist"),
   };
+}
+
+function consoleAssetName(pathname) {
+  if (!pathname.startsWith("/assets/console/")) return null;
+  const name = pathname.slice("/assets/console/".length);
+  if (!name || name.includes("..") || name.startsWith("/") || name.includes("\\")) return null;
+  return name;
+}
+
+function consoleContentType(name) {
+  if (name.endsWith(".css")) return "text/css; charset=utf-8";
+  if (name.endsWith(".js")) return "text/javascript; charset=utf-8";
+  if (name.endsWith(".svg")) return "image/svg+xml";
+  if (name.endsWith(".png")) return "image/png";
+  if (name.endsWith(".woff2")) return "font/woff2";
+  if (name.endsWith(".json") || name.endsWith(".map")) return "application/json";
+  return "application/octet-stream";
 }
 
 export function pageHtml(uiDir) {
@@ -63,9 +81,9 @@ export function pageHtml(uiDir) {
       '<link rel="apple-touch-icon" href="/apple-touch-icon.png">\n' +
       "<script>" +
       THEME_BOOT +
-      '</script>\n<link rel="stylesheet" href="' +
-      compiled.style +
-      '">\n</head>\n<body data-view="operator">\n' +
+      "</script>\n" +
+      compiled.styles.map((href) => '<link rel="stylesheet" href="' + href + '">').join("\n") +
+      '\n</head>\n<body data-view="operator">\n' +
       '<noscript><p class="notice warn">This page needs JavaScript.</p></noscript>\n' +
       '<div id="app"></div>\n<script type="module" src="' +
       compiled.script +
@@ -182,19 +200,23 @@ export function startFixtureServer(options) {
     }
     if (url.pathname.startsWith("/assets/console/")) {
       const compiled = consoleManifest();
-      const name = url.pathname.slice("/assets/console/".length);
-      if (!compiled || !/^console-[A-Za-z0-9_-]+\.(js|css)$/.test(name)) {
+      const name = consoleAssetName(url.pathname);
+      const file = compiled && name ? join(compiled.dir, name) : "";
+      if (
+        !compiled ||
+        !name ||
+        !existsSync(file) ||
+        name === "source.sha256" ||
+        name.startsWith(".")
+      ) {
         json(response, 404, { error: "not_found" });
         return;
       }
-      const type = name.endsWith(".css")
-        ? "text/css; charset=utf-8"
-        : "text/javascript; charset=utf-8";
       response.writeHead(200, {
-        "content-type": type,
+        "content-type": consoleContentType(name),
         "cache-control": "public, max-age=31536000, immutable",
       });
-      response.end(readFileSync(join(compiled.dir, name)));
+      response.end(readFileSync(file));
       return;
     }
     if (!url.pathname.startsWith("/v1/")) {

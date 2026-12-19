@@ -262,6 +262,17 @@ jobs:
           targets: wasm32-unknown-unknown
           components: llvm-tools, clippy
 
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Build the operator console
+        run: |
+          npm install --global "$(node -p "require('./package.json').packageManager")"
+          sh scripts/build-console.sh
+
       - name: Cache Rust dependencies
         uses: ./.github/actions/rust-cache
         with:

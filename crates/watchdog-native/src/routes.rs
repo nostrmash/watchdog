@@ -102,7 +102,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/favicon-light.svg", get(ui_asset))
         .route("/apple-touch-icon.png", get(ui_asset))
         .route("/assets/v1/{name}", get(ui_asset_named))
-        .route("/assets/console/{name}", get(ui_asset))
+        .route("/assets/console/{*path}", get(ui_asset))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(middleware::from_fn(request_deadline))
         .with_state(state)

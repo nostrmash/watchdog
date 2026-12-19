@@ -126,6 +126,11 @@ fn content_security_policy(view: &str) -> String {
 }
 
 fn dashboard_document() -> String {
+    let mut styles = format!("<link rel=\"stylesheet\" href=\"{CONSOLE_STYLE}\">");
+    for href in CONSOLE_STYLES.iter().skip(1) {
+        styles.push('\n');
+        styles.push_str(&format!("<link rel=\"stylesheet\" href=\"{href}\">"));
+    }
     format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
@@ -136,7 +141,7 @@ fn dashboard_document() -> String {
          <link rel=\"icon\" href=\"/favicon.ico\" sizes=\"any\">\n\
          <link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">\n\
          <script>{THEME_BOOT}</script>\n\
-         <link rel=\"stylesheet\" href=\"{CONSOLE_STYLE}\">\n</head>\n\
+         {styles}\n</head>\n\
          <body data-view=\"operator\">\n\
          <noscript><p class=\"notice warn\">This page needs JavaScript.</p></noscript>\n\
          <div id=\"app\"></div>\n\

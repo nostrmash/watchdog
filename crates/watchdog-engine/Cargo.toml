@@ -21,6 +21,7 @@ watchdog-store = { workspace = true }
 
 [build-dependencies]
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 rusqlite = "0.41"

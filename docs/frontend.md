@@ -12,7 +12,7 @@ pnpm --dir frontend build
 cargo build -p watchdog-native
 ```
 
-`crates/watchdog-engine/build.rs` refuses a missing or stale console. The stamp is a hash of the frontend sources and lockfile. Generated bundles are not committed.
+`crates/watchdog-engine/build.rs` refuses a missing or stale console. The stamp is a SHA-256 of the lockfile, HTML entry, TypeScript and Vite configuration, source files and stamp script. The Rust build recomputes that hash itself. It does not run Node, pnpm or a network install. Generated bundles are not committed. Build the console first, then compile Rust.
 
 ## Architecture
 
