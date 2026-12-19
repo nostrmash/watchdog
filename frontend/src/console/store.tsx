@@ -51,6 +51,10 @@ let sessionId = "anonymous";
 let sessionSerial = 0;
 let refreshGeneration = 0;
 
+export function currentSession() {
+  return sessionId;
+}
+
 export function beginSession() {
   sessionSerial += 1;
   sessionId = "s" + sessionSerial;

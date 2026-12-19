@@ -36,6 +36,16 @@ describe("overview schema", () => {
     expect(parseBody(overviewSchema, body).ok).toBe(false);
   });
 
+  it("rejects a missing alertsEnabled flag", () => {
+    const body = { ...overview };
+    delete (body as { alertsEnabled?: unknown }).alertsEnabled;
+    expect(parseBody(overviewSchema, body).ok).toBe(false);
+  });
+
+  it("rejects an invalid generatedAt timestamp", () => {
+    expect(parseBody(overviewSchema, { ...overview, generatedAt: "now" }).ok).toBe(false);
+  });
+
   it("rejects a malformed monitor row", () => {
     expect(
       parseBody(overviewSchema, {
@@ -59,6 +69,15 @@ describe("incident and delivery schemas", () => {
     expect(parseBody(incidentsSchema, { incidents: [{ id: 12 }], truncated: false }).ok).toBe(
       false,
     );
+  });
+
+  it("rejects an incident with an invalid timestamp", () => {
+    expect(
+      parseBody(incidentsSchema, {
+        incidents: [{ id: "inc-1", openedAt: "yesterday" }],
+        truncated: false,
+      }).ok,
+    ).toBe(false);
   });
 
   it("rejects missing failed-alert counts", () => {

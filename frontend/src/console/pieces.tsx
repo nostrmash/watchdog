@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
 import * as L from "../model/model";
-import { countPhrase, ago, clock, notice, applyTheme, brand, icon } from "../ui/core";
+import { countPhrase, ago, clock, notice, brand, icon } from "../ui/core";
 import type { ChipOption, CountCell, Incident, Monitor, Overview, Scheduler } from "./types";
+import { useTheme } from "./session";
 import {
   ATTEMPT_LIMIT,
   DASHBOARD_TABS,
@@ -270,19 +271,20 @@ export function evidenceNotice() {
   ];
 }
 
-export function themeButton() {
+export function ThemeButton() {
+  const theme = useTheme();
   return (
     <div className="theme-switch" role="group" aria-label="Theme">
-      {["system", "light", "dark"].map((value) => (
+      {(["system", "light", "dark"] as const).map((value) => (
         <button
           key={"theme:" + value}
           type="button"
           className="seg"
           data-key={"theme:" + value}
-          aria-pressed={state.theme === value ? "true" : "false"}
+          aria-pressed={theme.theme === value ? "true" : "false"}
           onClick={() => {
             state.theme = value;
-            applyTheme(value);
+            theme.setTheme(value);
             render();
           }}
         >
@@ -293,7 +295,7 @@ export function themeButton() {
   );
 }
 
-export function signInView() {
+export function SignInView() {
   return (
     <div className="signin-shell">
       <section className="card signin">
@@ -344,7 +346,7 @@ export function signInView() {
                 {state.tokenVisible ? "Hide token" : "Show token"}
               </button>
               <span className="grow" />
-              {themeButton()}
+              <ThemeButton />
             </div>
             <button className="primary" type="submit" disabled={state.signingIn}>
               {state.signingIn ? "Signing in\u2026" : "Sign in"}

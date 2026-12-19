@@ -1,3 +1,3 @@
 export { restoreFocus, startOperator, state, subscribe, storeVersion } from "./store";
-export { signInView } from "./pieces";
-export { dashboardView, loadingDashboard, sectionTitle } from "./shell";
+export { SignInView } from "./pieces";
+export { DashboardView, LoadingDashboard, sectionTitle } from "./shell";

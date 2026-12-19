@@ -26,10 +26,11 @@ import {
   operatorHealth,
   since,
   status,
-  themeButton,
+  ThemeButton,
 } from "./pieces";
 import { securityPanel } from "./security";
 import { settingsPanel } from "./settings";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { DASHBOARD_TABS, api, navigate, refresh, render, signOut, state } from "./store";
 import { systemPanel } from "./system";
 
@@ -130,7 +131,7 @@ export function bootFailed(text: string) {
   state.bootError = text;
 }
 
-export function loadingDashboard() {
+export function LoadingDashboard() {
   return (
     <main className="page" id="dashboard-main" aria-busy={state.bootError ? "false" : "true"}>
       {brand("compact")}
@@ -239,9 +240,9 @@ export function pageNotices() {
   return notices;
 }
 
-export function dashboardView() {
+export function DashboardView() {
   const overview = state.overview;
-  if (!overview) return loadingDashboard();
+  if (!overview) return <LoadingDashboard />;
   const home = (kind: string, ...marks: import("react").ReactNode[]) => (
     <a
       className={kind}
@@ -297,7 +298,7 @@ export function dashboardView() {
             </div>
           </div>
           <div className="topbar-actions">
-            {themeButton()}
+            <ThemeButton />
             <button
               key={"refresh"}
               type="button"
@@ -327,52 +328,10 @@ export function dashboardView() {
           <p id="live" className="live" role="status">
             {state.message ? String(state.message[1] ?? "") : ""}
           </p>
-          {confirmDialog()}
+          <ConfirmDialog />
         </main>
       </div>
     </div>
-  );
-}
-
-export function confirmDialog() {
-  const pending = state.confirm;
-  if (!pending) return null;
-  const close = () => {
-    state.confirm = null;
-    state.focusReturn = state.confirmReturn;
-    render();
-  };
-  return (
-    <dialog
-      id="confirm-dialog"
-      className="confirm"
-      aria-labelledby="confirm-title"
-      onCancel={(event) => {
-        event.preventDefault();
-        close();
-      }}
-    >
-      <h2 id="confirm-title">{pending.title}</h2>
-      <p>{pending.body}</p>
-      <div className="row">
-        <button key={"confirm-cancel"} type="button" data-key="confirm-cancel" onClick={close}>
-          Cancel
-        </button>
-        <button
-          key={"confirm-accept"}
-          type="button"
-          className="danger"
-          data-key="confirm-accept"
-          onClick={() => {
-            const action = pending.action;
-            close();
-            action();
-          }}
-        >
-          {pending.label}
-        </button>
-      </div>
-    </dialog>
   );
 }
 

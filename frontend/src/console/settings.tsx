@@ -13,9 +13,7 @@ import {
   duration,
   countPhrase,
   clock,
-  checkTypes,
   kindLabel,
-  typePicker,
   explain,
   explainNode,
   notice,
@@ -25,7 +23,21 @@ import {
   fieldValue,
 } from "../ui/core";
 import { card, ev, fact, pill, sealMissing, stamp, status } from "./pieces";
-import { api, askConfirm, mark, projectName, refresh, render, sendTest, state } from "./store";
+import { MonitorForm } from "./MonitorForm";
+import { RouteForm } from "./RouteForm";
+import type { MonitorFormValues } from "../forms/schemas";
+import type { RouteFormValues } from "../forms/schemas";
+import {
+  api,
+  askConfirm,
+  currentSession,
+  mark,
+  projectName,
+  refresh,
+  render,
+  sendTest,
+  state,
+} from "./store";
 
 /* ---------------------------------------------------------------- */
 /* Settings: reads and writes                                        */
@@ -56,17 +68,17 @@ export async function loadManage() {
   try {
     const [catalog, revisions, credentials] = await Promise.all([
       queryClient.fetchQuery({
-        queryKey: ["operator", "catalog", state.token ? "current" : "none"],
+        queryKey: ["operator", currentSession(), "catalog"],
         queryFn: ({ signal }) => fetchCatalog(state.token, signal),
         staleTime: 0,
       }),
       queryClient.fetchQuery({
-        queryKey: ["operator", "revisions", state.token ? "current" : "none"],
+        queryKey: ["operator", currentSession(), "revisions"],
         queryFn: ({ signal }) => fetchRevisions(state.token, signal),
         staleTime: 0,
       }),
       queryClient.fetchQuery({
-        queryKey: ["operator", "credentials", state.token ? "current" : "none"],
+        queryKey: ["operator", currentSession(), "credentials"],
         queryFn: ({ signal }) => fetchCredentials(state.token, signal),
         staleTime: 0,
       }),
@@ -87,10 +99,15 @@ export async function loadManage() {
       state.manage.error = "invalid_response";
     } else {
       mark("catalog", true);
-      state.manage.dirty = false;
       state.manage.revision = typeof catalog.revision === "number" ? catalog.revision : null;
       state.manage.error = "";
-      state.manage.layer = layer;
+      /* An open form keeps the operator's unsaved draft. The catalog
+           revision still updates so a later save can detect a conflict. */
+      if (!state.manage.dirty && !state.settingsFormOpen && !state.manage.editingRoute) {
+        state.manage.layer = layer;
+      } else if (!state.manage.layer) {
+        state.manage.layer = layer;
+      }
     }
     state.manage.revisions = revisions.revisions;
     state.manage.credentialsKnown = true;
@@ -124,12 +141,12 @@ export async function loadAlertReadiness() {
       let onboarding = null;
       try {
         onboarding = await queryClient.fetchQuery({
-          queryKey: ["operator", "onboarding", project.id],
+          queryKey: ["operator", currentSession(), "onboarding", project.id],
           queryFn: ({ signal }) => fetchOnboarding(state.token, project.id, signal),
           staleTime: 0,
         });
       } catch {
-        onboarding = null;
+        /* A failed project read keeps the last known onboarding evidence. */
       }
       const ok = Boolean(onboarding);
       state.readiness[project.id] = {
@@ -152,7 +169,7 @@ export async function loadInstallation() {
   state.installationLoading = true;
   try {
     state.installation = await queryClient.fetchQuery({
-      queryKey: ["operator", "installation"],
+      queryKey: ["operator", currentSession(), "installation"],
       queryFn: ({ signal }) => fetchInstallation(state.token, signal),
       staleTime: 0,
     });
@@ -376,6 +393,40 @@ export function monitorPaused(id: string) {
   const overview = (state.overview && state.overview.monitors) || [];
   const live = overview.find((monitor) => monitor.id === id);
   return live ? live.enabled === false : false;
+}
+
+export function monitorCheckBody(values: MonitorFormValues) {
+  const number = (value: string, fallback: number) => {
+    const parsed = Number(value.trim());
+    return Number.isFinite(parsed) ? Math.trunc(parsed) : fallback;
+  };
+  return {
+    id: values.monitorId.trim(),
+    project: values.monitorProject.trim(),
+    name: values.monitorName.trim(),
+    url: values.monitorUrl.trim(),
+    kind: values.monitorKind.trim() || "http",
+    address: values.monitorAddress.trim(),
+    predicate: values.monitorPredicate.trim(),
+    predicateEquals: values.monitorEquals.trim(),
+    bodyContains: values.monitorBody.trim(),
+    expectedStatus: number(values.monitorStatus, 200),
+    maxLatencyMs: number(values.monitorLatency, 0),
+    recordType: values.monitorRecord.trim() || "A",
+    expected: values.monitorExpected.trim(),
+    warnDays: number(values.monitorWarn, 14),
+    sha256: values.monitorSha.trim(),
+    secret: values.monitorSecret.trim(),
+    routingProfile: values.monitorProfile.trim(),
+    hubName: values.monitorHub.trim(),
+    hubRegion: values.monitorRegion.trim(),
+    intervalSeconds: number(values.monitorInterval, 60),
+    failureThreshold: number(values.monitorFailure, 2),
+    recoveryThreshold: number(values.monitorRecovery, 2),
+    thresholdsSet: true,
+    severity: values.monitorSeverity,
+    public: values.monitorPublic,
+  };
 }
 
 export function monitorDraftBody() {
@@ -614,7 +665,7 @@ export function monitorCheckFields(kind: string) {
   return fields;
 }
 
-export async function tryMonitor() {
+export async function tryMonitor(values?: MonitorFormValues) {
   if (state.manage.trying) return;
   state.manage.trying = true;
   state.manage.tried = null;
@@ -622,7 +673,7 @@ export async function tryMonitor() {
   try {
     const result = await api("/v1/operator/monitors/try", {
       method: "POST",
-      body: monitorDraftBody(),
+      body: values ? monitorCheckBody(values) : monitorDraftBody(),
     });
     state.manage.tried = result.ok
       ? [
@@ -674,152 +725,28 @@ export function saveMonitor(existing: boolean) {
 }
 
 export function monitorForm(saved: Monitor[] | Monitor | null) {
-  const draft = state.manage.draft;
-  const editing = Boolean(draft.monitorEditing);
-  const types = state.installation ? checkTypes(state.installation.runtime === "cloudflare") : [];
-  let kind = draft.monitorKind || "http";
-  if (types.length && !types.some((item) => item[0] === kind)) {
-    kind = "http";
-    draft.monitorKind = "http";
-  }
-  const ids = projectIds();
-  if (draft.monitorProject && ids.indexOf(draft.monitorProject) === -1)
-    ids.push(draft.monitorProject);
-  const section = (title: string, ...fields: import("react").ReactNode[]) => (
-    <fieldset className="form-section">
-      <legend>{title}</legend>
-      <div className="form-grid">{fields}</div>
-    </fieldset>
-  );
-  return card(
-    editing ? "Edit " + (draft.monitorName || draft.monitorId) : "Add a monitor",
-    null,
-    <form
-      key={"monitor-form"}
-      className="form-panel"
-      data-key="monitor-form"
-      onSubmit={(event) => {
-        event.preventDefault();
-        saveMonitor(
-          editing ||
-            (Array.isArray(saved) &&
-              saved.some((monitor: Monitor) => monitor.id === (draft.monitorId || "").trim())),
+  return (
+    <MonitorForm
+      key={state.manage.draft.monitorEditing || "new-monitor"}
+      saved={saved}
+      projects={projectIds()}
+      onSave={(values, existing) => {
+        manageChange(
+          existing ? "/v1/operator/monitors/edit" : "/v1/operator/monitors",
+          monitorCheckBody(values),
+          "Monitor saved.",
+          closeMonitorForm,
         );
       }}
-    >
-      {section(
-        "Identity",
-        manageField("monitorName", "Monitor name"),
-        manageField("monitorId", "Monitor id", {
-          disabled: editing,
-          hint: editing
-            ? "The id is the monitor's history and cannot change."
-            : "Lowercase letters, digits and hyphens.",
-        }),
-        manageSelect(
-          "monitorProject",
-          "Project",
-          ([["", "Choose a project"]] as Array<[string, string]>).concat(
-            ids.map((id) => [id, projectName(id) || id] as [string, string]),
-          ),
-        ),
-      )}
-      <fieldset className="form-section">
-        <legend>Check</legend>
-        {types.length ? (
-          typePicker("manage:monitorKind", kind, types, (next) => {
-            draft.monitorKind = next;
-            render();
-          })
-        ) : (
-          <p className="small muted">
-            {ev("installation") === "unavailable"
-              ? "The check types this server can run could not be read."
-              : "Reading which check types this server can run."}
-          </p>
-        )}
-        <div className="form-grid">{monitorCheckFields(kind)}</div>
-      </fieldset>
-      {section(
-        "Schedule",
-        manageField("monitorInterval", "Check interval in seconds", {
-          numeric: true,
-          hint: "60 to 86400.",
-        }),
-        manageField("monitorFailure", "Failures before an alert", {
-          numeric: true,
-          hint: "1 to 10.",
-        }),
-        manageField("monitorRecovery", "Successes before recovery", {
-          numeric: true,
-          hint: "1 to 10.",
-        }),
-      )}
-      {section(
-        "Alerting",
-        manageSelect(
-          "monitorSeverity",
-          "Severity",
-          [
-            ["critical", "Critical"],
-            ["warning", "Warning"],
-          ],
-          "critical",
-        ),
-        <label className="check">
-          <input
-            key={"manage:monitorPublic"}
-            type="checkbox"
-            data-key="manage:monitorPublic"
-            checked={draft.monitorPublic === "yes"}
-            onChange={(event) => {
-              draft.monitorPublic = event.target.checked ? "yes" : "";
-            }}
-          />
-          Show on the public status page
-        </label>,
-      )}
-      {state.manage.tried ? notice(state.manage.tried[0], state.manage.tried[1]) : null}
-      <div className="form-actions">
-        <button
-          key={"monitor-save"}
-          type="submit"
-          className="primary"
-          data-key="monitor-save"
-          disabled={state.acting}
-        >
-          Save monitor
-        </button>
-        <button
-          key={"monitor-try"}
-          type="button"
-          data-key="monitor-try"
-          title="Runs the check once. Nothing is saved."
-          disabled={state.acting || state.manage.trying}
-          onClick={tryMonitor}
-        >
-          Try this check
-        </button>
-        <button
-          key={"monitor-cancel"}
-          type="button"
-          className="quiet"
-          data-key="monitor-cancel"
-          onClick={() => {
-            closeMonitorForm();
-            state.focusReturn = "settings-form";
-            render();
-          }}
-        >
-          Cancel
-        </button>
-        {state.manage.trying ? (
-          <span className="small muted" role="status">
-            Trying the check…
-          </span>
-        ) : null}
-      </div>
-    </form>,
+      onTry={(values) => {
+        void tryMonitor(values);
+      }}
+      onClose={() => {
+        closeMonitorForm();
+        state.focusReturn = "settings-form";
+        render();
+      }}
+    />
   );
 }
 
@@ -1144,40 +1071,23 @@ export function editRoute(project: Project, route: AlertRoute) {
 }
 
 export function routeForm(project: Project) {
-  const draft = state.manage.draft;
-  const close = () => {
-    state.manage.editingRoute = "";
-    state.focusReturn = "route:" + project.id;
-    render();
-  };
-  const group = (title: string, note: string, ...fields: import("react").ReactNode[]) => (
-    <fieldset className="form-section">
-      <legend>{title}</legend>
-      {note ? <p className="small muted">{note}</p> : null}
-      <div className="form-grid">{fields}</div>
-    </fieldset>
-  );
-  return card(
-    "Notification route for " + project.name,
-    null,
-    <form
-      key={"route-form"}
-      className="form-panel"
-      data-key="route-form"
-      onSubmit={(event) => {
-        event.preventDefault();
+  return (
+    <RouteForm
+      key={project.id}
+      project={project}
+      onSave={(values: RouteFormValues) => {
         manageChange(
           "/v1/operator/routes",
           {
             project: project.id,
-            recipient: (draft.recipient || "").trim(),
-            conversation: draft.group === "yes" ? "group" : "direct",
-            groupName: (draft.groupName || "").trim(),
-            webhookUrl: (draft.webhookUrl || "").trim(),
-            telegramCredential: (draft.telegramCredential || "").trim(),
-            telegramChat: (draft.telegramChat || "").trim(),
-            emailCredential: (draft.emailCredential || "").trim(),
-            emailRecipients: (draft.emailRecipients || "")
+            recipient: values.recipient.trim(),
+            conversation: values.group ? "group" : "direct",
+            groupName: values.groupName.trim(),
+            webhookUrl: values.webhookUrl.trim(),
+            telegramCredential: values.telegramCredential.trim(),
+            telegramChat: values.telegramChat.trim(),
+            emailCredential: values.emailCredential.trim(),
+            emailRecipients: values.emailRecipients
               .split(",")
               .map((item) => item.trim())
               .filter(Boolean),
@@ -1185,133 +1095,14 @@ export function routeForm(project: Project) {
           "Notification route saved. Direct conversation is the default.",
           () => {
             state.manage.editingRoute = "";
+            state.manage.dirty = false;
           },
         );
       }}
-    >
-      <p className="small muted">
-        The form holds the saved route. A channel left empty is saved as not configured.
-      </p>
-      {group(
-        "Nostr",
-        "Required for ordinary alerts.",
-        manageField("recipient", "Recipient public key", { wide: true }),
-        <label className="check">
-          <input
-            key={"manage:group"}
-            data-key="manage:group"
-            type="checkbox"
-            checked={draft.group === "yes"}
-            onChange={(event) => {
-              draft.group = event.target.checked ? "yes" : "";
-              render();
-            }}
-          />
-          Use a group conversation
-        </label>,
-        draft.group === "yes" ? manageField("groupName", "Group name") : null,
-      )}
-      {group("Webhook", "Optional.", manageField("webhookUrl", "Webhook URL", { wide: true }))}
-      {group(
-        "Telegram",
-        "Optional.",
-        manageField("telegramCredential", "Telegram credential id"),
-        manageField("telegramChat", "Telegram chat id"),
-      )}
-      {group(
-        "Email",
-        "Optional.",
-        manageField("emailCredential", "Email credential id"),
-        manageField("emailRecipients", "Email recipients, comma separated"),
-      )}
-      <div className="form-actions">
-        <button
-          key={"route-save"}
-          type="submit"
-          className="primary"
-          data-key="route-save"
-          disabled={state.acting}
-        >
-          Save route
-        </button>
-        <button
-          key={"route-cancel"}
-          type="button"
-          className="quiet"
-          data-key="route-cancel"
-          onClick={close}
-        >
-          Cancel
-        </button>
-      </div>
-    </form>,
-    draft.group === "yes" ? (
-      <details key={"roster"} className="settings-block" data-key="roster">
-        <summary>Change the group roster</summary>
-        <div className="form-panel">
-          <div className="row">
-            {["pending", "qualified", "committed"].map((phase, index) =>
-              status(
-                state.manage.rosterPhase === phase ? "info" : "plain",
-                index + 1 + ". " + ["Prepare", "Qualification", "Commit"][index],
-              ),
-            )}
-          </div>
-          <p className="small muted">
-            Prepare opens a new conversation for the whole roster. The current conversation stays
-            active until you commit. A direct conversation is refused. A removed account keeps
-            messages it already decrypted. Saving the notification route does not change the
-            conversation.
-          </p>
-          <label className="field">
-            Roster, one public key per line
-            <textarea
-              key={"manage:roster"}
-              data-key="manage:roster"
-              rows={4}
-              autoComplete="off"
-              spellCheck="false"
-              value={draft.roster || ""}
-              onInput={(event) => {
-                draft.roster = fieldValue(event);
-              }}
-            />
-          </label>
-          {manageField("rosterOperation", "Transition id")}
-          <div className="form-actions">
-            <button type="button" disabled={state.acting} onClick={() => changeRoster("prepare")}>
-              Prepare
-            </button>
-            <button type="button" disabled={state.acting} onClick={() => changeRoster("test")}>
-              Send qualification
-            </button>
-            <button
-              type="button"
-              className="danger"
-              disabled={state.acting}
-              onClick={() =>
-                askConfirm(
-                  "Commit the roster",
-                  "The new conversation becomes active. A removed account keeps messages it already decrypted.",
-                  "Commit",
-                  () => changeRoster("commit"),
-                )
-              }
-            >
-              Commit
-            </button>
-            <button
-              type="button"
-              className="quiet"
-              disabled={state.acting}
-              onClick={() => changeRoster("cancel")}
-            >
-              Cancel transition
-            </button>
-          </div>
-        </div>
-      </details>
-    ) : null,
+      onRoster={(action) => {
+        void changeRoster(action);
+      }}
+    />
   );
 }
 
@@ -1352,6 +1143,20 @@ export function alertsCard() {
         }),
       );
     const channels: Array<[string, string, string, L.ChannelReadiness]> = [];
+    const roleOf = (transport: "marmot" | "nip17" | "telegram" | "webhook" | "email") => {
+      const channel = effective?.channels?.[transport];
+      if (channel?.required) return "Required";
+      return "Optional";
+    };
+    const savedReady = (transport: "telegram" | "webhook" | "email") =>
+      L.channelReadiness(
+        Object.assign({}, base, {
+          transport,
+          onboarding: slot.data,
+          onboardingState: L.evidenceState(slot.evidence),
+          onboardingAt: slot.evidence.observedAt,
+        }),
+      );
     if (!effective) {
       channels.push([
         grouped ? "Nostr group" : "Nostr direct message",
@@ -1360,42 +1165,20 @@ export function alertsCard() {
         nostrReady("nostr"),
       ]);
     } else {
-      if (effective.marmotEnabled) {
-        channels.push([
+      channels.push(
+        [
           grouped ? "Marmot group" : "Marmot conversation",
-          "Required",
+          roleOf("marmot"),
           "marmot",
           nostrReady("marmot"),
-        ]);
-      }
-      if (effective.nip17Enabled) {
-        channels.push([
-          "Nostr direct message",
-          effective.marmotEnabled ? "Optional" : "Required",
-          "nip17",
-          nostrReady("nip17"),
-        ]);
-      }
+        ],
+        ["Nostr direct message", roleOf("nip17"), "nip17", nostrReady("nip17")],
+      );
     }
     channels.push(
-      [
-        "Telegram",
-        "Optional",
-        "telegram",
-        L.channelReadiness(Object.assign({}, base, { transport: "telegram" })),
-      ],
-      [
-        "Webhook",
-        "Optional",
-        "webhook",
-        L.channelReadiness(Object.assign({}, base, { transport: "webhook" })),
-      ],
-      [
-        "Email",
-        "Optional",
-        "email",
-        L.channelReadiness(Object.assign({}, base, { transport: "email" })),
-      ],
+      ["Telegram", roleOf("telegram"), "telegram", savedReady("telegram")],
+      ["Webhook", roleOf("webhook"), "webhook", savedReady("webhook")],
+      ["Email", roleOf("email"), "email", savedReady("email")],
     );
     rows.push(
       <tr key={"alerts:" + project.id} className="group" data-key={"alerts:" + project.id}>
@@ -1446,6 +1229,13 @@ export function alertsCard() {
               status(ready.kind, ready.label),
               <span className="sub">
                 {ready.reason}
+                {effective?.channels?.[transport as "marmot" | "nip17" | "telegram" | "webhook" | "email"]
+                  ?.source
+                  ? " Source: " +
+                    effective.channels[transport as "marmot" | "nip17" | "telegram" | "webhook" | "email"]
+                      ?.source +
+                    "."
+                  : ""}
                 {nostr && (ready.state === "not_ready" || ready.state === "not_configured")
                   ? [" ", <a href="/setup">Set up a project</a>]
                   : null}
