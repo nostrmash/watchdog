@@ -2,7 +2,7 @@
 
 `states.mjs` builds sanitized payloads for the operator console: monitors, incidents, deliveries, transports, heartbeats, the catalog and alert readiness. Every name, key and address in them is invented. `FIXTURE_NAMES` lists the states. The clock is fixed at `2026-12-19T12:00:00Z`, so a fixture renders the same text on every machine.
 
-`tests/dashboard-fixture-server.mjs` serves the embedded console with those payloads and the production Content Security Policy. A test can make the server fail a route (`fail`, answers 503), refuse a route by name (`refuse`, a status and an error code), or answer slowly (`delay`), and it can do each of those to one source while the others stay healthy. `WATCHDOG_UI_DIR` points the server at the interface of another commit.
+`tests/dashboard-fixture-server.mjs` serves the embedded console with those payloads and the production Content Security Policy. A test can make the server fail a route (`fail`, answers 503), refuse a route by name (`refuse`, a status and an error code), answer HTTP 200 with a body that is not valid evidence (`malform`), or answer slowly (`delay`), and it can do each of those to one source while the others stay healthy. `WATCHDOG_UI_DIR` points the server at the interface of another commit.
 
 ## Suites
 

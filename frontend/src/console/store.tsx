@@ -37,7 +37,20 @@ import type {
   Overview,
 } from "./types";
 
-export { currentSession, restoreFocus, state };
+export { currentGeneration, currentSession, restoreFocus, state };
+
+let messageTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearMessageTimer() {
+  if (messageTimer) {
+    clearTimeout(messageTimer);
+    messageTimer = null;
+  }
+}
+
+function stillCurrent(generation: number, session: string) {
+  return generation === currentGeneration() && session === currentSession();
+}
 export const view = "operator";
 
 export function beginSession() {
@@ -328,6 +341,11 @@ export function signOut(reason?: string) {
     system: { transports: null, diagnostics: null },
     installation: null,
     installationError: "",
+    installationLoading: false,
+    readinessLoading: false,
+    systemLoading: false,
+    busy: false,
+    acting: false,
     expanded: {},
     expandedDelivery: {},
     expandedSecurity: {},
@@ -343,6 +361,7 @@ export function signOut(reason?: string) {
     manage: freshManage(),
     confirm: null,
   });
+  clearMessageTimer();
   render();
 }
 
@@ -579,25 +598,30 @@ export async function loadDetail(id: string, before?: number) {
      while the other is current. */
 export async function loadSystem(quiet?: boolean) {
   if (!state.token || !state.operator || state.systemLoading) return;
+  const generation = currentGeneration();
+  const session = currentSession();
   state.systemLoading = true;
   await Promise.all([
     readQuery(
       "transports",
-      operatorKeys.transports(currentSession()),
+      operatorKeys.transports(session),
       (signal) => fetchTransports(state.token, signal),
       (data) => {
+        if (!stillCurrent(generation, session)) return;
         state.system.transports = data;
       },
     ),
     readQuery(
       "diagnostics",
-      operatorKeys.diagnostics(currentSession()),
+      operatorKeys.diagnostics(session),
       (signal) => fetchDiagnostics(state.token, signal),
       (data) => {
+        if (!stillCurrent(generation, session)) return;
         state.system.diagnostics = data;
       },
     ),
   ]);
+  if (!stillCurrent(generation, session)) return;
   state.systemLoading = false;
   if (!quiet) render();
 }
@@ -663,7 +687,9 @@ export async function act(label: string, done: string, path: string, body?: unkn
     state.message = ["bad", label + " failed: the server could not be reached."];
   }
   const shown = state.message;
-  setTimeout(() => {
+  clearMessageTimer();
+  messageTimer = setTimeout(() => {
+    messageTimer = null;
     if (state.message === shown) {
       state.message = null;
       render();

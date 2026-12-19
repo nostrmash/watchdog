@@ -31,7 +31,12 @@ let fixture = null;
 /* A new signed-in page on one fixture. `fail` and `delay` apply from the
    first request, so a scenario can start from a failed or slow first read. */
 async function fresh(name, options = {}) {
-  fixture.setFixture(name, { fail: options.fail || [], delay: options.delay || 0 });
+  fixture.setFixture(name, {
+    fail: options.fail || [],
+    delay: options.delay || 0,
+    malform: options.malform || {},
+    refuse: options.refuse || {},
+  });
   const errors = [];
   const page = await openPage(
     launched,
@@ -283,6 +288,31 @@ try {
         shown,
       );
       expect(view.attention.length === 0, "the queue is empty again", view.attention);
+      await close(page);
+    },
+  );
+
+  await suite.scenario(
+    "incident-malformed",
+    "HTTP 200 with a missing incidents collection is not an all-clear",
+    async () => {
+      const page = await fresh("healthy");
+      await refresh(page, fixture, "healthy", {
+        malform: { "/v1/incidents?status=open": { truncated: false } },
+      });
+      const view = await snapshot(page);
+      const shown = incidentIndicators(view);
+      expect(
+        shown.kpi.tone === "warn" && shown.kpi.note.startsWith("Last known"),
+        "the last known zero is marked as not current",
+        shown.kpi,
+      );
+      expect(
+        !view.banners.some((banner) => banner.tone === "ok"),
+        "no all-clear banner remains",
+        view.banners,
+      );
+      expect(!has(view.text, "No incident is open."), "nothing states that no incident is open");
       await close(page);
     },
   );
@@ -1242,6 +1272,33 @@ try {
     },
   );
 
+  await suite.scenario(
+    "boot-malformed",
+    "a first overview with a missing monitors collection does not open the console",
+    async () => {
+      const page = await fresh("healthy", {
+        malform: {
+          "/v1/monitors": {
+            generatedAt: 1,
+            operator: true,
+            monitoringEnabled: true,
+            alertsEnabled: true,
+            recording: true,
+            projects: [],
+          },
+        },
+        wait: false,
+      });
+      await page.wait(
+        `document.querySelector('[data-key="refresh"]') !== null && document.querySelector(".shell") === null`,
+      );
+      const text = await page.text();
+      expect(has(text, "Try again"), "the page offers a retry", text.slice(0, 300));
+      expect(!has(text, "Checks on"), "the malformed overview is not shown as healthy", text);
+      await close(page);
+    },
+  );
+
   /* ------------------------------------------------------------------ */
   /* Refresh stability                                                   */
   /* ------------------------------------------------------------------ */
@@ -1481,6 +1538,29 @@ try {
         view.notices.length === 0 && view.kpis.Running.value === "5",
         "the overview is unaffected",
         view.notices,
+      );
+      await close(page);
+    },
+  );
+
+  await suite.scenario(
+    "settings-malformed",
+    "a catalog document without its collections is not an empty service list",
+    async () => {
+      const page = await fresh("healthy", {
+        hash: "settings/services",
+        malform: {
+          "/v1/operator/catalog": {
+            revision: 4,
+            document: JSON.stringify({ version: 1, projects: [{ id: "smartflowsocial" }] }),
+          },
+        },
+      });
+      const view = await snapshot(page);
+      expect(
+        has(view.text, "Nothing here is known to be empty") && !has(view.text, "Built-in monitors"),
+        "a catalog without its collections is not shown as an empty service list",
+        view.text.slice(0, 400),
       );
       await close(page);
     },

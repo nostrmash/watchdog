@@ -177,6 +177,7 @@ function normalize(options) {
   return {
     refuse: given.refuse || {},
     fail,
+    malform: given.malform || {},
     delays: typeof delay === "number" ? (delay > 0 ? { "*": delay } : {}) : delay,
   };
 }
@@ -242,6 +243,11 @@ export function startFixtureServer(options) {
         json(response, 503, { error: "unavailable" });
         return;
       }
+      const malformed = Object.keys(state.malform).find((key) => matches(key, target));
+      if (malformed) {
+        json(response, 200, state.malform[malformed]);
+        return;
+      }
       const refused = Object.keys(state.refuse).find((key) => matches(key, target));
       if (refused) {
         json(response, state.refuse[refused][0], { error: state.refuse[refused][1] });
@@ -263,8 +269,10 @@ export function startFixtureServer(options) {
         requests,
         /* `options.fail` lists routes that answer 503. `options.refuse` maps a
            route to the status and error code it answers with, as a server
-           that declines the route by name does. `options.delay` is a number
-           of milliseconds for every route, or a map of route to delay. */
+           that declines the route by name does. `options.malform` maps a
+           route to an HTTP 200 body that is not valid evidence.
+           `options.delay` is a number of milliseconds for every route, or a
+           map of route to delay. */
         setFixture(name, options) {
           state.name = name;
           Object.assign(state, normalize(options));

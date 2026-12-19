@@ -192,6 +192,18 @@ export const catalogSchema = z.object({
   document: z.string().nullable().optional(),
 });
 
+export const catalogDocumentSchema = z
+  .object({
+    projects: z.array(z.object({ id }).passthrough()),
+    monitors: z.array(z.object({ id }).passthrough()),
+    routes: z.record(z.string(), z.unknown()).optional(),
+    paused: z.array(z.string()).optional(),
+    removedMonitors: z
+      .array(z.union([z.string(), z.object({ id: z.string().optional() }).passthrough()]))
+      .optional(),
+  })
+  .passthrough();
+
 export const revisionsSchema = z.object({
   active: z.number().finite().nullable().optional(),
   revisions: z.array(
@@ -283,6 +295,7 @@ export type HistoryBody = z.infer<typeof historySchema>;
 export type UptimeBody = z.infer<typeof uptimeSchema>;
 export type OnboardingBody = z.infer<typeof onboardingSchema>;
 export type CatalogBody = z.infer<typeof catalogSchema>;
+export type CatalogDocument = z.infer<typeof catalogDocumentSchema>;
 export type RevisionsBody = z.infer<typeof revisionsSchema>;
 export type CredentialsBody = z.infer<typeof credentialsSchema>;
 export type InstallationBody = z.infer<typeof installationSchema>;

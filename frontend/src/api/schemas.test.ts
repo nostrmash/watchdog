@@ -1,13 +1,17 @@
 import { describe, expect, it } from "vitest";
+import { readCatalogDocument } from "./contracts";
 import {
+  credentialsSchema,
   deliveriesSchema,
   diagnosticsSchema,
   failedAlertsSchema,
+  historySchema,
   incidentsSchema,
   installationSchema,
   onboardingSchema,
   overviewSchema,
   parseBody,
+  revisionsSchema,
   transportsSchema,
 } from "./schemas";
 
@@ -113,5 +117,46 @@ describe("onboarding and installation schemas", () => {
     expect(parseBody(transportsSchema, { contract: "watchdog-transport-health-v1" }).ok).toBe(
       false,
     );
+  });
+
+  it("rejects a missing credentials collection", () => {
+    expect(parseBody(credentialsSchema, {}).ok).toBe(false);
+  });
+
+  it("rejects a missing revisions collection", () => {
+    expect(parseBody(revisionsSchema, { active: 1 }).ok).toBe(false);
+  });
+
+  it("rejects history without a checks collection", () => {
+    expect(parseBody(historySchema, { monitorId: "orders-web" }).ok).toBe(false);
+  });
+
+  it("rejects a history check with an invalid timestamp", () => {
+    expect(
+      parseBody(historySchema, {
+        monitorId: "orders-web",
+        checks: [{ at: "now", status: "healthy" }],
+      }).ok,
+    ).toBe(false);
+  });
+});
+
+describe("catalog document", () => {
+  it("accepts a saved catalog with empty collections", () => {
+    expect(
+      readCatalogDocument(
+        JSON.stringify({ version: 1, layer: "operator", projects: [], monitors: [] }),
+      ),
+    ).toEqual({ version: 1, layer: "operator", projects: [], monitors: [] });
+  });
+
+  it("rejects a saved catalog with a missing monitors collection", () => {
+    expect(readCatalogDocument(JSON.stringify({ projects: [{ id: "orders" }] }))).toBeNull();
+  });
+
+  it("rejects a saved catalog with a malformed monitor row", () => {
+    expect(
+      readCatalogDocument(JSON.stringify({ projects: [{ id: "orders" }], monitors: [{}] })),
+    ).toBeNull();
   });
 });

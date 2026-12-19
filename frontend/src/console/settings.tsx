@@ -1,13 +1,16 @@
 import type { AlertRoute, ManageState, Monitor, Project } from "./types";
+import { readCatalogDocument } from "../api/contracts";
 import {
   fetchCatalog,
   fetchCredentials,
+  fetchHistory,
   fetchInstallation,
   fetchOnboarding,
   fetchRevisions,
   OperatorReadError,
 } from "../query/fetchers";
 import { queryClient } from "../query/client";
+import { operatorKeys } from "../query/keys";
 import * as L from "../model/model";
 import {
   duration,
@@ -30,6 +33,7 @@ import type { RouteFormValues } from "../forms/schemas";
 import {
   api,
   askConfirm,
+  currentGeneration,
   currentSession,
   mark,
   projectName,
@@ -38,6 +42,10 @@ import {
   sendTest,
   state,
 } from "./store";
+
+function stillCurrent(generation: number, session: string) {
+  return generation === currentGeneration() && session === currentSession();
+}
 
 /* ---------------------------------------------------------------- */
 /* Settings: reads and writes                                        */
@@ -65,34 +73,36 @@ export function alertProjects() {
      what is held and marks it, so a route is never shown as absent because
      a request failed. */
 export async function loadManage() {
+  const generation = currentGeneration();
+  const session = currentSession();
   try {
     const [catalog, revisions, credentials] = await Promise.all([
       queryClient.fetchQuery({
-        queryKey: ["operator", currentSession(), "catalog"],
+        queryKey: operatorKeys.catalog(session),
         queryFn: ({ signal }) => fetchCatalog(state.token, signal),
         staleTime: 0,
       }),
       queryClient.fetchQuery({
-        queryKey: ["operator", currentSession(), "revisions"],
+        queryKey: operatorKeys.revisions(session),
         queryFn: ({ signal }) => fetchRevisions(state.token, signal),
         staleTime: 0,
       }),
       queryClient.fetchQuery({
-        queryKey: ["operator", currentSession(), "credentials"],
+        queryKey: operatorKeys.credentials(session),
         queryFn: ({ signal }) => fetchCredentials(state.token, signal),
         staleTime: 0,
       }),
     ]);
+    if (!stillCurrent(generation, session)) return;
     /* A server that has not saved a catalog yet answers with no revision.
-         That is a read that succeeded. */
+         That is a read that succeeded. A saved document without its
+         collections is not an empty catalog. */
     let layer: ManageState["layer"] = null;
     let documentOk = true;
     if (typeof catalog.document === "string" && catalog.document) {
-      try {
-        layer = JSON.parse(catalog.document) as ManageState["layer"];
-      } catch {
-        documentOk = false;
-      }
+      const parsed = readCatalogDocument(catalog.document);
+      if (!parsed) documentOk = false;
+      else layer = parsed as ManageState["layer"];
     }
     if (!documentOk) {
       mark("catalog", false);
@@ -113,6 +123,7 @@ export async function loadManage() {
     state.manage.credentialsKnown = true;
     state.manage.credentials = credentials.credentials;
   } catch (error) {
+    if (!stillCurrent(generation, session)) return;
     mark("catalog", false);
     state.manage.credentialsKnown = false;
     state.manage.error = error instanceof OperatorReadError ? error.code : "catalog_unavailable";
@@ -125,6 +136,8 @@ export async function loadAlertReadiness() {
   if (!state.token || !state.operator || state.readinessLoading) return;
   const projects = alertProjects();
   if (projects.length === 0) return;
+  const generation = currentGeneration();
+  const session = currentSession();
   state.readinessLoading = true;
   for (const project of projects) {
     if (!state.readiness[project.id]) {
@@ -137,17 +150,19 @@ export async function loadAlertReadiness() {
     while (queue.length) {
       const project = queue.shift();
       if (!project) break;
+      if (!stillCurrent(generation, session)) return;
       const slot = state.readiness[project.id] || { evidence: L.emptyEvidence(), data: null };
       let onboarding = null;
       try {
         onboarding = await queryClient.fetchQuery({
-          queryKey: ["operator", currentSession(), "onboarding", project.id],
+          queryKey: operatorKeys.onboarding(session, project.id),
           queryFn: ({ signal }) => fetchOnboarding(state.token, project.id, signal),
           staleTime: 0,
         });
       } catch {
         /* A failed project read keeps the last known onboarding evidence. */
       }
+      if (!stillCurrent(generation, session)) return;
       const ok = Boolean(onboarding);
       state.readiness[project.id] = {
         evidence: L.applyEvidence(slot.evidence, { ok }, Date.now()),
@@ -159,26 +174,32 @@ export async function loadAlertReadiness() {
   try {
     await Promise.all([worker(), worker(), worker(), worker()]);
   } finally {
-    state.readinessLoading = false;
+    if (stillCurrent(generation, session)) state.readinessLoading = false;
   }
-  render();
+  if (stillCurrent(generation, session)) render();
 }
 
 export async function loadInstallation() {
   if (!state.token || !state.operator || state.installationLoading) return;
+  const generation = currentGeneration();
+  const session = currentSession();
   state.installationLoading = true;
   try {
-    state.installation = await queryClient.fetchQuery({
-      queryKey: ["operator", currentSession(), "installation"],
+    const installation = await queryClient.fetchQuery({
+      queryKey: operatorKeys.installation(session),
       queryFn: ({ signal }) => fetchInstallation(state.token, signal),
       staleTime: 0,
     });
+    if (!stillCurrent(generation, session)) return;
+    state.installation = installation;
     mark("installation", true);
     state.installationError = "";
   } catch (error) {
+    if (!stillCurrent(generation, session)) return;
     mark("installation", false);
     state.installationError = error instanceof OperatorReadError ? error.code : "unavailable";
   }
+  if (!stillCurrent(generation, session)) return;
   state.installationLoading = false;
   render();
 }
@@ -365,11 +386,16 @@ export function manageNote() {
 export async function showHistory(id: string) {
   const name = (id || "").trim();
   if (!name || state.acting) return;
-  const history = await api("/v1/monitors/" + encodeURIComponent(name) + "/history?limit=20");
-  if (history.status === 404) state.manage.archiveText = "No stored history for " + name + ".";
-  else if (!history.ok) state.manage.archiveText = "History for " + name + " could not be read.";
-  else {
-    const checks = Array.isArray(history.data.checks) ? history.data.checks : [];
+  const generation = currentGeneration();
+  const session = currentSession();
+  try {
+    const history = await queryClient.fetchQuery({
+      queryKey: operatorKeys.history(session, name),
+      queryFn: ({ signal }) => fetchHistory(state.token, name, undefined, signal),
+      staleTime: 0,
+    });
+    if (!stillCurrent(generation, session)) return;
+    const checks = history.checks;
     state.manage.archiveText =
       checks.length === 0
         ? "No checks are stored for " + name + "."
@@ -382,6 +408,12 @@ export async function showHistory(id: string) {
                 (check.errorClass ? " (" + check.errorClass + ")" : ""),
             )
             .join(". ") + ".";
+  } catch (error) {
+    if (!stillCurrent(generation, session)) return;
+    state.manage.archiveText =
+      error instanceof OperatorReadError && error.status === 404
+        ? "No stored history for " + name + "."
+        : "History for " + name + " could not be read.";
   }
   render();
 }
