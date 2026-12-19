@@ -185,7 +185,11 @@ function normalize(options) {
 export function startFixtureServer(options) {
   const port = (options && options.port) || 0;
   const uiDir = options && options.uiDir;
-  const state = { name: (options && options.fixture) || "healthy", ...normalize(options) };
+  const state = {
+    name: (options && options.fixture) || "healthy",
+    ...normalize(options),
+    outbox: cloneOutbox(fixture((options && options.fixture) || "healthy")),
+  };
   const requests = [];
   const server = createServer((request, response) => {
     const url = new URL(request.url || "/", "http://127.0.0.1");
@@ -276,18 +280,90 @@ export function startFixtureServer(options) {
         setFixture(name, options) {
           state.name = name;
           Object.assign(state, normalize(options));
+          state.outbox = cloneOutbox(fixture(name));
         },
       });
     });
   });
 }
 
+function cloneOutbox(data) {
+  return {
+    failed: (data.failed || []).map((row) => ({ ...row })),
+    dismissed: (data.dismissed || []).map((row) => ({ ...row })),
+    deliveries: (data.deliveries || []).map((row) => ({ ...row })),
+    failedCounts: {
+      active: data.failedCounts ? data.failedCounts.active : 0,
+      dismissed: data.failedCounts ? data.failedCounts.dismissed : 0,
+    },
+  };
+}
+
+function recount(outbox) {
+  outbox.failedCounts = { active: outbox.failed.length, dismissed: outbox.dismissed.length };
+}
+
+function dismissAlert(outbox, id) {
+  const index = outbox.failed.findIndex((row) => row.id === id);
+  if (index < 0) return false;
+  const [row] = outbox.failed.splice(index, 1);
+  row.dismissedAt = Date.now();
+  outbox.dismissed.unshift(row);
+  for (const delivery of outbox.deliveries) {
+    if (delivery.id === id) delivery.dismissedAt = row.dismissedAt;
+  }
+  recount(outbox);
+  return true;
+}
+
+function restoreAlert(outbox, id) {
+  const index = outbox.dismissed.findIndex((row) => row.id === id);
+  if (index < 0) return false;
+  const [row] = outbox.dismissed.splice(index, 1);
+  delete row.dismissedAt;
+  outbox.failed.unshift(row);
+  for (const delivery of outbox.deliveries) {
+    if (delivery.id === id) delete delivery.dismissedAt;
+  }
+  recount(outbox);
+  return true;
+}
+
+function retryAlert(outbox, id) {
+  const row = outbox.failed.find((item) => item.id === id);
+  if (!row) return false;
+  for (const delivery of outbox.deliveries) {
+    if (delivery.id === id) delivery.state = "retrying";
+  }
+  return true;
+}
+
 function serveApi(url, request, response, state) {
   const data = fixture(state.name);
+  const outbox = state.outbox || cloneOutbox(data);
   if (request.method === "POST") {
-    /* The fixtures are read-only. An action is acknowledged and changes nothing. */
     if (url.pathname === "/v1/diagnostics/test-alert") {
       json(response, 202, { alertId: "alt_fixture_test", deliveryState: "relay_accepted" });
+      return;
+    }
+    const action = url.pathname.match(/^\/v1\/outbox\/([^/]+)\/(ack|restore|retry)$/);
+    if (action) {
+      const id = decodeURIComponent(action[1]);
+      const ok =
+        action[2] === "ack"
+          ? dismissAlert(outbox, id)
+          : action[2] === "restore"
+            ? restoreAlert(outbox, id)
+            : retryAlert(outbox, id);
+      json(response, ok ? 200 : 404, ok ? { ok: true } : { error: "not_found" });
+      return;
+    }
+    if (url.pathname === "/v1/outbox/failed/dismiss") {
+      const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      for (const row of outbox.failed.slice()) {
+        if ((row.updatedAt || 0) <= cutoff) dismissAlert(outbox, row.id);
+      }
+      json(response, 200, { ok: true });
       return;
     }
     json(response, 200, { ok: true, revision: data.catalog.revision });
@@ -311,14 +387,14 @@ function serveApi(url, request, response, state) {
   if (url.pathname === "/v1/outbox/failed") {
     const dismissed = url.searchParams.get("dismissed") === "true";
     json(response, 200, {
-      alerts: dismissed ? data.dismissed : data.failed,
-      active: data.failedCounts.active,
-      dismissed: data.failedCounts.dismissed,
+      alerts: dismissed ? outbox.dismissed : outbox.failed,
+      active: outbox.failedCounts.active,
+      dismissed: outbox.failedCounts.dismissed,
     });
     return;
   }
   if (url.pathname === "/v1/outbox/evidence") {
-    json(response, 200, { deliveries: data.deliveries, limit: 40 });
+    json(response, 200, { deliveries: outbox.deliveries, limit: 40 });
     return;
   }
   if (url.pathname === "/v1/status/transports") {

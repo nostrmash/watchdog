@@ -1665,6 +1665,112 @@ try {
       await close(page);
     },
   );
+
+  await suite.scenario(
+    "delivery-8",
+    "dismiss, restore and retry change the active failure list",
+    async () => {
+      const page = await fresh("delivery-matrix", { hash: "notifications" });
+      await click(page, "dismiss:out-failed-web");
+      await settle(page);
+      let view = await snapshot(page);
+      expect(
+        has(view.text, "Dismissed."),
+        "dismissing a failure offers undo",
+        view.text.slice(0, 300),
+      );
+      expect(
+        view.kpis["Terminal failures"].value === "2",
+        "the dismissed failure leaves the active count",
+        view.kpis["Terminal failures"],
+      );
+      await click(page, "undo-dismiss");
+      await settle(page);
+      view = await snapshot(page);
+      expect(
+        view.kpis["Terminal failures"].value === "3",
+        "undo restores the failure to the active count",
+        view.kpis["Terminal failures"],
+      );
+      await click(page, "retry:out-failed-web");
+      await settle(page);
+      const retried = await row(page, "delivery:out-failed-web");
+      expect(
+        retried && /Retrying|Queued/.test(retried.text),
+        "retry moves the attempt out of a terminal failure",
+        retried,
+      );
+      await page.eval(`document.querySelector('[data-key="delivery-chip:dismissed"]').click()`);
+      await settle(page);
+      await click(page, "restore:out-dismissed-1");
+      await settle(page);
+      view = await snapshot(page);
+      expect(
+        view.kpis.Dismissed.value === "1",
+        "restoring a dismissed failure lowers the dismissed count",
+        view.kpis.Dismissed,
+      );
+      await close(page);
+    },
+  );
+
+  await suite.scenario(
+    "delivery-malformed",
+    "a missing deliveries collection is not a clear delivery posture",
+    async () => {
+      const page = await fresh("healthy", {
+        hash: "notifications",
+        malform: { "/v1/outbox/evidence": {} },
+      });
+      const view = await snapshot(page);
+      expect(
+        view.posture.Delivery === undefined || view.posture.Delivery.tone !== "ok",
+        "malformed delivery evidence is not called clear",
+        view.posture,
+      );
+      expect(
+        has(view.text, "unavailable") || has(view.text, "could not") || has(view.text, "not"),
+        "the page says the delivery evidence was not read",
+        view.text.slice(0, 400),
+      );
+      await close(page);
+    },
+  );
+
+  await suite.scenario("session-1", "an expired operator session returns to sign-in", async () => {
+    const page = await fresh("healthy");
+    fixture.setFixture("healthy", { refuse: { "*": [401, "unauthorized"] } });
+    await click(page, "refresh");
+    await page.wait(`document.querySelector(".signin") !== null`, 8000);
+    const text = await page.eval(`document.getElementById("app").textContent`);
+    expect(has(text, "Operator console"), "the expired session shows sign-in", text.slice(0, 200));
+    expect(!has(text, "Sign out"), "the dashboard is no longer shown", text.slice(0, 200));
+    await close(page);
+  });
+
+  await suite.scenario(
+    "session-2",
+    "a late refresh cannot reopen a signed-out console",
+    async () => {
+      const page = await fresh("healthy");
+      fixture.setFixture("healthy", { delay: { "/v1/monitors": 700 } });
+      await click(page, "refresh");
+      await click(page, "signout");
+      await delay(900);
+      const text = await page.eval(`document.getElementById("app").textContent`);
+      expect(
+        has(text, "Operator console"),
+        "sign-out stays in place after a late answer",
+        text.slice(0, 200),
+      );
+      expect(
+        !has(text, "Needs attention"),
+        "late evidence does not restore the dashboard",
+        text.slice(0, 200),
+      );
+      await close(page);
+    },
+  );
 } catch (error) {
   process.stdout.write(redact(error) + "\n");
   process.exitCode = 1;

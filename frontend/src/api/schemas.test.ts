@@ -93,6 +93,20 @@ describe("incident and delivery schemas", () => {
   it("rejects a missing deliveries collection", () => {
     expect(parseBody(deliveriesSchema, {}).ok).toBe(false);
   });
+
+  it("rejects a missing truncated flag", () => {
+    expect(parseBody(incidentsSchema, { incidents: [] }).ok).toBe(false);
+  });
+
+  it("rejects an empty incident identifier", () => {
+    expect(parseBody(incidentsSchema, { incidents: [{ id: "" }], truncated: false }).ok).toBe(
+      false,
+    );
+  });
+
+  it("treats a confirmed empty delivery list as valid", () => {
+    expect(parseBody(deliveriesSchema, { deliveries: [] }).ok).toBe(true);
+  });
 });
 
 describe("onboarding and installation schemas", () => {

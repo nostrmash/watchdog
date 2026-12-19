@@ -48,10 +48,12 @@ describe("operator state", () => {
     const slot = state.readiness.nostrmash;
     expect(slot).toBeTruthy();
     if (!slot) return;
-    state.readiness.nostrmash = {
-      evidence: slot.evidence,
-      data: slot.data,
-    };
+    update((draft) => {
+      draft.readiness.nostrmash = {
+        evidence: slot.evidence,
+        data: slot.data,
+      };
+    });
     expect(state.readiness.nostrmash?.data?.join).toBe("tokens_missing");
     expect(state.readiness.nostrmash?.data?.conversation).toBe("group");
   });
