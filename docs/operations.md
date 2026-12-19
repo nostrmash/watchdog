@@ -35,6 +35,7 @@
 | `GET /dashboard`                           | none for the page            | The operator dashboard, as one HTML page. It holds no data and asks for a token. `DASHBOARD_ENABLED=false` removes it                                                             |
 | `GET /status`                              | none                         | The public status page. 404 unless `PUBLIC_STATUS_PAGE=true`                                                                                                                      |
 | `GET /v1/public/status`                    | none                         | The data behind the public status page. 404 unless `PUBLIC_STATUS_PAGE=true`                                                                                                      |
+| `GET /assets/v1/*` and favicon paths       | none                         | Allowlisted Geist, logo and favicon files. 404 when both browser pages are off. Unknown names are not files on disk                                                               |
 
 Use the project query parameter on the Marmot and relay diagnostics. The [dashboard and the status page](#dashboard-and-status-page) are the browser views of these routes.
 
@@ -128,11 +129,11 @@ On Cloudflare each check writes two more D1 rows than before, one in `check_hist
 
 ## Dashboard and status page
 
-The dashboard, setup, and status pages are built into the binary and the Worker. Each is one HTML document with its style and two scripts inside it. Setup has its own page script. The pages load nothing from another host, and their data comes from the JSON routes above.
+The dashboard, setup, and status pages are built into the binary and the Worker. Each is one HTML document with its style and two scripts inside it. Setup has its own page script. Geist, the Watchdog lockups and the favicons are same-origin files under `/assets/v1/` and the favicon paths. The pages load nothing from another host, and their data comes from the JSON routes above. The theme preference is stored as `watchdog.theme` and is independent of the sign-in token.
 
 ### Operator dashboard
 
-Open `/dashboard` and paste a token. Sections are `#overview`, `#monitors`, `#incidents`, `#security`, `#notifications`, `#system` and `#settings`. Settings has `#settings/services`, `#settings/alerts`, `#settings/credentials`, `#settings/installation` and `#settings/history`. `#admin` opens Settings, Alerts. A monitor link is `#monitors/<id>`, and `#monitors?state=down` keeps a filter. Overview shows one health banner, a posture strip and a single list of what needs attention. The monitors table sorts trouble first, marks a stale monitor as stale, and a name opens recent checks. With the operator token the page also lists incidents and deliveries, and it can:
+Open `/dashboard` and paste a token. Sections are `#overview`, `#monitors`, `#incidents`, `#security`, `#notifications`, `#system` and `#settings`. Settings has `#settings/services`, `#settings/alerts`, `#settings/credentials`, `#settings/installation` and `#settings/history`. `#admin` opens Settings, Alerts. A monitor link is `#monitors/<id>`, and `#monitors?state=down` keeps a filter. Overview shows one health banner, the attention queue, Watchdog assurance, and the monitors that need review. An uninitialized scheduler, paused alerts, missing incident evidence, or an empty catalog is not an all-clear. The monitors table sorts trouble first, marks a stale monitor as stale, and a name opens recent checks. `#monitors?project=<id>` keeps a project filter. With the operator token the page also lists incidents and deliveries, and it can:
 
 - acknowledge an open incident, or silence it for 1 hour, 4 hours, 24 hours or 7 days
 - start a [maintenance window](#maintenance-windows) of 30 minutes, 1 hour, 4 hours or 24 hours from a monitor's detail, with an optional note, and end it early after a confirmation

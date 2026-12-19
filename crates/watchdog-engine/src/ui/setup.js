@@ -1,7 +1,19 @@
 (() => {
   "use strict";
-  const { TOKEN_KEY, view, app, el, replace, checkTypes, typePicker, explain, explainNode } =
-    document.watchdogUi;
+  const {
+    TOKEN_KEY,
+    view,
+    app,
+    el,
+    replace,
+    checkTypes,
+    typePicker,
+    explain,
+    explainNode,
+    brand,
+    storedTheme,
+    applyTheme,
+  } = document.watchdogUi;
 
   const state = { token: "" };
 
@@ -1085,6 +1097,27 @@
       }
       const limit = box.status ? rank(furthest(box.status)) : 0;
       const children = [
+        el(
+          "div",
+          { class: "setup-brand row" },
+          brand("lockup"),
+          el("button", {
+            type: "button",
+            "data-key": "theme",
+            text:
+              storedTheme() === "system"
+                ? "Theme: system"
+                : storedTheme() === "light"
+                  ? "Theme: light"
+                  : "Theme: dark",
+            onclick: () => {
+              const current = storedTheme();
+              const next = current === "system" ? "light" : current === "light" ? "dark" : "system";
+              applyTheme(next);
+              draw();
+            },
+          }),
+        ),
         el("h1", { text: "Set up a project" }),
         el("p", {
           class: "small muted",

@@ -36,6 +36,7 @@ export default tseslint.config(
         document: "readonly",
         fetch: "readonly",
         location: "readonly",
+        localStorage: "readonly",
         sessionStorage: "readonly",
         URLSearchParams: "readonly",
         setInterval: "readonly",

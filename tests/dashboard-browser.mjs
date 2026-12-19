@@ -168,14 +168,20 @@ async function signIn(page) {
     })()`,
   );
   if (!ok) throw new Error("could not sign in\n" + (await page.text()));
+  await page.wait(`document.querySelector(".shell") !== null`, 30000);
   await page.wait(
     `(() => {
       const headings = [...document.querySelectorAll("h2")].map((node) => node.textContent);
-      return headings.includes("Posture");
+      return headings.includes("Posture") || headings.includes("Overview");
     })()`,
     30000,
   );
   await page.wait(`document.querySelector(".banner") !== null`);
+  const branded = await page.eval(
+    `Boolean(document.querySelector('img[src="/assets/v1/compact-dark.svg"], img[src="/assets/v1/lockup-dark.svg"], img[src="/assets/v1/compact-light.svg"]'))`,
+  );
+  if (!branded) throw new Error("canonical Watchdog logo was not rendered");
+  await page.wait(`document.fonts.check("14px Geist")`, 10000);
 }
 
 async function runDashboard(page) {
@@ -243,7 +249,16 @@ async function runDashboard(page) {
   })()`);
   await page.wait(`document.querySelector('input[type="search"]').value === "sfs"`);
 
-  for (const width of [360, 768, 1280]) {
+  const csp = await page.eval(`(() => {
+    const violations = [];
+    document.addEventListener("securitypolicyviolation", (event) => {
+      violations.push(event.violatedDirective);
+    });
+    return true;
+  })()`);
+  if (!csp) throw new Error("could not arm CSP listener");
+
+  for (const width of [360, 390, 768, 1280, 1440, 1920]) {
     await page.send("Emulation.setDeviceMetricsOverride", {
       width,
       height: 800,

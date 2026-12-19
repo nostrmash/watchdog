@@ -22,6 +22,23 @@ const CORE: &str = include_str!("ui/core.js");
 const STATUS_SCRIPT: &str = include_str!("ui/status.js");
 const DASHBOARD_SCRIPT: &str = include_str!("ui/dashboard.js");
 const SETUP_SCRIPT: &str = include_str!("ui/setup.js");
+const THEME_BOOT: &str = r#"(function(){try{var p=localStorage.getItem("watchdog.theme");if(p!=="light"&&p!=="dark")p="system";document.documentElement.setAttribute("data-theme",p);document.documentElement.style.colorScheme=p==="system"?"light dark":p;}catch(e){}})();"#;
+
+const GEIST: &[u8] = include_bytes!("../ui-assets/v1/geist.woff2");
+const GEIST_MONO: &[u8] = include_bytes!("../ui-assets/v1/geist-mono.woff2");
+const LOCKUP_DARK: &[u8] = include_bytes!("../ui-assets/v1/lockup-dark.svg");
+const LOCKUP_LIGHT: &[u8] = include_bytes!("../ui-assets/v1/lockup-light.svg");
+const COMPACT_DARK: &[u8] = include_bytes!("../ui-assets/v1/compact-dark.svg");
+const COMPACT_LIGHT: &[u8] = include_bytes!("../ui-assets/v1/compact-light.svg");
+const MARK_DARK: &[u8] = include_bytes!("../ui-assets/v1/mark-dark.svg");
+const MARK_LIGHT: &[u8] = include_bytes!("../ui-assets/v1/mark-light.svg");
+const FAVICON_SVG: &[u8] = include_bytes!("../ui-assets/favicon/favicon.svg");
+const FAVICON_DARK_SVG: &[u8] = include_bytes!("../ui-assets/favicon/favicon-dark.svg");
+const FAVICON_LIGHT_SVG: &[u8] = include_bytes!("../ui-assets/favicon/favicon-light.svg");
+const FAVICON_ICO: &[u8] = include_bytes!("../ui-assets/favicon/favicon.ico");
+const FAVICON_DARK_ICO: &[u8] = include_bytes!("../ui-assets/favicon/favicon-dark.ico");
+const FAVICON_LIGHT_ICO: &[u8] = include_bytes!("../ui-assets/favicon/favicon-light.ico");
+const APPLE_TOUCH: &[u8] = include_bytes!("../ui-assets/favicon/apple-touch-icon.png");
 
 /// The `content-type` of both pages.
 pub const HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
@@ -75,9 +92,10 @@ fn page_script(view: &str) -> &'static str {
 
 fn content_security_policy(view: &str) -> String {
     format!(
-        "default-src 'none'; script-src 'sha256-{}' 'sha256-{}'; style-src 'sha256-{}'; \
-         connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; \
-         frame-ancestors 'none'",
+        "default-src 'none'; script-src 'sha256-{}' 'sha256-{}' 'sha256-{}'; style-src 'sha256-{}'; \
+         connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; \
+         form-action 'none'; frame-ancestors 'none'",
+        sha256_base64(THEME_BOOT.as_bytes()),
         sha256_base64(CORE.as_bytes()),
         sha256_base64(page_script(view).as_bytes()),
         sha256_base64(STYLE.as_bytes()),
@@ -94,13 +112,74 @@ fn document(title: &str, view: &str, indexed: bool) -> String {
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <meta name=\"color-scheme\" content=\"light dark\">\n{robots}\
-         <title>{title}</title>\n<link rel=\"icon\" href=\"data:,\">\n\
+         <title>{title}</title>\n\
+         <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n\
+         <link rel=\"icon\" href=\"/favicon.ico\" sizes=\"any\">\n\
+         <link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">\n\
+         <script>{THEME_BOOT}</script>\n\
          <style>{STYLE}</style>\n</head>\n<body data-view=\"{view}\">\n\
          <noscript><p class=\"notice warn\">This page needs JavaScript.</p></noscript>\n\
          <div id=\"app\"></div>\n<script>{CORE}</script>\n<script>{script}</script>\n</body>\n</html>\n",
         script = page_script(view),
         title = escape_html(title),
     )
+}
+
+fn asset_headers(content_type: &'static str, cache: &'static str) -> Vec<(&'static str, String)> {
+    vec![
+        ("content-security-policy", "default-src 'none'".to_string()),
+        ("x-content-type-options", "nosniff".to_string()),
+        ("referrer-policy", "no-referrer".to_string()),
+        ("cache-control", cache.to_string()),
+        ("content-type", content_type.to_string()),
+    ]
+}
+
+fn asset_response(bytes: &[u8], content_type: &'static str, cache: &'static str) -> ApiResponse {
+    ApiResponse {
+        status: 200,
+        body: Value::Null,
+        body_bytes: bytes.to_vec(),
+        signature: None,
+        content_type,
+        headers: asset_headers(content_type, cache)
+            .into_iter()
+            .filter(|(name, _)| *name != "content-type")
+            .collect(),
+    }
+}
+
+/// An allowlisted runtime asset. Unknown paths are not files on disk.
+pub fn asset(path: &str) -> Option<ApiResponse> {
+    const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+    const DAY: &str = "public, max-age=86400";
+    let (bytes, content_type, cache) = match path {
+        "/assets/v1/geist.woff2" => (GEIST, "font/woff2", IMMUTABLE),
+        "/assets/v1/geist-mono.woff2" => (GEIST_MONO, "font/woff2", IMMUTABLE),
+        "/assets/v1/lockup-dark.svg" => (LOCKUP_DARK, "image/svg+xml", IMMUTABLE),
+        "/assets/v1/lockup-light.svg" => (LOCKUP_LIGHT, "image/svg+xml", IMMUTABLE),
+        "/assets/v1/compact-dark.svg" => (COMPACT_DARK, "image/svg+xml", IMMUTABLE),
+        "/assets/v1/compact-light.svg" => (COMPACT_LIGHT, "image/svg+xml", IMMUTABLE),
+        "/assets/v1/mark-dark.svg" => (MARK_DARK, "image/svg+xml", IMMUTABLE),
+        "/assets/v1/mark-light.svg" => (MARK_LIGHT, "image/svg+xml", IMMUTABLE),
+        "/favicon.svg" => (FAVICON_SVG, "image/svg+xml", DAY),
+        "/favicon-dark.svg" => (FAVICON_DARK_SVG, "image/svg+xml", DAY),
+        "/favicon-light.svg" => (FAVICON_LIGHT_SVG, "image/svg+xml", DAY),
+        "/favicon.ico" => (FAVICON_ICO, "image/x-icon", DAY),
+        "/favicon-dark.ico" => (FAVICON_DARK_ICO, "image/x-icon", DAY),
+        "/favicon-light.ico" => (FAVICON_LIGHT_ICO, "image/x-icon", DAY),
+        "/apple-touch-icon.png" => (APPLE_TOUCH, "image/png", DAY),
+        _ => return None,
+    };
+    Some(asset_response(bytes, content_type, cache))
+}
+
+/// Assets are served only while a browser page is enabled.
+pub fn asset_for(settings: &Settings, path: &str) -> ApiResponse {
+    if !settings.dashboard && !settings.public_status_page {
+        return json_response(404, json!({"error": "not_found"}));
+    }
+    asset(path).unwrap_or_else(|| json_response(404, json!({"error": "not_found"})))
 }
 
 /// The HTML of one page, or 404 when the deployment has turned it off.
@@ -565,10 +644,15 @@ mod tests {
         let policy = header(&response, "content-security-policy");
         // The hashes cover the bytes between the tags, so neither may be
         // changed without the other.
-        let script = between(text, "<script>", "</script>");
+        let boot = between(text, "<script>", "</script>");
         let style = between(text, "<style>", "</style>");
-        assert_eq!(script, CORE);
+        assert_eq!(boot, THEME_BOOT);
         assert_eq!(style, STYLE);
+        assert!(text.contains(CORE));
+        assert!(policy.contains(&format!(
+            "'sha256-{}'",
+            sha256_base64(THEME_BOOT.as_bytes())
+        )));
         assert!(policy.contains(&format!("'sha256-{}'", sha256_base64(CORE.as_bytes()))));
         assert!(policy.contains(&format!(
             "'sha256-{}'",
@@ -595,6 +679,8 @@ mod tests {
         )));
         assert!(policy.starts_with("default-src 'none'"));
         assert!(policy.contains("connect-src 'self'"));
+        assert!(policy.contains("img-src 'self' data:"));
+        assert!(policy.contains("font-src 'self'"));
         assert!(policy.contains("frame-ancestors 'none'"));
         assert!(!policy.contains("unsafe"));
         assert_eq!(header(&response, "x-content-type-options"), "nosniff");
@@ -610,6 +696,11 @@ mod tests {
         assert!(DASHBOARD_SCRIPT.contains("function incidentFilterChips("));
         assert!(DASHBOARD_SCRIPT.contains("location.hash = tab + suffix"));
         assert!(DASHBOARD_SCRIPT.contains(r#"class: "nav""#));
+        assert!(DASHBOARD_SCRIPT.contains("The scheduler has not completed a check cycle yet"));
+        assert!(DASHBOARD_SCRIPT.contains("Incident evidence is unavailable"));
+        assert!(DASHBOARD_SCRIPT.contains("Relay acceptance is not phone delivery"));
+        assert!(CORE.contains("/assets/v1/"));
+        assert!(STYLE.contains("Geist"));
     }
 
     #[test]
@@ -626,12 +717,15 @@ mod tests {
             page(&settings(&[("PUBLIC_STATUS_PAGE", "true")]), Page::Status),
         ] {
             let text = html(&response);
-            assert_eq!(text.matches("<script").count(), 2);
+            assert_eq!(text.matches("<script").count(), 3);
             assert_eq!(text.matches("<style").count(), 1);
-            // Nothing is fetched from anywhere but this server.
-            for needle in ["http://", "https://", "src=", "@import", "url("] {
+            // Nothing is fetched from another origin. Same-origin fonts and
+            // icons are named by path, not by a remote URL.
+            for needle in ["http://", "https://", "@import"] {
                 assert!(!text.contains(needle), "{needle}");
             }
+            assert!(text.contains("href=\"/favicon.svg\""));
+            assert!(STYLE.contains("url(\"/assets/v1/geist.woff2\")"));
             // The policy forbids inline handlers and style attributes; the
             // script must not depend on either, or on evaluating text.
             for needle in [
@@ -656,9 +750,9 @@ mod tests {
         let status = CORE.len() + STATUS_SCRIPT.len() + STYLE.len();
         let dashboard = CORE.len() + DASHBOARD_SCRIPT.len() + STYLE.len();
         let setup = CORE.len() + SETUP_SCRIPT.len() + STYLE.len();
-        assert!(status < 80_000, "status page {status}");
-        assert!(dashboard < 220_000, "dashboard page {dashboard}");
-        assert!(setup < 220_000, "setup page {setup}");
+        assert!(status < 90_000, "status page {status}");
+        assert!(dashboard < 280_000, "dashboard page {dashboard}");
+        assert!(setup < 240_000, "setup page {setup}");
     }
 
     #[test]
@@ -701,6 +795,7 @@ mod tests {
         assert!(html(&dashboard).contains("<body data-view=\"operator\">"));
         assert!(html(&dashboard).contains("<meta name=\"robots\" content=\"noindex\">"));
         assert!(html(&dashboard).contains("<title>Watchdog</title>"));
+        assert!(html(&dashboard).contains("href=\"/favicon.ico\""));
 
         let status = page(&settings(&[("PUBLIC_STATUS_PAGE", "true")]), Page::Status);
         assert!(html(&status).contains("<body data-view=\"public\">"));
@@ -753,5 +848,35 @@ mod tests {
             &json_response(503, json!({"error": "status_unavailable"})),
         );
         assert!(cache.fresh(2_000).is_some());
+    }
+
+    #[test]
+    fn runtime_assets_are_allowlisted_and_typed() {
+        let font = asset("/assets/v1/geist.woff2").unwrap();
+        assert_eq!(font.status, 200);
+        assert_eq!(font.content_type, "font/woff2");
+        assert_eq!(font.body_bytes, GEIST);
+        assert!(font
+            .headers
+            .iter()
+            .any(|(name, value)| *name == "cache-control" && value.contains("immutable")));
+
+        let logo = asset("/assets/v1/lockup-dark.svg").unwrap();
+        assert_eq!(logo.content_type, "image/svg+xml");
+        assert!(std::str::from_utf8(&logo.body_bytes)
+            .unwrap()
+            .contains("Watchdog by NostrMash"));
+
+        assert!(asset("/assets/v1/../../brand/BRANDING.md").is_none());
+        assert!(asset("/brand/svg/watchdog-lockup-dark.svg").is_none());
+        assert_eq!(
+            asset_for(&settings(&[]), "/favicon.ico").content_type,
+            "image/x-icon"
+        );
+        let hidden = settings(&[
+            ("DASHBOARD_ENABLED", "false"),
+            ("PUBLIC_STATUS_PAGE", "false"),
+        ]);
+        assert_eq!(asset_for(&hidden, "/favicon.ico").status, 404);
     }
 }

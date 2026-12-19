@@ -1,6 +1,6 @@
 (() => {
   "use strict";
-  const { view, app, el, replace, percent, clock, bars, notice } = document.watchdogUi;
+  const { view, app, el, replace, percent, clock, bars, notice, brand } = document.watchdogUi;
   /* ---------------------------------------------------------------- */
   /* Public status page                                                */
   /* ---------------------------------------------------------------- */
@@ -50,7 +50,9 @@
 
   function renderPublic(data, failure) {
     const title = (data && data.title) || document.title;
-    const children = [el("div", { class: "topbar" }, el("h1", { class: "grow", text: title }))];
+    const children = [
+      el("div", { class: "topbar" }, brand("lockup"), el("h1", { class: "grow", text: title })),
+    ];
     if (failure) children.push(notice("warn", failure));
     if (data) {
       const overall = PUBLIC_STATUS[data.status] ? data.status : "unknown";

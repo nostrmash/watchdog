@@ -210,12 +210,26 @@
   const SVG = "htt" + "p://www.w3.org/2000/svg";
   const TRANSPORT_WORD = {
     published: "published",
-    push_trigger_accepted: "push trigger",
+    push_trigger_accepted: "push trigger accepted by relay",
     failed: "failed",
     dead_letter: "failed",
     queued: "queued",
     retrying: "retrying",
     relay_accepted: "accepted by relay",
+    not_submitted: "not submitted",
+    prepared: "prepared",
+    accepted_pending: "accepted, pending",
+    rejected: "rejected",
+    completion_unknown: "completion unknown",
+    unknown: "unknown",
+    not_required: "not required",
+    not_attempted: "not attempted",
+    token_unavailable: "push token unavailable",
+    pending: "pending",
+    publication_attempted: "publication attempted",
+    expired: "expired",
+    unobservable: "unobservable",
+    terminal_failure: "terminal failure",
   };
 
   function wordLabel(word) {
@@ -492,9 +506,93 @@
     );
   }
 
+  const THEME_KEY = "watchdog.theme";
+
+  function storedTheme() {
+    try {
+      const value = localStorage.getItem(THEME_KEY);
+      return value === "light" || value === "dark" ? value : "system";
+    } catch {
+      return "system";
+    }
+  }
+
+  function applyTheme(preference) {
+    const pref = preference === "light" || preference === "dark" ? preference : "system";
+    document.documentElement.setAttribute("data-theme", pref);
+    document.documentElement.style.colorScheme = pref === "system" ? "light dark" : pref;
+    try {
+      if (pref === "system") localStorage.removeItem(THEME_KEY);
+      else localStorage.setItem(THEME_KEY, pref);
+    } catch {
+      /* The preference then lasts until the page reloads. */
+    }
+    const dark =
+      pref === "dark" ||
+      (pref === "system" && globalThis.matchMedia("(prefers-color-scheme: dark)").matches);
+    const icon = document.querySelector('link[rel="icon"][type="image/svg+xml"]');
+    if (icon) icon.setAttribute("href", dark ? "/favicon-dark.svg" : "/favicon-light.svg");
+  }
+
+  function brand(kind) {
+    const file = kind === "lockup" ? "lockup" : kind === "mark" ? "mark" : "compact";
+    return el(
+      "span",
+      { class: "brand brand-" + kind, "aria-hidden": "true" },
+      el("img", {
+        class: "theme-dark-only",
+        src: "/assets/v1/" + file + "-dark.svg",
+        alt: "",
+      }),
+      el("img", {
+        class: "theme-light-only",
+        src: "/assets/v1/" + file + "-light.svg",
+        alt: "",
+      }),
+    );
+  }
+
+  const ICON = {
+    overview: "M3 3h4v4H3V3zm6 0h4v4H9V3zm-6 6h4v4H3V9zm6 0h4v4H9V9z",
+    monitors: "M2 4h12v2H2V4zm0 3h12v2H2V7zm0 3h8v2H2v-2z",
+    incidents: "M8 2l6 11H2L8 2zm0 4v3m0 2h.01",
+    security: "M8 2l5 2v4c0 3-2.2 5.2-5 6-2.8-.8-5-3-5-6V4l5-2z",
+    notifications: "M8 2a4 4 0 014 4v2l1 2H3l1-2V6a4 4 0 014-4zm-2 11a2 2 0 004 0",
+    system: "M3 8h2l1-3 2 6 1-3h4",
+    settings: "M8 5.5A2.5 2.5 0 118 10.5 2.5 2.5 0 018 5.5zM8 2v1.5M8 12.5V14M2 8h1.5M12.5 8H14",
+    refresh: "M13 8a5 5 0 11-1.4-3.4M13 3v3h-3",
+    theme:
+      "M8 2v1.5M8 12.5V14M2 8h1.5M12.5 8H14M4.2 4.2l1 1M10.8 10.8l1 1M4.2 11.8l1-1M10.8 5.2l1-1",
+    signout: "M6 3H3v10h3M7 8h6M11 6l2 2-2 2",
+    collapse: "M4 3v10M7 5l-2 3 2 3",
+  };
+
+  function icon(name) {
+    return svgEl(
+      "svg",
+      {
+        class: "nav-icon",
+        viewBox: "0 0 16 16",
+        "aria-hidden": "true",
+        focusable: "false",
+      },
+      svgEl("path", {
+        d: ICON[name] || ICON.overview,
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.4",
+        "stroke-linecap": "square",
+        "stroke-linejoin": "miter",
+      }),
+    );
+  }
+
+  applyTheme(storedTheme());
+
   document.watchdogUi = {
     DAY: DAY,
     TOKEN_KEY: TOKEN_KEY,
+    THEME_KEY: THEME_KEY,
     view: view,
     app: app,
     el: el,
@@ -519,5 +617,9 @@
     notice: notice,
     tableRow: tableRow,
     table: table,
+    storedTheme: storedTheme,
+    applyTheme: applyTheme,
+    brand: brand,
+    icon: icon,
   };
 })();
