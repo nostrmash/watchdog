@@ -1083,10 +1083,20 @@ export function nostrReadiness(input: ReadinessInput): ChannelReadiness {
   );
   const runtimeSender = Boolean(seen.sender || (effective.sender && effective.sender.configured));
   const nip17 = input.transport === "nip17";
-  if (nip17 && effective.nip17Enabled === false) {
-    result = channel("disabled", "plain", "Disabled", "NIP-17 delivery is turned off.");
-  } else if (!nip17 && effective.marmotEnabled === false && input.transport === "marmot") {
-    result = channel("disabled", "plain", "Disabled", "Marmot delivery is turned off.");
+  const channelState = nip17 ? effective.channels?.nip17 : effective.channels?.marmot;
+  const globallyOff = nip17 ? effective.nip17Enabled === false : effective.marmotEnabled === false;
+  const projectOff = channelState?.enabled === false;
+  if ((nip17 || input.transport === "marmot") && (globallyOff || projectOff)) {
+    const name = nip17 ? "NIP-17" : "Marmot";
+    const source = channelState?.source ? " Source: " + channelState.source + "." : "";
+    result = channel(
+      "disabled",
+      "plain",
+      "Disabled",
+      globallyOff
+        ? name + " delivery is turned off for this installation." + source
+        : name + " is not routed for this project." + source,
+    );
   } else if (!runtimeRecipient) {
     result = channel(
       "not_configured",
@@ -1233,7 +1243,37 @@ export function channelReadiness(input: ReadinessInput): ChannelReadiness {
       reason: "The latest catalog read failed. " + result.reason,
     });
   }
+  const routed = input.onboarding?.effective?.channels;
+  const named =
+    input.transport === "telegram" || input.transport === "webhook" || input.transport === "email"
+      ? routed?.[input.transport]
+      : undefined;
+  if (named && named.enabled === false && result.state !== "not_configured") {
+    result = Object.assign(result, {
+      state: "disabled",
+      kind: "plain",
+      label: "Disabled",
+      reason:
+        "This channel is not routed for the project's severities." +
+        (named.source ? " Source: " + named.source + "." : "") +
+        " " +
+        result.reason,
+      canTest: false,
+    });
+  }
   if (input.alertsEnabled === false && (result.state === "ready" || result.state === "stale")) {
+    return Object.assign(result, {
+      state: "disabled",
+      kind: "plain",
+      label: "Disabled",
+      reason: "Alerts are turned off for this installation. " + result.reason,
+      canTest: result.canTest,
+    });
+  }
+  if (
+    input.onboarding?.effective?.alertsEnabled === false &&
+    (result.state === "ready" || result.state === "stale")
+  ) {
     return Object.assign(result, {
       state: "disabled",
       kind: "plain",

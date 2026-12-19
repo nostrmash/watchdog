@@ -133,6 +133,12 @@ export type EffectiveRecipient = {
   fingerprint?: string;
 };
 
+export type EffectiveChannel = {
+  enabled?: boolean;
+  required?: boolean;
+  source?: string;
+};
+
 export type OnboardingEvidence = {
   recipient?: unknown;
   sender?: unknown;
@@ -143,7 +149,15 @@ export type OnboardingEvidence = {
   recipientTokenReady?: boolean;
   effective?: {
     recipient?: EffectiveRecipient;
-    sender?: { configured?: boolean };
+    sender?: { configured?: boolean; source?: string };
+    channels?: {
+      marmot?: EffectiveChannel;
+      nip17?: EffectiveChannel;
+      telegram?: EffectiveChannel;
+      webhook?: EffectiveChannel;
+      email?: EffectiveChannel;
+    };
+    alertsEnabled?: boolean;
     nip17Enabled?: boolean;
     marmotEnabled?: boolean;
   };

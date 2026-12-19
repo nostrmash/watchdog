@@ -745,6 +745,28 @@ test("a ready route whose evidence went stale stays testable and says last known
   );
 });
 
+test("a project channel that the backend does not route is disabled, not ready", () => {
+  const off = nostr({
+    transport: "marmot",
+    onboarding: {
+      ...joined,
+      effective: {
+        recipient: { configured: true, source: "catalog", fingerprint: "npub1f…ture" },
+        sender: { configured: true, source: "catalog" },
+        channels: {
+          marmot: { enabled: false, required: true, source: "environment" },
+          nip17: { enabled: true, required: false, source: "environment" },
+        },
+        marmotEnabled: true,
+        nip17Enabled: true,
+      },
+    },
+  });
+  same([off.state, off.label, off.kind], ["disabled", "Disabled", "plain"]);
+  assert.match(off.reason, /not routed for this project/);
+  assert.match(off.reason, /environment/);
+});
+
 test("alerts turned off make a ready route disabled, not failed, and keep the test", () => {
   const off = nostr({ alertsEnabled: false });
   same([off.state, off.label, off.kind, off.canTest], ["disabled", "Disabled", "plain", true]);

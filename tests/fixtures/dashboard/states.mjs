@@ -288,9 +288,13 @@ function effectiveRoute(fields) {
     channels: given.channels || {
       marmot: { enabled: true, required: true, source: "environment" },
       nip17: { enabled: true, required: false, source: "environment" },
-      telegram: { enabled: false, required: false, source: "default" },
-      webhook: { enabled: false, required: false, source: "default" },
-      email: { enabled: false, required: false, source: "default" },
+      telegram: { enabled: given.telegramEnabled === true, required: false, source: "default" },
+      webhook: {
+        enabled: given.webhookEnabled !== false,
+        required: false,
+        source: "default",
+      },
+      email: { enabled: given.emailEnabled === true, required: false, source: "default" },
     },
     alertsEnabled: given.alertsEnabled !== false,
     nip17Enabled: given.nip17Enabled !== false,
@@ -1139,8 +1143,12 @@ export function fixture(name) {
         catalog,
         onboarding: {
           "*": onboarding(),
-          smartflowsocial: onboarding(),
-          nostrmash: onboarding({ join: "tokens_missing", conversation: "group" }),
+          smartflowsocial: onboarding({ effective: { telegramEnabled: true } }),
+          nostrmash: onboarding({
+            join: "tokens_missing",
+            conversation: "group",
+            effective: { emailEnabled: true },
+          }),
           orders: onboarding({ join: "not_joined", sender: false, recipient: false }),
           ledger: onboarding({ join: "not_observed", authority: "unavailable" }),
         },
