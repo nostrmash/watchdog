@@ -67,6 +67,7 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
     // only while a browser page is enabled, and unknown paths are not files.
     if req.method() == Method::Get
         && (path.starts_with("/assets/v1/")
+            || path.starts_with("/assets/console/")
             || matches!(
                 path.as_str(),
                 "/favicon.ico"

@@ -16,3 +16,6 @@ eslint-report.json
 .DS_Store
 *.tsbuildinfo
 artifacts/
+frontend/node_modules/
+frontend/dist/
+crates/watchdog-engine/ui-dist/

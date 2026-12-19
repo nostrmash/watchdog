@@ -32,7 +32,46 @@ export function pageSources(uiDir) {
   return { style, core, dashboard };
 }
 
+function consoleManifest() {
+  const file = join(root, "crates/watchdog-engine/ui-dist/.vite/manifest.json");
+  if (!existsSync(file)) return null;
+  const manifest = JSON.parse(readFileSync(file, "utf8"));
+  const entry = manifest["index.html"];
+  if (!entry || !entry.file || !entry.css || !entry.css[0]) return null;
+  return {
+    script: "/assets/console/" + entry.file,
+    style: "/assets/console/" + entry.css[0],
+    dir: join(root, "crates/watchdog-engine/ui-dist"),
+  };
+}
+
 export function pageHtml(uiDir) {
+  const compiled = uiDir ? null : consoleManifest();
+  if (compiled) {
+    const policy =
+      "default-src 'none'; script-src 'sha256-" +
+      sha256Base64(THEME_BOOT) +
+      "' 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+    const html =
+      '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n' +
+      '<meta name="viewport" content="width=device-width, initial-scale=1">\n' +
+      '<meta name="color-scheme" content="light dark">\n' +
+      '<meta name="robots" content="noindex">\n' +
+      "<title>Watchdog</title>\n" +
+      '<link rel="icon" href="/favicon.svg" type="image/svg+xml">\n' +
+      '<link rel="icon" href="/favicon.ico" sizes="any">\n' +
+      '<link rel="apple-touch-icon" href="/apple-touch-icon.png">\n' +
+      "<script>" +
+      THEME_BOOT +
+      '</script>\n<link rel="stylesheet" href="' +
+      compiled.style +
+      '">\n</head>\n<body data-view="operator">\n' +
+      '<noscript><p class="notice warn">This page needs JavaScript.</p></noscript>\n' +
+      '<div id="app"></div>\n<script type="module" src="' +
+      compiled.script +
+      '"></script>\n</body>\n</html>\n';
+    return { html, policy, compiled };
+  }
   const { style, core, dashboard } = pageSources(uiDir);
   const policy =
     "default-src 'none'; script-src 'sha256-" +
@@ -139,6 +178,23 @@ export function startFixtureServer(options) {
       const [file, type] = FILES[url.pathname];
       response.writeHead(200, { "content-type": type, "cache-control": "no-cache" });
       response.end(readFileSync(join(assets, file)));
+      return;
+    }
+    if (url.pathname.startsWith("/assets/console/")) {
+      const compiled = consoleManifest();
+      const name = url.pathname.slice("/assets/console/".length);
+      if (!compiled || !/^console-[A-Za-z0-9_-]+\.(js|css)$/.test(name)) {
+        json(response, 404, { error: "not_found" });
+        return;
+      }
+      const type = name.endsWith(".css")
+        ? "text/css; charset=utf-8"
+        : "text/javascript; charset=utf-8";
+      response.writeHead(200, {
+        "content-type": type,
+        "cache-control": "public, max-age=31536000, immutable",
+      });
+      response.end(readFileSync(join(compiled.dir, name)));
       return;
     }
     if (!url.pathname.startsWith("/v1/")) {

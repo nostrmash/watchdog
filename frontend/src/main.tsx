@@ -1,0 +1,11 @@
+import { createRoot } from "react-dom/client";
+import { App } from "./App";
+import { recordCspViolations } from "./csp";
+import { applyTheme, storedTheme } from "./theme";
+import "./styles/app.css";
+
+recordCspViolations();
+applyTheme(storedTheme());
+const root = document.getElementById("app");
+if (!root) throw new Error("Watchdog console root is missing");
+createRoot(root).render(<App />);

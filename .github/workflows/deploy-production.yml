@@ -225,7 +225,11 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Install the pinned package manager
+        run: npm install --global "$(node -p "require('./package.json').packageManager")"
 
       # Same class the CI cloudflare-marmot job saves for this dependency set.
       # The action is pinned in this trusted workflow. It is not loaded from

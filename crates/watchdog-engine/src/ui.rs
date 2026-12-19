@@ -1,6 +1,7 @@
-//! The operator dashboard and the public status page. Each is one HTML
-//! document with its style and script inline, and reads the JSON routes of
-//! this API. Nothing is loaded from another origin.
+//! The operator dashboard, the guided setup page and the public status page.
+//! Setup and status keep their style and script inline. The dashboard loads
+//! the compiled React console from same-origin hashed files. Nothing is
+//! loaded from another origin.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -24,15 +25,21 @@ const CORE: &str = concat!(
     include_str!("ui/core.js")
 );
 const STATUS_SCRIPT: &str = include_str!("ui/status.js");
-/// The console's presentation model and its views. Only the dashboard
-/// carries the model, so the status and setup pages stay small.
-const DASHBOARD_SCRIPT: &str = concat!(
-    include_str!("ui/model.js"),
-    "\n",
-    include_str!("ui/dashboard.js")
-);
 const SETUP_SCRIPT: &str = include_str!("ui/setup.js");
+/// Operator views. The compiled console is what the dashboard serves. These
+/// sources are checked so a wording regression is caught before minification.
+#[cfg(test)]
+const CONSOLE_SOURCE: &str = concat!(
+    include_str!("../../../frontend/src/console/pieces.tsx"),
+    include_str!("../../../frontend/src/console/overview.tsx"),
+    include_str!("../../../frontend/src/console/incidents.tsx"),
+    include_str!("../../../frontend/src/console/notifications.tsx"),
+    include_str!("../../../frontend/src/console/store.tsx"),
+    include_str!("../../../frontend/src/model/model.ts"),
+);
 const THEME_BOOT: &str = r#"(function(){try{var p=localStorage.getItem("watchdog.theme");if(p!=="light"&&p!=="dark")p="system";document.documentElement.setAttribute("data-theme",p);document.documentElement.style.colorScheme=p==="system"?"light dark":p;}catch(e){}})();"#;
+
+include!(concat!(env!("OUT_DIR"), "/console_embed.rs"));
 
 const GEIST: &[u8] = include_bytes!("../ui-assets/v1/geist.woff2");
 const GEIST_MONO: &[u8] = include_bytes!("../ui-assets/v1/geist-mono.woff2");
@@ -93,14 +100,20 @@ fn escape_html(text: &str) -> String {
 fn page_script(view: &str) -> &'static str {
     if view == "public" {
         STATUS_SCRIPT
-    } else if view == "setup" {
-        SETUP_SCRIPT
     } else {
-        DASHBOARD_SCRIPT
+        SETUP_SCRIPT
     }
 }
 
 fn content_security_policy(view: &str) -> String {
+    if view == "operator" {
+        return format!(
+            "default-src 'none'; script-src 'sha256-{}' 'self'; style-src 'self'; \
+             connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; \
+             form-action 'none'; frame-ancestors 'none'",
+            sha256_base64(THEME_BOOT.as_bytes()),
+        );
+    }
     format!(
         "default-src 'none'; script-src 'sha256-{}' 'sha256-{}' 'sha256-{}'; style-src 'sha256-{}'; \
          connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; \
@@ -109,6 +122,25 @@ fn content_security_policy(view: &str) -> String {
         sha256_base64(CORE.as_bytes()),
         sha256_base64(page_script(view).as_bytes()),
         sha256_base64(STYLE.as_bytes()),
+    )
+}
+
+fn dashboard_document() -> String {
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <meta name=\"color-scheme\" content=\"light dark\">\n\
+         <meta name=\"robots\" content=\"noindex\">\n\
+         <title>Watchdog</title>\n\
+         <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n\
+         <link rel=\"icon\" href=\"/favicon.ico\" sizes=\"any\">\n\
+         <link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">\n\
+         <script>{THEME_BOOT}</script>\n\
+         <link rel=\"stylesheet\" href=\"{CONSOLE_STYLE}\">\n</head>\n\
+         <body data-view=\"operator\">\n\
+         <noscript><p class=\"notice warn\">This page needs JavaScript.</p></noscript>\n\
+         <div id=\"app\"></div>\n\
+         <script type=\"module\" src=\"{CONSOLE_SCRIPT}\"></script>\n</body>\n</html>\n",
     )
 }
 
@@ -179,7 +211,10 @@ pub fn asset(path: &str) -> Option<ApiResponse> {
         "/favicon-dark.ico" => (FAVICON_DARK_ICO, "image/x-icon", DAY),
         "/favicon-light.ico" => (FAVICON_LIGHT_ICO, "image/x-icon", DAY),
         "/apple-touch-icon.png" => (APPLE_TOUCH, "image/png", DAY),
-        _ => return None,
+        _ => {
+            let asset = CONSOLE_ASSETS.iter().find(|asset| asset.path == path)?;
+            return Some(asset_response(asset.bytes, asset.content_type, IMMUTABLE));
+        }
     };
     Some(asset_response(bytes, content_type, cache))
 }
@@ -195,11 +230,7 @@ pub fn asset_for(settings: &Settings, path: &str) -> ApiResponse {
 /// The HTML of one page, or 404 when the deployment has turned it off.
 pub fn page(settings: &Settings, page: Page) -> ApiResponse {
     let (enabled, view, html) = match page {
-        Page::Dashboard => (
-            settings.dashboard,
-            "operator",
-            document("Watchdog", "operator", false),
-        ),
+        Page::Dashboard => (settings.dashboard, "operator", dashboard_document()),
         Page::Setup => (
             settings.dashboard,
             "setup",
@@ -658,22 +689,18 @@ mod tests {
         assert_eq!(response.content_type, HTML_CONTENT_TYPE);
         let text = html(&response);
         let policy = header(&response, "content-security-policy");
-        // The hashes cover the bytes between the tags, so neither may be
-        // changed without the other.
         let boot = between(text, "<script>", "</script>");
-        let style = between(text, "<style>", "</style>");
         assert_eq!(boot, THEME_BOOT);
-        assert_eq!(style, STYLE);
-        assert!(text.contains(CORE));
+        assert!(text.contains(CONSOLE_SCRIPT));
+        assert!(text.contains(CONSOLE_STYLE));
+        assert!(!text.contains("<style>"));
         assert!(policy.contains(&format!(
             "'sha256-{}'",
             sha256_base64(THEME_BOOT.as_bytes())
         )));
-        assert!(policy.contains(&format!("'sha256-{}'", sha256_base64(CORE.as_bytes()))));
-        assert!(policy.contains(&format!(
-            "'sha256-{}'",
-            sha256_base64(DASHBOARD_SCRIPT.as_bytes())
-        )));
+        assert!(policy.contains("script-src 'sha256-"));
+        assert!(policy.contains("'self'"));
+        assert!(policy.contains("style-src 'self'"));
         assert!(!html(&page(
             &settings(&[("PUBLIC_STATUS_PAGE", "true")]),
             Page::Status
@@ -682,17 +709,19 @@ mod tests {
         let setup = page(&settings(&[]), Page::Setup);
         let setup_html = html(&setup);
         let setup_policy = header(&setup, "content-security-policy");
+        let setup_style = between(setup_html, "<style>", "</style>");
+        assert_eq!(setup_style, STYLE);
         assert!(setup_html.contains("function startSetup()"));
         assert!(!setup_html.contains("function navBar()"));
         assert!(setup_policy.contains(&format!(
             "'sha256-{}'",
             sha256_base64(SETUP_SCRIPT.as_bytes())
         )));
-        assert!(!html(&response).contains("function startSetup()"));
-        assert!(policy.contains(&format!(
+        assert!(setup_policy.contains(&format!(
             "style-src 'sha256-{}'",
-            sha256_base64(style.as_bytes())
+            sha256_base64(STYLE.as_bytes())
         )));
+        assert!(!html(&response).contains("function startSetup()"));
         assert!(policy.starts_with("default-src 'none'"));
         assert!(policy.contains("connect-src 'self'"));
         assert!(policy.contains("img-src 'self' data:"));
@@ -706,22 +735,25 @@ mod tests {
 
     #[test]
     fn the_operator_dashboard_uses_section_navigation() {
-        assert!(DASHBOARD_SCRIPT.contains("function navBar()"));
-        assert!(DASHBOARD_SCRIPT.contains("function postureSection("));
-        assert!(DASHBOARD_SCRIPT.contains("function attentionQueue("));
+        assert!(CONSOLE_SOURCE.contains("export function navBar()"));
+        assert!(CONSOLE_SOURCE.contains("export function postureSection("));
+        assert!(CONSOLE_SOURCE.contains("export function attentionQueue("));
         assert!(CORE.contains("document.watchdogLogic"));
-        assert!(!DASHBOARD_SCRIPT.contains("service is up"));
-        assert!(DASHBOARD_SCRIPT.contains("function operatorBanner("));
-        assert!(DASHBOARD_SCRIPT.contains("function incidentFilterChips("));
-        assert!(DASHBOARD_SCRIPT.contains("location.hash = tab + suffix"));
-        assert!(DASHBOARD_SCRIPT.contains(r#"class: "nav""#));
-        assert!(DASHBOARD_SCRIPT.contains("The scheduler has not completed a check cycle yet"));
-        assert!(DASHBOARD_SCRIPT.contains("Incident evidence is unavailable"));
-        assert!(DASHBOARD_SCRIPT.contains(
+        assert!(CONSOLE_ASSETS
+            .iter()
+            .any(|asset| asset.path == CONSOLE_SCRIPT));
+        assert!(!CONSOLE_SOURCE.contains("service is up"));
+        assert!(CONSOLE_SOURCE.contains("export function operatorBanner("));
+        assert!(CONSOLE_SOURCE.contains("export function incidentFilterChips("));
+        assert!(CONSOLE_SOURCE.contains("location.hash = tab + suffix"));
+        assert!(CONSOLE_SOURCE.contains(r#"className="nav""#));
+        assert!(CONSOLE_SOURCE.contains("The scheduler has not completed a check cycle yet"));
+        assert!(CONSOLE_SOURCE.contains("Incident evidence is unavailable"));
+        assert!(CONSOLE_SOURCE.contains(
             "Running monitors are current. Incident and delivery evidence need the operator token."
         ));
-        assert!(DASHBOARD_SCRIPT.contains("executed catalog revision differs"));
-        assert!(DASHBOARD_SCRIPT.contains("Relay acceptance is not phone delivery"));
+        assert!(CONSOLE_SOURCE.contains("executed catalog revision differs"));
+        assert!(CONSOLE_SOURCE.contains("Relay acceptance is not phone delivery"));
         assert!(CORE.contains("/assets/v1/"));
         assert!(STYLE.contains("Geist"));
     }
@@ -730,12 +762,16 @@ mod tests {
     fn the_page_is_self_contained() {
         // An inline block ends at the first closing tag, whatever the
         // language around it says.
-        for script in [CORE, STATUS_SCRIPT, DASHBOARD_SCRIPT, SETUP_SCRIPT] {
+        for script in [CORE, STATUS_SCRIPT, SETUP_SCRIPT] {
             assert!(!script.to_ascii_lowercase().contains("</script"));
         }
         assert!(!STYLE.to_ascii_lowercase().contains("</style"));
+        let dashboard = html(&page(&settings(&[]), Page::Dashboard)).to_string();
+        assert_eq!(dashboard.matches("<script").count(), 2);
+        assert_eq!(dashboard.matches("<style").count(), 0);
+        assert!(dashboard.contains(CONSOLE_SCRIPT));
+        assert!(dashboard.contains(CONSOLE_STYLE));
         for response in [
-            page(&settings(&[]), Page::Dashboard),
             page(&settings(&[]), Page::Setup),
             page(&settings(&[("PUBLIC_STATUS_PAGE", "true")]), Page::Status),
         ] {
@@ -764,20 +800,34 @@ mod tests {
                 assert!(!text.contains(needle), "{needle}");
             }
         }
+        for needle in [
+            "http://",
+            "https://",
+            "@import",
+            "unsafe-inline",
+            "unsafe-eval",
+        ] {
+            assert!(!dashboard.contains(needle), "{needle}");
+        }
+        assert!(dashboard.contains("href=\"/favicon.svg\""));
+        for asset in CONSOLE_ASSETS {
+            let body = std::str::from_utf8(asset.bytes).unwrap_or("");
+            assert!(!body.contains("eval("), "{}", asset.path);
+            assert!(!body.contains("new Function"), "{}", asset.path);
+        }
     }
 
     #[test]
     fn the_dashboard_page_stays_small() {
-        // The page is one document with no build step, so every byte of
-        // source is a byte sent. Each ceiling sits a little above what the
-        // page weighs now. A change that needs more room has to say why in
-        // review. Lower a ceiling when a page shrinks. Do not raise one to
-        // make this test pass.
+        // Setup and status are still one document, so every source byte is
+        // sent. The dashboard ceiling covers the compiled console files.
+        // React raises that transfer size; the ceiling sits a little above
+        // the current build and must not be raised to hide a later growth.
         let status = CORE.len() + STATUS_SCRIPT.len() + STYLE.len();
-        let dashboard = CORE.len() + DASHBOARD_SCRIPT.len() + STYLE.len();
+        let dashboard: usize = CONSOLE_ASSETS.iter().map(|asset| asset.bytes.len()).sum();
         let setup = CORE.len() + SETUP_SCRIPT.len() + STYLE.len();
         assert!(status < 72_000, "status page {status}");
-        assert!(dashboard < 340_000, "dashboard page {dashboard}");
+        assert!(dashboard < 410_000, "dashboard assets {dashboard}");
         assert!(setup < 115_000, "setup page {setup}");
     }
 
@@ -894,7 +944,13 @@ mod tests {
             .contains("Watchdog by NostrMash"));
 
         assert!(asset("/assets/v1/../../brand/BRANDING.md").is_none());
+        assert!(asset("/assets/console/../../brand/BRANDING.md").is_none());
         assert!(asset("/brand/svg/watchdog-lockup-dark.svg").is_none());
+        let script = asset(CONSOLE_SCRIPT).unwrap();
+        assert_eq!(script.content_type, "text/javascript; charset=utf-8");
+        assert!(!script.body_bytes.is_empty());
+        let style = asset(CONSOLE_STYLE).unwrap();
+        assert_eq!(style.content_type, "text/css; charset=utf-8");
         assert_eq!(
             asset_for(&settings(&[]), "/favicon.ico").content_type,
             "image/x-icon"

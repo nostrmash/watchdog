@@ -8,7 +8,7 @@
 // The timings depend on the machine. Compare two labels measured on the same
 // machine in the same session, and read the counts and sizes as exact.
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, gzipSync } from "node:zlib";
@@ -48,14 +48,40 @@ function weigh(text) {
 }
 
 function sizes() {
+  const page = pageHtml(uiDir);
+  if (page.compiled) {
+    const { readdirSync, readFileSync } = requireFs();
+    const files = readdirSync(page.compiled.dir).filter((name) =>
+      /^console-.*\.(js|css)$/.test(name),
+    );
+    const css = files
+      .filter((name) => name.endsWith(".css"))
+      .map((name) => readFileSync(join(page.compiled.dir, name), "utf8"))
+      .join("");
+    const js = files
+      .filter((name) => name.endsWith(".js"))
+      .map((name) => readFileSync(join(page.compiled.dir, name), "utf8"))
+      .join("");
+    return {
+      css: weigh(css),
+      coreJs: weigh(""),
+      dashboardJs: weigh(js),
+      cssAndJs: weigh(css + js),
+      document: weigh(page.html),
+    };
+  }
   const { style, core, dashboard } = pageSources(uiDir);
   return {
     css: weigh(style),
     coreJs: weigh(core),
     dashboardJs: weigh(dashboard),
     cssAndJs: weigh(style + core + dashboard),
-    document: weigh(pageHtml(uiDir).html),
+    document: weigh(page.html),
   };
+}
+
+function requireFs() {
+  return { readdirSync, readFileSync };
 }
 
 /* Runs before the page's own scripts. It notes when the console first shows

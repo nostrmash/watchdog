@@ -1137,8 +1137,11 @@ try {
         `fetch("/dashboard").then((answer) => answer.headers.get("content-security-policy"))`,
       );
       expect(
-        (policy.match(/'sha256-/g) || []).length === 4 && !/unsafe|https?:|\*/.test(policy),
-        "the policy names hashes only",
+        (policy.match(/'sha256-/g) || []).length === 1 &&
+          /script-src 'sha256-[^']+' 'self'/.test(policy) &&
+          /style-src 'self'/.test(policy) &&
+          !/unsafe|https?:|\*/.test(policy),
+        "the policy names the theme boot hash and same-origin console files",
         policy.replace(/sha256-[^']+/g, "sha256-…"),
       );
       let view = await snapshot(page);
@@ -1478,6 +1481,76 @@ try {
         view.notices.length === 0 && view.kpis.Running.value === "5",
         "the overview is unaffected",
         view.notices,
+      );
+      await close(page);
+    },
+  );
+
+  await suite.scenario(
+    "delivery-7",
+    "dismissed historical failures are not active problems",
+    async () => {
+      const page = await fresh("dismissed-history");
+      let view = await snapshot(page);
+      const shown = deliveryIndicators(view);
+      expect(
+        shown.posture.label === "Clear" && shown.posture.tone === "ok",
+        "overview delivery is clear when every failure is dismissed",
+        shown.posture,
+      );
+      expect(!shown.nav.badge, "the navigation badge is empty", shown.nav);
+      await go(page, "notifications");
+      view = await snapshot(page);
+      expect(
+        view.kpis["Terminal failures"].value === "0",
+        "terminal failures stay at zero",
+        view.kpis["Terminal failures"],
+      );
+      expect(
+        view.kpis.Dismissed.value === "2",
+        "dismissed failures stay counted",
+        view.kpis.Dismissed,
+      );
+      const allRows = await page.eval(
+        `[...document.querySelectorAll('tr[data-key^="delivery:"]')].map((node) => node.textContent)`,
+      );
+      expect(
+        allRows.every((text) => !/\bFailed\b/.test(text)),
+        "the all filter does not list dismissed rows as Failed",
+        allRows,
+      );
+      await page.eval(`document.querySelector('[data-key="delivery-chip:dismissed"]').click()`);
+      await settle(page);
+      const dismissed = await page.eval(
+        `[...document.querySelectorAll('tr[data-key^="delivery:"]')].map((node) => node.textContent)`,
+      );
+      expect(
+        dismissed.length === 2 && dismissed.every((text) => /Dismissed/.test(text)),
+        "dismissed failures remain restorable under Dismissed",
+        dismissed,
+      );
+      await close(page);
+    },
+  );
+
+  await suite.scenario(
+    "readiness-5",
+    "an environment recipient is not reported as unconfigured",
+    async () => {
+      const page = await fresh("env-route", { hash: "settings/alerts" });
+      await page.wait(`!document.getElementById("app").textContent.includes("Checking readiness")`);
+      const marmot = await channel(page, "smartflowsocial", "marmot");
+      expect(
+        marmot.status[0].text !== "Not configured",
+        "Marmot is not called unconfigured when the environment holds the recipient",
+        marmot,
+      );
+      expect(has(marmot.text, "environment"), "the source of the route is named", marmot);
+      const nip17 = await channel(page, "smartflowsocial", "nip17");
+      expect(
+        nip17.status[0].text === "Ready" && nip17.status[0].tone === "ok",
+        "NIP-17 identity can be ready without treating history as phone delivery",
+        nip17,
       );
       await close(page);
     },

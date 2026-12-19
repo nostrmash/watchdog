@@ -30,7 +30,7 @@ New Marmot conversations are direct by default. WhiteNoise displays the project'
 ## Requirements
 
 - Rust 1.100.0, pinned in `rust-toolchain.toml`. The main workspace builds with Rust 1.91 and later. The Marmot helper and the Marmot Worker need 1.94, which OpenMLS requires.
-- No Node.js runtime for the native binary.
+- No Node.js runtime for the native binary. Node 26.13.1 and pnpm are required to compile the operator console.
 - Cloudflare bundles use `worker-build` 0.9.0 and the Wrangler version pinned in the lockfile.
 
 ## Local Worker development

@@ -1182,6 +1182,7 @@ async fn delivery_evidence<S: OperationalStore>(
                 "messageState": row.message_state,
                 "pushState": row.push_state,
                 "updatedAt": row.updated_at,
+                "dismissedAt": row.dismissed_at,
                 "words": delivery_words(
                     &row.state,
                     row.message_state.as_deref(),

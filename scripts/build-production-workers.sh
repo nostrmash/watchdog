@@ -26,5 +26,6 @@ if [ "${1:-}" = "--install-toolchain" ]; then
   fi
 fi
 
+sh scripts/build-console.sh
 worker-build --release crates/watchdog-worker -- --locked
 sh crates/watchdog-marmot-worker/worker/build-release.sh

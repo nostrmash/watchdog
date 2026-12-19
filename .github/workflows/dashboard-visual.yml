@@ -38,6 +38,12 @@ jobs:
           node-version-file: .nvmrc
           package-manager-cache: false
 
+      - name: Build the operator console
+        run: |
+          npm install --global "$(node -p "require('./package.json').packageManager")"
+          pnpm install --frozen-lockfile
+          sh scripts/build-console.sh
+
       - name: Install Chrome
         id: chrome
         uses: browser-actions/setup-chrome@v1

@@ -1,19 +1,8 @@
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { runInNewContext } from "node:vm";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const ui = join(root, "crates/watchdog-engine/src/ui");
-const document = {};
-/* The shared helpers first, then the console model that extends them. Neither
-   touches a page, so both run here as the browser runs them. */
-for (const file of ["logic.js", "model.js"]) {
-  runInNewContext(readFileSync(join(ui, file), "utf8"), { document });
-}
-const L = document.watchdogModel;
+/* The operator presentation model. Setup and status do not use it. */
+const L = await import("../frontend/src/model/model.ts");
 
 test("a failed refresh after success keeps last evidence and marks it stale", () => {
   const first = L.applyEvidence(L.emptyEvidence(), { ok: true }, 1000);
@@ -692,6 +681,57 @@ test("Nostr readiness names each state from its own evidence", () => {
   const unknown = nostr({ onboarding: { ...joined, join: "not_observed" } });
   same([unknown.state, unknown.label], ["unverified", "Unable to verify"]);
   assert.match(unknown.reason, /not treated as joined or as not joined/);
+});
+
+test("an environment recipient is configured even when the catalog route is empty", () => {
+  const envOnly = nostr({
+    route: {},
+    onboarding: {
+      sender: true,
+      recipient: false,
+      conversation: "direct",
+      join: "joined",
+      recipientTokenReady: true,
+      effective: {
+        recipient: {
+          configured: true,
+          source: "environment",
+          editable: false,
+          fingerprint: "npub1f…ture",
+        },
+        sender: { configured: true, source: "environment" },
+        marmotEnabled: true,
+        nip17Enabled: true,
+      },
+    },
+  });
+  assert.notEqual(envOnly.state, "not_configured");
+  assert.match(envOnly.reason, /environment/);
+});
+
+test("NIP-17 readiness does not require a Marmot join", () => {
+  const nip17 = L.channelReadiness({
+    transport: "nip17",
+    route: {},
+    routeState: "current",
+    onboarding: {
+      sender: true,
+      recipient: false,
+      join: "not_observed",
+      effective: {
+        recipient: { configured: true, source: "environment", fingerprint: "npub1f…ture" },
+        sender: { configured: true, source: "environment" },
+        nip17Enabled: true,
+        marmotEnabled: false,
+      },
+    },
+    onboardingState: "current",
+    onboardingAt: NOW,
+    now: NOW,
+    alertsEnabled: true,
+  });
+  same([nip17.state, nip17.label, nip17.kind], ["ready", "Ready", "ok"]);
+  assert.match(nip17.reason, /not phone delivery/);
 });
 
 test("a ready route whose evidence went stale stays testable and says last known", () => {

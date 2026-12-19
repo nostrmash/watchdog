@@ -645,6 +645,9 @@ async fn onboarding_body(state: &AppState, book: &CatalogBook, request: &Value) 
     let observation = operator::observe_authority(&operator::evidence_from_helper(&evidence));
     let mut status = observed_status(book, project, observation);
     attach_test(&state.store, project, &mut status).await;
+    let secrets = book.opened_secrets();
+    let get = |key: &str| resolve(&state.vars, &secrets, key);
+    operator::attach_effective_routes(&mut status, &get, project);
     status
 }
 

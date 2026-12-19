@@ -283,6 +283,7 @@ function onboarding(fields) {
     recipientTokenReady:
       given.recipientTokenReady !== false && (given.join || "joined") === "joined",
     authority: given.authority || "authenticated",
+    effective: given.effective,
   };
 }
 
@@ -378,6 +379,7 @@ function delivery(id, monitorId, fields) {
     messageState: fields.messageState === undefined ? fields.state : fields.messageState,
     pushState: fields.pushState === undefined ? null : fields.pushState,
     updatedAt: NOW - fields.ago,
+    dismissedAt: fields.dismissedAt || null,
     words: fields.words || [fields.state],
   };
 }
@@ -708,6 +710,74 @@ export function fixture(name) {
           words: ["failed", "dead_letter"],
         }),
       ],
+    });
+  }
+  if (name === "dismissed-history") {
+    /* Terminal failures are all dismissed, but the attempt history still
+       holds those rows as failed. Overview must stay clear of active
+       problems, and Notifications must not call them Failed. */
+    return baseBundle("dismissed-history", healthyMonitors(), {
+      failed: [],
+      failedCounts: { active: 0, dismissed: 2 },
+      dismissed: [
+        failure("out-dismissed-1", "nm-api", {
+          ago: 12 * DAY,
+          dismissedAt: NOW - 11 * DAY,
+          destination: "webhook",
+          lastError: "webhook_failed",
+        }),
+        failure("out-dismissed-2", "retired-monitor", {
+          ago: 20 * DAY,
+          dismissedAt: NOW - 19 * DAY,
+          lastError: "recipient_inbox_missing",
+        }),
+      ],
+      deliveries: [
+        delivery("out-dismissed-1", "nm-api", {
+          destination: "webhook",
+          state: "failed",
+          messageState: "rejected",
+          ago: 12 * DAY,
+          dismissedAt: NOW - 11 * DAY,
+          words: ["failed", "dead_letter"],
+        }),
+        delivery("out-accepted", "sfs-web", {
+          state: "relay_accepted",
+          ago: 24 * MINUTE,
+          words: ["published"],
+        }),
+      ],
+    });
+  }
+  if (name === "env-route") {
+    /* Delivery uses an environment recipient. The catalog route is empty. */
+    const catalog = defaultCatalog();
+    catalog.layer.routes = {};
+    return baseBundle("env-route", healthyMonitors(), {
+      catalog,
+      onboarding: {
+        "*": onboarding({
+          recipient: false,
+          sender: true,
+          join: "joined",
+          effective: {
+            recipient: {
+              configured: true,
+              source: "environment",
+              editable: false,
+              fingerprint: "npub1f…ture",
+            },
+            sender: { configured: true, source: "environment" },
+            channels: {
+              marmot: { enabled: true, required: true, source: "environment" },
+              nip17: { enabled: true, required: false, source: "default" },
+            },
+            alertsEnabled: true,
+            nip17Enabled: true,
+            marmotEnabled: true,
+          },
+        }),
+      },
     });
   }
   if (name === "paused") {
@@ -1066,4 +1136,6 @@ export const FIXTURE_NAMES = [
   "readiness",
   "read-only",
   "new-install",
+  "dismissed-history",
+  "env-route",
 ];

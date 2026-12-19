@@ -3,10 +3,14 @@
 Work happens on a branch. Cloudflare Workers Builds deploys the Rust Worker and its Marmot Durable Object from `main`. Use `pnpm dev` to run the compiled Rust Worker locally and `pnpm test` for the Rust workspace and Node client/tool tests. The standalone TypeScript heartbeat signer is for applications that call the watchdog.
 
 ```bash
+pnpm --dir frontend install --frozen-lockfile
+pnpm --dir frontend build
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+The operator console is built from `frontend/` before the Rust crate embeds it. See [docs/frontend.md](docs/frontend.md).
 
 `sh scripts/check-all.sh` runs these and the other CI checks across all three workspaces in one pass.
 

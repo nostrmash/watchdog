@@ -1224,7 +1224,7 @@ button.kpi:hover {
 }
 
 .recovery-row {
-  grid-template-columns: 92px minmax(0, 1.4fr) minmax(0, 1fr) auto;
+  grid-template-columns: 92px minmax(0, 1.4fr) minmax(12rem, 1fr) auto;
 }
 
 /* Tables */
@@ -1443,6 +1443,10 @@ th.uptime {
   background: var(--surface);
 }
 
+.detail-panel .facts {
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+}
+
 .detail-panel td {
   height: 30px;
   padding-block: 4px;
@@ -1485,6 +1489,11 @@ th.uptime {
 
 .latency-chart {
   max-width: 620px;
+  overflow: visible;
+}
+
+.chart {
+  overflow: visible;
 }
 
 .chart .grid {
@@ -1725,9 +1734,11 @@ td.select {
 /* Settings and forms */
 .settings-nav {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   overflow-x: auto;
   border-bottom: 1px solid var(--border);
+  scrollbar-width: none;
 }
 
 .settings-nav a {

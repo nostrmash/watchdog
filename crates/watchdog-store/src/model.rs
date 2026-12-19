@@ -99,6 +99,9 @@ pub struct DeliveryEvidence {
     pub message_state: Option<String>,
     pub push_state: Option<String>,
     pub updated_at: i64,
+    /// Set when an operator dismissed a terminal failure. The stored state
+    /// stays `failed`; dismissal is not a delivery outcome.
+    pub dismissed_at: Option<i64>,
 }
 
 /// The check scheduler's last success and the catalog revision recorded on

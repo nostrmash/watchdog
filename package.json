@@ -28,6 +28,8 @@
     "start": "pnpm dev",
     "test": "cargo test --locked --workspace && pnpm test:tools",
     "test:tools": "node --test tests/heartbeat-client.mjs tests/operator.mjs tests/score-whitenoise.mjs tests/dashboard-logic.mjs",
+    "build:console": "pnpm --dir frontend install --frozen-lockfile && pnpm --dir frontend build",
+    "test:console": "pnpm --dir frontend test && pnpm --dir frontend typecheck",
     "test:dashboard-screenshots": "node tests/dashboard-screenshots.mjs",
     "test:dashboard-fixtures": "sh tests/runtime/dashboard-fixture-browser.sh",
     "test:dashboard-layout": "sh tests/runtime/dashboard-layout-browser.sh",
