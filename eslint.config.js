@@ -67,6 +67,7 @@ export default tseslint.config(
         notice: "readonly",
         tableRow: "readonly",
         table: "readonly",
+        watchdogLogic: "readonly",
       },
     },
   },

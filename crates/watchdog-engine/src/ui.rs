@@ -18,7 +18,11 @@ use crate::http_api::{authorize, json_response, ApiResponse};
 use crate::maintenance_api::{window_json, MAX_LIVE_WINDOWS};
 
 const STYLE: &str = include_str!("ui/app.css");
-const CORE: &str = include_str!("ui/core.js");
+const CORE: &str = concat!(
+    include_str!("ui/logic.js"),
+    "\n",
+    include_str!("ui/core.js")
+);
 const STATUS_SCRIPT: &str = include_str!("ui/status.js");
 const DASHBOARD_SCRIPT: &str = include_str!("ui/dashboard.js");
 const SETUP_SCRIPT: &str = include_str!("ui/setup.js");
@@ -403,10 +407,16 @@ pub(crate) async fn overview<S: OperationalStore>(
                     (row.monitor_id == monitor.id.as_ref()).then(|| json!({
                         "coverage": row.coverage,
                         "errorCode": row.error_code,
+                        "vendor": row.vendor,
+                        "attemptedAt": row.attempted_at,
+                        "succeededAt": row.succeeded_at,
                         "advisoriesCheckedAt": row.advisories_checked_at,
                         "releasesCheckedAt": row.releases_checked_at,
                         "advisoriesStale": row.advisories_stale,
                         "releasesStale": row.releases_stale,
+                        "advisoriesState": row.advisories_state,
+                        "releasesState": row.releases_state,
+                        "consecutiveFailures": row.consecutive_failures,
                     }))
                 }),
             });
@@ -692,6 +702,9 @@ mod tests {
     fn the_operator_dashboard_uses_section_navigation() {
         assert!(DASHBOARD_SCRIPT.contains("function navBar()"));
         assert!(DASHBOARD_SCRIPT.contains("function postureSection("));
+        assert!(DASHBOARD_SCRIPT.contains("function attentionQueue("));
+        assert!(CORE.contains("document.watchdogLogic"));
+        assert!(!DASHBOARD_SCRIPT.contains("service is up"));
         assert!(DASHBOARD_SCRIPT.contains("function operatorBanner("));
         assert!(DASHBOARD_SCRIPT.contains("function incidentFilterChips("));
         assert!(DASHBOARD_SCRIPT.contains("location.hash = tab + suffix"));
@@ -755,8 +768,8 @@ mod tests {
         let dashboard = CORE.len() + DASHBOARD_SCRIPT.len() + STYLE.len();
         let setup = CORE.len() + SETUP_SCRIPT.len() + STYLE.len();
         assert!(status < 90_000, "status page {status}");
-        assert!(dashboard < 280_000, "dashboard page {dashboard}");
-        assert!(setup < 240_000, "setup page {setup}");
+        assert!(dashboard < 360_000, "dashboard page {dashboard}");
+        assert!(setup < 280_000, "setup page {setup}");
     }
 
     #[test]

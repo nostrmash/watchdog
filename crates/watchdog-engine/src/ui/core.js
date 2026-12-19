@@ -202,6 +202,10 @@
     return new Date(at).toISOString().slice(0, 10);
   }
 
+  function utcTime(at) {
+    return new Date(at).toISOString().slice(11, 16) + " UTC";
+  }
+
   function latency(ms) {
     return typeof ms === "number" ? ms + " ms" : "\u2014";
   }
@@ -271,6 +275,11 @@
   function checkTypes(hideNative) {
     if (!hideNative) return CHECK_TYPES;
     return CHECK_TYPES.filter((item) => item[0] !== "tls_expiry" && item[0] !== "electrum");
+  }
+
+  function kindLabel(kind) {
+    const found = CHECK_TYPES.find((item) => item[0] === kind);
+    return found ? found[1] : kind || "HTTPS";
   }
 
   function typePicker(name, value, types, onPick) {
@@ -354,34 +363,69 @@
     const points = checks.filter((check) => typeof check.latencyMs === "number").reverse();
     if (points.length < 2) return null;
     const width = 640;
-    const height = 72;
-    const pad = 4;
+    const height = 128;
+    const padX = 44;
+    const padY = 18;
+    const axis = 22;
     const peak = Math.max.apply(
       null,
       points.map((check) => check.latencyMs),
     );
+    const plotHeight = height - padY - axis;
     const coords = points
       .map((check, index) => {
-        const x = pad + (index / (points.length - 1)) * (width - pad * 2);
-        const y = height - pad - (check.latencyMs / Math.max(peak, 1)) * (height - pad * 2);
+        const x = padX + (index / (points.length - 1)) * (width - padX - 8);
+        const y = padY + (1 - check.latencyMs / Math.max(peak, 1)) * plotHeight;
         return x.toFixed(1) + "," + y.toFixed(1);
       })
       .join(" ");
+    const first = points[0];
+    const last = points[points.length - 1];
     return svgEl(
       "svg",
       {
-        class: "chart",
+        class: "chart latency-chart",
         viewBox: "0 0 " + width + " " + height,
         role: "img",
-        "aria-label": "Latency of the last " + points.length + " checks, peak " + peak + " ms",
+        "aria-label":
+          "Individual check latency for the last " +
+          points.length +
+          " samples. Peak " +
+          peak +
+          " ms. This is not an average or percentile.",
       },
+      svgEl("line", {
+        x1: String(padX),
+        y1: String(padY),
+        x2: String(padX),
+        y2: String(padY + plotHeight),
+        stroke: "var(--border-strong)",
+      }),
+      svgEl("line", {
+        x1: String(padX),
+        y1: String(padY + plotHeight),
+        x2: String(width - 8),
+        y2: String(padY + plotHeight),
+        stroke: "var(--border-strong)",
+      }),
+      svgEl("text", { x: "4", y: String(padY + 4), class: "axis" }, peak + " ms"),
+      svgEl("text", { x: "4", y: String(padY + plotHeight), class: "axis" }, "0"),
       svgEl("polyline", {
         points: coords,
         fill: "none",
         stroke: "currentColor",
-        "stroke-width": "2",
+        "stroke-width": "1.5",
       }),
-      svgEl("text", { x: "4", y: "12", class: "axis" }, "peak " + peak + " ms"),
+      svgEl(
+        "text",
+        { x: String(padX), y: String(height - 4), class: "axis" },
+        first && typeof first.at === "number" ? utcTime(first.at) : "older",
+      ),
+      svgEl(
+        "text",
+        { x: String(width - 72), y: String(height - 4), class: "axis" },
+        last && typeof last.at === "number" ? utcTime(last.at) : "latest",
+      ),
     );
   }
 
@@ -430,31 +474,59 @@
 
   function bars(firstDay, daily) {
     const days = Array.isArray(daily) ? daily : [];
-    const failed = days.filter((ratio) => typeof ratio === "number" && ratio < 1).length;
-    const recorded = days.filter((ratio) => typeof ratio === "number").length;
+    const coverage =
+      document.watchdogLogic && document.watchdogLogic.uptimeCoverage
+        ? document.watchdogLogic.uptimeCoverage(days)
+        : {
+            window: days.length,
+            recorded: days.filter((ratio) => typeof ratio === "number").length,
+            missing: 0,
+            failed: days.filter((ratio) => typeof ratio === "number" && ratio < 1).length,
+            partial: false,
+          };
     return el(
       "div",
-      {
-        class: "bars",
-        role: "img",
-        "aria-label":
-          "Daily uptime for the last " +
-          days.length +
-          " days. " +
-          recorded +
-          " days have data and " +
-          failed +
-          " of them had failed checks.",
-      },
-      days.map((ratio, index) =>
-        el("span", {
-          class: "bar " + (dayClass(ratio) || "empty"),
-          title:
-            utcDate(firstDay + index * DAY) +
-            ": " +
-            (typeof ratio === "number" ? percent(ratio) : "no data"),
-        }),
+      { class: "uptime-cell" },
+      el(
+        "div",
+        {
+          class: "bars",
+          role: "img",
+          "aria-label":
+            "Daily uptime for the last " +
+            coverage.window +
+            " days. " +
+            coverage.recorded +
+            " days have data and " +
+            coverage.failed +
+            " of them had failed checks. Missing days are not uptime.",
+        },
+        days.map((ratio, index) =>
+          el("button", {
+            type: "button",
+            class: "bar " + (dayClass(ratio) || "empty"),
+            title:
+              utcDate(firstDay + index * DAY) +
+              ": " +
+              (typeof ratio === "number" ? percent(ratio) : "no data"),
+            "aria-label":
+              utcDate(firstDay + index * DAY) +
+              ": " +
+              (typeof ratio === "number" ? percent(ratio) : "no data"),
+          }),
+        ),
       ),
+      coverage.partial || coverage.recorded === 0
+        ? el("span", {
+            class: "uptime-meta",
+            text:
+              coverage.recorded +
+              "/" +
+              coverage.window +
+              " days" +
+              (coverage.recorded === 0 ? " · no history" : " · partial"),
+          })
+        : null,
     );
   }
 
@@ -589,6 +661,18 @@
 
   applyTheme(storedTheme());
 
+  const cspViolations = [];
+  document.addEventListener("securitypolicyviolation", (event) => {
+    const blocked = String(event.blockedURI || "");
+    cspViolations.push({
+      directive: event.violatedDirective || event.effectiveDirective || "unknown",
+      blocked:
+        blocked === "inline" || blocked === "eval" || blocked === "data" ? blocked : "blocked",
+    });
+    if (cspViolations.length > 12) cspViolations.shift();
+  });
+  document.watchdogCsp = cspViolations;
+
   document.watchdogUi = {
     DAY: DAY,
     TOKEN_KEY: TOKEN_KEY,
@@ -607,6 +691,7 @@
     wordLabel: wordLabel,
     deliveryWords: deliveryWords,
     checkTypes: checkTypes,
+    kindLabel: kindLabel,
     typePicker: typePicker,
     explain: explain,
     explainNode: explainNode,

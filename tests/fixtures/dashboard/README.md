@@ -19,3 +19,5 @@ Use with `scripts/vendor_sustained_check.py` patterns: `coverage` must be `compl
 ## Browser qualification
 
 `tests/runtime/dashboard-browser.sh` exercises sign-in, section navigation, monitor deep links, and the Overview banner on the native fixture database. Extend that script when adding new fixed UI states rather than pulling third-party assets into the page.
+
+`tests/fixtures/dashboard/states.mjs` builds sanitized overview, incident, delivery, and security payloads for healthy, critical, stale, coverage-gap, partial-history, missing-history, notification, paused, recovered-open, long-name, empty, many-findings, and many-monitors states. `tests/dashboard-fixture-server.mjs` serves those payloads to the embedded dashboard. `CHROME=... pnpm test:dashboard-fixtures` asserts correctness and layout against those fixtures. `CHROME=... pnpm test:dashboard-screenshots` writes review images under `artifacts/dashboard-visual/`. Those images are not committed.

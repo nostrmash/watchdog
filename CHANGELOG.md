@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The operator dashboard keeps last successful evidence after a failed refresh and marks it stale, ranks critical incidents above coverage warnings, counts failed alerts from the reported total rather than a capped list, and shows service availability separately from vendor security coverage. Relay acceptance is not described as device delivery.
+- The operator console uses the Precision Console layout: a denser shell, a command-center Overview, a contained 90-day uptime strip, a delivery table, and first-class light and dark themes. Overview monitor JSON now includes vendor attempt, success, and feed-state fields already stored on the vendor row.
+- Empty incident history still shows the timeline and recorded recoveries. Stale overview metrics are marked rather than left as a green all-clear, and tablet layouts keep the 90-day column inside a localized table scroll.
+- Failed or stale refreshes mark Checks, infrastructure, and security coverage as stale instead of leaving a green all-clear. The incident timeline uses readable labels and lists each span. Notification rows show project, a real outcome, and expandable details. Missing history is labeled as no history rather than a recorded-day count.
 - A configured GitHub token is retried once when a vendor read returns no document. That read is not repeated anonymously, and an anonymous rate limit is not stored on the feed, so the next cycle can use the token again.
 
 ## 0.5.0 - 2026-12-17
