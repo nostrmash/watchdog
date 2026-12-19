@@ -698,6 +698,10 @@ mod tests {
         assert!(DASHBOARD_SCRIPT.contains(r#"class: "nav""#));
         assert!(DASHBOARD_SCRIPT.contains("The scheduler has not completed a check cycle yet"));
         assert!(DASHBOARD_SCRIPT.contains("Incident evidence is unavailable"));
+        assert!(DASHBOARD_SCRIPT.contains(
+            "Running monitors are current. Incident and delivery evidence need the operator token."
+        ));
+        assert!(DASHBOARD_SCRIPT.contains("executed catalog revision differs"));
         assert!(DASHBOARD_SCRIPT.contains("Relay acceptance is not phone delivery"));
         assert!(CORE.contains("/assets/v1/"));
         assert!(STYLE.contains("Geist"));

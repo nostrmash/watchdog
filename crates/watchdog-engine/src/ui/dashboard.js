@@ -725,9 +725,11 @@
   function advisoryGap(monitor) {
     return (
       !monitor.maintenance &&
-      monitor.status === "healthy" &&
+      monitor.status !== "disabled" &&
       Boolean(monitor.security) &&
-      monitor.security.coverage !== "complete"
+      (monitor.security.coverage !== "complete" ||
+        monitor.security.advisoriesStale ||
+        monitor.security.releasesStale)
     );
   }
 
@@ -1132,7 +1134,7 @@
           ". Review incidents and acknowledge or silence reminders.",
       };
     }
-    if (state.operator && !state.evidence.deliveries) {
+    if (state.operator && (!state.evidence.deliveries || !state.evidence.failed)) {
       return {
         kind: "warn",
         text: "Delivery evidence is unavailable. Relay acceptance cannot be assumed.",
@@ -1194,6 +1196,22 @@
           " terminal delivery failure" +
           (state.failed.length === 1 ? "" : "s") +
           " on record.",
+      };
+    }
+    if (
+      typeof scheduler.catalogRevision === "number" &&
+      typeof scheduler.headRevision === "number" &&
+      scheduler.catalogRevision !== scheduler.headRevision
+    ) {
+      return {
+        kind: "warn",
+        text: "The executed catalog revision differs from the published revision. Open System for details.",
+      };
+    }
+    if (!state.operator) {
+      return {
+        kind: "ok",
+        text: "Running monitors are current. Incident and delivery evidence need the operator token.",
       };
     }
     return {
@@ -1259,6 +1277,7 @@
       (monitor) =>
         monitor.status !== "healthy" && monitor.status !== "down" && monitor.status !== "unknown",
     ).length;
+    const secured = overview.monitors.filter((monitor) => monitor.security);
     const advisory = running.filter((monitor) => advisoryGap(monitor)).length;
     const scheduler = overview.scheduler || {};
     const schedulerState = scheduler.state || "uninitialized";
@@ -1314,16 +1333,18 @@
                       ),
       },
       {
-        kind: advisory === 0 ? "ok" : "warn",
+        kind: secured.length === 0 ? "" : advisory === 0 ? "ok" : "warn",
         label: "Security feeds",
         detail:
-          advisory > 0
-            ? countPhrase(
-                advisory,
-                "service lacks fresh advisory coverage",
-                "services lack fresh advisory coverage",
-              )
-            : "Vendor advisory feeds are complete",
+          secured.length === 0
+            ? "No vendor security monitor is configured"
+            : advisory > 0
+              ? countPhrase(
+                  advisory,
+                  "service lacks fresh advisory coverage",
+                  "services lack fresh advisory coverage",
+                )
+              : "Vendor advisory feeds are complete",
       },
     ];
     if (state.operator) {
@@ -1599,7 +1620,9 @@
           class: "empty",
           text:
             health.kind === "ok"
-              ? "Nothing needs attention. Infrastructure, scheduler, incidents, and delivery evidence are current."
+              ? state.operator
+                ? "Nothing needs attention. Infrastructure, scheduler, incidents, and delivery evidence are current."
+                : "Nothing in the read-only monitor view needs attention. Incident and delivery evidence need the operator token."
               : health.text,
         }),
       );
