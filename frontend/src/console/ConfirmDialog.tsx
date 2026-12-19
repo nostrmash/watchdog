@@ -1,12 +1,14 @@
-import { render, state } from "./store";
+import { state } from "./store";
+import { update } from "./operator";
 
 export function ConfirmDialog() {
   const pending = state.confirm;
   if (!pending) return null;
   const close = () => {
-    state.confirm = null;
-    state.focusReturn = state.confirmReturn;
-    render();
+    update((draft) => {
+      draft.confirm = null;
+      draft.focusReturn = draft.confirmReturn;
+    });
   };
   return (
     <dialog

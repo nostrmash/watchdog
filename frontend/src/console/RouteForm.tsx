@@ -206,6 +206,7 @@ export function RouteForm({
             <button
               type="button"
               className="danger"
+              data-key="roster-commit"
               disabled={state.acting}
               onClick={() =>
                 askConfirm(

@@ -35,8 +35,7 @@ import {
 /* Incidents                                                         */
 /* ---------------------------------------------------------------- */
 
-export function incidentMatches(incident: Incident, now: number) {
-  const filter = state.incidentFilter;
+export function incidentMatches(incident: Incident, now: number, filter = state.incidentFilter) {
   if (filter === "critical" && incident.severity !== "critical") return false;
   if (filter === "unacked" && typeof incident.ackedAt === "number") return false;
   if (
@@ -53,10 +52,9 @@ export function incidentFilterChips(now: number) {
     "Filter incidents",
     "incident-chip:",
     INCIDENT_QUICK_FILTERS.map(([id, label]) => {
-      const previous = state.incidentFilter;
-      state.incidentFilter = id;
-      const count = state.openIncidents.filter((incident) => incidentMatches(incident, now)).length;
-      state.incidentFilter = previous;
+      const count = state.openIncidents.filter((incident) =>
+        incidentMatches(incident, now, id),
+      ).length;
       return [id, label, count];
     }),
     state.incidentFilter,

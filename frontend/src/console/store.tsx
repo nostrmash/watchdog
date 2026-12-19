@@ -1,7 +1,8 @@
-import { readObject, type JsonObject } from "../api/contracts";
+import { api as request } from "../api/client";
+import type { JsonObject } from "../api/contracts";
 import { overviewSchema, parseBody } from "../api/schemas";
 import * as L from "../model/model";
-import { TOKEN_KEY, explain, storedTheme } from "../ui/core";
+import { TOKEN_KEY, explain } from "../ui/core";
 import { queryClient, resetOperatorQueries } from "../query/client";
 import {
   fetchDeliveries,
@@ -15,51 +16,43 @@ import {
   OperatorAuthError,
 } from "../query/fetchers";
 import { operatorKeys } from "../query/keys";
+import {
+  beginSession as openSession,
+  currentGeneration,
+  currentSession,
+  endSession,
+  publish,
+  restoreFocus,
+  state,
+  update,
+} from "./operator";
+import { freshEvidence, freshManage } from "./operator-state";
 import { loadAlertReadiness, loadInstallation, loadManage } from "./settings";
-import { bootFailed } from "./shell";
 import type {
   Delivery,
   FailedAlert,
   Incident,
-  ManageState,
   MonitorDetail,
   OperatorState,
   Overview,
 } from "./types";
 
-const listeners = new Set<() => void>();
-let version = 0;
-
-export function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
-
-export function storeVersion() {
-  return version;
-}
-
+export { currentSession, restoreFocus, state };
 export const view = "operator";
-export let pendingFocus: {
-  key?: string;
-  selection: [number, number] | null;
-  moveHeading?: boolean;
-  back?: string;
-} | null = null;
-let started = false;
-let sessionId = "anonymous";
-let sessionSerial = 0;
-let refreshGeneration = 0;
-
-export function currentSession() {
-  return sessionId;
-}
 
 export function beginSession() {
-  sessionSerial += 1;
-  sessionId = "s" + sessionSerial;
-  refreshGeneration += 1;
+  openSession();
   resetOperatorQueries();
+}
+
+export function bootFailed(text: string) {
+  if (state.signingIn) {
+    signOut(text + " Nothing was signed in.");
+    return;
+  }
+  update((draft) => {
+    draft.bootError = text;
+  });
 }
 
 /* ---------------------------------------------------------------- */
@@ -150,103 +143,12 @@ export const SOURCES = {
   installation: "installation settings",
 };
 
-export function freshEvidence(): OperatorState["evidence"] {
-  return {
-    overview: L.emptyEvidence(),
-    incidents: L.emptyEvidence(),
-    closed: L.emptyEvidence(),
-    failed: L.emptyEvidence(),
-    dismissed: L.emptyEvidence(),
-    deliveries: L.emptyEvidence(),
-    catalog: L.emptyEvidence(),
-    transports: L.emptyEvidence(),
-    diagnostics: L.emptyEvidence(),
-    installation: L.emptyEvidence(),
-  };
-}
-
-export function freshManage(): ManageState {
-  return {
-    revision: null,
-    layer: null,
-    revisions: [],
-    credentials: [],
-    credentialsKnown: false,
-    note: "",
-    noteKind: "",
-    archiveText: "",
-    draft: {},
-    fieldErrors: {},
-    error: "",
-    rosterPhase: "",
-    editingRoute: "",
-    dirty: false,
-  };
-}
+export { freshEvidence, freshManage };
 
 export function readOverview(data: JsonObject): Overview | null {
   const parsed = parseBody(overviewSchema, data);
   return parsed.ok ? (parsed.data as Overview) : null;
 }
-
-export const state: OperatorState = {
-  token: "",
-  signInError: "",
-  bootError: "",
-  signingIn: false,
-  tokenVisible: false,
-  publicStatus: false,
-  settingsSection: "services",
-  operator: true,
-  overview: null,
-  daily: {},
-  firstDay: 0,
-  openIncidents: [],
-  closedIncidents: [],
-  closedTruncated: false,
-  failed: [],
-  dismissed: [],
-  failedCounts: { active: 0, dismissed: 0 },
-  deliveries: [],
-  expanded: {},
-  detail: {},
-  silence: {},
-  maintenance: {},
-  message: null,
-  busy: false,
-  /* One operator action at a time, so a double click cannot start two windows. */
-  acting: false,
-  refreshes: 0,
-  test: { projectId: "", transport: "nip17", result: null, sending: false },
-  manage: freshManage(),
-  tab: "overview",
-  monitorFilter: "",
-  monitorFilterKind: "all",
-  monitorProject: "",
-  incidentFilter: "all",
-  confirm: null,
-  confirmReturn: "",
-  focusHeading: false,
-  undoIds: [],
-  dismissPick: {},
-  readiness: {},
-  maintenanceNote: {},
-  system: { transports: null, diagnostics: null },
-  installation: null,
-  installationError: "",
-  deliveryFilter: "all",
-  theme: storedTheme(),
-  collapsed: false,
-  timelineRange: "",
-  timelineAll: false,
-  closedShown: 20,
-  attentionAll: false,
-  settingsFormOpen: false,
-  evidence: freshEvidence(),
-  expandedDelivery: {},
-  expandedSecurity: {},
-  renaming: "",
-};
 
 export const INCIDENT_QUICK_FILTERS: Array<[string, string]> = [
   ["all", "All open"],
@@ -396,31 +298,16 @@ export async function api(
   path: string,
   options?: { method?: string; body?: unknown },
 ): Promise<{ status: number; ok: boolean; data: JsonObject }> {
-  const request = options || {};
-  const headers: Record<string, string> = { authorization: "Bearer " + state.token };
-  let body: string | undefined;
-  if (request.body !== undefined) {
-    headers["content-type"] = "application/json";
-    body = JSON.stringify(request.body);
-  }
-  const response = await fetch(path, {
-    method: request.method || "GET",
-    headers,
-    body,
-    cache: "no-store",
-    credentials: "omit",
+  const result = await request(path, state.token, {
+    method: options?.method || "GET",
+    body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
-  /* A refusal from a runtime may be plain text. Its status says enough.
-     A body that is not a JSON object is not evidence. */
-  const parsed = await response.json().catch(() => null);
-  const data = readObject(parsed);
-  return { status: response.status, ok: response.ok && data !== null, data: data || {} };
+  return { status: result.status, ok: result.ok, data: result.data };
 }
 
 export function signOut(reason?: string) {
   storeToken("");
-  sessionId = "anonymous";
-  refreshGeneration += 1;
+  endSession();
   resetOperatorQueries();
   Object.assign(state, {
     token: "",
@@ -504,18 +391,18 @@ async function readQuery<T>(
   load: (signal: AbortSignal) => Promise<T>,
   keep: (data: T) => void,
 ) {
-  const generation = refreshGeneration;
+  const generation = currentGeneration();
   try {
     const data = await queryClient.fetchQuery({
       queryKey: key,
       queryFn: ({ signal }) => load(signal),
       staleTime: 0,
     });
-    if (generation !== refreshGeneration) return;
+    if (generation !== currentGeneration()) return;
     keep(data);
     mark(name, true);
   } catch (error) {
-    if (generation !== refreshGeneration) return;
+    if (generation !== currentGeneration()) return;
     if (error instanceof OperatorAuthError) throw error;
     mark(name, false);
   }
@@ -525,18 +412,20 @@ export async function refresh(withDaily?: boolean) {
   if (!state.token || state.busy) return;
   state.busy = true;
   if (withDaily) render();
-  const generation = refreshGeneration;
+  const generation = currentGeneration();
+  const sessionId = currentSession();
   try {
     const wantDaily = withDaily || state.refreshes % DAILY_EVERY === 0;
     let held: Overview | null = null;
     try {
+      await queryClient.invalidateQueries({ queryKey: ["operator", sessionId] });
       held = (await queryClient.fetchQuery({
         queryKey: operatorKeys.overview(sessionId, Boolean(wantDaily)),
         queryFn: ({ signal }) => fetchOverview(state.token, Boolean(wantDaily), signal),
         staleTime: 0,
       })) as Overview;
     } catch (error) {
-      if (generation !== refreshGeneration) return;
+      if (generation !== currentGeneration()) return;
       if (error instanceof OperatorAuthError && error.status === 401) {
         signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
         return;
@@ -549,7 +438,7 @@ export async function refresh(withDaily?: boolean) {
       else markAllFailed();
       return;
     }
-    if (generation !== refreshGeneration) return;
+    if (generation !== currentGeneration()) return;
     state.bootError = "";
     mark("overview", true);
     state.refreshes += 1;
@@ -571,7 +460,7 @@ export async function refresh(withDaily?: boolean) {
       await Promise.all([
         readQuery(
           "incidents",
-          operatorKeys.incidents(sessionId, "open"),
+          operatorKeys.incidents(currentSession(), "open"),
           (signal) => fetchIncidents(state.token, "open", 100, signal),
           (data) => {
             state.openIncidents = data.incidents as Incident[];
@@ -580,7 +469,7 @@ export async function refresh(withDaily?: boolean) {
         ),
         readQuery(
           "closed",
-          operatorKeys.incidents(sessionId, "closed"),
+          operatorKeys.incidents(currentSession(), "closed"),
           (signal) => fetchIncidents(state.token, "closed", CLOSED_LIMIT, signal),
           (data) => {
             state.closedIncidents = data.incidents as Incident[];
@@ -589,7 +478,7 @@ export async function refresh(withDaily?: boolean) {
         ),
         readQuery(
           "failed",
-          operatorKeys.failed(sessionId, false),
+          operatorKeys.failed(currentSession(), false),
           (signal) => fetchFailed(state.token, false, signal),
           (data) => {
             state.failed = data.alerts as FailedAlert[];
@@ -598,7 +487,7 @@ export async function refresh(withDaily?: boolean) {
         ),
         readQuery(
           "dismissed",
-          operatorKeys.failed(sessionId, true),
+          operatorKeys.failed(currentSession(), true),
           (signal) => fetchFailed(state.token, true, signal),
           (data) => {
             state.dismissed = data.alerts as FailedAlert[];
@@ -606,7 +495,7 @@ export async function refresh(withDaily?: boolean) {
         ),
         readQuery(
           "deliveries",
-          operatorKeys.deliveries(sessionId),
+          operatorKeys.deliveries(currentSession()),
           (signal) => fetchDeliveries(state.token, signal),
           (data) => {
             state.deliveries = data.deliveries as Delivery[];
@@ -653,7 +542,8 @@ export async function loadDetail(id: string, before?: number) {
       : { error: "The history could not be loaded." };
   };
   try {
-    const generation = refreshGeneration;
+    const generation = currentGeneration();
+    const sessionId = currentSession();
     const [uptime, history] = await Promise.all([
       older
         ? null
@@ -668,7 +558,7 @@ export async function loadDetail(id: string, before?: number) {
         staleTime: 0,
       }),
     ]);
-    if (generation !== refreshGeneration) return;
+    if (generation !== currentGeneration()) return;
     if (history && (older || uptime)) {
       const previous = state.detail[id] || {};
       state.detail[id] = {
@@ -693,7 +583,7 @@ export async function loadSystem(quiet?: boolean) {
   await Promise.all([
     readQuery(
       "transports",
-      operatorKeys.transports(sessionId),
+      operatorKeys.transports(currentSession()),
       (signal) => fetchTransports(state.token, signal),
       (data) => {
         state.system.transports = data;
@@ -701,7 +591,7 @@ export async function loadSystem(quiet?: boolean) {
     ),
     readQuery(
       "diagnostics",
-      operatorKeys.diagnostics(sessionId),
+      operatorKeys.diagnostics(currentSession()),
       (signal) => fetchDiagnostics(state.token, signal),
       (data) => {
         state.system.diagnostics = data;
@@ -846,95 +736,32 @@ export async function sendTest() {
 }
 
 export function render() {
-  const active = document.activeElement;
-  const root = document.getElementById("app");
-  const field =
-    active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement ? active : null;
-  pendingFocus = {
-    key:
-      active instanceof HTMLElement && root && root.contains(active)
-        ? active.dataset.key
-        : undefined,
-    selection:
-      field && typeof field.selectionStart === "number"
-        ? [field.selectionStart, field.selectionEnd ?? field.selectionStart]
-        : null,
-  };
-  version += 1;
-  for (const listener of listeners) listener();
-  pendingFocus.moveHeading = state.focusHeading && !state.confirm;
-  pendingFocus.back = state.focusReturn;
-  state.focusHeading = false;
-  state.focusReturn = "";
-}
-
-export function restoreFocus() {
-  const root = document.getElementById("app");
-  if (!root || !pendingFocus) return;
-  const { key, selection, moveHeading, back } = pendingFocus;
-  pendingFocus = null;
-  if (!state.token) {
-    const input = root.querySelector("input");
-    if (input && document.activeElement !== input) input.focus();
-  }
-  const dialog = document.getElementById("confirm-dialog");
-  if (state.confirm && dialog instanceof HTMLDialogElement && !dialog.open) {
-    dialog.showModal();
-    const accept = dialog.querySelector('[data-key="confirm-accept"]');
-    if (accept instanceof HTMLElement) accept.focus();
-    return;
-  }
-  if (back) {
-    const node = root.querySelector('[data-key="' + back + '"]');
-    if (node instanceof HTMLElement) node.focus();
-    return;
-  }
-  if (moveHeading) {
-    const heading = root.querySelector("#section-heading") || root.querySelector("h2");
-    if (heading instanceof HTMLElement) heading.focus({ preventScroll: true });
-    return;
-  }
-  if (!key) return;
-  for (const node of root.querySelectorAll("[data-key]")) {
-    if (!(node instanceof HTMLElement) || node.dataset.key !== key) continue;
-    if (document.activeElement !== node) node.focus({ preventScroll: true });
-    if (selection && (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement)) {
-      try {
-        node.setSelectionRange(selection[0], selection[1]);
-      } catch {
-        /* The control has no text selection. */
-      }
-    }
-    break;
-  }
+  publish();
 }
 
 export function startOperator() {
-  if (started) return;
-  started = true;
   state.token = storedToken();
   if (state.token) beginSession();
   syncRoute();
-  globalThis.addEventListener("hashchange", () => {
+  const onHash = () => {
     syncRoute();
     state.focusHeading = true;
     render();
     const { monitorId } = currentRoute();
     if (monitorId) focusMonitorRow(monitorId);
-  });
-  globalThis.addEventListener("resize", () => {
-    if (state.tab === "incidents" && state.overview && !state.resizing) {
-      state.resizing = true;
-      globalThis.requestAnimationFrame(() => {
-        state.resizing = false;
-        render();
-      });
-    }
-  });
-  document.addEventListener("visibilitychange", () => {
+  };
+  let lastWidth = document.documentElement.clientWidth;
+  const onResize = () => {
+    if (state.tab !== "incidents" || !state.overview) return;
+    const width = document.documentElement.clientWidth;
+    if (width === lastWidth) return;
+    lastWidth = width;
+    render();
+  };
+  const onVisible = () => {
     if (!document.hidden && state.token) refresh(false);
-  });
-  document.addEventListener("keydown", (event) => {
+  };
+  const onKey = (event: KeyboardEvent) => {
     if (!state.token || state.busy || state.confirm) return;
     if (event.key !== "r" && event.key !== "R") return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -942,17 +769,22 @@ export function startOperator() {
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
     event.preventDefault();
     refresh(true);
-  });
+  };
+  globalThis.addEventListener("hashchange", onHash);
+  globalThis.addEventListener("resize", onResize);
+  document.addEventListener("visibilitychange", onVisible);
+  document.addEventListener("keydown", onKey);
   render();
   refresh(true);
-  fetch("/status", { credentials: "omit" }).then(
+  const status = new AbortController();
+  fetch("/status", { credentials: "omit", signal: status.signal }).then(
     (response) => {
       state.publicStatus = response.ok;
       if (!state.token) render();
     },
     () => {},
   );
-  setInterval(() => {
+  const poll = globalThis.setInterval(() => {
     const active = document.activeElement;
     const root = document.getElementById("app");
     const inside = Boolean(active && root && root.contains(active));
@@ -963,4 +795,12 @@ export function startOperator() {
         (active instanceof HTMLInputElement && active.getAttribute("type") === "search"));
     if (!document.hidden && !choosing && !typing && !state.confirm) refresh(false);
   }, 60000);
+  return () => {
+    status.abort();
+    globalThis.clearInterval(poll);
+    globalThis.removeEventListener("hashchange", onHash);
+    globalThis.removeEventListener("resize", onResize);
+    document.removeEventListener("visibilitychange", onVisible);
+    document.removeEventListener("keydown", onKey);
+  };
 }

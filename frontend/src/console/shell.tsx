@@ -31,7 +31,7 @@ import {
 import { securityPanel } from "./security";
 import { settingsPanel } from "./settings";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { DASHBOARD_TABS, api, navigate, refresh, render, signOut, state } from "./store";
+import { DASHBOARD_TABS, api, bootFailed, navigate, refresh, render, signOut, state } from "./store";
 import { systemPanel } from "./system";
 
 /* ---------------------------------------------------------------- */
@@ -121,15 +121,7 @@ export function installationPills(overview: Overview) {
   ];
 }
 
-/* The first read failed. A stored token is kept, because a server that
-     is briefly away is not a reason to sign the operator out. */
-export function bootFailed(text: string) {
-  if (state.signingIn) {
-    signOut(text + " Nothing was signed in.");
-    return;
-  }
-  state.bootError = text;
-}
+export { bootFailed };
 
 export function LoadingDashboard() {
   return (
