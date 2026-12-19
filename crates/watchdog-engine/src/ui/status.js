@@ -37,8 +37,8 @@
       el(
         "div",
         { class: "legend small muted" },
-        el("span", { class: "wide", text: days + " days ago" }),
-        el("span", { class: "narrow", text: Math.min(days, 30) + " days ago" }),
+        /* Every bar is drawn at every width, so the label always names them all. */
+        el("span", { text: days + " days ago" }),
         el("span", {
           class: "num",
           text: percent(monitor.uptime && monitor.uptime["90d"]) + " over 90 days",

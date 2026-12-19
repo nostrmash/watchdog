@@ -30,6 +30,8 @@
     "test:tools": "node --test tests/heartbeat-client.mjs tests/operator.mjs tests/score-whitenoise.mjs tests/dashboard-logic.mjs",
     "test:dashboard-screenshots": "node tests/dashboard-screenshots.mjs",
     "test:dashboard-fixtures": "sh tests/runtime/dashboard-fixture-browser.sh",
+    "test:dashboard-layout": "sh tests/runtime/dashboard-layout-browser.sh",
+    "test:dashboard-perf": "node tests/dashboard-perf.mjs",
     "test:integration": "sh tests/runtime/worker-scheduled.sh",
     "lint": "eslint .",
     "lint:fix": "eslint --fix .",
@@ -59,6 +61,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "axe-core": "^4.14.1",
     "eslint": "^10.16.0",
     "husky": "^9.1.7",
     "lint-staged": "^17.7.0",

@@ -1,23 +1,32 @@
 # Dashboard qualification fixtures
 
-These files document **expected operator-dashboard copy** for canned unhealthy states. They do not load automatically; they support manual review and future browser snapshots.
+`states.mjs` builds sanitized payloads for the operator console: monitors, incidents, deliveries, transports, heartbeats, the catalog and alert readiness. Every name, key and address in them is invented. `FIXTURE_NAMES` lists the states. The clock is fixed at `2026-12-19T12:00:00Z`, so a fixture renders the same text on every machine.
 
-## Unhealthy overview banner (`unhealthy-banner.txt`)
+`tests/dashboard-fixture-server.mjs` serves the embedded console with those payloads and the production Content Security Policy. A test can make the server fail a route (`fail`, answers 503), refuse a route by name (`refuse`, a status and an error code), or answer slowly (`delay`), and it can do each of those to one source while the others stay healthy. `WATCHDOG_UI_DIR` points the server at the interface of another commit.
 
-When any enabled monitor is **down**, the Overview health banner should read like:
+## Suites
 
-> N monitor(s) are down. Open Monitors to inspect checks and history.
+| Command                                      | What it decides                                                                                                                                                                                                                      |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `pnpm test:tools`                            | `tests/dashboard-logic.mjs` runs the presentation model (`ui/logic.js` and `ui/model.js`) without a browser.                                                                                                                         |
+| `CHROME=... pnpm test:dashboard-fixtures`    | `tests/dashboard-fixture-browser.mjs` reads the rendered page for each evidence state: current, loading, last known, unavailable, partial and recovered, for incidents, delivery, alert readiness, the attention queue and Settings. |
+| `CHROME=... pnpm test:dashboard-layout`      | `tests/dashboard-layout-browser.mjs` checks every section at 1920, 1440, 1363, 1280, 1024, 768, 390 and 320 px in both themes, and runs axe-core. axe-core is a development dependency and is never part of the page.                |
+| `sh tests/runtime/dashboard-browser.sh`      | `tests/dashboard-browser.mjs` walks the console on a real native server with its own database: sign-in, the real policy, the seven sections, a monitor detail, a maintenance confirmation and Settings.                              |
+| `CHROME=... pnpm test:dashboard-screenshots` | `tests/dashboard-screenshots.mjs` writes the screenshot matrix and `index.html` under `artifacts/dashboard-visual/`. Set `BEFORE_UI_DIR` to compare with another commit.                                                             |
+| `CHROME=... pnpm test:dashboard-perf`        | `tests/dashboard-perf.mjs` writes sizes, render and navigation times, DOM sizes, layout shift and request counts under `artifacts/perf/`.                                                                                            |
 
-When an **open incident** exists (operator token):
+`ONLY=<text>` runs the scenarios or views whose id contains the text.
 
-> N open incident(s). Review incidents and acknowledge or silence reminders.
+`artifacts/` is ignored by Git. Screenshots are uploaded by the `Dashboard visual evidence` workflow on a pull request that changes the interface. Do not commit them.
 
-## Unhealthy vendor security (`vendor-partial.json`)
+## What the fixtures do not model
 
-Use with `scripts/vendor_sustained_check.py` patterns: `coverage` must be `complete` with an empty `error_code` for sustained recovery evidence. Partial coverage on the Security tab should show warn pills and stale-feed notes, not an all-clear posture row.
+- The fixture server answers every write with success and changes nothing. A test that needs a changed state switches to another fixture.
+- Every monitor detail in a fixture shares one stored history unless `historyBy` names the monitor.
+- Times are relative to the fixed clock. The real server walk uses the real clock.
 
-## Browser qualification
+## Adding a state
 
-`tests/runtime/dashboard-browser.sh` exercises sign-in, section navigation, monitor deep links, and the Overview banner on the native fixture database. Extend that script when adding new fixed UI states rather than pulling third-party assets into the page.
+Add the state to `states.mjs` and to `FIXTURE_NAMES`, then add the scenario that reads it. Assert what the page shows: the words, the tone and the accessible name. A scenario that reads the page's internal state proves nothing about what the operator sees.
 
-`tests/fixtures/dashboard/states.mjs` builds sanitized overview, incident, delivery, and security payloads for healthy, critical, stale, coverage-gap, partial-history, missing-history, notification, paused, recovered-open, long-name, empty, many-findings, and many-monitors states. `tests/dashboard-fixture-server.mjs` serves those payloads to the embedded dashboard. `CHROME=... pnpm test:dashboard-fixtures` asserts correctness and layout against those fixtures. `CHROME=... pnpm test:dashboard-screenshots` writes review images under `artifacts/dashboard-visual/`. Those images are not committed.
+`unhealthy-banner.txt` records the wording the Overview banner is expected to keep for a down monitor and for an open incident.

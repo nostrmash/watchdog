@@ -1,6 +1,7 @@
 #!/bin/sh
-# Opens /dashboard in Chrome, signs in, and walks hash navigation across the
-# operator sections. The operator token is a per-run fixture. It is not printed.
+# Opens /dashboard in Chrome against a real server with its own database,
+# signs in, and walks the operator sections. The operator token and the
+# catalog seal key are per-run fixtures. They are not printed.
 set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 cd "$root"
@@ -51,6 +52,9 @@ cleanup() {
 trap cleanup EXIT
 
 export DATABASE_PATH="${data}/watchdog.sqlite"
+# Settings are read only by a server that holds a seal key.
+CATALOG_SEAL_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+export CATALOG_SEAL_KEY
 export LISTEN_ADDR="127.0.0.1:${port}"
 export ENABLE_SFS_WEB=true
 

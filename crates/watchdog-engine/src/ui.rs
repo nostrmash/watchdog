@@ -24,7 +24,13 @@ const CORE: &str = concat!(
     include_str!("ui/core.js")
 );
 const STATUS_SCRIPT: &str = include_str!("ui/status.js");
-const DASHBOARD_SCRIPT: &str = include_str!("ui/dashboard.js");
+/// The console's presentation model and its views. Only the dashboard
+/// carries the model, so the status and setup pages stay small.
+const DASHBOARD_SCRIPT: &str = concat!(
+    include_str!("ui/model.js"),
+    "\n",
+    include_str!("ui/dashboard.js")
+);
 const SETUP_SCRIPT: &str = include_str!("ui/setup.js");
 const THEME_BOOT: &str = r#"(function(){try{var p=localStorage.getItem("watchdog.theme");if(p!=="light"&&p!=="dark")p="system";document.documentElement.setAttribute("data-theme",p);document.documentElement.style.colorScheme=p==="system"?"light dark":p;}catch(e){}})();"#;
 
@@ -762,14 +768,17 @@ mod tests {
 
     #[test]
     fn the_dashboard_page_stays_small() {
-        // The page is one document with no build step. A redesign that
-        // doubles it has left the budget that keeps first paint local.
+        // The page is one document with no build step, so every byte of
+        // source is a byte sent. Each ceiling sits a little above what the
+        // page weighs now. A change that needs more room has to say why in
+        // review. Lower a ceiling when a page shrinks. Do not raise one to
+        // make this test pass.
         let status = CORE.len() + STATUS_SCRIPT.len() + STYLE.len();
         let dashboard = CORE.len() + DASHBOARD_SCRIPT.len() + STYLE.len();
         let setup = CORE.len() + SETUP_SCRIPT.len() + STYLE.len();
-        assert!(status < 90_000, "status page {status}");
-        assert!(dashboard < 360_000, "dashboard page {dashboard}");
-        assert!(setup < 280_000, "setup page {setup}");
+        assert!(status < 72_000, "status page {status}");
+        assert!(dashboard < 340_000, "dashboard page {dashboard}");
+        assert!(setup < 115_000, "setup page {setup}");
     }
 
     #[test]

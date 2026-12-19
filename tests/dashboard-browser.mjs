@@ -1,308 +1,218 @@
-// Walks the operator dashboard in Chrome against a server the caller already
-// started. Hash navigation and section panels are exercised. This script does
-// not print the operator token and it does not start a server.
+// Walks the operator console in Chrome against a real server the caller
+// already started: the real routes, the real content security policy and the
+// real sign-in. The fixture suites cover the states a fresh server cannot
+// reach. This script does not print the operator token and it does not start
+// a server.
 
-import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import {
+  SECTIONS,
+  VIEWPORTS,
+  expect,
+  launchChrome,
+  openPage,
+  settle,
+  snapshot,
+} from "./support/dashboard-harness.mjs";
 
 const base = process.env.BASE_URL;
 const token = process.env.OPERATOR_TOKEN;
-const chromeBin = process.env.CHROME;
 
-let chrome = null;
-let chromeDir = "";
+const HEADINGS = {
+  overview: "Posture",
+  monitors: "Monitors",
+  incidents: "Open incidents",
+  security: "Vendor security coverage",
+  notifications: "Delivery evidence",
+  system: "Watchdog diagnostics",
+  settings: "Services",
+};
 
-class Browser {
-  constructor(socket) {
-    this.socket = socket;
-    this.next = 1;
-    this.pending = new Map();
-    socket.addEventListener("message", (event) => {
-      const message = JSON.parse(event.data);
-      if (!message.id || !this.pending.has(message.id)) return;
-      const { resolve, reject } = this.pending.get(message.id);
-      this.pending.delete(message.id);
-      if (message.error) reject(new Error(message.error.message));
-      else resolve(message.result || {});
-    });
-  }
-
-  send(method, params = {}, sessionId) {
-    const id = this.next++;
-    const payload = { id, method, params };
-    if (sessionId) payload.sessionId = sessionId;
-    this.socket.send(JSON.stringify(payload));
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-    });
-  }
+function headingShown(text) {
+  return `[...document.querySelectorAll("h2")].some((node) => node.textContent.startsWith(${JSON.stringify(text)}))`;
 }
 
-class Page {
-  constructor(browser, sessionId) {
-    this.browser = browser;
-    this.sessionId = sessionId;
-  }
-
-  send(method, params) {
-    return this.browser.send(method, params || {}, this.sessionId);
-  }
-
-  async eval(expression) {
-    const result = await this.send("Runtime.evaluate", {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    if (result.exceptionDetails) {
-      throw new Error(result.exceptionDetails.text || "page error");
+async function type(page, selector, value) {
+  const typed = await page.eval(`(() => {
+    const input = document.querySelector(${JSON.stringify(selector)});
+    if (!input) return false;
+    input.focus();
+    input.value = "";
+    for (const char of ${JSON.stringify(value)}) {
+      input.value += char;
+      if (input.setSelectionRange) input.setSelectionRange(input.value.length, input.value.length);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
     }
-    return result.result ? result.result.value : undefined;
-  }
-
-  async text() {
-    return this.eval(
-      "document.getElementById('app') ? document.getElementById('app').textContent : ''",
-    );
-  }
-
-  async wait(expression, timeout = 20000) {
-    const deadline = Date.now() + timeout;
-    while (Date.now() < deadline) {
-      try {
-        if (await this.eval("Boolean(" + expression + ")")) return;
-      } catch {
-        /* The page is still loading. */
-      }
-      await delay(150);
-    }
-    throw new Error("timed out waiting for " + expression + "\n" + (await this.text()));
-  }
+    return true;
+  })()`);
+  expect(typed, "no input matches " + selector);
 }
 
-async function launchChrome() {
-  chromeDir = await mkdtemp(join(tmpdir(), "watchdog-dashboard-"));
-  const debug = await new Promise((resolve, reject) => {
-    const probe = spawn("python3", [
-      "-c",
-      'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()',
-    ]);
-    let out = "";
-    probe.stdout.on("data", (chunk) => {
-      out += chunk.toString();
-    });
-    probe.on("close", (code) =>
-      code === 0 ? resolve(out.trim()) : reject(new Error("no debug port")),
-    );
-  });
-  chrome = spawn(
-    chromeBin,
-    [
-      "--headless=new",
-      "--disable-gpu",
-      "--no-sandbox",
-      "--disable-dev-shm-usage",
-      "--no-first-run",
-      "--disable-background-networking",
-      "--remote-debugging-port=" + debug,
-      "--remote-allow-origins=*",
-      "--user-data-dir=" + chromeDir,
-      "about:blank",
-    ],
-    { stdio: "ignore" },
-  );
-  const deadline = Date.now() + 20000;
-  let version;
-  while (Date.now() < deadline) {
-    try {
-      const response = await globalThis.fetch("http://127.0.0.1:" + debug + "/json/version");
-      if (response.ok) {
-        version = await response.json();
-        break;
-      }
-    } catch {
-      /* Chrome is still starting. */
-    }
-    await delay(150);
-  }
-  if (!version) throw new Error("Chrome did not open a debugging port");
-  const socket = new globalThis.WebSocket(version.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => {
-    socket.addEventListener("open", resolve);
-    socket.addEventListener("error", () => reject(new Error("Chrome debugging socket failed")));
-  });
-  const browser = new Browser(socket);
-  return {
-    async open(path) {
-      const created = await browser.send("Target.createTarget", { url: "about:blank" });
-      const attached = await browser.send("Target.attachToTarget", {
-        targetId: created.targetId,
-        flatten: true,
-      });
-      const page = new Page(browser, attached.sessionId);
-      await page.send("Page.enable");
-      await page.send("Runtime.enable");
-      await page.send("Page.navigate", { url: base + path });
-      await page.wait(
-        `document.getElementById("app") && document.getElementById("app").childElementCount > 0`,
-      );
-      return page;
-    },
-  };
+async function refuseWrongToken(page) {
+  await page.wait(`document.querySelector('input[name="token"]')`);
+  await type(page, 'input[name="token"]', "not-the-operator-token");
+  await page.eval(`document.querySelector('form button[type="submit"]').click()`);
+  await page.wait(`document.querySelector(".signin .notice.bad") !== null`, 30000);
+  const state = await page.eval(`({
+    shell: document.querySelector(".shell") !== null,
+    stored: sessionStorage.getItem("watchdog.token"),
+    field: document.querySelector('input[name="token"]') !== null,
+  })`);
+  expect(!state.shell && state.field, "a wrong token opened the console");
+  expect(!state.stored, "a refused token was kept in the session");
 }
 
 async function signIn(page) {
-  await page.wait(`document.querySelector('input[name="token"]')`);
-  const ok = await page.eval(
-    `(() => {
-      const input = document.querySelector('input[name="token"]');
-      const button = document.querySelector('form button[type="submit"]');
-      if (!input || !button) return false;
-      input.value = ${JSON.stringify(token)};
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      button.click();
-      return true;
-    })()`,
-  );
-  if (!ok) throw new Error("could not sign in\n" + (await page.text()));
+  await type(page, 'input[name="token"]', token);
+  await page.eval(`document.querySelector('form button[type="submit"]').click()`);
   await page.wait(`document.querySelector(".shell") !== null`, 30000);
-  await page.wait(
-    `(() => {
-      const headings = [...document.querySelectorAll("h2")].map((node) => node.textContent);
-      return headings.includes("Posture") || headings.includes("Estate") || headings.includes("Overview");
-    })()`,
-    30000,
-  );
+  await page.wait(headingShown(HEADINGS.overview), 30000);
   await page.wait(`document.querySelector(".banner") !== null`);
   const branded = await page.eval(
-    `Boolean(document.querySelector('img[src="/assets/v1/compact-dark.svg"], img[src="/assets/v1/lockup-dark.svg"], img[src="/assets/v1/compact-light.svg"]'))`,
+    `Boolean(document.querySelector('img[src="/assets/v1/compact-dark.svg"], img[src="/assets/v1/lockup-dark.svg"], img[src="/assets/v1/compact-light.svg"], img[src="/assets/v1/lockup-light.svg"]'))`,
   );
-  if (!branded) throw new Error("canonical Watchdog logo was not rendered");
+  expect(branded, "the canonical Watchdog logo was not rendered");
   await page.wait(`document.fonts.check("14px Geist")`, 10000);
+  await settle(page);
 }
 
-async function runDashboard(page) {
-  await page.wait(`document.querySelector('nav[aria-label="Sections"] a[href="#monitors"]')`);
-  await page.eval(`document.querySelector('nav a[href="#monitors"]').click()`);
-  await page.wait(`location.hash === "#monitors"`);
-  await page.wait(
-    `(() => {
-      const headings = [...document.querySelectorAll("h2")].map((node) => node.textContent);
-      return headings.includes("Monitors");
-    })()`,
+async function policy(page) {
+  const header = await page.eval(
+    `fetch("/dashboard").then((response) => response.headers.get("content-security-policy") || "")`,
   );
-
-  await page.eval(`document.querySelector('nav a[href="#security"]').click()`);
-  await page.wait(`location.hash === "#security"`);
-  await page.wait(
-    `(() => {
-      const headings = [...document.querySelectorAll("h2")].map((node) => node.textContent);
-      return headings.includes("Vendor security");
-    })()`,
+  expect(/default-src 'none'/.test(header), "the policy does not start from nothing", header);
+  expect(/script-src 'sha256-/.test(header), "scripts are not allowed by hash", header);
+  expect(!/unsafe-inline|unsafe-eval|\*/.test(header), "the policy was weakened", header);
+  const recorded = await page.eval(
+    `Array.isArray(document.watchdogCsp) ? document.watchdogCsp.length : -1`,
   );
+  expect(recorded === 0, "the console recorded " + recorded + " policy violations");
+}
 
+async function sections(page) {
+  for (const section of SECTIONS) {
+    await page.eval(`document.querySelector('nav a[href="#${section}"]').click()`);
+    await page.wait(`location.hash === "#${section}"`);
+    await page.wait(headingShown(HEADINGS[section]));
+    await settle(page);
+    const seen = await snapshot(page);
+    const label = section.charAt(0).toUpperCase() + section.slice(1);
+    expect(seen.title === label, section + " is titled " + seen.title);
+    const current = Object.keys(seen.nav).filter((id) => seen.nav[id].current);
+    expect(
+      current.length === 1 && current[0] === section,
+      section + " is not the one current navigation link",
+      current,
+    );
+    const documentTitle = await page.eval("document.title");
+    expect(documentTitle.startsWith(label), section + " has the page title " + documentTitle);
+  }
+}
+
+/* A fresh server has read its own incident list. What the console says must
+   be what the API returned, and the list must say whether it was cut. */
+async function incidents(page) {
+  const api = await page.eval(`(async () => {
+    const response = await fetch("/v1/incidents?status=open&limit=100", {
+      headers: { authorization: "Bearer " + sessionStorage.getItem("watchdog.token") },
+    });
+    const data = await response.json();
+    return { ok: response.ok, open: data.incidents.length, truncated: data.truncated, limit: data.limit };
+  })()`);
+  expect(api.ok, "the open incident list could not be read");
+  expect(api.truncated === false, "the incident list does not report whether it was cut", api);
+  expect(api.limit === 100, "the incident list does not report its limit", api);
+  await page.eval(`location.hash = "incidents"`);
+  await page.wait(headingShown(HEADINGS.incidents));
+  await settle(page);
+  const seen = await snapshot(page);
+  const badge = seen.nav.incidents.badge.replace(/,.*$/, "");
+  expect(
+    api.open === 0 ? badge === "" : badge === String(api.open),
+    "the Incidents badge says " + JSON.stringify(badge) + " for " + api.open + " open",
+  );
+}
+
+async function monitors(page) {
   await page.eval(`location.hash = "monitors/sfs-web"`);
-  await page.wait(`location.hash === "#monitors/sfs-web"`);
   await page.wait(
     `document.querySelector('[data-key="toggle:sfs-web"][aria-expanded="true"]') !== null`,
     15000,
   );
-  const filtered = await page.eval(
-    `(() => {
-      const input = document.querySelector('input[type="search"]');
-      if (!input) return false;
-      input.focus();
-      input.value = "sfs-web";
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      return input.value === "sfs-web";
-    })()`,
-  );
-  if (!filtered) throw new Error("monitor search input was not found\n" + (await page.text()));
-
-  await page.eval(`document.querySelector('nav a[href="#incidents"]').click()`);
-  await page.wait(`location.hash === "#incidents"`);
-  await page.wait(
-    `(() => {
-      const headings = [...document.querySelectorAll("h2")].map((node) => node.textContent);
-      return (
-        headings.some((text) => text.startsWith("Open incidents")) ||
-        headings.some((text) => text === "Incident timeline")
-      );
-    })()`,
-  );
-
-  await page.eval(`document.querySelector('nav a[href="#overview"]').click()`);
-  await page.wait(`location.hash === "#overview"`);
-
   await page.eval(`location.hash = "monitors"`);
   await page.wait(`location.hash === "#monitors"`);
+  await page.wait(`document.querySelector('[data-key="monitor-filter"]') !== null`);
+  await type(page, '[data-key="monitor-filter"]', "sfs");
+  /* Each keystroke redraws the page. The field keeps its text and the focus. */
+  const field = await page.eval(`(() => {
+    const input = document.querySelector('[data-key="monitor-filter"]');
+    return { value: input.value, focused: document.activeElement === input };
+  })()`);
+  expect(
+    field.value === "sfs" && field.focused,
+    "the monitor filter lost its text or focus",
+    field,
+  );
+  await type(page, '[data-key="monitor-filter"]', "");
   await page.eval(`(() => {
-    const input = document.querySelector('input[type="search"]');
-    input.focus();
+    const input = document.querySelector('[data-key="monitor-filter"]');
     input.value = "";
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    for (const char of "sfs") {
-      input.value += char;
-      input.setSelectionRange(input.value.length, input.value.length);
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    }
   })()`);
-  await page.wait(`document.querySelector('input[type="search"]').value === "sfs"`);
+}
 
-  const csp = await page.eval(`Array.isArray(document.watchdogCsp)`);
-  if (!csp) throw new Error("dashboard CSP diagnostics were not installed");
-  const recorded = await page.eval(`document.watchdogCsp.length`);
-  if (recorded) throw new Error("dashboard recorded a CSP violation");
-
-  for (const width of [360, 390, 768, 1024, 1280, 1440, 1920]) {
-    await page.send("Emulation.setDeviceMetricsOverride", {
-      width,
-      height: 800,
-      deviceScaleFactor: 1,
-      mobile: width < 700,
-    });
-    const fits = await page.eval(
-      `document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1`,
-    );
-    if (!fits) throw new Error("page overflows at " + width);
-    const uptimeFits = await page.eval(`(() => {
+async function layout(page) {
+  for (const [width, height] of [[360, 800], ...VIEWPORTS]) {
+    await page.setViewport(width, height);
+    for (const section of ["overview", "monitors"]) {
+      await page.eval(`location.hash = ${JSON.stringify(section)}`);
+      await page.wait(headingShown(HEADINGS[section]));
+      await settle(page);
+      const fits = await page.eval(
+        `document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1`,
+      );
+      expect(fits, section + " overflows at " + width);
+    }
+    const strips = await page.eval(`(() => {
       const cells = [...document.querySelectorAll("td.uptime")];
-      return cells.every((cell) => {
+      return cells.map((cell) => {
         const box = cell.getBoundingClientRect();
         const bars = cell.querySelector(".bars");
-        if (!bars) return true;
+        if (!bars) return null;
         const graphic = bars.getBoundingClientRect();
         const marks = [...bars.querySelectorAll(".bar")];
-        const visible = marks.filter((mark) => mark.getBoundingClientRect().width >= 0.4);
-        return (
-          marks.length === 90 &&
-          visible.length === 90 &&
-          graphic.right <= box.right + 1 &&
-          graphic.left >= box.left - 1 &&
-          graphic.width <= box.width + 1
-        );
-      });
+        return {
+          marks: marks.length,
+          visible: marks.filter((mark) => mark.getBoundingClientRect().width >= 0.4).length,
+          inside: graphic.right <= box.right + 1 && graphic.left >= box.left - 1,
+        };
+      }).filter(Boolean);
     })()`);
-    if (!uptimeFits) throw new Error("uptime graphic leaves its cell at " + width);
+    for (const strip of strips) {
+      expect(
+        strip.marks === 90 && strip.visible === 90 && strip.inside,
+        "an uptime strip leaves its cell at " + width,
+        strip,
+      );
+    }
   }
-  await page.send("Emulation.clearDeviceMetricsOverride");
+  await page.setViewport(1440, 900);
+}
 
+/* Starts a maintenance window on the isolated server, then walks to the
+   confirmation that would end it and cancels. */
+async function maintenance(page) {
   const started = await page.eval(`(async () => {
-    const token = sessionStorage.getItem("watchdog.token");
     const response = await fetch("/v1/monitors/sfs-web/maintenance", {
       method: "POST",
       headers: {
-        authorization: "Bearer " + token,
+        authorization: "Bearer " + sessionStorage.getItem("watchdog.token"),
         "content-type": "application/json",
       },
       body: JSON.stringify({ minutes: 30 }),
     });
     return response.ok;
   })()`);
-  if (!started) throw new Error("maintenance window was not started");
+  expect(started, "the maintenance window was not started");
   await page.eval(`location.hash = "monitors/sfs-web"`);
   await page.wait(`document.querySelector('[data-key="toggle:sfs-web"]') !== null`);
   await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
@@ -312,47 +222,73 @@ async function runDashboard(page) {
     `document.getElementById("confirm-dialog") && document.getElementById("confirm-dialog").open`,
   );
   await page.eval(`document.querySelector('[data-key="confirm-cancel"]').click()`);
+  await page.wait(`!document.getElementById("confirm-dialog")`);
   await page.wait(`document.querySelector('[data-key^="maintenance-end:"]') !== null`);
-
-  await page.eval(`location.hash = "admin"`);
-  await page.wait(`document.querySelector('[data-key="manage:roster"]') !== null`);
-  await page.eval(`(() => {
-    const box = document.querySelector('[data-key="manage:roster"]');
-    box.focus();
-    box.value = "npub1example";
-    box.dispatchEvent(new Event("input", { bubbles: true }));
-    document.querySelector('[data-key="refresh"]').click();
-  })()`);
-  await page.wait(`document.querySelector('[data-key="manage:roster"]').value === "npub1example"`);
 }
 
+/* An unsaved route survives a refresh, and the old address of the settings
+   still opens them. Nothing is saved. */
+async function settings(page) {
+  await page.eval(`location.hash = "admin"`);
+  await page.wait(headingShown("Alert channels"));
+  await page.eval(`location.hash = "settings/alerts"`);
+  await page.wait(`document.querySelector('[data-key^="route:"]') !== null`);
+  await settle(page);
+  await page.eval(`document.querySelector('[data-key^="route:"]').click()`);
+  await page.wait(`document.querySelector('[data-key="manage:recipient"]') !== null`);
+  await type(page, '[data-key="manage:recipient"]', "npub1example");
+  await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
+  await settle(page);
+  const kept = await page.eval(`(() => {
+    const input = document.querySelector('[data-key="manage:recipient"]');
+    return input ? input.value : null;
+  })()`);
+  expect(kept === "npub1example", "a refresh discarded the unsaved route", kept);
+  await page.eval(`document.querySelector('[data-key="route-cancel"]').click()`);
+  await page.wait(`document.querySelector('[data-key="manage:recipient"]') === null`);
+  for (const part of ["services", "credentials", "installation", "history"]) {
+    await page.eval(`location.hash = "settings/${part}"`);
+    await page.wait(
+      `location.hash === "#settings/${part}" && (document.querySelector('nav[aria-label="Settings"] a[aria-current="page"]') || {}).hash === "#settings/${part}"`,
+    );
+    await settle(page);
+    const failed = await page.eval(`document.querySelectorAll(".notice.bad, .banner.bad").length`);
+    expect(failed === 0, "settings/" + part + " shows a failure on a healthy server");
+  }
+}
+
+let launched = null;
 try {
-  if (!base || !token || !chromeBin) {
+  if (!base || !token || !process.env.CHROME) {
     throw new Error("BASE_URL, OPERATOR_TOKEN, and CHROME are required");
   }
-  const launched = await launchChrome();
-  const page = await launched.open("/dashboard");
-  await signIn(page);
-  await runDashboard(page);
+  launched = await launchChrome();
+  const page = await openPage(launched, base + "/dashboard", { frozenClock: false });
+  const steps = [
+    ["a wrong token is refused", refuseWrongToken],
+    ["sign-in", signIn],
+    ["the policy holds and nothing violated it", policy],
+    ["seven sections", sections],
+    ["incident list", incidents],
+    ["monitor detail and filter", monitors],
+    ["widths", layout],
+    ["maintenance confirmation", maintenance],
+    ["settings", settings],
+    ["the policy still holds", policy],
+  ];
+  for (const [name, step] of steps) {
+    try {
+      await step(page);
+    } catch (error) {
+      throw new Error(name + ": " + ((error && error.message) || error), { cause: error });
+    }
+    process.stdout.write("ok " + name + "\n");
+  }
   process.stdout.write("dashboard-browser-ok\n");
 } catch (error) {
-  const message = token ? String(error).split(token).join("[redacted]") : String(error);
-  console.error(message);
+  const message = String((error && error.stack) || error);
+  console.error(token ? message.split(token).join("[redacted]") : message);
   process.exitCode = 1;
 } finally {
-  if (chrome && chrome.exitCode === null) {
-    const closed = new Promise((resolve) => chrome.once("close", resolve));
-    try {
-      chrome.kill("SIGKILL");
-    } catch {
-      /* Chrome has already exited. */
-    }
-    await Promise.race([closed, delay(2000)]);
-  }
-  if (chromeDir) {
-    await rm(chromeDir, { recursive: true, force: true }).catch(async () => {
-      await delay(300);
-      await rm(chromeDir, { recursive: true, force: true }).catch(() => {});
-    });
-  }
+  if (launched) await launched.close();
 }

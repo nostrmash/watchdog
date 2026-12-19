@@ -33,6 +33,20 @@ jobs:
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test:tools
+
+      - name: Install Chrome
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+
+      # Every section at every reference viewport and in both themes, and an
+      # axe-core scan. axe-core is a development dependency of this job only.
+      - name: Operator console layout and accessibility in a browser
+        env:
+          CHROME: ${{ steps.chrome.outputs.chrome-path }}
+        run: sh tests/runtime/dashboard-layout-browser.sh
+
       - run: sh scripts/deploy-gate.test.sh
       - run: sh scripts/verify-production.test.sh
       - run: sh scripts/production-evidence.test.sh

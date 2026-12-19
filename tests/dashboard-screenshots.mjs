@@ -1,382 +1,631 @@
-// Captures dashboard fixture screenshots into artifacts/. It does not print
-// the fixture token and it does not talk to production.
+// Captures the operator console as a reviewable set of screenshots: every
+// section in both themes at 1440 x 900, the states an operator has to be able
+// to tell apart, and every reference viewport. The images and an index go to
+// artifacts/, which is not committed. Each view is captured twice and the two
+// captures must be identical, so a view that depends on the time of day or on
+// an animation fails here. With BEFORE_UI_DIR set to the interface of another
+// commit, the same views are captured from it and the index says which views
+// changed and by how much. It does not print the fixture token and it does
+// not talk to production.
 
-import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { startFixtureServer } from "./dashboard-fixture-server.mjs";
-import { FIXTURE_TOKEN } from "./fixtures/dashboard/states.mjs";
+import {
+  Page,
+  SECTIONS,
+  VIEWPORTS,
+  delay,
+  launchChrome,
+  openPage,
+  redact,
+  settle,
+} from "./support/dashboard-harness.mjs";
 
-const chromeBin = process.env.CHROME;
 const outDir = process.env.SCREENSHOT_DIR || "artifacts/dashboard-visual";
+const beforeDir = process.env.BEFORE_UI_DIR || "";
+const only = process.env.ONLY || "";
 
-class Browser {
-  constructor(socket) {
-    this.socket = socket;
-    this.next = 1;
-    this.pending = new Map();
-    socket.addEventListener("message", (event) => {
-      const message = JSON.parse(event.data);
-      if (!message.id || !this.pending.has(message.id)) return;
-      const { resolve, reject } = this.pending.get(message.id);
-      this.pending.delete(message.id);
-      if (message.error) reject(new Error(message.error.message));
-      else resolve(message.result || {});
-    });
-  }
+const OPEN = "/v1/incidents?status=open";
+const CLOSED = "/v1/incidents?status=closed";
+const SETTINGS = ["services", "alerts", "credentials", "installation", "history"];
+const DESKTOP = [1440, 900];
 
-  send(method, params = {}, sessionId) {
-    const id = this.next++;
-    const payload = { id, method, params };
-    if (sessionId) payload.sessionId = sessionId;
-    this.socket.send(JSON.stringify(payload));
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-    });
-  }
+const click = (key) => `document.querySelector('[data-key="${key}"]').click()`;
+
+async function press(page, key) {
+  await page.wait(`document.querySelector('[data-key="${key}"]') !== null`, 8000);
+  await page.eval(click(key));
+  await settle(page);
 }
 
-class Page {
-  constructor(browser, sessionId) {
-    this.browser = browser;
-    this.sessionId = sessionId;
-  }
+/* Holds what was read, then fails the named routes and refreshes, so the
+   page shows values it can no longer confirm. */
+function thenFail(fixture, routes) {
+  return async (page, server) => {
+    server.setFixture(fixture, { fail: routes });
+    await press(page, "refresh");
+  };
+}
 
-  send(method, params) {
-    return this.browser.send(method, params || {}, this.sessionId);
-  }
+function views() {
+  const list = [];
+  const add = (group, id, view) =>
+    list.push({ group, id, viewport: DESKTOP, theme: "light", ...view });
 
-  async eval(expression) {
-    const result = await this.send("Runtime.evaluate", {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    if (result.exceptionDetails) throw new Error(result.exceptionDetails.text || "page error");
-    return result.result ? result.result.value : undefined;
-  }
-
-  async wait(expression, timeout = 20000) {
-    const deadline = Date.now() + timeout;
-    while (Date.now() < deadline) {
-      try {
-        if (await this.eval("Boolean(" + expression + ")")) return;
-      } catch {
-        /* still loading */
-      }
-      await delay(120);
+  /* Every section and every part of Settings, in both themes. */
+  for (const theme of ["light", "dark"]) {
+    for (const section of SECTIONS) {
+      if (section === "settings") continue;
+      add("Sections", section + "-" + theme, {
+        page: section,
+        fixture: "healthy",
+        hash: section,
+        theme,
+      });
     }
-    const text = await this.eval(
-      "document.getElementById('app') ? document.getElementById('app').textContent.slice(0, 400) : ''",
-    ).catch(() => "");
-    throw new Error("timed out waiting for " + expression + " :: " + text);
+    for (const part of SETTINGS) {
+      add("Sections", "settings-" + part + "-" + theme, {
+        page: "settings/" + part,
+        fixture: "healthy",
+        hash: "settings/" + part,
+        theme,
+      });
+    }
   }
+
+  /* The states an operator has to be able to tell apart. */
+  for (const theme of ["light", "dark"]) {
+    add("States", "signin-" + theme, {
+      page: "sign-in",
+      fixture: "healthy",
+      theme,
+      signedIn: false,
+      wait: `document.querySelector('input[name="token"]') !== null`,
+      state: "signed out",
+    });
+    add("States", "critical-overview-" + theme, {
+      page: "overview",
+      fixture: "critical",
+      theme,
+      state: "a monitor is down with an open critical incident",
+    });
+    add("States", "attention-overview-" + theme, {
+      page: "overview",
+      fixture: "attention-matrix",
+      theme,
+      state: "every kind of attention row, in order",
+    });
+    add("States", "critical-incidents-" + theme, {
+      page: "incidents",
+      fixture: "critical",
+      hash: "incidents",
+      theme,
+      state: "open incident and timeline",
+    });
+    add("States", "delivery-notifications-" + theme, {
+      page: "notifications",
+      fixture: "delivery-matrix",
+      hash: "notifications",
+      theme,
+      state: "queued, retrying, failed, accepted and dismissed alerts",
+    });
+    add("States", "stale-incidents-overview-" + theme, {
+      page: "overview",
+      fixture: "critical",
+      theme,
+      prepare: thenFail("critical", [OPEN, CLOSED]),
+      state: "incident list last known, the latest read failed",
+    });
+  }
+  add("States", "loading", {
+    page: "overview",
+    fixture: "healthy",
+    options: { delay: 4000 },
+    wait: `document.getElementById("app").textContent.includes("Loading dashboard")`,
+    state: "first read in flight",
+  });
+  add("States", "boot-failed", {
+    page: "overview",
+    fixture: "healthy",
+    theme: "dark",
+    options: { fail: ["/v1/monitors"] },
+    wait: `document.querySelector('[data-key="refresh"]') !== null`,
+    state: "first read failed, session kept",
+  });
+  add("States", "incidents-unavailable-overview", {
+    page: "overview",
+    fixture: "healthy",
+    options: { fail: [OPEN, CLOSED] },
+    state: "incident list never read",
+  });
+  add("States", "incidents-unavailable", {
+    page: "incidents",
+    fixture: "healthy",
+    hash: "incidents",
+    theme: "dark",
+    options: { fail: [OPEN, CLOSED] },
+    state: "incident list never read",
+  });
+  add("States", "stale-incidents", {
+    page: "incidents",
+    fixture: "critical",
+    hash: "incidents",
+    prepare: thenFail("critical", [OPEN, CLOSED]),
+    state: "incident list last known, the latest read failed",
+  });
+  add("States", "incident-history-30d", {
+    page: "incidents",
+    fixture: "incident-history",
+    hash: "incidents",
+    prepare: async (page) => {
+      await page.eval(`(() => {
+        const range = [...document.querySelectorAll("button")].find((node) => /^30 d/.test(node.textContent.trim()));
+        if (range) range.click();
+      })()`);
+      await settle(page);
+    },
+    state: "resolved history cut at its limit, 30-day timeline",
+  });
+  add("States", "delivery-overview", {
+    page: "overview",
+    fixture: "delivery-matrix",
+    theme: "dark",
+    state: "terminal delivery failures",
+  });
+  add("States", "delivery-partial-overview", {
+    page: "overview",
+    fixture: "delivery-matrix",
+    options: { fail: ["/v1/outbox/failed"] },
+    state: "failure totals unavailable, attempts current",
+  });
+  add("States", "delivery-unavailable-notifications", {
+    page: "notifications",
+    fixture: "delivery-matrix",
+    hash: "notifications",
+    theme: "dark",
+    options: { fail: ["/v1/outbox/failed", "/v1/outbox/evidence"] },
+    state: "no delivery evidence could be read",
+  });
+  add("States", "delivery-detail", {
+    page: "notifications",
+    fixture: "delivery-matrix",
+    hash: "notifications",
+    prepare: async (page) => {
+      await page.eval(`document.querySelector('[data-key^="delivery-toggle:"]').click()`);
+      await settle(page);
+    },
+    state: "one alert opened",
+  });
+  add("States", "monitor-detail-partial-history", {
+    page: "monitors",
+    fixture: "partial-history",
+    hash: "monitors/sfs-web",
+    theme: "dark",
+    wait: `document.querySelector('[data-key="detail:sfs-web"] svg') !== null`,
+    state: "detail with 12 of 90 days recorded",
+  });
+  add("States", "monitors-missing-history", {
+    page: "monitors",
+    fixture: "missing-history",
+    hash: "monitors",
+    state: "no daily history stored",
+  });
+  add("States", "monitors-paused", {
+    page: "monitors",
+    fixture: "paused",
+    hash: "monitors",
+    theme: "dark",
+    state: "paused and maintenance",
+  });
+  add("States", "monitors-long-names", {
+    page: "monitors",
+    fixture: "long-names",
+    hash: "monitors",
+    state: "long names",
+  });
+  add("States", "monitors-large-inventory", {
+    page: "monitors",
+    fixture: "large-inventory",
+    hash: "monitors",
+    theme: "dark",
+    state: "large inventory",
+  });
+  add("States", "security-coverage-gap", {
+    page: "security",
+    fixture: "coverage-gap",
+    hash: "security",
+    state: "coverage gap",
+  });
+  add("States", "security-many-findings", {
+    page: "security",
+    fixture: "many-findings",
+    hash: "security",
+    theme: "dark",
+    state: "many services with partial coverage",
+  });
+  add("States", "system-partial", {
+    page: "system",
+    fixture: "healthy",
+    hash: "system",
+    options: { fail: ["/v1/status/transports", "/v1/diagnostics/monitors"] },
+    state: "transport and heartbeat evidence unavailable",
+  });
+  add("States", "system-policy-violation", {
+    page: "system",
+    fixture: "healthy",
+    hash: "system",
+    theme: "dark",
+    prepare: async (page) => {
+      await page.eval(`(() => {
+        const script = document.createElement("script");
+        script.textContent = "void 0";
+        document.head.appendChild(script);
+      })()`);
+      await delay(150);
+      await press(page, "refresh");
+    },
+    state: "an injected inline script was blocked",
+  });
+  add("States", "alerts-readiness", {
+    page: "settings/alerts",
+    fixture: "readiness",
+    hash: "settings/alerts",
+    wait: `document.querySelector('[data-key^="channel:"]') !== null && !document.getElementById("app").textContent.includes("Loading")`,
+    state: "ready, not ready, not configured and unable to verify",
+  });
+  add("States", "alerts-readiness-loading", {
+    page: "settings/alerts",
+    fixture: "readiness",
+    hash: "settings/alerts",
+    theme: "dark",
+    options: { delay: { "/v1/operator/onboarding": 6000 } },
+    wait: `document.querySelector('[data-key^="channel:"]') !== null`,
+    settle: false,
+    state: "readiness still loading",
+  });
+  add("States", "alerts-disabled", {
+    page: "settings/alerts",
+    fixture: "notifications",
+    hash: "settings/alerts",
+    wait: `document.querySelector('[data-key^="channel:"]') !== null && !document.getElementById("app").textContent.includes("Loading")`,
+    state: "alerts turned off for the installation",
+  });
+  add("States", "route-form", {
+    page: "settings/alerts",
+    fixture: "healthy",
+    hash: "settings/alerts",
+    theme: "dark",
+    prepare: (page) => press(page, "route:nostrmash"),
+    state: "editing a route",
+  });
+  add("States", "monitor-form", {
+    page: "settings/services",
+    fixture: "healthy",
+    hash: "settings/services",
+    prepare: (page) => press(page, "edit:sfs-web"),
+    state: "editing a monitor",
+  });
+  add("States", "settings-no-seal-key", {
+    page: "settings/services",
+    fixture: "healthy",
+    hash: "settings/services",
+    options: { refuse: { "/v1/operator/": [409, "seal_unconfigured"] } },
+    state: "server without a catalog seal key",
+  });
+  add("States", "settings-new-install", {
+    page: "settings/alerts",
+    fixture: "new-install",
+    hash: "settings/alerts",
+    theme: "dark",
+    wait: `document.querySelector('[data-key^="channel:"]') !== null && !document.getElementById("app").textContent.includes("Loading")`,
+    state: "nothing saved yet",
+  });
+  add("States", "confirm-dialog", {
+    page: "notifications",
+    fixture: "delivery-matrix",
+    hash: "notifications",
+    prepare: async (page) => {
+      await page.eval(click("dismiss-old"));
+      await page.wait(
+        `document.getElementById("confirm-dialog") && document.getElementById("confirm-dialog").open`,
+      );
+    },
+    fullPage: false,
+    state: "confirmation before a consequential action",
+  });
+  add("States", "nav-collapsed", {
+    page: "overview",
+    fixture: "attention-matrix",
+    theme: "dark",
+    prepare: (page) => press(page, "collapse"),
+    state: "navigation collapsed",
+  });
+  add("States", "empty", { page: "overview", fixture: "empty", state: "no monitor configured" });
+  add("States", "read-token", {
+    page: "overview",
+    fixture: "read-only",
+    theme: "dark",
+    state: "signed in with the read token",
+  });
+
+  /* Every reference viewport. The narrowest two are shown in both themes. */
+  for (const viewport of VIEWPORTS) {
+    const [width, height] = viewport;
+    if (width === 1440) continue;
+    const themes = width <= 768 ? ["light", "dark"] : ["light"];
+    for (const theme of themes) {
+      for (const section of SECTIONS) {
+        add("Viewports", section + "-" + theme + "-" + width, {
+          page: section,
+          fixture: "delivery-matrix",
+          hash: section === "settings" ? "settings/alerts" : section,
+          theme,
+          viewport: [width, height],
+          state: "delivery failures and an open incident",
+        });
+      }
+    }
+  }
+  return list.filter((view) => !only || (view.group + " " + view.id).includes(only));
 }
 
-async function launchChrome() {
-  const chromeDir = await mkdtemp(join(tmpdir(), "watchdog-shots-"));
-  const debug = await new Promise((resolve, reject) => {
-    const probe = spawn("python3", [
-      "-c",
-      'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()',
-    ]);
-    let out = "";
-    probe.stdout.on("data", (chunk) => {
-      out += chunk.toString();
+/* One view on one interface. Returns the image, or why there is none. */
+async function capture(launched, server, view) {
+  server.setFixture(view.fixture, view.options || {});
+  const errors = [];
+  let page = null;
+  try {
+    page = await openPage(launched, server.url + "/dashboard#" + (view.hash || "overview"), {
+      signedIn: view.signedIn !== false,
+      theme: view.theme,
+      viewport: view.viewport,
+      beforeNavigate: (opened) =>
+        opened.on((method, params) => {
+          if (method === "Runtime.exceptionThrown") {
+            const detail = params.exceptionDetails;
+            errors.push((detail.exception && detail.exception.description) || detail.text);
+          }
+        }),
     });
-    probe.on("close", (code) =>
-      code === 0 ? resolve(out.trim()) : reject(new Error("no debug port")),
+    if (view.wait) await page.wait(view.wait, 10000);
+    else await page.wait(`document.querySelector(".shell") !== null`, 10000);
+    if (view.settle !== false && !(view.options && view.options.delay)) await settle(page);
+    if (view.prepare) await view.prepare(page, server);
+    const [width, height] = view.viewport;
+    const full = await page.eval(
+      "Math.max(document.documentElement.scrollHeight, document.body.scrollHeight)",
     );
-  });
-  const chrome = spawn(
-    chromeBin,
-    [
-      "--headless=new",
-      "--disable-gpu",
-      "--no-sandbox",
-      "--disable-dev-shm-usage",
-      "--hide-scrollbars",
-      "--remote-debugging-port=" + debug,
-      "--remote-allow-origins=*",
-      "--user-data-dir=" + chromeDir,
-      "about:blank",
-    ],
-    { stdio: "ignore" },
-  );
-  const deadline = Date.now() + 20000;
-  let version;
-  while (Date.now() < deadline) {
-    try {
-      const response = await globalThis.fetch("http://127.0.0.1:" + debug + "/json/version");
-      if (response.ok) {
-        version = await response.json();
-        break;
-      }
-    } catch {
-      /* starting */
+    const tall = view.fullPage !== false && full > height;
+    if (tall) {
+      await page.send("Emulation.setDeviceMetricsOverride", {
+        width,
+        height: Math.min(full, 6000),
+        deviceScaleFactor: 1,
+        mobile: width < 700,
+      });
     }
-    await delay(120);
+    /* A blinking caret is the one thing on the page that moves. */
+    await page.eval(`(() => {
+      for (const node of document.querySelectorAll("input, textarea")) node.style.caretColor = "transparent";
+    })()`);
+    await page.eval(
+      "new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))",
+    );
+    await delay(80);
+    const first = await page.screenshot();
+    await delay(150);
+    const second = await page.screenshot();
+    const facts = await page.eval(`({
+      overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      policy: Array.isArray(document.watchdogCsp) ? document.watchdogCsp.length : 0,
+    })`);
+    return {
+      image: second,
+      stable: first.equals(second),
+      height: tall ? Math.min(full, 6000) : height,
+      overflow: facts.overflow,
+      policy: facts.policy,
+      errors,
+    };
+  } catch (error) {
+    return {
+      image: null,
+      problem: redact(error.message || error)
+        .split("\n")[0]
+        .slice(0, 200),
+      errors,
+    };
+  } finally {
+    if (page) await page.send("Page.close").catch(() => {});
   }
-  if (!version) throw new Error("Chrome did not open a debugging port");
-  const socket = new globalThis.WebSocket(version.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => {
-    socket.addEventListener("open", resolve);
-    socket.addEventListener("error", () => reject(new Error("Chrome debugging socket failed")));
-  });
-  return { chrome, chromeDir, browser: new Browser(socket) };
 }
 
-async function openPage(browser, url) {
-  const created = await browser.send("Target.createTarget", { url: "about:blank" });
-  const attached = await browser.send("Target.attachToTarget", {
+/* The share of pixels that differ between two images, counted in a blank
+   page of the same browser so no image library is needed. */
+async function difference(blank, before, after) {
+  return blank.eval(`(async () => {
+    const load = (data) => new Promise((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error("image did not load"));
+      image.src = "data:image/png;base64," + data;
+    });
+    const [a, b] = await Promise.all([load(${JSON.stringify(before.toString("base64"))}), load(${JSON.stringify(after.toString("base64"))})]);
+    const width = Math.max(a.width, b.width);
+    const height = Math.max(a.height, b.height);
+    const pixels = (image) => {
+      const canvas = new OffscreenCanvas(width, height);
+      const context = canvas.getContext("2d");
+      context.drawImage(image, 0, 0);
+      return context.getImageData(0, 0, width, height).data;
+    };
+    const left = pixels(a);
+    const right = pixels(b);
+    let changed = 0;
+    for (let index = 0; index < left.length; index += 4) {
+      if (left[index] !== right[index] || left[index + 1] !== right[index + 1] || left[index + 2] !== right[index + 2] || left[index + 3] !== right[index + 3]) changed += 1;
+    }
+    return { changed: changed / (width * height), sameSize: a.width === b.width && a.height === b.height };
+  })()`);
+}
+
+function git(args) {
+  try {
+    return execFileSync("git", args, { encoding: "utf8" }).trim();
+  } catch {
+    return "";
+  }
+}
+
+const escape = (text) =>
+  String(text).replace(
+    /[&<>"]/g,
+    (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[char],
+  );
+
+function indexHtml(index) {
+  const rows = (group) =>
+    index.views
+      .filter((view) => view.group === group)
+      .map((view) => {
+        const image = (file, label) =>
+          file
+            ? `<a href="${escape(file)}"><img loading="lazy" src="${escape(file)}" alt="${escape(label + ": " + view.id)}"></a>`
+            : `<p class="none">${escape(label)}: not captured</p>`;
+        const change =
+          view.changed === null || view.changed === undefined
+            ? ""
+            : view.changed === 0
+              ? "unchanged"
+              : (view.changed * 100).toFixed(1) +
+                "% of pixels differ" +
+                (view.sameSize ? "" : ", size differs");
+        return `<tr>
+<td><strong>${escape(view.id)}</strong><br>${escape(view.page)}<br>${escape(view.theme)} &middot; ${view.viewport[0]} &times; ${view.viewport[1]}${view.height > view.viewport[1] ? " (full page, " + view.height + " px)" : ""}<br>fixture ${escape(view.fixture)}${view.state ? "<br>" + escape(view.state) : ""}${change ? "<br>" + escape(change) : ""}${view.problem ? '<br><span class="bad">' + escape(view.problem) + "</span>" : ""}</td>
+${index.before ? "<td>" + image(view.before, "before") + "</td>" : ""}
+<td>${image(view.file, "after")}</td>
+</tr>`;
+      })
+      .join("\n");
+  const groups = [...new Set(index.views.map((view) => view.group))];
+  return `<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Watchdog console screenshots</title>
+<style>
+body { font: 14px/1.5 system-ui, sans-serif; margin: 24px; color: #191918; background: #f4f3ee; }
+table { border-collapse: collapse; width: 100%; }
+td { vertical-align: top; padding: 12px; border-top: 1px solid #cfcdc4; }
+td:first-child { width: 260px; }
+img { max-width: 100%; max-height: 520px; border: 1px solid #cfcdc4; }
+.bad { color: #a4261d; }
+.none { color: #6b6a64; }
+</style>
+<h1>Watchdog console screenshots</h1>
+<p>Commit ${escape(index.commit || "unknown")}${index.dirty ? " with uncommitted changes" : ""}. ${index.views.length} views. ${escape(index.browser)}. Fixed clock ${escape(index.clock)}, UTC, en-US, reduced motion.${index.before ? " Before: " + escape(index.before) + "." : ""}</p>
+${groups.map((group) => `<h2>${escape(group)}</h2>\n<table>\n${rows(group)}\n</table>`).join("\n")}
+</html>
+`;
+}
+
+let launched = null;
+const servers = [];
+try {
+  if (!process.env.CHROME) throw new Error("CHROME is required");
+  await rm(outDir, { recursive: true, force: true });
+  await mkdir(join(outDir, "after"), { recursive: true });
+  if (beforeDir) await mkdir(join(outDir, "before"), { recursive: true });
+  const after = await startFixtureServer({
+    fixture: "healthy",
+    uiDir: process.env.WATCHDOG_UI_DIR || "",
+  });
+  servers.push(after);
+  const before = beforeDir
+    ? await startFixtureServer({ fixture: "healthy", uiDir: beforeDir })
+    : null;
+  if (before) servers.push(before);
+  launched = await launchChrome();
+  const created = await launched.browser.send("Target.createTarget", { url: "about:blank" });
+  const attached = await launched.browser.send("Target.attachToTarget", {
     targetId: created.targetId,
     flatten: true,
   });
-  const page = new Page(browser, attached.sessionId);
-  await page.send("Page.enable");
-  await page.send("Runtime.enable");
-  await page.send("Page.navigate", { url });
-  await page.wait(
-    `document.getElementById("app") && document.getElementById("app").childElementCount > 0`,
+  const blank = new Page(launched.browser, attached.sessionId);
+  await blank.send("Runtime.enable");
+
+  const index = {
+    commit: git(["rev-parse", "HEAD"]),
+    dirty: git(["status", "--porcelain", "--", "crates/watchdog-engine/src/ui", "tests"]) !== "",
+    before: beforeDir ? process.env.BEFORE_LABEL || beforeDir : "",
+    browser: launched.version,
+    clock: "2026-12-19T12:00:00Z",
+    views: [],
+  };
+  const problems = [];
+  for (const view of views()) {
+    const shot = await capture(launched, after, view);
+    const entry = {
+      id: view.id,
+      group: view.group,
+      page: view.page,
+      theme: view.theme,
+      viewport: view.viewport,
+      fixture: view.fixture,
+      state: view.state || "",
+      file: null,
+      height: shot.height || view.viewport[1],
+      before: null,
+      changed: null,
+    };
+    if (shot.image) {
+      entry.file = "after/" + view.id + ".png";
+      await writeFile(join(outDir, entry.file), shot.image);
+      if (!shot.stable) problems.push(view.id + ": two captures differ");
+      if (shot.overflow > 1) problems.push(view.id + ": " + shot.overflow + " px too wide");
+      if (shot.policy > 0 && view.id !== "system-policy-violation")
+        problems.push(view.id + ": a policy violation was recorded");
+      if (shot.errors.length) problems.push(view.id + ": the page threw: " + shot.errors[0]);
+    } else {
+      entry.problem = shot.problem;
+      problems.push(view.id + ": " + shot.problem);
+    }
+    if (before) {
+      const old = await capture(launched, before, view);
+      if (old.image) {
+        entry.before = "before/" + view.id + ".png";
+        await writeFile(join(outDir, entry.before), old.image);
+        if (shot.image) {
+          const result = await difference(blank, old.image, shot.image);
+          entry.changed = result.changed;
+          entry.sameSize = result.sameSize;
+        }
+      }
+    }
+    index.views.push(entry);
+  }
+  await writeFile(join(outDir, "index.json"), JSON.stringify(index, null, 2) + "\n");
+  await writeFile(join(outDir, "index.html"), indexHtml(index));
+  const changed = index.views.filter((view) => view.changed).length;
+  process.stdout.write(
+    "dashboard-screenshots: " +
+      index.views.filter((view) => view.file).length +
+      " of " +
+      index.views.length +
+      " views captured in " +
+      outDir +
+      (before ? ", " + changed + " differ from before" : "") +
+      "\n",
   );
-  return page;
-}
-
-async function signIn(page) {
-  await page.wait(`document.querySelector('input[name="token"]')`);
-  await page.eval(`(() => {
-    const input = document.querySelector('input[name="token"]');
-    const button = document.querySelector('form button[type="submit"]');
-    input.value = ${JSON.stringify(FIXTURE_TOKEN)};
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    button.click();
-  })()`);
-  await page.wait(`document.querySelector(".shell") !== null`, 30000);
-  await page.wait(`document.querySelector(".banner") !== null`, 30000);
-}
-
-async function shot(page, name) {
-  const image = await page.send("Page.captureScreenshot", { format: "png", fromSurface: true });
-  await writeFile(join(outDir, name + ".png"), Buffer.from(image.data, "base64"));
-}
-
-async function setViewport(page, width, height) {
-  await page.send("Emulation.setDeviceMetricsOverride", {
-    width,
-    height,
-    deviceScaleFactor: 1,
-    mobile: width < 700,
-  });
-}
-
-async function setTheme(page, theme) {
-  await page.eval(`document.querySelector('[data-key="theme:${theme}"]').click()`);
-  await page.wait(`document.documentElement.getAttribute("data-theme") === "${theme}"`);
-}
-
-async function go(page, hash) {
-  await page.eval(`document.querySelector('nav a[href="#${hash}"]').click()`);
-  await page.wait(`location.hash.indexOf("${hash}") !== -1`);
-  await delay(150);
-}
-
-async function collapseDetails(page) {
-  await page.eval(`(() => {
-    for (const open of document.querySelectorAll('[aria-expanded="true"]')) open.click();
-  })()`);
-  await delay(120);
-}
-
-const SECTIONS = [
-  "overview",
-  "monitors",
-  "incidents",
-  "security",
-  "notifications",
-  "system",
-  "settings",
-];
-
-let launched = null;
-let fixture = null;
-try {
-  if (!chromeBin) throw new Error("CHROME is required");
-  await mkdir(outDir, { recursive: true });
-  fixture = await startFixtureServer({ fixture: "healthy" });
-  launched = await launchChrome();
-  const page = await openPage(launched.browser, fixture.url + "/dashboard");
-  await setViewport(page, 1440, 900);
-  await shot(page, "signin-light-1440");
-  await signIn(page);
-
-  fixture.setFixture("healthy", "", 1500);
-  await page.send("Page.reload");
-  await page.wait(`document.body.textContent.indexOf("Loading dashboard") !== -1`);
-  await shot(page, "loading-overview-light-1440");
-  await page.wait(`document.querySelector(".banner") !== null`, 30000);
-  fixture.setFixture("healthy");
-  await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
-  await delay(300);
-
-  for (const theme of ["light", "dark"]) {
-    await setTheme(page, theme);
-    fixture.setFixture("healthy");
-    await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
-    await delay(300);
-    await go(page, "overview");
-    await page.wait(`document.querySelector(".banner") !== null`);
-    for (const section of SECTIONS) {
-      await go(page, section);
-      await shot(page, "healthy-" + section + "-" + theme + "-1440");
-    }
+  if (problems.length) {
+    process.stdout.write(problems.map((problem) => "FAIL " + problem).join("\n") + "\n");
+    process.exitCode = 1;
   }
-
-  const states = [
-    ["critical", "overview"],
-    ["critical", "incidents"],
-    ["coverage-gap", "security"],
-    ["coverage-gap", "overview"],
-    ["stale", "overview"],
-    ["partial-history", "monitors"],
-    ["notifications", "notifications"],
-    ["recovered-open", "incidents"],
-    ["paused", "monitors"],
-    ["long-names", "monitors"],
-    ["empty", "overview"],
-  ];
-  await setTheme(page, "dark");
-  for (const [name, section] of states) {
-    fixture.setFixture(name);
-    await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
-    await delay(400);
-    await go(page, section);
-    await shot(page, name + "-" + section + "-dark-1440");
-  }
-
-  fixture.setFixture("partial-history");
-  await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
-  await go(page, "monitors");
-  await page.eval(`document.querySelector('[data-key="toggle:sfs-web"]').click()`);
-  await page.wait(`document.querySelector("tr.detail") !== null`);
-  await shot(page, "partial-history-monitor-detail-dark-1440");
-
-  fixture.setFixture("notifications");
-  await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
-  await go(page, "notifications");
-  await page.eval(`(() => {
-    const button = [...document.querySelectorAll("button")].find((node) => node.textContent === "Details");
-    if (button) button.click();
-  })()`);
-  await delay(150);
-  await shot(page, "notifications-evidence-dark-1440");
-  await collapseDetails(page);
-  fixture.setFixture("missing-history");
-  await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
-  await delay(300);
-  await go(page, "monitors");
-  await collapseDetails(page);
-  await shot(page, "missing-history-monitors-dark-1440");
-
-  fixture.setFixture("many-findings");
-  await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
-  await delay(300);
-  await go(page, "overview");
-  await shot(page, "many-findings-overview-dark-1440");
-  await go(page, "security");
-  await shot(page, "many-findings-security-dark-1440");
-
-  fixture.setFixture("healthy");
-  await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
-  await delay(300);
-  fixture.setFixture("healthy", "/v1/monitors");
-  await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
-  await delay(400);
-  await go(page, "overview");
-  await shot(page, "failed-refresh-overview-dark-1440");
-  fixture.setFixture("healthy");
-  await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
-  await delay(300);
-  fixture.setFixture("healthy", "*");
-  await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
-  await delay(400);
-  await go(page, "overview");
-  await shot(page, "error-overview-dark-1440");
-  fixture.setFixture("healthy");
-  await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
-  await delay(300);
-
-  fixture.setFixture("many-monitors");
-  await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
-  await delay(400);
-  await go(page, "monitors");
-  await shot(page, "many-monitors-monitors-dark-1440");
-
-  fixture.setFixture("healthy");
-  await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
-  await delay(300);
-  await go(page, "settings");
-  for (const section of ["alerts", "credentials", "installation", "history"]) {
-    await page.eval(`location.hash = "settings/${section}"`);
-    await delay(200);
-    await shot(page, "healthy-settings-" + section + "-dark-1440");
-  }
-  await page.eval(`document.querySelector('[data-key="collapse"]').click()`);
-  await delay(150);
-  await go(page, "overview");
-  await shot(page, "healthy-overview-collapsed-dark-1440");
-  await page.eval(`document.querySelector('[data-key="collapse"]').click()`);
-
-  await go(page, "monitors");
-  await collapseDetails(page);
-  await setTheme(page, "light");
-  for (const [width, height, label] of [
-    [1920, 1080, "1920"],
-    [1280, 800, "1280"],
-    [1024, 768, "1024"],
-    [768, 1024, "768"],
-    [390, 844, "390"],
-  ]) {
-    fixture.setFixture("critical");
-    await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
-    await collapseDetails(page);
-    await setViewport(page, width, height);
-    const sections = width <= 1024 ? SECTIONS : ["overview", "monitors", "notifications"];
-    for (const section of sections) {
-      await go(page, section);
-      if (section === "monitors") await collapseDetails(page);
-      await shot(page, "critical-" + section + "-light-" + label);
-    }
-    if (width === 390) {
-      fixture.setFixture("notifications");
-      await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
-      await delay(300);
-      await go(page, "notifications");
-      await shot(page, "notifications-notifications-light-390");
-    }
-  }
-
-  await setViewport(page, 1440, 900);
-  await page.eval(
-    `document.querySelector('button') && [...document.querySelectorAll("button")].find((node) => node.textContent === "Sign out").click()`,
-  );
-  await page.wait(`document.querySelector('input[name="token"]')`);
-  await setTheme(page, "dark");
-  await shot(page, "signin-dark-1440");
-
-  process.stdout.write("dashboard-screenshots-ok " + outDir + "\n");
 } catch (error) {
-  console.error(String(error).split(FIXTURE_TOKEN).join("[redacted]"));
+  console.error(redact(error));
   process.exitCode = 1;
 } finally {
-  if (launched && launched.chrome) {
-    try {
-      launched.chrome.kill("SIGKILL");
-    } catch {
-      /* Chrome has already exited. */
-    }
-    await rm(launched.chromeDir, { recursive: true, force: true }).catch(() => {});
-  }
-  if (fixture && fixture.server) fixture.server.close();
+  if (launched) await launched.close();
+  for (const server of servers) server.server.close();
 }

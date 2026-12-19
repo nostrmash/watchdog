@@ -1,6 +1,8 @@
 (() => {
   "use strict";
 
+  const logic = document.watchdogLogic;
+  const { duration, ago, countPhrase } = logic;
   const DAY = 86400000;
   const TOKEN_KEY = "watchdog.token";
   const view = document.body.dataset.view;
@@ -21,7 +23,7 @@
         }
       } else next[name] = source[name];
     }
-    for (const child of children.flat()) {
+    for (const child of children.flat(Infinity)) {
       if (child === null || child === undefined || child === false) continue;
       kids.push(child);
     }
@@ -75,7 +77,7 @@
         node.removeEventListener(name.slice(2), old[name]);
       } else if (name === "disabled") node.disabled = false;
       else if (name === "checked") node.checked = false;
-      else if (name !== "key" && name !== "value") node.removeAttribute(name);
+      else if (name !== "key" && name !== "value" && name !== "ref") node.removeAttribute(name);
     }
     for (const name of Object.keys(old)) {
       if (name.startsWith("on") && typeof old[name] === "function" && props[name] !== old[name]) {
@@ -85,6 +87,10 @@
     for (const name of Object.keys(props)) {
       const value = props[name];
       if (name === "key" || name === "value") continue;
+      if (name === "ref") {
+        if (typeof value === "function") value(node);
+        continue;
+      }
       if (name.startsWith("on")) {
         if (typeof value === "function" && value !== old[name]) {
           node.addEventListener(name.slice(2), value);
@@ -160,7 +166,7 @@
 
   function replace(parent, ...children) {
     const next = [];
-    for (const child of children.flat()) {
+    for (const child of children.flat(Infinity)) {
       if (child !== null && child !== undefined && child !== false) next.push(child);
     }
     patchChildren(parent, next);
@@ -171,31 +177,14 @@
     return (Math.floor(ratio * 10000 + 1e-6) / 100).toFixed(2) + "%";
   }
 
-  function duration(ms) {
-    const seconds = Math.max(0, Math.round(ms / 1000));
-    if (seconds < 60) return seconds + " s";
-    const minutes = Math.floor(seconds / 60);
-    if (minutes < 60) return minutes + " min";
-    const hours = Math.floor(minutes / 60);
-    const spareMinutes = minutes % 60;
-    if (hours < 48) return spareMinutes ? hours + " h " + spareMinutes + " min" : hours + " h";
-    const days = Math.floor(hours / 24);
-    const spareHours = hours % 24;
-    return spareHours ? days + " d " + spareHours + " h" : days + " d";
-  }
-
-  function countPhrase(count, one, many) {
-    return count + " " + (count === 1 ? one : many);
-  }
-
-  function ago(at, now) {
-    if (typeof at !== "number") return "never";
-    const age = now - at;
-    return age < 5000 ? "just now" : duration(age) + " ago";
-  }
-
+  /* Local time without seconds. The year appears only when it is not this year. */
   function clock(at) {
-    return typeof at === "number" ? new Date(at).toLocaleString() : "\u2014";
+    if (typeof at !== "number") return "\u2014";
+    const date = new Date(at);
+    const options = { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" };
+    options.hourCycle = "h23";
+    if (date.getFullYear() !== new Date().getFullYear()) options.year = "numeric";
+    return date.toLocaleString(undefined, options);
   }
 
   function utcDate(at) {
@@ -212,49 +201,6 @@
 
   /* The SVG namespace is an identifier. The page does not request it. */
   const SVG = "htt" + "p://www.w3.org/2000/svg";
-  const TRANSPORT_WORD = {
-    published: "published",
-    push_trigger_accepted: "push trigger accepted by relay",
-    failed: "failed",
-    dead_letter: "failed",
-    queued: "queued",
-    retrying: "retrying",
-    relay_accepted: "accepted by relay",
-    not_submitted: "not submitted",
-    prepared: "prepared",
-    accepted_pending: "accepted, pending",
-    rejected: "rejected",
-    completion_unknown: "completion unknown",
-    unknown: "unknown",
-    not_required: "not required",
-    not_attempted: "not attempted",
-    token_unavailable: "push token unavailable",
-    pending: "pending",
-    publication_attempted: "publication attempted",
-    expired: "expired",
-    unobservable: "unobservable",
-    terminal_failure: "terminal failure",
-  };
-
-  function wordLabel(word) {
-    return TRANSPORT_WORD[word] || word;
-  }
-
-  function deliveryWords(words, fallback) {
-    const seen = {};
-    const labels = [];
-    for (const word of words || []) {
-      const label = wordLabel(word);
-      const key = String(label).toLowerCase();
-      if (seen[key]) continue;
-      seen[key] = true;
-      labels.push(label.charAt(0).toUpperCase() + label.slice(1));
-    }
-    if (labels.length) return labels.join(", ");
-    const text = fallback || "unknown";
-    return text.charAt(0).toUpperCase() + text.slice(1);
-  }
-
   const CHECK_TYPES = [
     ["http", "HTTPS", "Fetches an HTTPS URL and checks the status."],
     ["http_json", "HTTPS JSON", "Fetches HTTPS and checks one JSON field."],
@@ -359,206 +305,170 @@
     return node;
   }
 
-  function latencyChart(checks) {
-    const points = checks.filter((check) => typeof check.latencyMs === "number").reverse();
-    if (points.length < 2) return null;
-    const width = 640;
-    const height = 128;
-    const padX = 44;
-    const padY = 18;
-    const axis = 22;
-    const peak = Math.max.apply(
-      null,
-      points.map((check) => check.latencyMs),
-    );
-    const plotHeight = height - padY - axis;
-    const coords = points
-      .map((check, index) => {
-        const x = padX + (index / (points.length - 1)) * (width - padX - 8);
-        const y = padY + (1 - check.latencyMs / Math.max(peak, 1)) * plotHeight;
-        return x.toFixed(1) + "," + y.toFixed(1);
-      })
-      .join(" ");
-    const first = points[0];
-    const last = points[points.length - 1];
-    return svgEl(
-      "svg",
-      {
-        class: "chart latency-chart",
-        viewBox: "0 0 " + width + " " + height,
-        role: "img",
-        "aria-label":
-          "Individual check latency for the last " +
-          points.length +
-          " samples. Peak " +
-          peak +
-          " ms. This is not an average or percentile.",
-      },
-      svgEl("line", {
-        x1: String(padX),
-        y1: String(padY),
-        x2: String(padX),
-        y2: String(padY + plotHeight),
-        stroke: "var(--border-strong)",
-      }),
-      svgEl("line", {
-        x1: String(padX),
-        y1: String(padY + plotHeight),
-        x2: String(width - 8),
-        y2: String(padY + plotHeight),
-        stroke: "var(--border-strong)",
-      }),
-      svgEl("text", { x: "4", y: String(padY + 4), class: "axis" }, peak + " ms"),
-      svgEl("text", { x: "4", y: String(padY + plotHeight), class: "axis" }, "0"),
-      svgEl("polyline", {
-        points: coords,
-        fill: "none",
-        stroke: "currentColor",
-        "stroke-width": "1.5",
-      }),
-      svgEl(
-        "text",
-        { x: String(padX), y: String(height - 4), class: "axis" },
-        first && typeof first.at === "number" ? utcTime(first.at) : "older",
-      ),
-      svgEl(
-        "text",
-        { x: String(width - 72), y: String(height - 4), class: "axis" },
-        last && typeof last.at === "number" ? utcTime(last.at) : "latest",
-      ),
-    );
-  }
-
-  function uptimeChart(days) {
-    if (!Array.isArray(days) || days.length === 0) return null;
-    const width = 640;
-    const height = 72;
-    const bar = width / days.length;
-    const recorded = days.filter((day) => typeof day.uptime === "number");
-    if (recorded.length === 0) return null;
-    return svgEl(
-      "svg",
-      {
-        class: "chart",
-        viewBox: "0 0 " + width + " " + height,
-        role: "img",
-        "aria-label": "Daily uptime from the history route",
-      },
-      days.map((day, index) => {
-        const missing = typeof day.uptime !== "number";
-        const ratio = missing ? 0 : day.uptime;
-        const barHeight = missing ? 2 : ratio * (height - 8);
-        const fill = missing
-          ? "var(--none)"
-          : ratio >= 1
-            ? "var(--ok)"
-            : ratio >= 0.98
-              ? "var(--warn)"
-              : "var(--bad)";
-        return svgEl("rect", {
-          x: (index * bar + 1).toFixed(1),
-          y: (height - 4 - barHeight).toFixed(1),
-          width: Math.max(bar - 2, 1).toFixed(1),
-          height: Math.max(barHeight, ratio > 0 ? 1 : 0).toFixed(1),
-          fill: fill,
-        });
-      }),
-    );
-  }
-
   function dayClass(ratio) {
     if (typeof ratio !== "number") return "";
     if (ratio >= 1) return "ok";
     return ratio >= 0.98 ? "warn" : "bad";
   }
 
-  function bars(firstDay, daily) {
+  /* Lets a pointer or the arrow keys walk the `count` steps of a chart. The
+     step under the cursor is described in the chart's readout line, so the
+     chart needs no tab stop per data point. */
+  function scrub(count, describe, rest) {
+    const show = (svg, index) => {
+      const box = svg.parentNode;
+      const line = box && box.querySelector(".chart-readout");
+      const at = Math.max(0, Math.min(count - 1, index));
+      svg.__at = at;
+      if (line) line.textContent = index < 0 ? rest : describe(at);
+      const cursor = svg.querySelector(".chart-cursor");
+      if (cursor) {
+        const x = index < 0 ? -10 : svg.__x ? svg.__x(at) : at;
+        cursor.setAttribute("x1", String(x));
+        cursor.setAttribute("x2", String(x));
+      }
+    };
+    return {
+      tabindex: "0",
+      onpointermove: (event) => {
+        const svg = event.currentTarget;
+        const bounds = svg.getBoundingClientRect();
+        const ratio = (event.clientX - bounds.left) / Math.max(bounds.width, 1);
+        show(svg, svg.__pick ? svg.__pick(ratio) : Math.floor(ratio * count));
+      },
+      onpointerleave: (event) => show(event.currentTarget, -1),
+      onfocus: (event) => show(event.currentTarget, count - 1),
+      onblur: (event) => show(event.currentTarget, -1),
+      onkeydown: (event) => {
+        const svg = event.currentTarget;
+        const at = typeof svg.__at === "number" ? svg.__at : count - 1;
+        const next =
+          event.key === "ArrowLeft"
+            ? at - 1
+            : event.key === "ArrowRight"
+              ? at + 1
+              : event.key === "Home"
+                ? 0
+                : event.key === "End"
+                  ? count - 1
+                  : null;
+        if (next === null) return;
+        event.preventDefault();
+        show(svg, next);
+      },
+    };
+  }
+
+  /* Ninety daily segments. A day with no stored checks is hatched. It is
+     not drawn as uptime and not as an outage. `detail` adds the date axis
+     and a readout that the pointer and the arrow keys drive. */
+  function bars(firstDay, daily, detail) {
     const days = Array.isArray(daily) ? daily : [];
-    const coverage =
-      document.watchdogLogic && document.watchdogLogic.uptimeCoverage
-        ? document.watchdogLogic.uptimeCoverage(days)
-        : {
-            window: days.length,
-            recorded: days.filter((ratio) => typeof ratio === "number").length,
-            missing: 0,
-            failed: days.filter((ratio) => typeof ratio === "number" && ratio < 1).length,
-            partial: false,
-          };
+    const coverage = logic.uptimeCoverage(days);
     const slot = 2;
     const gap = 0.7;
     bars.seq = (bars.seq || 0) + 1;
     const patternId = "uptime-missing-" + String(bars.seq);
+    const describe = (index) =>
+      utcDate(firstDay + index * DAY) +
+      " \u00b7 " +
+      (typeof days[index] === "number" ? percent(days[index]) + " uptime" : "no data recorded");
+    const rest =
+      coverage.recorded === 0
+        ? "No day in this window has recorded checks."
+        : coverage.recorded +
+          " of " +
+          coverage.window +
+          " days recorded \u00b7 " +
+          countPhrase(coverage.failed, "day", "days") +
+          " with failed checks";
+    const label =
+      "Daily uptime for the last " +
+      coverage.window +
+      " days. " +
+      coverage.recorded +
+      " days have data and " +
+      coverage.failed +
+      " of them had failed checks. Missing days are not uptime.";
+    const svg = svgEl(
+      "svg",
+      {
+        class: "bars",
+        viewBox: "0 0 " + Math.max(days.length, 1) * slot + " 18",
+        preserveAspectRatio: "none",
+        role: "img",
+        "aria-label": detail ? label + " Use the arrow keys to read each day." : label,
+        ...(detail
+          ? scrub(days.length, describe, rest)
+          : {
+              onpointermove: (event) => {
+                const svg = event.currentTarget;
+                const bounds = svg.getBoundingClientRect();
+                const index = Math.floor(
+                  ((event.clientX - bounds.left) / Math.max(bounds.width, 1)) * days.length,
+                );
+                const title = svg.querySelector("title");
+                if (title && index >= 0 && index < days.length) {
+                  title.textContent = describe(index);
+                }
+              },
+            }),
+      },
+      svgEl("title", {}, label),
+      svgEl(
+        "defs",
+        {},
+        svgEl(
+          "pattern",
+          {
+            id: patternId,
+            width: "1.2",
+            height: "1.2",
+            patternUnits: "userSpaceOnUse",
+            patternTransform: "rotate(-45)",
+          },
+          svgEl("rect", { width: "0.45", height: "1.2", class: "hatch" }),
+        ),
+      ),
+      days.map((ratio, index) => {
+        const kind = dayClass(ratio) || "empty";
+        const height = kind === "ok" ? 18 : kind === "warn" ? 12 : kind === "bad" ? 7 : 8;
+        return svgEl("rect", {
+          class: "bar " + kind,
+          x: String(index * slot),
+          y: String(18 - height),
+          width: String(slot - gap),
+          height: String(height),
+          fill: kind === "empty" ? "url(#" + patternId + ")" : undefined,
+        });
+      }),
+    );
+    if (detail) {
+      return el(
+        "div",
+        { class: "chart-box uptime-detail" },
+        svg,
+        el(
+          "div",
+          { class: "chart-axis" },
+          el("span", { text: utcDate(firstDay) }),
+          el("span", { text: utcDate(firstDay + Math.floor(days.length / 2) * DAY) }),
+          el("span", { text: "Today" }),
+        ),
+        el("p", { class: "chart-readout", text: rest }),
+      );
+    }
     return el(
       "div",
       { class: "uptime-cell" },
-      svgEl(
-        "svg",
-        {
-          class: "bars",
-          viewBox: "0 0 " + Math.max(days.length, 1) * slot + " 18",
-          preserveAspectRatio: "none",
-          role: "img",
-          "aria-label":
-            "Daily uptime for the last " +
-            coverage.window +
-            " days. " +
-            coverage.recorded +
-            " days have data and " +
-            coverage.failed +
-            " of them had failed checks. Missing days are not uptime.",
-        },
-        svgEl(
-          "defs",
-          {},
-          svgEl(
-            "pattern",
-            {
-              id: patternId,
-              width: "1.2",
-              height: "1.2",
-              patternUnits: "userSpaceOnUse",
-              patternTransform: "rotate(-45)",
-            },
-            svgEl("rect", {
-              width: "0.45",
-              height: "1.2",
-              fill: "var(--border-strong)",
-            }),
-          ),
-        ),
-        days.map((ratio, index) => {
-          const kind = dayClass(ratio) || "empty";
-          const height = kind === "ok" ? 18 : kind === "warn" ? 12 : kind === "bad" ? 7 : 8;
-          const label =
-            utcDate(firstDay + index * DAY) +
-            ": " +
-            (typeof ratio === "number" ? percent(ratio) : "no data");
-          return svgEl(
-            "rect",
-            {
-              class: "bar " + kind,
-              x: String(index * slot),
-              y: String(18 - height),
-              width: String(slot - gap),
-              height: String(height),
-              fill: kind === "empty" ? "url(#" + patternId + ")" : undefined,
-              tabindex: "0",
-              role: "img",
-              "aria-label": label,
-            },
-            svgEl("title", {}, label),
-          );
-        }),
-      ),
+      svg,
       coverage.partial || coverage.recorded === 0
         ? el("span", {
             class: "uptime-meta",
             text:
-              coverage.recorded +
-              "/" +
-              coverage.window +
-              " days" +
-              (coverage.recorded === 0 ? " · no history" : " · partial"),
+              coverage.recorded === 0
+                ? "No history"
+                : coverage.recorded + "/" + coverage.window + " d recorded",
           })
         : null,
     );
@@ -604,7 +514,8 @@
           el(
             "tr",
             {},
-            columns.map(([label, kind]) => el("th", { class: kind, text: label })),
+            /* A column of controls has no heading, so its cell is not a header. */
+            columns.map(([label, kind]) => el(label ? "th" : "td", { class: kind, text: label })),
           ),
         ),
         el("tbody", {}, rows),
@@ -671,13 +582,20 @@
       "M8 2v1.5M8 12.5V14M2 8h1.5M12.5 8H14M4.2 4.2l1 1M10.8 10.8l1 1M4.2 11.8l1-1M10.8 5.2l1-1",
     signout: "M6 3H3v10h3M7 8h6M11 6l2 2-2 2",
     collapse: "M4 3v10M7 5l-2 3 2 3",
+    expand: "M12 3v10M9 5l2 3-2 3",
+    chevron: "M6 3.5L10.5 8 6 12.5",
+    down: "M3.5 6L8 10.5 12.5 6",
+    check: "M3 8.5l3.2 3L13 4.5",
+    alert: "M8 2.5l6 10.5H2L8 2.5zM8 6.5v3M8 11.2v.1",
+    info: "M8 14A6 6 0 108 2a6 6 0 000 12zM8 7.2v3.6M8 5v.1",
+    pause: "M5.5 3.5v9M10.5 3.5v9",
   };
 
-  function icon(name) {
+  function icon(name, kind) {
     return svgEl(
       "svg",
       {
-        class: "nav-icon",
+        class: kind || "nav-icon",
         viewBox: "0 0 16 16",
         "aria-hidden": "true",
         focusable: "false",
@@ -687,22 +605,48 @@
         fill: "none",
         stroke: "currentColor",
         "stroke-width": "1.4",
-        "stroke-linecap": "square",
-        "stroke-linejoin": "miter",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
       }),
     );
   }
 
   applyTheme(storedTheme());
 
+  /* The page emits three scripts and loads nothing from another origin, so
+     any violation comes from something added on the way to the browser or
+     inside it. Each one is recorded as a directive and a category. The
+     blocked address, its query and any script text are never kept. */
+  function cspSource(event) {
+    const blocked = String(event.blockedURI || "");
+    if (blocked === "inline") {
+      for (const script of document.scripts) {
+        if (!script.src && script.textContent.indexOf("/cdn-cgi/") !== -1) return "edge";
+      }
+      return document.scripts.length > 3 ? "injected" : "inline";
+    }
+    if (blocked === "eval" || blocked === "data") return blocked;
+    if (/^[a-z-]+-extension:?/.test(blocked)) return "extension";
+    if (blocked.indexOf(location.origin + "/cdn-cgi/") === 0) return "edge";
+    if (blocked.indexOf(location.origin + "/") === 0) return "same-origin";
+    return blocked ? "other-origin" : "unknown";
+  }
+
   const cspViolations = [];
   document.addEventListener("securitypolicyviolation", (event) => {
     const blocked = String(event.blockedURI || "");
-    cspViolations.push({
+    const entry = {
       directive: event.violatedDirective || event.effectiveDirective || "unknown",
       blocked:
         blocked === "inline" || blocked === "eval" || blocked === "data" ? blocked : "blocked",
-    });
+      source: cspSource(event),
+      count: 1,
+    };
+    const same = cspViolations.find(
+      (item) => item.directive === entry.directive && item.source === entry.source,
+    );
+    if (same) same.count += 1;
+    else cspViolations.push(entry);
     if (cspViolations.length > 12) cspViolations.shift();
   });
   document.watchdogCsp = cspViolations;
@@ -720,18 +664,15 @@
     countPhrase: countPhrase,
     ago: ago,
     clock: clock,
-    utcDate: utcDate,
     latency: latency,
-    wordLabel: wordLabel,
-    deliveryWords: deliveryWords,
     checkTypes: checkTypes,
     kindLabel: kindLabel,
     typePicker: typePicker,
     explain: explain,
     explainNode: explainNode,
     svgEl: svgEl,
-    latencyChart: latencyChart,
-    uptimeChart: uptimeChart,
+    scrub: scrub,
+    utcTime: utcTime,
     bars: bars,
     notice: notice,
     tableRow: tableRow,

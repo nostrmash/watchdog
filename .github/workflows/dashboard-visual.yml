@@ -1,0 +1,83 @@
+name: Dashboard visual evidence
+
+# Captures the operator console from sanitized fixtures when a pull request
+# changes the interface, and uploads the images, an index and the frontend
+# measurements as one artifact. Nothing here is committed, and this workflow
+# is not a required check: the images are for a person to look at. The
+# capture does fail when a view overflows, throws, violates the content
+# security policy or does not render the same twice.
+
+on:
+  pull_request:
+    paths:
+      - crates/watchdog-engine/src/ui/**
+      - crates/watchdog-engine/src/ui.rs
+      - tests/dashboard-*.mjs
+      - tests/fixtures/dashboard/**
+      - tests/support/**
+      - .github/workflows/dashboard-visual.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  screenshots:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Install Chrome
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+
+      # The same fixtures are drawn by the interface of the base commit, so
+      # the index can show each view before and after in one environment.
+      - name: Check out the interface of the base commit
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/before"
+          git archive "$BASE_SHA" crates/watchdog-engine/src/ui | tar -x -C "$RUNNER_TEMP/before"
+          echo "BEFORE_UI_DIR=$RUNNER_TEMP/before/crates/watchdog-engine/src/ui" >> "$GITHUB_ENV"
+          echo "BEFORE_LABEL=base $BASE_SHA" >> "$GITHUB_ENV"
+
+      - name: Screenshot matrix
+        env:
+          CHROME: ${{ steps.chrome.outputs.chrome-path }}
+          SCREENSHOT_DIR: artifacts/dashboard-visual
+        run: node tests/dashboard-screenshots.mjs
+
+      - name: Frontend measurements
+        if: always()
+        env:
+          CHROME: ${{ steps.chrome.outputs.chrome-path }}
+        run: |
+          PERF_LABEL=current node tests/dashboard-perf.mjs
+          if [ -n "${BEFORE_UI_DIR:-}" ]; then
+            WATCHDOG_UI_DIR="$BEFORE_UI_DIR" PERF_LABEL=base node tests/dashboard-perf.mjs
+          fi
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: dashboard-visual-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            artifacts/dashboard-visual
+            artifacts/perf
+          if-no-files-found: error
+          retention-days: 30
