@@ -236,16 +236,20 @@ pub(crate) async fn incidents<S: OperationalStore>(
     if !(1..=MAX_INCIDENTS).contains(&limit) || !matches!(status, None | Some("open" | "closed")) {
         return invalid_query();
     }
-    let Ok(rows) = store
+    // One row past the limit shows whether older incidents exist, so a reader
+    // never takes a full page for the whole record.
+    let Ok(mut rows) = store
         .list_incidents(&IncidentFilter {
             status,
             monitor_id,
-            limit,
+            limit: limit + 1,
         })
         .await
     else {
         return json_response(503, json!({"error": "incidents_unavailable"}));
     };
+    let truncated = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
     let incidents: Vec<Value> = rows
         .iter()
         .map(|incident| {
@@ -270,7 +274,10 @@ pub(crate) async fn incidents<S: OperationalStore>(
             })
         })
         .collect();
-    json_response(200, json!({"incidents": incidents}))
+    json_response(
+        200,
+        json!({"incidents": incidents, "limit": limit, "truncated": truncated}),
+    )
 }
 
 pub(crate) async fn metrics_page<S: OperationalStore>(
