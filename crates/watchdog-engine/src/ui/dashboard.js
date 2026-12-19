@@ -26,6 +26,10 @@
     notice,
     tableRow,
     table,
+    storedTheme,
+    applyTheme,
+    brand,
+    icon,
   } = document.watchdogUi;
 
   /* ---------------------------------------------------------------- */
@@ -67,13 +71,15 @@
   ];
 
   const MONITOR_COLUMNS = [
-    ["Status", "status"],
+    ["Status", "state"],
     ["Monitor", ""],
+    ["Project", "medium"],
     ["Last check", "num wide"],
     ["Latency", "num right wide"],
-    ["Daily uptime", ""],
-    ["30 days", "num right medium"],
-    ["90 days", "num right"],
+    ["Error", "mono wide"],
+    ["Daily uptime", "uptime"],
+    ["30 days", "num right"],
+    ["90 days", "num right medium"],
   ];
 
   const CHECK_COLUMNS = [
@@ -137,6 +143,7 @@
     tab: "overview",
     monitorFilter: "",
     monitorFilterKind: "all",
+    monitorProject: "",
     incidentFilter: "all",
     confirm: null,
     confirmReturn: "",
@@ -147,6 +154,9 @@
     maintenanceNote: {},
     system: null,
     deliveryFilter: "all",
+    theme: storedTheme(),
+    collapsed: false,
+    evidence: { incidents: false, failed: false, deliveries: false },
   };
 
   const INCIDENT_QUICK_FILTERS = [
@@ -195,6 +205,7 @@
             : "services",
       state: params.get("state") || "",
       q: params.get("q") || "",
+      project: params.get("project") || "",
     };
   }
 
@@ -204,6 +215,7 @@
     if (route.tab === "monitors") {
       state.monitorFilterKind = route.state || "all";
       state.monitorFilter = route.monitorId ? "" : route.q;
+      state.monitorProject = route.monitorId ? "" : route.project;
     }
     if (route.tab === "incidents" && route.state) state.incidentFilter = route.state;
     if (route.monitorId) {
@@ -297,6 +309,7 @@
       dismissed: [],
       failedCounts: { active: 0, dismissed: 0 },
       deliveries: [],
+      evidence: { incidents: false, failed: false, deliveries: false },
       expanded: {},
       detail: {},
       message: null,
@@ -304,6 +317,7 @@
       refreshes: 0,
       monitorFilterKind: "all",
       monitorFilter: "",
+      monitorProject: "",
       incidentFilter: "all",
     });
     state.manage = {
@@ -364,8 +378,10 @@
           api("/v1/outbox/evidence"),
         ]);
         const partial = [];
-        if (open.ok) state.openIncidents = open.data.incidents || [];
-        else if (state.openIncidents.length) partial.push("open incidents");
+        if (open.ok) {
+          state.openIncidents = open.data.incidents || [];
+          state.evidence.incidents = true;
+        } else partial.push("open incidents");
         if (closed.ok) state.closedIncidents = closed.data.incidents || [];
         else if (state.closedIncidents.length) partial.push("closed incidents");
         if (failed.ok) {
@@ -374,10 +390,13 @@
             active: failed.data.active || 0,
             dismissed: failed.data.dismissed || 0,
           };
-        } else if (state.failed.length) partial.push("delivery failures");
+          state.evidence.failed = true;
+        } else partial.push("delivery failures");
         if (dismissed.ok) state.dismissed = dismissed.data.alerts || [];
-        if (deliveries.ok) state.deliveries = deliveries.data.deliveries || [];
-        else if (state.deliveries.length) partial.push("delivery evidence");
+        if (deliveries.ok) {
+          state.deliveries = deliveries.data.deliveries || [];
+          state.evidence.deliveries = true;
+        } else partial.push("delivery evidence");
         if (partial.length) {
           state.loadError =
             "Some data could not be refreshed (" +
@@ -585,72 +604,98 @@
     render();
   }
 
+  function themeButton() {
+    const next = state.theme === "system" ? "light" : state.theme === "light" ? "dark" : "system";
+    const label =
+      state.theme === "system"
+        ? "Theme: system"
+        : state.theme === "light"
+          ? "Theme: light"
+          : "Theme: dark";
+    return el("button", {
+      type: "button",
+      "data-key": "theme",
+      text: label,
+      title: "Switch theme",
+      onclick: () => {
+        state.theme = next;
+        applyTheme(next);
+        render();
+      },
+    });
+  }
+
   function signInView() {
     return el(
-      "section",
-      { class: "card signin" },
+      "div",
+      { class: "signin-shell" },
       el(
-        "header",
-        {},
-        el("h1", { text: "Watchdog" }),
-        el("div", { class: "small muted", text: "by NostrMash" }),
-      ),
-      el(
-        "div",
-        { class: "body" },
-        state.signInError ? notice("bad", state.signInError) : null,
+        "section",
+        { class: "card signin" },
         el(
-          "form",
-          {
-            onsubmit: (event) => {
-              event.preventDefault();
-              const token = event.target.querySelector("input").value.trim();
-              /* A header value cannot carry anything else. */
-              if (!/^[\x21-\x7e]+$/.test(token)) {
-                state.signInError = "A token has no spaces and only ASCII characters.";
-                render();
-                return;
-              }
-              state.token = token;
-              state.signInError = "";
-              state.signingIn = true;
-              storeToken(token);
-              refresh(true);
-            },
-          },
+          "div",
+          { class: "body" },
+          el("a", { href: "/dashboard", "aria-label": "Watchdog by NostrMash" }, brand("lockup")),
+          el("h1", { text: "Operator console" }),
+          state.signInError ? notice("bad", state.signInError) : null,
           el(
-            "label",
-            { class: "field" },
-            "Operator token or read token",
-            el("input", {
-              type: state.tokenVisible ? "text" : "password",
-              name: "token",
-              autocomplete: "current-password",
-              required: true,
-              spellcheck: "false",
+            "form",
+            {
+              onsubmit: (event) => {
+                event.preventDefault();
+                const token = event.target.querySelector("input").value.trim();
+                /* A header value cannot carry anything else. */
+                if (!/^[\x21-\x7e]+$/.test(token)) {
+                  state.signInError = "A token has no spaces and only ASCII characters.";
+                  render();
+                  return;
+                }
+                state.token = token;
+                state.signInError = "";
+                state.signingIn = true;
+                storeToken(token);
+                refresh(true);
+              },
+            },
+            el(
+              "label",
+              { class: "field" },
+              "Operator token or read token",
+              el("input", {
+                type: state.tokenVisible ? "text" : "password",
+                name: "token",
+                autocomplete: "current-password",
+                required: true,
+                spellcheck: "false",
+              }),
+            ),
+            el(
+              "div",
+              { class: "row" },
+              el("button", {
+                type: "button",
+                text: state.tokenVisible ? "Hide token" : "Show token",
+                onclick: () => {
+                  state.tokenVisible = !state.tokenVisible;
+                  render();
+                },
+              }),
+              themeButton(),
+            ),
+            el("button", {
+              class: "primary",
+              type: "submit",
+              disabled: state.signingIn,
+              text: state.signingIn ? "Signing in" : "Sign in",
+            }),
+            state.publicStatus
+              ? el("p", { class: "small" }, el("a", { href: "/status", text: "Public status" }))
+              : null,
+            el("p", {
+              class: "small muted",
+              text: "Paste OPERATOR_TOKEN, or STATUS_READ_TOKEN for a read-only view. It stays in this tab until you sign out or close it, and is sent only to this server.",
             }),
           ),
-          el("button", {
-            type: "button",
-            text: state.tokenVisible ? "Hide token" : "Show token",
-            onclick: () => {
-              state.tokenVisible = !state.tokenVisible;
-              render();
-            },
-          }),
-          el("button", {
-            class: "primary",
-            type: "submit",
-            disabled: state.signingIn,
-            text: state.signingIn ? "Signing in" : "Sign in",
-          }),
-          state.publicStatus
-            ? el("p", { class: "small" }, el("a", { href: "/status", text: "Public status" }))
-            : null,
-          el("p", {
-            class: "small muted",
-            text: "Paste OPERATOR_TOKEN, or STATUS_READ_TOKEN for a read-only view. It stays in this tab until you sign out or close it, and is sent only to this server.",
-          }),
         ),
       ),
     );
@@ -680,9 +725,11 @@
   function advisoryGap(monitor) {
     return (
       !monitor.maintenance &&
-      monitor.status === "healthy" &&
+      monitor.status !== "disabled" &&
       Boolean(monitor.security) &&
-      monitor.security.coverage !== "complete"
+      (monitor.security.coverage !== "complete" ||
+        monitor.security.advisoriesStale ||
+        monitor.security.releasesStale)
     );
   }
 
@@ -898,14 +945,7 @@
       tableRow(MONITOR_COLUMNS, [
         [
           el("span", { class: "pill " + kind, text: label }),
-          gap
-            ? el("div", { class: "small muted", text: "service is up" })
-            : monitor.security && monitor.security.coverage !== "complete"
-              ? el("div", {
-                  class: "small muted",
-                  text: "advisories " + monitor.security.coverage,
-                })
-              : null,
+          gap ? el("div", { class: "small muted", text: "service is up" }) : null,
         ],
         [
           el("button", {
@@ -918,7 +958,13 @@
           }),
           el("div", {
             class: "small muted mono",
-            text: monitor.id + " \u00b7 " + monitor.kind + (monitor.public ? " \u00b7 public" : ""),
+            text:
+              monitor.id +
+              " \u00b7 " +
+              monitor.kind +
+              (monitor.public ? " \u00b7 public" : "") +
+              " \u00b7 last success " +
+              ago(monitor.lastSuccessAt, now),
           }),
           monitor.maintenance
             ? el("div", {
@@ -927,8 +973,10 @@
               })
             : null,
         ],
+        projectName(monitor.projectId),
         ago(monitor.lastCheckAt, now),
         latency(monitor.latencyMs),
+        monitor.errorClass || "—",
         bars(state.firstDay, daily.days),
         percent(uptime["30d"]),
         percent(uptime["90d"]),
@@ -980,12 +1028,14 @@
 
   function monitorMatches(monitor) {
     if (!monitorMatchesKind(monitor)) return false;
+    if (state.monitorProject && monitor.projectId !== state.monitorProject) return false;
     const q = state.monitorFilter.trim().toLowerCase();
     if (!q) return true;
     return (
       monitor.name.toLowerCase().includes(q) ||
       monitor.id.toLowerCase().includes(q) ||
-      monitor.kind.toLowerCase().includes(q)
+      monitor.kind.toLowerCase().includes(q) ||
+      projectName(monitor.projectId).toLowerCase().includes(q)
     );
   }
 
@@ -1007,7 +1057,14 @@
           "aria-pressed": state.monitorFilterKind === id ? "true" : "false",
           "data-key": "chip:" + id,
           text: label + " " + count,
-          onclick: () => navigate("monitors", "", id),
+          onclick: () => {
+            const params = new URLSearchParams();
+            if (id !== "all") params.set("state", id);
+            if (state.monitorProject) params.set("project", state.monitorProject);
+            if (state.monitorFilter) params.set("q", state.monitorFilter);
+            const query = params.toString();
+            location.hash = "monitors" + (query ? "?" + query : "");
+          },
         });
       }),
     );
@@ -1017,12 +1074,37 @@
     const running = monitors.filter((monitor) => monitor.enabled && !monitor.maintenance);
     const down = running.filter((monitor) => monitor.status === "down").length;
     const stale = running.filter((monitor) => monitor.stale).length;
+    const unknown = running.filter(
+      (monitor) => monitor.status === "unknown" || monitor.status === "misconfigured",
+    ).length;
+    const degraded = running.filter((monitor) => monitor.status === "degraded").length;
     const scheduler = overview.scheduler || {};
     const { active } = notificationAttentionCount();
+    if (state.loadError && !overview) {
+      return { kind: "bad", text: "Dashboard data could not be loaded." };
+    }
     if (!overview.monitoringEnabled) {
       return {
         kind: "warn",
         text: "Monitoring is off. Checks are not running until you enable them.",
+      };
+    }
+    if (scheduler.state === "uninitialized") {
+      return {
+        kind: "warn",
+        text: "The scheduler has not completed a check cycle yet. Open System for details.",
+      };
+    }
+    if (scheduler.state === "stale") {
+      return {
+        kind: "bad",
+        text: "The scheduler has not finished a successful check cycle recently. Open System for details.",
+      };
+    }
+    if (running.length === 0) {
+      return {
+        kind: "warn",
+        text: "No enabled monitor is running. An empty or paused catalog is not an all-clear.",
       };
     }
     if (down > 0) {
@@ -1033,6 +1115,12 @@
           " monitor" +
           (down === 1 ? " is" : "s are") +
           " down. Open Monitors to inspect checks and history.",
+      };
+    }
+    if (state.operator && !state.evidence.incidents) {
+      return {
+        kind: "warn",
+        text: "Incident evidence is unavailable. An empty list is not proof that nothing is open.",
       };
     }
     if (state.operator && state.openIncidents.length > 0) {
@@ -1046,6 +1134,12 @@
           ". Review incidents and acknowledge or silence reminders.",
       };
     }
+    if (state.operator && (!state.evidence.deliveries || !state.evidence.failed)) {
+      return {
+        kind: "warn",
+        text: "Delivery evidence is unavailable. Relay acceptance cannot be assumed.",
+      };
+    }
     if (active > 0) {
       return {
         kind: "bad",
@@ -1056,10 +1150,15 @@
           " still queued or retrying in the outbox.",
       };
     }
-    if (overview.monitoringEnabled && scheduler.state === "stale") {
+    if (unknown > 0 || degraded > 0) {
       return {
-        kind: "bad",
-        text: "The scheduler has not finished a successful check cycle recently. Open System for details.",
+        kind: "warn",
+        text:
+          unknown +
+          degraded +
+          " monitor" +
+          (unknown + degraded === 1 ? " is" : "s are") +
+          " degraded, misconfigured, or unknown.",
       };
     }
     if (stale > 0) {
@@ -1070,6 +1169,12 @@
           " monitor" +
           (stale === 1 ? " lacks" : "s lack") +
           " a recent check inside its window.",
+      };
+    }
+    if (!overview.alertsEnabled) {
+      return {
+        kind: "warn",
+        text: "Alerting is paused. Failures can still be recorded, but pages are not sent.",
       };
     }
     const advisory = running.filter(advisoryGap).length;
@@ -1093,9 +1198,25 @@
           " on record.",
       };
     }
+    if (
+      typeof scheduler.catalogRevision === "number" &&
+      typeof scheduler.headRevision === "number" &&
+      scheduler.catalogRevision !== scheduler.headRevision
+    ) {
+      return {
+        kind: "warn",
+        text: "The executed catalog revision differs from the published revision. Open System for details.",
+      };
+    }
+    if (!state.operator) {
+      return {
+        kind: "ok",
+        text: "Running monitors are current. Incident and delivery evidence need the operator token.",
+      };
+    }
     return {
       kind: "ok",
-      text: "No down monitor, open incident, or delivery problem is recorded right now.",
+      text: "Infrastructure is current, monitoring is fresh, and no open incident or delivery failure is recorded.",
     };
   }
 
@@ -1108,37 +1229,43 @@
     });
   }
 
+  function navLinks(tab) {
+    return DASHBOARD_TABS.filter(
+      ([id]) => state.operator || id === "overview" || id === "monitors",
+    ).map(([id, label]) => {
+      const badge = navAttention(id);
+      return el(
+        "a",
+        {
+          href: "#" + id,
+          class: id === tab ? "active" : "",
+          "aria-current": id === tab ? "page" : null,
+          "aria-label": label,
+          onclick: (event) => {
+            event.preventDefault();
+            navigate(id);
+          },
+        },
+        icon(id),
+        el("span", { class: "nav-label", text: label }),
+        badge
+          ? el("span", {
+              class: "nav-badge " + badge.kind,
+              text: String(badge.count),
+            })
+          : null,
+      );
+    });
+  }
+
   function navBar() {
     const { tab } = currentRoute();
-    const links = DASHBOARD_TABS.filter(
-      ([id]) => state.operator || id === "overview" || id === "monitors",
-    );
-    return el(
-      "nav",
-      { class: "nav", "aria-label": "Sections" },
-      links.map(([id, label]) => {
-        const badge = navAttention(id);
-        return el(
-          "a",
-          {
-            href: "#" + id,
-            class: id === tab ? "active" : "",
-            "aria-current": id === tab ? "page" : null,
-            onclick: (event) => {
-              event.preventDefault();
-              navigate(id);
-            },
-          },
-          label,
-          badge
-            ? el("span", {
-                class: "nav-badge " + badge.kind,
-                text: String(badge.count),
-              })
-            : null,
-        );
-      }),
-    );
+    return el("nav", { class: "nav", "aria-label": "Sections" }, navLinks(tab));
+  }
+
+  function mobileNav() {
+    const { tab } = currentRoute();
+    return el("nav", { class: "mobile-nav", "aria-label": "Sections" }, navLinks(tab));
   }
 
   function postureSection(overview, monitors) {
@@ -1150,6 +1277,7 @@
       (monitor) =>
         monitor.status !== "healthy" && monitor.status !== "down" && monitor.status !== "unknown",
     ).length;
+    const secured = overview.monitors.filter((monitor) => monitor.security);
     const advisory = running.filter((monitor) => advisoryGap(monitor)).length;
     const scheduler = overview.scheduler || {};
     const schedulerState = scheduler.state || "uninitialized";
@@ -1205,16 +1333,18 @@
                       ),
       },
       {
-        kind: advisory === 0 ? "ok" : "warn",
+        kind: secured.length === 0 ? "" : advisory === 0 ? "ok" : "warn",
         label: "Security feeds",
         detail:
-          advisory > 0
-            ? countPhrase(
-                advisory,
-                "service lacks fresh advisory coverage",
-                "services lack fresh advisory coverage",
-              )
-            : "Vendor advisory feeds are complete",
+          secured.length === 0
+            ? "No vendor security monitor is configured"
+            : advisory > 0
+              ? countPhrase(
+                  advisory,
+                  "service lacks fresh advisory coverage",
+                  "services lack fresh advisory coverage",
+                )
+              : "Vendor advisory feeds are complete",
       },
     ];
     if (state.operator) {
@@ -1222,15 +1352,17 @@
         (row) => row && (row.state === "retrying" || row.state === "queued"),
       ).length;
       rows.push({
-        kind:
-          activeDelivery === 0 && state.failed.length === 0
+        kind: !state.evidence.deliveries
+          ? "warn"
+          : activeDelivery === 0 && state.failed.length === 0
             ? "ok"
             : activeDelivery > 0
               ? "bad"
               : "warn",
         label: "Delivery",
-        detail:
-          activeDelivery > 0
+        detail: !state.evidence.deliveries
+          ? "Delivery evidence is unavailable"
+          : activeDelivery > 0
             ? countPhrase(
                 activeDelivery,
                 "alert still retrying or queued",
@@ -1245,10 +1377,11 @@
               : "No delivery problems in the outbox",
       });
       rows.push({
-        kind: state.openIncidents.length === 0 ? "ok" : "bad",
+        kind: !state.evidence.incidents ? "warn" : state.openIncidents.length === 0 ? "ok" : "bad",
         label: "Incidents",
-        detail:
-          state.openIncidents.length === 0
+        detail: !state.evidence.incidents
+          ? "Incident evidence is unavailable"
+          : state.openIncidents.length === 0
             ? "Nothing open"
             : countPhrase(
                 state.openIncidents.length,
@@ -1257,6 +1390,22 @@
               ),
       });
     }
+    if (revisionDrift) {
+      rows.push({
+        kind: "warn",
+        label: "Catalog",
+        detail:
+          "Executed revision " +
+          scheduler.catalogRevision +
+          " differs from published revision " +
+          scheduler.headRevision,
+      });
+    }
+    rows.push({
+      kind: overview.recording ? "ok" : "warn",
+      label: "History",
+      detail: overview.recording ? "Check history is recorded" : "Check history is off",
+    });
     return el(
       "section",
       { class: "card" },
@@ -1264,35 +1413,98 @@
         "header",
         {},
         el("h2", { text: "Posture" }),
-        revisionDrift
-          ? el("span", {
-              class: "pill warn",
-              text: "Catalog revision drift",
-            })
-          : null,
+        el("span", { class: "small muted", text: "Watchdog assurance" }),
       ),
       el(
         "div",
-        { class: "body posture-grid" },
+        { class: "body assurance-list" },
         rows.map((row) =>
           el(
             "button",
             {
               type: "button",
-              class: "posture-item " + row.kind,
+              class: "assurance-row link",
               onclick: () => {
                 if (row.label === "Security feeds") navigate("security");
                 else if (row.label === "Delivery") navigate("notifications");
                 else if (row.label === "Incidents") navigate("incidents");
-                else if (row.label === "Checks" || row.label === "Alerts") navigate("system");
+                else if (
+                  row.label === "Checks" ||
+                  row.label === "Alerts" ||
+                  row.label === "Catalog" ||
+                  row.label === "History"
+                )
+                  navigate("system");
                 else navigate("monitors");
               },
             },
             el("span", { class: "pill " + row.kind, text: row.label }),
-            el("p", { class: "small", text: row.detail }),
+            el("span", { class: "small", text: row.detail }),
           ),
         ),
       ),
+    );
+  }
+
+  function coverageSection(overview, monitors) {
+    const ranked = monitors
+      .slice()
+      .sort(
+        (left, right) =>
+          monitorRank(left) - monitorRank(right) || left.name.localeCompare(right.name),
+      );
+    const shown = ranked.filter((monitor) => monitorRank(monitor) < 4).slice(0, 8);
+    const list = shown.length ? shown : ranked.slice(0, 6);
+    return el(
+      "section",
+      { class: "card" },
+      el(
+        "header",
+        {},
+        el("h2", { text: "Infrastructure" }),
+        el("span", {
+          class: "small muted",
+          text: shown.length
+            ? shown.length + " monitor" + (shown.length === 1 ? "" : "s") + " need review"
+            : "Running monitors are current",
+        }),
+      ),
+      list.length === 0
+        ? el("p", { class: "empty", text: "No enabled monitor is running." })
+        : el(
+            "div",
+            { class: "body coverage-list" },
+            list.map((monitor) => {
+              const [kind, label] = monitor.maintenance
+                ? ["info", "Maintenance"]
+                : monitor.stale
+                  ? ["warn", "Stale"]
+                  : STATUS[monitor.status] || STATUS.unknown;
+              return el(
+                "button",
+                {
+                  type: "button",
+                  class: "coverage-row link",
+                  onclick: () => navigate("monitors", monitor.id),
+                },
+                el("span", { class: "pill " + kind, text: label }),
+                el(
+                  "span",
+                  {},
+                  el("strong", { text: monitor.name }),
+                  el("span", {
+                    class: "small muted",
+                    text:
+                      " · " +
+                      projectName(monitor.projectId) +
+                      " · last check " +
+                      ago(monitor.lastCheckAt, overview.generatedAt),
+                  }),
+                ),
+                el("span", { class: "telemetry", text: latency(monitor.latencyMs) }),
+              );
+            }),
+          ),
     );
   }
 
@@ -1319,6 +1531,20 @@
             (monitor.errorClass ? ". " + monitor.errorClass : "") +
             ".",
         );
+      } else if (monitor.status === "degraded" || monitor.status === "misconfigured") {
+        group(monitor.id, "warn", monitor.name, () =>
+          navigate("monitors", monitor.id),
+        ).details.push(
+          (STATUS[monitor.status] || STATUS.unknown)[1] +
+            (monitor.errorClass && monitor.errorClass !== monitor.status
+              ? ". " + monitor.errorClass
+              : "") +
+            ".",
+        );
+      } else if (monitor.status === "unknown") {
+        group(monitor.id, "warn", monitor.name, () =>
+          navigate("monitors", monitor.id),
+        ).details.push("Status is unknown. Missing evidence is not a healthy result.");
       } else if (monitor.stale) {
         group(monitor.id, "warn", monitor.name, () =>
           navigate("monitors", monitor.id),
@@ -1364,14 +1590,40 @@
         "Checks are not running on this installation.",
       );
     }
+    if (state.operator && !state.evidence.incidents) {
+      group("incidents-missing", "warn", "Incident evidence unavailable", () =>
+        navigate("incidents"),
+      ).details.push("The incident list could not be read. This is not an all-clear.");
+    }
+    if (state.operator && !state.evidence.failed) {
+      group("delivery-missing", "warn", "Delivery evidence unavailable", () =>
+        navigate("notifications"),
+      ).details.push("Failed-alert evidence could not be read.");
+    }
+    if (overview.monitoringEnabled && (overview.scheduler || {}).state === "uninitialized") {
+      group("scheduler-new", "warn", "Scheduler has not completed", () =>
+        navigate("system"),
+      ).details.push("No successful check cycle is recorded yet.");
+    }
+    if (!overview.alertsEnabled) {
+      group("alerts", "warn", "Alerting is paused", () => navigate("system")).details.push(
+        "Failures can still be recorded. Pages are not being sent.",
+      );
+    }
     if (groups.length === 0) {
+      const health = operatorHealth(overview, monitors);
       return el(
         "section",
         { class: "card" },
         el("header", {}, el("h2", { text: "Needs attention" })),
         el("p", {
           class: "empty",
-          text: "Nothing needs attention. No open incident, stale check, or delivery failure is recorded.",
+          text:
+            health.kind === "ok"
+              ? state.operator
+                ? "Nothing needs attention. Infrastructure, scheduler, incidents, and delivery evidence are current."
+                : "Nothing in the read-only monitor view needs attention. Incident and delivery evidence need the operator token."
+              : health.text,
         }),
       );
     }
@@ -1422,42 +1674,37 @@
   }
 
   function securityMonitorsCard(overview) {
-    const cards = [];
+    const columns = [
+      ["Service", ""],
+      ["Availability", ""],
+      ["Coverage", ""],
+      ["Advisories", "num wide"],
+      ["Releases", "num wide"],
+      ["Evidence", ""],
+    ];
+    const rows = [];
     for (const monitor of overview.monitors) {
       if (!monitor.security) continue;
       const sec = monitor.security;
       const stale = sec.advisoriesStale || sec.releasesStale || sec.coverage !== "complete";
-      cards.push(
-        el(
-          "article",
-          { class: "vendor" },
-          el(
-            "div",
-            { class: "row" },
-            el("strong", { class: "grow", text: monitor.name }),
-            el("span", {
-              class: "pill " + (sec.coverage === "complete" && !stale ? "ok" : "warn"),
-              text: sec.coverage || "unknown",
-            }),
-          ),
-          el(
-            "div",
-            { class: "facts" },
-            el(
-              "div",
-              {},
-              el("div", { class: "small muted", text: "Releases" }),
-              el("div", { text: ago(sec.releasesCheckedAt, overview.generatedAt) }),
-            ),
-            el(
-              "div",
-              {},
-              el("div", { class: "small muted", text: "Advisories" }),
-              el("div", { text: ago(sec.advisoriesCheckedAt, overview.generatedAt) }),
-            ),
-          ),
-          el("p", { class: "small muted", text: securityNote(sec) }),
-        ),
+      const [kind, label] = STATUS[monitor.status] || STATUS.unknown;
+      rows.push(
+        tableRow(columns, [
+          el("button", {
+            type: "button",
+            class: "link",
+            text: monitor.name,
+            onclick: () => navigate("monitors", monitor.id),
+          }),
+          el("span", { class: "pill " + kind, text: label }),
+          el("span", {
+            class: "pill " + (sec.coverage === "complete" && !stale ? "ok" : "warn"),
+            text: sec.coverage || "unknown",
+          }),
+          ago(sec.advisoriesCheckedAt, overview.generatedAt),
+          ago(sec.releasesCheckedAt, overview.generatedAt),
+          securityNote(sec),
+        ]),
       );
     }
     return el(
@@ -1466,11 +1713,11 @@
       el("header", {}, el("h2", { text: "Vendor security" })),
       el("p", {
         class: "small muted body-pad",
-        text: "Incomplete advisory coverage is not a clean security bill of health. Distinguish a vendor concern from Watchdog failing to fetch advisories.",
+        text: "Service availability and advisory coverage are separate. An incomplete feed is not a clean bill of health, and a feed outage does not mean the service is down.",
       }),
-      cards.length === 0
+      rows.length === 0
         ? el("p", { class: "empty", text: "No vendor security monitor is configured." })
-        : el("div", { class: "body exception-list" }, cards),
+        : table(columns, rows),
     );
   }
 
@@ -1563,35 +1810,91 @@
 
   function systemPanel(overview) {
     const now = overview.generatedAt;
+    const scheduler = overview.scheduler || {};
+    const columns = [
+      ["Signal", ""],
+      ["State", ""],
+      ["Evidence", ""],
+    ];
+    const rows = [
+      tableRow(columns, [
+        "Scheduler",
+        el("span", {
+          class:
+            "pill " +
+            ((scheduler.state || "uninitialized") === "fresh"
+              ? "ok"
+              : scheduler.state === "stale"
+                ? "bad"
+                : "warn"),
+          text: scheduler.state || "uninitialized",
+        }),
+        "Last success " + ago(scheduler.successAt, now),
+      ]),
+      tableRow(columns, [
+        "Monitoring",
+        el("span", {
+          class: "pill " + (overview.monitoringEnabled ? "ok" : "warn"),
+          text: overview.monitoringEnabled ? "Enabled" : "Disabled",
+        }),
+        overview.monitoringEnabled ? "Checks are scheduled" : "Checks are not running",
+      ]),
+      tableRow(columns, [
+        "Alerting",
+        el("span", {
+          class: "pill " + (overview.alertsEnabled ? "ok" : "warn"),
+          text: overview.alertsEnabled ? "Enabled" : "Paused",
+        }),
+        overview.alertsEnabled ? "Operational routing is on" : "Pages are not being sent",
+      ]),
+      tableRow(columns, [
+        "History",
+        el("span", {
+          class: "pill " + (overview.recording ? "ok" : "warn"),
+          text: overview.recording ? "Recording" : "Off",
+        }),
+        overview.recording ? "Check history is stored" : "CHECK_HISTORY is false",
+      ]),
+      tableRow(columns, [
+        "Catalog",
+        el("span", {
+          class:
+            "pill " +
+            (typeof scheduler.catalogRevision === "number" &&
+            typeof scheduler.headRevision === "number" &&
+            scheduler.catalogRevision !== scheduler.headRevision
+              ? "warn"
+              : ""),
+          text:
+            typeof scheduler.catalogRevision === "number"
+              ? "Revision " + scheduler.catalogRevision
+              : "Unknown",
+        }),
+        typeof scheduler.headRevision === "number"
+          ? "Published revision " + scheduler.headRevision
+          : "No published catalog revision",
+      ]),
+    ];
     return el(
       "div",
       {},
-      schedulerCard(overview, now),
-      systemExtras(now),
       el(
         "section",
         { class: "card" },
-        el("header", {}, el("h2", { text: "Installation" })),
-        el(
-          "div",
-          { class: "body" },
-          el("p", {
-            class: "small",
-            text:
-              "Checks " +
-              (overview.monitoringEnabled ? "enabled" : "disabled") +
-              ". Alerts " +
-              (overview.alertsEnabled ? "enabled" : "disabled") +
-              ". History " +
-              (overview.recording ? "recorded" : "not recorded") +
-              ".",
-          }),
-          el("p", {
-            class: "small muted",
-            text: "Dashboard data generated " + clock(now) + ".",
-          }),
-        ),
+        el("header", {}, el("h2", { text: "Watchdog diagnostics" })),
+        table(columns, rows),
+        scheduler.error
+          ? el("p", {
+              class: "small muted body-pad",
+              text: "Last scheduler error: " + scheduler.error,
+            })
+          : null,
+        el("p", {
+          class: "small muted body-pad",
+          text: "Dashboard data generated " + clock(now) + ".",
+        }),
       ),
+      systemExtras(now),
     );
   }
 
@@ -1640,18 +1943,58 @@
             type: "search",
             "data-key": "monitor-filter",
             value: state.monitorFilter,
-            placeholder: "Name, id, or kind",
+            placeholder: "Name, id, kind, or project",
             oninput: (event) => {
               state.monitorFilter = event.target.value;
               const params = new URLSearchParams();
               if (state.monitorFilterKind !== "all") params.set("state", state.monitorFilterKind);
+              if (state.monitorProject) params.set("project", state.monitorProject);
               if (state.monitorFilter) params.set("q", state.monitorFilter);
               const query = params.toString();
               location.hash = "monitors" + (query ? "?" + query : "");
             },
           }),
         ),
+        el(
+          "label",
+          {},
+          "Project",
+          el(
+            "select",
+            {
+              "data-key": "monitor-project",
+              onchange: (event) => {
+                state.monitorProject = event.target.value;
+                const params = new URLSearchParams();
+                if (state.monitorFilterKind !== "all") params.set("state", state.monitorFilterKind);
+                if (state.monitorProject) params.set("project", state.monitorProject);
+                if (state.monitorFilter) params.set("q", state.monitorFilter);
+                const query = params.toString();
+                location.hash = "monitors" + (query ? "?" + query : "");
+              },
+            },
+            [
+              el("option", { value: "", selected: !state.monitorProject, text: "All projects" }),
+            ].concat(
+              overview.projects.map((project) =>
+                el("option", {
+                  value: project.id,
+                  selected: project.id === state.monitorProject,
+                  text: project.name,
+                }),
+              ),
+            ),
+          ),
+        ),
       ),
+      el("p", {
+        class: "small muted",
+        text:
+          overview.monitors.filter(monitorMatches).length +
+          " of " +
+          overview.monitors.length +
+          " monitors",
+      }),
       rows.length === 0
         ? el("p", { class: "empty", text: "No monitor matches this filter." })
         : table(MONITOR_COLUMNS, rows),
@@ -1718,6 +2061,17 @@
           countPhrase(incident.reminderCount, "reminder sent", "reminders sent") +
           ".",
       }),
+      el(
+        "ol",
+        { class: "small muted" },
+        el("li", { text: "Opened " + clock(incident.openedAt) }),
+        typeof incident.ackedAt === "number"
+          ? el("li", { text: "Acknowledged " + clock(incident.ackedAt) })
+          : el("li", { text: "Not acknowledged" }),
+        silenced
+          ? el("li", { text: "Silenced until " + clock(incident.silencedUntil) })
+          : el("li", { text: "Not silenced" }),
+      ),
       typeof incident.ackedAt !== "number"
         ? el("p", {
             class: "small muted",
@@ -1773,47 +2127,6 @@
     );
   }
 
-  function schedulerCard(overview, now) {
-    const scheduler = overview.scheduler || {};
-    const stateName = scheduler.state || "uninitialized";
-    const pill = stateName === "fresh" ? "ok" : stateName === "stale" ? "bad" : "warn";
-    const revision =
-      typeof scheduler.catalogRevision === "number"
-        ? "Catalog revision " + scheduler.catalogRevision + " ran"
-        : "No stored catalog revision on the latest check";
-    const head =
-      typeof scheduler.headRevision === "number"
-        ? "Published revision " + scheduler.headRevision
-        : "No published catalog revision";
-    const error = scheduler.error ? " Last error " + scheduler.error + "." : "";
-    return el(
-      "section",
-      { class: "card" },
-      el("header", {}, el("h2", { text: "Scheduler" })),
-      el(
-        "div",
-        { class: "body" },
-        el(
-          "div",
-          { class: "row" },
-          el("span", { class: "pill " + pill, text: stateName }),
-          el("span", {
-            class: "small",
-            text:
-              "Last success " +
-              ago(scheduler.successAt, now) +
-              ". " +
-              revision +
-              ". " +
-              head +
-              "." +
-              error,
-          }),
-        ),
-      ),
-    );
-  }
-
   function timelineCard(now) {
     const incidents = state.openIncidents.concat(state.closedIncidents);
     if (incidents.length === 0) return null;
@@ -1845,7 +2158,7 @@
       if (end < start || incident.openedAt > now) continue;
       const opened = Math.max(incident.openedAt, start);
       const x = label + ((opened - start) / span) * (width - label);
-      const bar = Math.max(((Math.min(end, now) - opened) / span) * (width - label), 3);
+      const bar = Math.max(((Math.min(end, now) - opened) / span) * (width - label), 8);
       const lane = names.indexOf(monitorName(incident.monitorId));
       marks.push(
         svgEl("rect", {
@@ -1853,8 +2166,8 @@
           y: lane * rowHeight + 6,
           width: bar.toFixed(1),
           height: 12,
-          rx: 2,
-          fill: incident.status === "open" ? "var(--bad)" : "var(--ok)",
+          rx: 1,
+          fill: incident.status === "open" ? "var(--bad)" : "var(--none)",
         }),
       );
     }
@@ -1878,7 +2191,7 @@
         ),
         el("p", {
           class: "small muted",
-          text: "Last 30 days. A red bar is still open. A green bar has closed. The recent incidents table lists each one.",
+          text: "Last 30 days. A red bar is still open. A gray bar has closed. Missing intervals are not drawn as failures.",
         }),
       ),
     );
@@ -1888,8 +2201,17 @@
     const stateName = row.state || "";
     if (stateName === "retrying" || stateName === "queued") return "bad";
     if (stateName === "failed" || stateName === "dead_letter") return "bad";
-    if (stateName === "relay_accepted") return "ok";
+    if (stateName === "relay_accepted") return "info";
     return "warn";
+  }
+
+  function stageLine(label, value) {
+    return el(
+      "div",
+      { class: "stage" },
+      el("span", { class: "kicker", text: label }),
+      el("span", { class: "telemetry", text: value || "no evidence" }),
+    );
   }
 
   function deliveryVisible(row) {
@@ -1897,7 +2219,7 @@
     const kind = deliveryRowKind(row);
     if (filter === "all") return true;
     if (filter === "problem") return kind === "bad";
-    if (filter === "accepted") return kind === "ok";
+    if (filter === "accepted") return kind === "info";
     return true;
   }
 
@@ -1937,7 +2259,7 @@
           [
             ["all", "All"],
             ["problem", "Needs attention"],
-            ["accepted", "Delivered or in progress"],
+            ["accepted", "Accepted by relay"],
             ["dismissed", "Dismissed"],
           ].map(([id, label]) =>
             el("button", {
@@ -1955,7 +2277,7 @@
       ),
       el("p", {
         class: "small muted body-pad",
-        text: "Stored delivery words for each destination. Queued and retrying rows still need a successful hand-off. Relay acceptance is not phone delivery. Dismissed failures leave the badge and are removed 30 days after they failed.",
+        text: "Each row is a stored outbox attempt. Application-message and push evidence are listed separately. Relay acceptance is not phone delivery, and an unobservable push outcome is not a displayed notification.",
       }),
       el(
         "div",
@@ -2058,6 +2380,9 @@
                     text: monitorName(row.monitorId),
                     onclick: () => navigate("monitors", row.monitorId),
                   }),
+                  stageLine("Outbox", row.state || "unknown"),
+                  stageLine("Message", row.messageState || "no application-message evidence"),
+                  stageLine("Push", row.pushState || "no push evidence"),
                   el(
                     "div",
                     { class: "delivery-facts muted" },
@@ -2191,6 +2516,32 @@
           (typeof incident.ackedAt === "number" ? 1 : 0);
         return rank(left) - rank(right) || left.openedAt - right.openedAt;
       });
+    function bucket(title, items) {
+      if (items.length === 0) return null;
+      return el(
+        "div",
+        {},
+        el("h3", { class: "body-pad", text: title + " (" + items.length + ")" }),
+        el(
+          "div",
+          { class: "body incident-list" },
+          items.map((incident) => incidentView(incident, now)),
+        ),
+      );
+    }
+    const silenced = filtered.filter(
+      (incident) => typeof incident.silencedUntil === "number" && incident.silencedUntil > now,
+    );
+    const acknowledged = filtered.filter(
+      (incident) =>
+        typeof incident.ackedAt === "number" &&
+        !(typeof incident.silencedUntil === "number" && incident.silencedUntil > now),
+    );
+    const active = filtered.filter(
+      (incident) =>
+        typeof incident.ackedAt !== "number" &&
+        !(typeof incident.silencedUntil === "number" && incident.silencedUntil > now),
+    );
     return el(
       "section",
       { class: "card" },
@@ -2207,7 +2558,12 @@
       ),
       el("div", { class: "body filter-row" }, incidentFilterChips()),
       state.openIncidents.length === 0
-        ? el("p", { class: "empty", text: "No incident is open." })
+        ? el("p", {
+            class: "empty",
+            text: state.evidence.incidents
+              ? "No incident is open."
+              : "Incident evidence is unavailable. An empty list is not proof that nothing is open.",
+          })
         : filtered.length === 0
           ? el("p", {
               class: "empty",
@@ -2215,8 +2571,10 @@
             })
           : el(
               "div",
-              { class: "body incident-list" },
-              filtered.map((incident) => incidentView(incident, now)),
+              {},
+              bucket("Needs action", active),
+              bucket("Acknowledged", acknowledged),
+              bucket("Silenced", silenced),
             ),
     );
   }
@@ -2662,7 +3020,7 @@
       return el(
         "section",
         { class: "card" },
-        el("header", {}, el("h2", { id: "section-heading", tabindex: "-1", text: "Installation" })),
+        el("header", {}, el("h2", { text: "Installation" })),
         el("p", { class: "empty", text: "Reading installation settings\u2026" }),
       );
     }
@@ -2670,7 +3028,7 @@
     return el(
       "section",
       { class: "card" },
-      el("header", {}, el("h2", { id: "section-heading", tabindex: "-1", text: "Installation" })),
+      el("header", {}, el("h2", { text: "Installation" })),
       el(
         "div",
         { class: "body" },
@@ -2881,7 +3239,7 @@
     return el(
       "section",
       { class: "card" },
-      el("header", {}, el("h2", { id: "section-heading", tabindex: "-1", text: "Services" })),
+      el("header", {}, el("h2", { text: "Services" })),
       manageNote(),
       el(
         "div",
@@ -2995,32 +3353,47 @@
           ),
         ),
         builtIn.length ? el("h3", { text: "Built-in monitors" }) : null,
-        builtIn.map((monitor) =>
-          el(
-            "div",
-            { class: "row" },
-            el("span", {
-              class: "grow",
-              text:
-                monitor.name +
-                " · built-in · " +
-                (monitor.enabled ? "on" : "paused") +
-                " · " +
-                (monitor.kind || "http"),
-            }),
-            el("button", {
-              type: "button",
-              text: monitor.enabled ? "Pause" : "Resume",
-              disabled: state.acting,
-              onclick: () =>
-                manageChange(
-                  monitor.enabled ? "/v1/operator/monitors/pause" : "/v1/operator/monitors/resume",
-                  { id: monitor.id },
-                  monitor.enabled ? "Monitor paused." : "Monitor resumed.",
+        builtIn.length
+          ? table(
+              [
+                ["Monitor", ""],
+                ["State", ""],
+                ["Type", "wide"],
+                ["", ""],
+              ],
+              builtIn.map((monitor) =>
+                tableRow(
+                  [
+                    ["Monitor", ""],
+                    ["State", ""],
+                    ["Type", "wide"],
+                    ["", ""],
+                  ],
+                  [
+                    monitor.name,
+                    el("span", {
+                      class: "pill " + (monitor.enabled ? "ok" : "plain"),
+                      text: monitor.enabled ? "On" : "Paused",
+                    }),
+                    monitor.kind || "http",
+                    el("button", {
+                      type: "button",
+                      text: monitor.enabled ? "Pause" : "Resume",
+                      disabled: state.acting,
+                      onclick: () =>
+                        manageChange(
+                          monitor.enabled
+                            ? "/v1/operator/monitors/pause"
+                            : "/v1/operator/monitors/resume",
+                          { id: monitor.id },
+                          monitor.enabled ? "Monitor paused." : "Monitor resumed.",
+                        ),
+                    }),
+                  ],
                 ),
-            }),
-          ),
-        ),
+              ),
+            )
+          : null,
         el("h3", { text: draft.monitorId ? "Edit a monitor" : "Monitor" }),
         manageField("monitorId", "Monitor id"),
         manageProjectField("monitorProject", "Project"),
@@ -3139,7 +3512,7 @@
     return el(
       "section",
       { class: "card" },
-      el("header", {}, el("h2", { id: "section-heading", tabindex: "-1", text: "Alerts" })),
+      el("header", {}, el("h2", { text: "Alerts" })),
       manageNote(),
       state.test.result ? notice(state.test.result[0], state.test.result[1]) : null,
       el(
@@ -3325,7 +3698,7 @@
     return el(
       "section",
       { class: "card" },
-      el("header", {}, el("h2", { id: "section-heading", tabindex: "-1", text: "History" })),
+      el("header", {}, el("h2", { text: "History" })),
       manageNote(),
       el(
         "div",
@@ -3402,7 +3775,7 @@
     const section = state.settingsSection || "services";
     return el(
       "nav",
-      { class: "nav", "aria-label": "Settings" },
+      { class: "settings-nav", "aria-label": "Settings" },
       [
         ["services", "Services"],
         ["alerts", "Alerts"],
@@ -3424,7 +3797,7 @@
     return el(
       "section",
       { class: "card" },
-      el("header", {}, el("h2", { id: "section-heading", tabindex: "-1", text: "Credentials" })),
+      el("header", {}, el("h2", { text: "Credentials" })),
       manageNote(),
       el(
         "div",
@@ -3541,8 +3914,13 @@
             )
           : null,
         operatorBanner(overview, enabled),
-        postureSection(overview, enabled),
-        exceptionsSection(overview, enabled),
+        el(
+          "div",
+          { class: "command" },
+          exceptionsSection(overview, enabled),
+          postureSection(overview, enabled),
+        ),
+        coverageSection(overview, enabled),
       ];
     }
     if (tab === "monitors") return [monitorsCard(overview)];
@@ -3565,8 +3943,13 @@
     }
     return [
       operatorBanner(overview, enabled),
-      postureSection(overview, enabled),
-      exceptionsSection(overview, enabled),
+      el(
+        "div",
+        { class: "command" },
+        exceptionsSection(overview, enabled),
+        postureSection(overview, enabled),
+      ),
+      coverageSection(overview, enabled),
     ];
   }
 
@@ -3590,50 +3973,23 @@
   function loadingDashboard() {
     return el(
       "main",
-      { class: "dashboard-main", id: "dashboard-main", "aria-busy": "true" },
-      el("div", { class: "topbar" }, el("h1", { text: "Watchdog" })),
+      { class: "dashboard-main page", id: "dashboard-main", "aria-busy": "true" },
+      brand("compact"),
       el("div", { class: "skeleton skeleton-nav" }),
       el("div", { class: "skeleton skeleton-banner" }),
-      el("div", { class: "skeleton skeleton-card" }),
       el("div", { class: "skeleton skeleton-card" }),
       el("p", { class: "muted small", role: "status", text: "Loading dashboard\u2026" }),
     );
   }
 
+  function sectionTitle() {
+    const tab = DASHBOARD_TABS.find(([id]) => id === state.tab);
+    return tab ? tab[1] : "Overview";
+  }
+
   function dashboardView() {
     const overview = state.overview;
-    const children = [
-      el(
-        "div",
-        { class: "topbar" },
-        el(
-          "div",
-          { class: "grow" },
-          el("h1", { text: "Watchdog" }),
-          el("div", {
-            class: "small muted",
-            text:
-              "by NostrMash · Updated " +
-              ago(overview.generatedAt, Date.now()) +
-              " (" +
-              clock(overview.generatedAt) +
-              ")",
-          }),
-          installationPills(overview),
-        ),
-        state.busy ? el("span", { class: "small muted", text: "Refreshing\u2026" }) : null,
-        el("button", {
-          type: "button",
-          "data-key": "refresh",
-          text: "Refresh",
-          disabled: state.busy,
-          title: "Refresh (R)",
-          onclick: () => refresh(true),
-        }),
-        el("button", { type: "button", text: "Sign out", onclick: () => signOut("") }),
-      ),
-      navBar(),
-    ];
+    const children = [];
     if (state.loadError) {
       children.push(el("p", { class: "notice warn", role: "alert", text: state.loadError }));
     }
@@ -3696,12 +4052,89 @@
     );
     children.push(confirmDialog());
     return el(
-      "main",
-      {
-        class: "dashboard-main",
-        id: "dashboard-main",
-      },
-      children,
+      "div",
+      { class: "shell" + (state.collapsed ? " collapsed" : "") },
+      el("a", { class: "skip", href: "#dashboard-main", text: "Skip to content" }),
+      el(
+        "aside",
+        { class: "sidebar" },
+        el(
+          "a",
+          {
+            class: "sidebar-brand",
+            href: "#overview",
+            "aria-label": "Watchdog by NostrMash",
+            onclick: (event) => {
+              event.preventDefault();
+              navigate("overview");
+            },
+          },
+          brand("compact"),
+          brand("mark"),
+        ),
+        navBar(),
+        el(
+          "div",
+          { class: "sidebar-foot" },
+          el("button", {
+            type: "button",
+            "data-key": "collapse",
+            "aria-pressed": state.collapsed ? "true" : "false",
+            "aria-label": state.collapsed ? "Expand sidebar" : "Collapse sidebar",
+            text: state.collapsed ? "Expand" : "Collapse",
+            onclick: () => {
+              state.collapsed = !state.collapsed;
+              render();
+            },
+          }),
+        ),
+      ),
+      el(
+        "div",
+        { class: "workspace" },
+        el(
+          "div",
+          { class: "topbar" },
+          el(
+            "div",
+            { class: "grow" },
+            el("h1", { id: "section-heading", tabindex: "-1", text: sectionTitle() }),
+            el(
+              "div",
+              { class: "context-line" },
+              el("span", { text: state.operator ? "Operator" : "Read-only" }),
+              el("span", {
+                class: "telemetry",
+                text:
+                  "Updated " +
+                  ago(overview.generatedAt, Date.now()) +
+                  (state.loadError ? " · last successful data" : ""),
+              }),
+              installationPills(overview),
+            ),
+          ),
+          state.busy ? el("span", { class: "small muted", text: "Refreshing\u2026" }) : null,
+          themeButton(),
+          el("button", {
+            type: "button",
+            "data-key": "refresh",
+            text: "Refresh",
+            disabled: state.busy,
+            title: "Refresh (R)",
+            onclick: () => refresh(true),
+          }),
+          el("button", { type: "button", text: "Sign out", onclick: () => signOut("") }),
+        ),
+        el(
+          "main",
+          {
+            class: "dashboard-main page",
+            id: "dashboard-main",
+          },
+          children,
+        ),
+        mobileNav(),
+      ),
     );
   }
 

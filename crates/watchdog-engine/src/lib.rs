@@ -40,6 +40,9 @@ pub use probes::{
     try_probe, ConnectRequest, HttpClient, ProbeRequest, ProbeResponse, RelayPublication,
     RelaySubscription, UNSUPPORTED,
 };
-pub use ui::{page, Page, PublicStatusCache, DAILY_DAYS, HTML_CONTENT_TYPE, PUBLIC_STATUS_TTL_MS};
+pub use ui::{
+    asset, asset_for, page, Page, PublicStatusCache, DAILY_DAYS, HTML_CONTENT_TYPE,
+    PUBLIC_STATUS_TTL_MS,
+};
 pub use updates::{run_update_cycle, vendor_cycle_budget_ms};
 pub use watchdog_core::webhook::WebhookRequest;

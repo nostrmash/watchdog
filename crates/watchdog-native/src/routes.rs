@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use watchdog_core::clock::SystemClock;
 use watchdog_core::settings::load_settings;
-use watchdog_engine::{handle, ApiRequest, ApiResponse, Engine, Page};
+use watchdog_engine::{asset_for, handle, ApiRequest, ApiResponse, Engine, Page};
 
 use crate::notifier::NativeNotifier;
 use crate::{marmot, now_ms, AppState};
@@ -94,6 +94,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/", get(root))
         .route("/dashboard", get(dashboard))
         .route("/status", get(status_page))
+        .route("/favicon.ico", get(ui_asset))
+        .route("/favicon.svg", get(ui_asset))
+        .route("/favicon-dark.ico", get(ui_asset))
+        .route("/favicon-light.ico", get(ui_asset))
+        .route("/favicon-dark.svg", get(ui_asset))
+        .route("/favicon-light.svg", get(ui_asset))
+        .route("/apple-touch-icon.png", get(ui_asset))
+        .route("/assets/v1/{name}", get(ui_asset_named))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(middleware::from_fn(request_deadline))
         .with_state(state)
@@ -1157,6 +1165,22 @@ async fn setup_page(State(state): State<Arc<AppState>>) -> (StatusCode, HeaderMa
 
 async fn status_page(State(state): State<Arc<AppState>>) -> (StatusCode, HeaderMap, Bytes) {
     signed(dispatch(&state, ApiRequest::Page(Page::Status), None).await)
+}
+
+async fn ui_asset(
+    State(state): State<Arc<AppState>>,
+    uri: axum::http::Uri,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let settings = load_settings(|key| state.vars.get(key).cloned().unwrap_or_default());
+    signed(asset_for(&settings, uri.path()))
+}
+
+async fn ui_asset_named(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let settings = load_settings(|key| state.vars.get(key).cloned().unwrap_or_default());
+    signed(asset_for(&settings, &format!("/assets/v1/{name}")))
 }
 
 /// The exact bytes, content type and headers the shared API produced, with

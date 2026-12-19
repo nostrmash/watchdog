@@ -640,6 +640,8 @@ async fn the_dashboard_is_served_with_a_policy_and_the_overview_behind_a_token()
         .to_owned();
     assert!(policy.starts_with("default-src 'none'; script-src 'sha256-"));
     assert!(policy.contains("connect-src 'self'"));
+    assert!(policy.contains("img-src 'self' data:"));
+    assert!(policy.contains("font-src 'self'"));
     assert_eq!(page.headers()["x-content-type-options"], "nosniff");
     assert_eq!(page.headers()["x-frame-options"], "DENY");
     assert_eq!(page.headers()["referrer-policy"], "no-referrer");
@@ -647,7 +649,38 @@ async fn the_dashboard_is_served_with_a_policy_and_the_overview_behind_a_token()
     let html = page.text().await.unwrap();
     assert!(html.starts_with("<!doctype html>"));
     assert!(html.contains("<body data-view=\"operator\">"));
+    assert!(html.contains("href=\"/favicon.svg\""));
     assert!(!html.contains(OPERATOR));
+
+    let font = server.get("/assets/v1/geist.woff2", None).await;
+    assert_eq!(font.status(), StatusCode::OK);
+    assert_eq!(font.headers()["content-type"], "font/woff2");
+    assert!(font.headers()["cache-control"]
+        .to_str()
+        .unwrap()
+        .contains("immutable"));
+    assert!(!font.bytes().await.unwrap().is_empty());
+
+    let favicon = server.get("/favicon.ico", None).await;
+    assert_eq!(favicon.status(), StatusCode::OK);
+    assert_eq!(favicon.headers()["content-type"], "image/x-icon");
+
+    let logo = server.get("/assets/v1/lockup-dark.svg", None).await;
+    assert_eq!(logo.status(), StatusCode::OK);
+    assert_eq!(logo.headers()["content-type"], "image/svg+xml");
+    assert!(logo.text().await.unwrap().contains("Watchdog by NostrMash"));
+
+    for path in [
+        "/assets/v1/missing.svg",
+        "/assets/v1/../../brand/BRANDING.md",
+        "/brand/BRANDING.md",
+    ] {
+        assert_eq!(
+            server.get(path, None).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
 
     let overview = server.get("/v1/monitors?days=90", Some(OPERATOR)).await;
     assert_eq!(overview.status(), StatusCode::OK);
@@ -674,6 +707,14 @@ async fn the_dashboard_is_served_with_a_policy_and_the_overview_behind_a_token()
     assert_eq!(off.get("/", None).await.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         off.get("/dashboard", None).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        off.get("/favicon.ico", None).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        off.get("/assets/v1/geist.woff2", None).await.status(),
         StatusCode::NOT_FOUND
     );
 }
@@ -863,6 +904,10 @@ async fn the_public_status_is_off_by_default_and_reused_for_a_short_time_when_on
     let html = page.text().await.unwrap();
     assert!(html.contains("<title>Shop status</title>"));
     assert!(html.contains("<body data-view=\"public\">"));
+    assert_eq!(
+        server.get("/favicon.svg", None).await.status(),
+        StatusCode::OK
+    );
 
     let first = server.get("/v1/public/status", None).await;
     assert_eq!(first.status(), StatusCode::OK);

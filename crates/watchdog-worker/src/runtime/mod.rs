@@ -8,7 +8,7 @@ use serde_json::Value;
 use watchdog_core::clock::SystemClock;
 use watchdog_core::settings::{config_alias, load_settings, marmot_enabled_for};
 use watchdog_engine::{
-    handle, page, run_update_cycle, ApiRequest, Engine, Page, PublicStatusCache,
+    asset_for, handle, page, run_update_cycle, ApiRequest, Engine, Page, PublicStatusCache,
 };
 use watchdog_store::CatalogFence;
 use worker::{console_log, Env, Method, Request, Response, Result, ScheduledEvent};
@@ -62,6 +62,27 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
         url.set_query(None);
         url.set_fragment(None);
         return Response::redirect_with_status(url, 307);
+    }
+    // Brand assets are allowlisted in the shared UI crate. They are served
+    // only while a browser page is enabled, and unknown paths are not files.
+    if req.method() == Method::Get
+        && (path.starts_with("/assets/v1/")
+            || matches!(
+                path.as_str(),
+                "/favicon.ico"
+                    | "/favicon.svg"
+                    | "/favicon-dark.ico"
+                    | "/favicon-light.ico"
+                    | "/favicon-dark.svg"
+                    | "/favicon-light.svg"
+                    | "/apple-touch-icon.png"
+            ))
+    {
+        let Ok(loaded) = read_config(&env).await else {
+            return Response::error("catalog_configuration_invalid", 503);
+        };
+        let settings = load_settings(|key| loaded.vars.get(key).cloned().unwrap_or_default());
+        return exact_response(asset_for(&settings, &path));
     }
     // The pages need no schema check. A published catalog is still read, so
     // the dashboard follows the stored revision. Anyone may ask for the
