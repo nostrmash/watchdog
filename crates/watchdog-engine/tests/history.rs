@@ -386,6 +386,33 @@ async fn incidents_are_listed_while_open_and_after_they_close() {
     assert_eq!(list("status=closed").await[0]["id"], all[1]["id"]);
     assert_eq!(list("monitor=sfs-web&limit=1").await.len(), 1);
     assert!(list("monitor=sfs-blossom").await.is_empty());
+
+    // A full page says whether older incidents exist past it.
+    let page = |query: &'static str| {
+        let store = &store;
+        async move {
+            let api = ApiRequest::Incidents {
+                authorization: bearer(OPERATOR),
+                query: query.into(),
+            };
+            request(store, &[], api, NOW).await.body
+        }
+    };
+    let cut = page("limit=1").await;
+    assert_eq!(cut["incidents"].as_array().unwrap().len(), 1);
+    assert_eq!(cut["incidents"][0]["id"], all[0]["id"]);
+    assert_eq!(cut["limit"], json!(1));
+    assert_eq!(cut["truncated"], json!(true));
+    let exact = page("limit=2").await;
+    assert_eq!(exact["incidents"].as_array().unwrap().len(), 2);
+    assert_eq!(exact["truncated"], json!(false));
+    let whole = page("").await;
+    assert_eq!(whole["limit"], json!(50));
+    assert_eq!(whole["truncated"], json!(false));
+    assert_eq!(
+        page("status=closed&limit=1").await["truncated"],
+        json!(false)
+    );
 }
 
 #[tokio::test]

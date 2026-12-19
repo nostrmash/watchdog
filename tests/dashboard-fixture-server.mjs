@@ -3,19 +3,13 @@
 
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FIXTURE_TOKEN, fixture } from "./fixtures/dashboard/states.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const ui = join(root, "crates/watchdog-engine/src/ui");
 const assets = join(root, "crates/watchdog-engine/ui-assets");
-const STYLE = readFileSync(join(ui, "app.css"), "utf8");
-const LOGIC = readFileSync(join(ui, "logic.js"), "utf8");
-const CORE_UI = readFileSync(join(ui, "core.js"), "utf8");
-const DASHBOARD = readFileSync(join(ui, "dashboard.js"), "utf8");
-const CORE = LOGIC + "\n" + CORE_UI;
 const THEME_BOOT =
   '(function(){try{var p=localStorage.getItem("watchdog.theme");if(p!=="light"&&p!=="dark")p="system";document.documentElement.setAttribute("data-theme",p);document.documentElement.style.colorScheme=p==="system"?"light dark":p;}catch(e){}})();';
 
@@ -23,16 +17,32 @@ function sha256Base64(text) {
   return createHash("sha256").update(text).digest("base64");
 }
 
-function pageHtml() {
+/* The sources the Rust engine embeds, read from `uiDir`. A measurement of an
+   earlier commit points `uiDir` at a worktree of that commit. */
+export function pageSources(uiDir) {
+  const ui = uiDir || join(root, "crates/watchdog-engine/src/ui");
+  const style = readFileSync(join(ui, "app.css"), "utf8");
+  const core =
+    readFileSync(join(ui, "logic.js"), "utf8") + "\n" + readFileSync(join(ui, "core.js"), "utf8");
+  /* The model is its own file from this change on. An earlier commit has none. */
+  const model = join(ui, "model.js");
+  const dashboard =
+    (existsSync(model) ? readFileSync(model, "utf8") + "\n" : "") +
+    readFileSync(join(ui, "dashboard.js"), "utf8");
+  return { style, core, dashboard };
+}
+
+export function pageHtml(uiDir) {
+  const { style, core, dashboard } = pageSources(uiDir);
   const policy =
     "default-src 'none'; script-src 'sha256-" +
     sha256Base64(THEME_BOOT) +
     "' 'sha256-" +
-    sha256Base64(CORE) +
+    sha256Base64(core) +
     "' 'sha256-" +
-    sha256Base64(DASHBOARD) +
+    sha256Base64(dashboard) +
     "'; style-src 'sha256-" +
-    sha256Base64(STYLE) +
+    sha256Base64(style) +
     "'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
   const html =
     '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n' +
@@ -46,13 +56,13 @@ function pageHtml() {
     "<script>" +
     THEME_BOOT +
     "</script>\n<style>" +
-    STYLE +
+    style +
     '</style>\n</head>\n<body data-view="operator">\n' +
     '<noscript><p class="notice warn">This page needs JavaScript.</p></noscript>\n' +
     '<div id="app"></div>\n<script>' +
-    CORE +
+    core +
     "</script>\n<script>" +
-    DASHBOARD +
+    dashboard +
     "</script>\n</body>\n</html>\n";
   return { html, policy };
 }
@@ -89,13 +99,32 @@ function json(response, status, body) {
   response.end(payload);
 }
 
+/* A rule is "*" or the start of a path with its query, so one of two reads of
+   the same route can fail: "/v1/incidents?status=open". */
+function matches(rule, target) {
+  return rule === "*" || target.startsWith(rule);
+}
+
+function normalize(options) {
+  const given = options || {};
+  const fail = given.fail ? (Array.isArray(given.fail) ? given.fail : [given.fail]) : [];
+  const delay = given.delay || 0;
+  return {
+    refuse: given.refuse || {},
+    fail,
+    delays: typeof delay === "number" ? (delay > 0 ? { "*": delay } : {}) : delay,
+  };
+}
+
 export function startFixtureServer(options) {
   const port = (options && options.port) || 0;
-  const state = { name: (options && options.fixture) || "healthy", fail: "", delay: 0 };
+  const uiDir = options && options.uiDir;
+  const state = { name: (options && options.fixture) || "healthy", ...normalize(options) };
+  const requests = [];
   const server = createServer((request, response) => {
     const url = new URL(request.url || "/", "http://127.0.0.1");
     if (url.pathname === "/dashboard" || url.pathname === "/") {
-      const page = pageHtml();
+      const page = pageHtml(uiDir);
       response.writeHead(200, {
         "content-type": "text/html; charset=utf-8",
         "content-security-policy": page.policy,
@@ -112,20 +141,6 @@ export function startFixtureServer(options) {
       response.end(readFileSync(join(assets, file)));
       return;
     }
-    if (url.pathname === "/__fixture" && request.method === "POST") {
-      let body = "";
-      request.on("data", (chunk) => {
-        body += chunk;
-      });
-      request.on("end", () => {
-        const next = JSON.parse(body || "{}");
-        if (next.fixture) state.name = next.fixture;
-        state.fail = next.fail || "";
-        state.delay = Number(next.delay) || 0;
-        json(response, 200, { ok: true, fixture: state.name });
-      });
-      return;
-    }
     if (!url.pathname.startsWith("/v1/")) {
       json(response, 404, { error: "not_found" });
       return;
@@ -134,22 +149,23 @@ export function startFixtureServer(options) {
       json(response, 401, { error: "unauthorized" });
       return;
     }
-    const send = () => {
-      if (state.fail && (state.fail === "*" || url.pathname === state.fail)) {
+    const target = url.pathname + url.search;
+    requests.push(request.method + " " + target);
+    const answer = () => {
+      if (state.fail.some((rule) => matches(rule, target))) {
         json(response, 503, { error: "unavailable" });
-        return true;
+        return;
       }
-      return false;
+      const refused = Object.keys(state.refuse).find((key) => matches(key, target));
+      if (refused) {
+        json(response, state.refuse[refused][0], { error: state.refuse[refused][1] });
+        return;
+      }
+      serveApi(url, request, response, state);
     };
-    if (state.delay > 0) {
-      setTimeout(() => {
-        if (send()) return;
-        serveApi(url, response, state);
-      }, state.delay);
-      return;
-    }
-    if (send()) return;
-    serveApi(url, response, state);
+    const rule = Object.keys(state.delays).find((key) => matches(key, target));
+    if (rule) setTimeout(answer, state.delays[rule]);
+    else answer();
   });
   return new Promise((resolve) => {
     server.listen(port, "127.0.0.1", () => {
@@ -158,26 +174,43 @@ export function startFixtureServer(options) {
         server,
         port: address.port,
         url: "http://127.0.0.1:" + address.port,
-        setFixture(name, fail, delay) {
+        requests,
+        /* `options.fail` lists routes that answer 503. `options.refuse` maps a
+           route to the status and error code it answers with, as a server
+           that declines the route by name does. `options.delay` is a number
+           of milliseconds for every route, or a map of route to delay. */
+        setFixture(name, options) {
           state.name = name;
-          state.fail = fail || "";
-          state.delay = Number(delay) || 0;
+          Object.assign(state, normalize(options));
         },
       });
     });
   });
 }
 
-function serveApi(url, response, state) {
+function serveApi(url, request, response, state) {
   const data = fixture(state.name);
+  if (request.method === "POST") {
+    /* The fixtures are read-only. An action is acknowledged and changes nothing. */
+    if (url.pathname === "/v1/diagnostics/test-alert") {
+      json(response, 202, { alertId: "alt_fixture_test", deliveryState: "relay_accepted" });
+      return;
+    }
+    json(response, 200, { ok: true, revision: data.catalog.revision });
+    return;
+  }
   if (url.pathname === "/v1/monitors") {
     json(response, 200, data.overview);
     return;
   }
   if (url.pathname === "/v1/incidents") {
-    const status = url.searchParams.get("status");
+    const closed = url.searchParams.get("status") === "closed";
+    const limit = Number(url.searchParams.get("limit")) || 50;
+    const all = closed ? data.closedIncidents : data.openIncidents;
     json(response, 200, {
-      incidents: status === "closed" ? data.closedIncidents : data.openIncidents,
+      incidents: all.slice(0, limit),
+      limit,
+      truncated: all.length > limit,
     });
     return;
   }
@@ -191,7 +224,7 @@ function serveApi(url, response, state) {
     return;
   }
   if (url.pathname === "/v1/outbox/evidence") {
-    json(response, 200, { deliveries: data.deliveries });
+    json(response, 200, { deliveries: data.deliveries, limit: 40 });
     return;
   }
   if (url.pathname === "/v1/status/transports") {
@@ -206,39 +239,47 @@ function serveApi(url, response, state) {
     json(response, 200, {
       runtime: "native",
       version: "fixture",
-      checks: { effective: true, environment: true },
+      checks: { effective: data.overview.monitoringEnabled, environment: true },
       alerts: { effective: data.overview.alertsEnabled, environment: true },
       retention: { failedAlertDays: 30, closedIncidentDays: 90 },
-      settings: [{ name: "WATCHDOG_ENABLED", value: "true", source: "environment" }],
+      settings: [
+        { name: "WATCHDOG_ENABLED", value: "true", source: "environment" },
+        { name: "ALERTS_ENABLED", value: "true", source: "environment" },
+        { name: "CHECK_HISTORY", value: "true", source: "default" },
+        { name: "SCHEDULER_STALE_SECONDS", value: "180", source: "default" },
+        { name: "PUBLIC_STATUS_PAGE", value: "false", source: "default" },
+      ],
     });
     return;
   }
   if (url.pathname === "/v1/operator/catalog") {
     json(response, 200, {
-      revision: 4,
-      document: JSON.stringify({ projects: [], monitors: [], paused: [], routes: {} }),
+      revision: data.catalog.revision,
+      document: data.catalog.layer ? JSON.stringify(data.catalog.layer) : null,
     });
     return;
   }
   if (url.pathname === "/v1/operator/revisions") {
-    json(response, 200, { revisions: [] });
+    json(response, 200, { revisions: data.catalog.revisions });
     return;
   }
   if (url.pathname === "/v1/operator/credentials") {
-    json(response, 200, { credentials: [] });
+    json(response, 200, { credentials: data.catalog.credentials });
     return;
   }
-  if (url.pathname.startsWith("/v1/operator/onboarding")) {
-    json(response, 200, { join: "joined", recipientTokenReady: true });
+  if (url.pathname === "/v1/operator/onboarding") {
+    const project = url.searchParams.get("project") || "";
+    json(response, 200, data.onboarding[project] || data.onboarding["*"]);
     return;
   }
   const history = url.pathname.match(/^\/v1\/monitors\/([^/]+)\/(history|uptime)$/);
   if (history) {
+    const stored = (data.historyBy && data.historyBy[history[1]]) || data.history;
     if (history[2] === "uptime") {
-      json(response, 200, { windows: data.history.windows, days: data.history.days });
+      json(response, 200, { windows: stored.windows, days: stored.days });
       return;
     }
-    json(response, 200, { checks: data.history.checks, nextBefore: null });
+    json(response, 200, { checks: stored.checks, nextBefore: stored.nextBefore || null });
     return;
   }
   json(response, 404, { error: "not_found" });
@@ -248,6 +289,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const started = await startFixtureServer({
     port: Number(process.env.PORT || 8791),
     fixture: process.env.FIXTURE || "healthy",
+    uiDir: process.env.WATCHDOG_UI_DIR || "",
   });
   process.stdout.write("dashboard fixture server on " + started.url + "\n");
 }
