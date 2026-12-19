@@ -1,5 +1,13 @@
 import type { AlertRoute, ManageState, Monitor, Project } from "./types";
-import { readOnboarding, type JsonObject } from "../api/contracts";
+import {
+  fetchCatalog,
+  fetchCredentials,
+  fetchInstallation,
+  fetchOnboarding,
+  fetchRevisions,
+  OperatorReadError,
+} from "../query/fetchers";
+import { queryClient } from "../query/client";
 import * as L from "../model/model";
 import {
   duration,
@@ -17,17 +25,7 @@ import {
   fieldValue,
 } from "../ui/core";
 import { card, ev, fact, pill, sealMissing, stamp, status } from "./pieces";
-import {
-  api,
-  askConfirm,
-  mark,
-  projectName,
-  read,
-  refresh,
-  render,
-  sendTest,
-  state,
-} from "./store";
+import { api, askConfirm, mark, projectName, refresh, render, sendTest, state } from "./store";
 
 /* ---------------------------------------------------------------- */
 /* Settings: reads and writes                                        */
@@ -55,51 +53,52 @@ export function alertProjects() {
      what is held and marks it, so a route is never shown as absent because
      a request failed. */
 export async function loadManage() {
-  let catalog;
-  let revisions;
-  let credentials;
   try {
-    [catalog, revisions, credentials] = await Promise.all([
-      api("/v1/operator/catalog"),
-      api("/v1/operator/revisions"),
-      api("/v1/operator/credentials"),
+    const [catalog, revisions, credentials] = await Promise.all([
+      queryClient.fetchQuery({
+        queryKey: ["operator", "catalog", state.token ? "current" : "none"],
+        queryFn: ({ signal }) => fetchCatalog(state.token, signal),
+        staleTime: 0,
+      }),
+      queryClient.fetchQuery({
+        queryKey: ["operator", "revisions", state.token ? "current" : "none"],
+        queryFn: ({ signal }) => fetchRevisions(state.token, signal),
+        staleTime: 0,
+      }),
+      queryClient.fetchQuery({
+        queryKey: ["operator", "credentials", state.token ? "current" : "none"],
+        queryFn: ({ signal }) => fetchCredentials(state.token, signal),
+        staleTime: 0,
+      }),
     ]);
-  } catch {
-    mark("catalog", false);
-    return;
-  }
-  if (catalog.ok) {
     /* A server that has not saved a catalog yet answers with no revision.
          That is a read that succeeded. */
-    mark("catalog", true);
-    state.manage.dirty = false;
-    state.manage.revision =
-      typeof catalog.data.revision === "number" ? catalog.data.revision : null;
-    state.manage.error = "";
-    state.manage.layer = null;
-    if (typeof catalog.data.document === "string" && catalog.data.document) {
+    let layer: ManageState["layer"] = null;
+    let documentOk = true;
+    if (typeof catalog.document === "string" && catalog.document) {
       try {
-        state.manage.layer = JSON.parse(catalog.data.document);
+        layer = JSON.parse(catalog.document) as ManageState["layer"];
       } catch {
-        state.manage.layer = null;
+        documentOk = false;
       }
     }
-  } else {
+    if (!documentOk) {
+      mark("catalog", false);
+      state.manage.error = "invalid_response";
+    } else {
+      mark("catalog", true);
+      state.manage.dirty = false;
+      state.manage.revision = typeof catalog.revision === "number" ? catalog.revision : null;
+      state.manage.error = "";
+      state.manage.layer = layer;
+    }
+    state.manage.revisions = revisions.revisions;
+    state.manage.credentialsKnown = true;
+    state.manage.credentials = credentials.credentials;
+  } catch (error) {
     mark("catalog", false);
-    state.manage.error =
-      typeof catalog.data.error === "string" ? catalog.data.error : "catalog_unavailable";
-  }
-  if (revisions.ok && Array.isArray(revisions.data.revisions)) {
-    state.manage.revisions = revisions.data.revisions.filter(
-      (item): item is Record<string, unknown> => Boolean(item && typeof item === "object"),
-    );
-  }
-  state.manage.credentialsKnown = credentials.ok && Array.isArray(credentials.data.credentials);
-  if (state.manage.credentialsKnown && Array.isArray(credentials.data.credentials)) {
-    state.manage.credentials = credentials.data.credentials.filter(
-      (item): item is ManageState["credentials"][number] =>
-        Boolean(item && typeof item === "object"),
-    );
+    state.manage.credentialsKnown = false;
+    state.manage.error = error instanceof OperatorReadError ? error.code : "catalog_unavailable";
   }
 }
 
@@ -121,15 +120,18 @@ export async function loadAlertReadiness() {
     while (queue.length) {
       const project = queue.shift();
       if (!project) break;
-      let result: { ok: boolean; data: JsonObject };
-      try {
-        result = await api("/v1/operator/onboarding?project=" + encodeURIComponent(project.id));
-      } catch {
-        result = { ok: false, data: {} };
-      }
       const slot = state.readiness[project.id] || { evidence: L.emptyEvidence(), data: null };
-      const onboarding = result.ok ? readOnboarding(result.data) : null;
-      const ok = Boolean(result.ok && onboarding);
+      let onboarding = null;
+      try {
+        onboarding = await queryClient.fetchQuery({
+          queryKey: ["operator", "onboarding", project.id],
+          queryFn: ({ signal }) => fetchOnboarding(state.token, project.id, signal),
+          staleTime: 0,
+        });
+      } catch {
+        onboarding = null;
+      }
+      const ok = Boolean(onboarding);
       state.readiness[project.id] = {
         evidence: L.applyEvidence(slot.evidence, { ok }, Date.now()),
         data: ok ? onboarding : slot.data,
@@ -148,14 +150,18 @@ export async function loadAlertReadiness() {
 export async function loadInstallation() {
   if (!state.token || !state.operator || state.installationLoading) return;
   state.installationLoading = true;
-  const result = await read("installation", "/v1/operator/settings", (data) => {
-    state.installation = data;
-  });
-  state.installationError = result.ok
-    ? ""
-    : typeof result.data.error === "string"
-      ? result.data.error
-      : "";
+  try {
+    state.installation = await queryClient.fetchQuery({
+      queryKey: ["operator", "installation"],
+      queryFn: ({ signal }) => fetchInstallation(state.token, signal),
+      staleTime: 0,
+    });
+    mark("installation", true);
+    state.installationError = "";
+  } catch (error) {
+    mark("installation", false);
+    state.installationError = error instanceof OperatorReadError ? error.code : "unavailable";
+  }
   state.installationLoading = false;
   render();
 }

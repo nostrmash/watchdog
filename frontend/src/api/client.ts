@@ -1,9 +1,12 @@
-export type Json = Record<string, unknown>;
+import { readObject, type JsonObject } from "./contracts";
+
+export type Json = JsonObject;
 
 export type ApiResult = {
   ok: boolean;
   status: number;
   data: Json;
+  invalid: boolean;
 };
 
 const TOKEN_KEY = "watchdog.token";
@@ -28,15 +31,23 @@ export async function api(path: string, token: string, init?: RequestInit): Prom
   const headers = new Headers(init?.headers);
   if (token) headers.set("authorization", "Bearer " + token);
   if (init?.body && !headers.has("content-type")) headers.set("content-type", "application/json");
-  const response = await fetch(path, { ...init, headers });
-  let data: Json = {};
+  const response = await fetch(path, {
+    ...init,
+    headers,
+    cache: "no-store",
+    credentials: "omit",
+  });
+  let parsed: unknown = null;
   try {
-    const parsed: unknown = await response.json();
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      data = parsed as Json;
-    }
+    parsed = await response.json();
   } catch {
-    data = {};
+    /* A refusal from a runtime may be plain text. */
   }
-  return { ok: response.ok, status: response.status, data };
+  const data = readObject(parsed);
+  return {
+    ok: response.ok && data !== null,
+    status: response.status,
+    data: data || {},
+    invalid: response.ok && data === null,
+  };
 }

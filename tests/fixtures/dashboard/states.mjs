@@ -272,6 +272,32 @@ function defaultCatalog() {
   };
 }
 
+function effectiveRoute(fields) {
+  const given = fields || {};
+  return {
+    recipient: given.recipient || {
+      configured: given.recipientConfigured !== false,
+      source: given.recipientConfigured === false ? "none" : "catalog",
+      editable: true,
+      fingerprint: given.recipientConfigured === false ? "" : "npub1f…ture",
+    },
+    sender: given.sender || {
+      configured: given.senderConfigured !== false,
+      source: given.senderConfigured === false ? "none" : "catalog",
+    },
+    channels: given.channels || {
+      marmot: { enabled: true, required: true, source: "environment" },
+      nip17: { enabled: true, required: false, source: "environment" },
+      telegram: { enabled: false, required: false, source: "default" },
+      webhook: { enabled: false, required: false, source: "default" },
+      email: { enabled: false, required: false, source: "default" },
+    },
+    alertsEnabled: given.alertsEnabled !== false,
+    nip17Enabled: given.nip17Enabled !== false,
+    marmotEnabled: given.marmotEnabled !== false,
+  };
+}
+
 function onboarding(fields) {
   const given = fields || {};
   return {
@@ -283,7 +309,11 @@ function onboarding(fields) {
     recipientTokenReady:
       given.recipientTokenReady !== false && (given.join || "joined") === "joined",
     authority: given.authority || "authenticated",
-    effective: given.effective,
+    effective: effectiveRoute({
+      ...(given.effective || {}),
+      recipientConfigured: given.recipient !== false,
+      senderConfigured: given.sender !== false,
+    }),
   };
 }
 
@@ -316,6 +346,9 @@ function baseBundle(name, monitors, extra) {
       monitors: [
         {
           id: "sfs-worker",
+          projectId: "smartflowsocial",
+          enabled: true,
+          status: "healthy",
           heartbeat: {
             receivedAt: NOW - 15000,
             progressChangedAt: NOW - HOUR,
@@ -771,6 +804,9 @@ export function fixture(name) {
             channels: {
               marmot: { enabled: true, required: true, source: "environment" },
               nip17: { enabled: true, required: false, source: "default" },
+              telegram: { enabled: false, required: false, source: "default" },
+              webhook: { enabled: false, required: false, source: "default" },
+              email: { enabled: false, required: false, source: "default" },
             },
             alertsEnabled: true,
             nip17Enabled: true,

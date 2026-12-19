@@ -7,6 +7,7 @@ import {
   DASHBOARD_TABS,
   SEVERITY,
   SOURCES,
+  beginSession,
   currentRoute,
   navigate,
   refresh,
@@ -317,6 +318,7 @@ export function signInView() {
               state.signInError = "";
               state.signingIn = true;
               storeToken(token);
+              beginSession();
               refresh(true);
             }}
           >

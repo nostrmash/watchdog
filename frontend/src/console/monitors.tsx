@@ -57,7 +57,7 @@ export function axisText(x: number, y: number, text: string, anchor?: string) {
      axis starts at zero and names its unit. A check without a latency is a
      marked gap. Nothing is averaged. */
 export function latencyChart(
-  checks: Array<{ at?: number; latencyMs?: number; status?: string }> | undefined,
+  checks: Array<{ at?: number; latencyMs?: number | null; status?: string }> | undefined,
 ) {
   const model = L.latencyModel(checks);
   if (!model) return null;

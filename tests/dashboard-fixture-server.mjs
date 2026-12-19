@@ -317,8 +317,16 @@ function serveApi(url, request, response, state) {
     json(response, 200, {
       runtime: "native",
       version: "fixture",
-      checks: { effective: data.overview.monitoringEnabled, environment: true },
-      alerts: { effective: data.overview.alertsEnabled, environment: true },
+      checks: {
+        environment: true,
+        page: data.overview.monitoringEnabled,
+        effective: data.overview.monitoringEnabled,
+      },
+      alerts: {
+        environment: true,
+        page: data.overview.alertsEnabled,
+        effective: data.overview.alertsEnabled,
+      },
       retention: { failedAlertDays: 30, closedIncidentDays: 90 },
       settings: [
         { name: "WATCHDOG_ENABLED", value: "true", source: "environment" },
@@ -338,7 +346,7 @@ function serveApi(url, request, response, state) {
     return;
   }
   if (url.pathname === "/v1/operator/revisions") {
-    json(response, 200, { revisions: data.catalog.revisions });
+    json(response, 200, { active: data.catalog.revision, revisions: data.catalog.revisions });
     return;
   }
   if (url.pathname === "/v1/operator/credentials") {
@@ -354,10 +362,20 @@ function serveApi(url, request, response, state) {
   if (history) {
     const stored = (data.historyBy && data.historyBy[history[1]]) || data.history;
     if (history[2] === "uptime") {
-      json(response, 200, { windows: stored.windows, days: stored.days });
+      json(response, 200, {
+        monitorId: history[1],
+        recording: true,
+        windows: stored.windows,
+        days: stored.days,
+      });
       return;
     }
-    json(response, 200, { checks: stored.checks, nextBefore: stored.nextBefore || null });
+    json(response, 200, {
+      monitorId: history[1],
+      recording: true,
+      checks: stored.checks,
+      nextBefore: stored.nextBefore || null,
+    });
     return;
   }
   json(response, 404, { error: "not_found" });

@@ -20,7 +20,7 @@ cargo build -p watchdog-native
 - `frontend/src/console/store.tsx` owns the session, refresh cycle and operator actions.
 - `frontend/src/console/` holds one module per operator section.
 - `frontend/src/model/` is the typed presentation model. It decides what evidence means. It does not fetch.
-- `frontend/src/api/contracts.ts` checks that API bodies are objects before the page treats them as evidence.
+- `frontend/src/api/schemas.ts` validates critical API bodies before the page treats them as evidence.
 - `frontend/src/ui/core.tsx` holds shared markup: tables, charts, notices and the wordmark.
 - The Rust API remains authoritative for monitoring, incidents, authorization and delivery.
 
@@ -32,11 +32,13 @@ The dashboard policy allows the hashed theme boot script and `'self'` for the ha
 
 ## Dependencies
 
-Adopted: React 19.3.1, React DOM, Vite, TypeScript, Vitest.
+Adopted: React 19.3.1, React DOM, Vite, TypeScript, Vitest, Zod, TanStack Query.
 
-Zod was evaluated for API response checks. The full library added about 84 kB to the compiled console and pushed the existing 410 kB ceiling, so the page uses a narrow object check instead. The presentation model still decides what missing fields mean.
+Zod validates critical operator responses at runtime. A missing collection or a malformed row is not treated as an empty healthy list. Zod runs in jitless mode so the strict Content Security Policy is not asked to allow `eval` or `Function`. TanStack Query owns the operator reads, session-scoped cache keys and cancellation. The presentation model still decides what missing or stale evidence means.
 
-Not adopted: Next.js, Tailwind, Radix, Lucide, TanStack Query, TanStack Table, TanStack Virtual, React Hook Form. The console already has same-origin CSS, native tables, and forms that must survive background refresh. Those libraries would add bundle weight without replacing a current defect.
+The compiled console is judged by gzip transfer size. About 200 kB gzip is the initial target. 300 kB gzip is the architecture-review threshold.
+
+Not yet finished in this revision: React Hook Form, Radix primitives, Lucide icons, and a full replacement of the mutable operator store. TanStack Table and TanStack Virtual remain under evaluation against realistic inventories.
 
 ## Decision
 

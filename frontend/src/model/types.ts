@@ -63,7 +63,7 @@ export type IncidentEvidence = {
 
 export type CheckEvidence = {
   at?: number;
-  latencyMs?: number;
+  latencyMs?: number | null;
   status?: string;
 };
 

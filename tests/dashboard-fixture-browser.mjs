@@ -847,13 +847,13 @@ try {
       "email without recipients is not ready",
       email,
     );
-    const orders = await channel(page, "orders", "nip17");
+    const orders = await channel(page, "orders", "marmot");
     expect(
       orders.status[0].text === "Not configured" && orders.status[0].tone !== "bad",
       "a route never set up is not configured",
       orders,
     );
-    const ledger = await channel(page, "ledger", "nip17");
+    const ledger = await channel(page, "ledger", "marmot");
     expect(
       ledger.status[0].text === "Unable to verify" && ledger.status[0].tone === "warn",
       "an unreadable authority is neither joined nor not joined",
@@ -970,7 +970,7 @@ try {
         "a last known ready route can still be tested",
         other.buttons,
       );
-      const ledger = await channel(page, "ledger", "nip17");
+      const ledger = await channel(page, "ledger", "marmot");
       expect(
         ledger.status[0].text.startsWith("Unable to verify"),
         "an unverified route stays unverified",
@@ -1400,9 +1400,9 @@ try {
       );
       await go(page, "settings/alerts");
       await page.wait(`!document.getElementById("app").textContent.includes("Loading")`);
-      const nostr = await row(page, "channel:smartflowsocial:nip17");
+      const nostr = await row(page, "channel:smartflowsocial:marmot");
       expect(
-        nostr.status[0].text === "Not configured" && nostr.status[0].tone === "plain",
+        nostr && nostr.status[0].text === "Not configured" && nostr.status[0].tone === "plain",
         "an unset route is not configured, not a failure",
         nostr,
       );

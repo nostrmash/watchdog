@@ -1,6 +1,20 @@
-import { readList, readObject, type JsonObject } from "../api/contracts";
+import { readObject, type JsonObject } from "../api/contracts";
+import { overviewSchema, parseBody } from "../api/schemas";
 import * as L from "../model/model";
 import { TOKEN_KEY, explain, storedTheme } from "../ui/core";
+import { queryClient, resetOperatorQueries } from "../query/client";
+import {
+  fetchDeliveries,
+  fetchDiagnostics,
+  fetchFailed,
+  fetchHistory,
+  fetchIncidents,
+  fetchOverview,
+  fetchTransports,
+  fetchUptime,
+  OperatorAuthError,
+} from "../query/fetchers";
+import { operatorKeys } from "../query/keys";
 import { loadAlertReadiness, loadInstallation, loadManage } from "./settings";
 import { bootFailed } from "./shell";
 import type {
@@ -8,11 +22,9 @@ import type {
   FailedAlert,
   Incident,
   ManageState,
-  Monitor,
   MonitorDetail,
   OperatorState,
   Overview,
-  Project,
 } from "./types";
 
 const listeners = new Set<() => void>();
@@ -35,6 +47,16 @@ export let pendingFocus: {
   back?: string;
 } | null = null;
 let started = false;
+let sessionId = "anonymous";
+let sessionSerial = 0;
+let refreshGeneration = 0;
+
+export function beginSession() {
+  sessionSerial += 1;
+  sessionId = "s" + sessionSerial;
+  refreshGeneration += 1;
+  resetOperatorQueries();
+}
 
 /* ---------------------------------------------------------------- */
 /* Operator dashboard                                                */
@@ -158,48 +180,9 @@ export function freshManage(): ManageState {
   };
 }
 
-function asMonitors(value: unknown): Monitor[] {
-  return readList(value).filter((item): item is Monitor =>
-    Boolean(item && typeof item === "object" && "id" in item),
-  );
-}
-
-function asProjects(value: unknown): Project[] {
-  return readList(value).filter((item): item is Project =>
-    Boolean(item && typeof item === "object" && "id" in item),
-  );
-}
-
-function asIncidents(value: unknown): Incident[] {
-  return readList(value).filter((item): item is Incident =>
-    Boolean(item && typeof item === "object" && "id" in item),
-  );
-}
-
-function asDeliveries(value: unknown): Delivery[] {
-  return readList(value).filter((item): item is Delivery =>
-    Boolean(item && typeof item === "object" && "id" in item),
-  );
-}
-
-function asFailed(value: unknown): FailedAlert[] {
-  return asDeliveries(value);
-}
-
 export function readOverview(data: JsonObject): Overview | null {
-  if (!Array.isArray(data.monitors) || !Array.isArray(data.projects)) return null;
-  return {
-    generatedAt: typeof data.generatedAt === "number" ? data.generatedAt : 0,
-    operator: data.operator === true,
-    monitoringEnabled: data.monitoringEnabled !== false,
-    alertsEnabled: data.alertsEnabled !== false,
-    recording: data.recording !== false,
-    scheduler: readObject(data.scheduler) || undefined,
-    projects: asProjects(data.projects),
-    monitors: asMonitors(data.monitors),
-    maintenanceWindows: Array.isArray(data.maintenanceWindows) ? data.maintenanceWindows : [],
-    firstDay: typeof data.firstDay === "number" ? data.firstDay : 0,
-  };
+  const parsed = parseBody(overviewSchema, data);
+  return parsed.ok ? (parsed.data as Overview) : null;
 }
 
 export const state: OperatorState = {
@@ -432,6 +415,9 @@ export async function api(
 
 export function signOut(reason?: string) {
   storeToken("");
+  sessionId = "anonymous";
+  refreshGeneration += 1;
+  resetOperatorQueries();
   Object.assign(state, {
     token: "",
     signInError: reason || "",
@@ -479,7 +465,7 @@ export function mark(name: keyof OperatorState["evidence"], ok: boolean) {
 export async function read(
   name: keyof OperatorState["evidence"],
   path: string,
-  keep: (data: JsonObject) => void,
+  keep: (data: JsonObject) => boolean | void,
 ) {
   let result;
   try {
@@ -487,7 +473,12 @@ export async function read(
   } catch {
     result = { ok: false, status: 0, data: {} };
   }
-  if (mark(name, result.ok)) keep(result.data);
+  if (!result.ok) {
+    mark(name, false);
+    return result;
+  }
+  const kept = keep(result.data);
+  mark(name, kept !== false);
   return result;
 }
 
@@ -503,27 +494,58 @@ export function markAllFailed() {
   }
 }
 
+async function readQuery<T>(
+  name: keyof OperatorState["evidence"],
+  key: readonly unknown[],
+  load: (signal: AbortSignal) => Promise<T>,
+  keep: (data: T) => void,
+) {
+  const generation = refreshGeneration;
+  try {
+    const data = await queryClient.fetchQuery({
+      queryKey: key,
+      queryFn: ({ signal }) => load(signal),
+      staleTime: 0,
+    });
+    if (generation !== refreshGeneration) return;
+    keep(data);
+    mark(name, true);
+  } catch (error) {
+    if (generation !== refreshGeneration) return;
+    if (error instanceof OperatorAuthError) throw error;
+    mark(name, false);
+  }
+}
+
 export async function refresh(withDaily?: boolean) {
   if (!state.token || state.busy) return;
   state.busy = true;
   if (withDaily) render();
+  const generation = refreshGeneration;
   try {
     const wantDaily = withDaily || state.refreshes % DAILY_EVERY === 0;
-    const overview = await api("/v1/monitors" + (wantDaily ? "?days=90" : ""));
-    if (overview.status === 401) {
-      signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
-      return;
-    }
-    if (overview.status === 503 && overview.data.error === "not_configured") {
-      signOut("No operator or read token is configured on this server.");
-      return;
-    }
-    const held = overview.ok ? readOverview(overview.data) : null;
-    if (!held) {
-      if (!state.overview) bootFailed("The server answered " + overview.status + ".");
+    let held: Overview | null = null;
+    try {
+      held = (await queryClient.fetchQuery({
+        queryKey: operatorKeys.overview(sessionId, Boolean(wantDaily)),
+        queryFn: ({ signal }) => fetchOverview(state.token, Boolean(wantDaily), signal),
+        staleTime: 0,
+      })) as Overview;
+    } catch (error) {
+      if (generation !== refreshGeneration) return;
+      if (error instanceof OperatorAuthError && error.status === 401) {
+        signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
+        return;
+      }
+      if (error instanceof OperatorAuthError && error.code === "not_configured") {
+        signOut("No operator or read token is configured on this server.");
+        return;
+      }
+      if (!state.overview) bootFailed("The server answered with unreadable monitoring evidence.");
       else markAllFailed();
       return;
     }
+    if (generation !== refreshGeneration) return;
     state.bootError = "";
     mark("overview", true);
     state.refreshes += 1;
@@ -543,31 +565,49 @@ export async function refresh(withDaily?: boolean) {
     state.operator = held.operator === true;
     if (state.operator) {
       await Promise.all([
-        read("incidents", "/v1/incidents?status=open&limit=100", (data) => {
-          state.openIncidents = asIncidents(data.incidents);
-          state.openTruncated = data.truncated === true;
-        }),
-        read("closed", "/v1/incidents?status=closed&limit=" + CLOSED_LIMIT, (data) => {
-          state.closedIncidents = asIncidents(data.incidents);
-          /* An older server does not say. A full page is then taken as cut. */
-          state.closedTruncated =
-            typeof data.truncated === "boolean"
-              ? data.truncated
-              : state.closedIncidents.length >= CLOSED_LIMIT;
-        }),
-        read("failed", "/v1/outbox/failed", (data) => {
-          state.failed = asFailed(data.alerts);
-          state.failedCounts = {
-            active: typeof data.active === "number" ? data.active : 0,
-            dismissed: typeof data.dismissed === "number" ? data.dismissed : 0,
-          };
-        }),
-        read("dismissed", "/v1/outbox/failed?dismissed=true", (data) => {
-          state.dismissed = asFailed(data.alerts);
-        }),
-        read("deliveries", "/v1/outbox/evidence", (data) => {
-          state.deliveries = asDeliveries(data.deliveries);
-        }),
+        readQuery(
+          "incidents",
+          operatorKeys.incidents(sessionId, "open"),
+          (signal) => fetchIncidents(state.token, "open", 100, signal),
+          (data) => {
+            state.openIncidents = data.incidents as Incident[];
+            state.openTruncated = data.truncated;
+          },
+        ),
+        readQuery(
+          "closed",
+          operatorKeys.incidents(sessionId, "closed"),
+          (signal) => fetchIncidents(state.token, "closed", CLOSED_LIMIT, signal),
+          (data) => {
+            state.closedIncidents = data.incidents as Incident[];
+            state.closedTruncated = data.truncated;
+          },
+        ),
+        readQuery(
+          "failed",
+          operatorKeys.failed(sessionId, false),
+          (signal) => fetchFailed(state.token, false, signal),
+          (data) => {
+            state.failed = data.alerts as FailedAlert[];
+            state.failedCounts = { active: data.active, dismissed: data.dismissed };
+          },
+        ),
+        readQuery(
+          "dismissed",
+          operatorKeys.failed(sessionId, true),
+          (signal) => fetchFailed(state.token, true, signal),
+          (data) => {
+            state.dismissed = data.alerts as FailedAlert[];
+          },
+        ),
+        readQuery(
+          "deliveries",
+          operatorKeys.deliveries(sessionId),
+          (signal) => fetchDeliveries(state.token, signal),
+          (data) => {
+            state.deliveries = data.deliveries as Delivery[];
+          },
+        ),
       ]);
       /* The catalog changes only when the operator changes it, so a poll
            reads it on Settings and otherwise only until it is held. */
@@ -609,32 +649,29 @@ export async function loadDetail(id: string, before?: number) {
       : { error: "The history could not be loaded." };
   };
   try {
-    const historyPath =
-      "/v1/monitors/" +
-      encodeURIComponent(id) +
-      "/history?limit=20" +
-      (before ? "&before=" + before : "");
+    const generation = refreshGeneration;
     const [uptime, history] = await Promise.all([
       older
-        ? { ok: true, data: {} as JsonObject }
-        : api("/v1/monitors/" + encodeURIComponent(id) + "/uptime"),
-      api(historyPath),
+        ? null
+        : queryClient.fetchQuery({
+            queryKey: operatorKeys.uptime(sessionId, id),
+            queryFn: ({ signal }) => fetchUptime(state.token, id, signal),
+            staleTime: 0,
+          }),
+      queryClient.fetchQuery({
+        queryKey: operatorKeys.history(sessionId, id, before),
+        queryFn: ({ signal }) => fetchHistory(state.token, id, before, signal),
+        staleTime: 0,
+      }),
     ]);
-    if (uptime.ok && history.ok) {
+    if (generation !== refreshGeneration) return;
+    if (history && (older || uptime)) {
       const previous = state.detail[id] || {};
       state.detail[id] = {
-        windows: older
-          ? previous.windows
-          : ((readObject(uptime.data.windows) || {}) as MonitorDetail["windows"]),
-        checks: older
-          ? (previous.checks || []).concat(
-              Array.isArray(history.data.checks) ? history.data.checks : [],
-            )
-          : Array.isArray(history.data.checks)
-            ? history.data.checks
-            : [],
-        days: older ? previous.days : Array.isArray(uptime.data.days) ? uptime.data.days : [],
-        nextBefore: typeof history.data.nextBefore === "number" ? history.data.nextBefore : null,
+        windows: older ? previous.windows : (uptime?.windows as MonitorDetail["windows"]),
+        checks: older ? (previous.checks || []).concat(history.checks) : history.checks,
+        days: older ? previous.days : (uptime?.days as MonitorDetail["days"]),
+        nextBefore: typeof history.nextBefore === "number" ? history.nextBefore : null,
         loadedAt: older ? previous.loadedAt : Date.now(),
       };
     } else failed();
@@ -650,12 +687,22 @@ export async function loadSystem(quiet?: boolean) {
   if (!state.token || !state.operator || state.systemLoading) return;
   state.systemLoading = true;
   await Promise.all([
-    read("transports", "/v1/status/transports", (data) => {
-      state.system.transports = data;
-    }),
-    read("diagnostics", "/v1/diagnostics/monitors", (data) => {
-      state.system.diagnostics = data;
-    }),
+    readQuery(
+      "transports",
+      operatorKeys.transports(sessionId),
+      (signal) => fetchTransports(state.token, signal),
+      (data) => {
+        state.system.transports = data;
+      },
+    ),
+    readQuery(
+      "diagnostics",
+      operatorKeys.diagnostics(sessionId),
+      (signal) => fetchDiagnostics(state.token, signal),
+      (data) => {
+        state.system.diagnostics = data;
+      },
+    ),
   ]);
   state.systemLoading = false;
   if (!quiet) render();
@@ -862,6 +909,7 @@ export function startOperator() {
   if (started) return;
   started = true;
   state.token = storedToken();
+  if (state.token) beginSession();
   syncRoute();
   globalThis.addEventListener("hashchange", () => {
     syncRoute();

@@ -149,7 +149,12 @@ export type MonitorDetail = {
     string,
     { checks?: number; uptime?: number; down?: number; averageLatencyMs?: number | null }
   >;
-  checks?: Array<{ at?: number; latencyMs?: number; status?: string; errorClass?: string }>;
+  checks?: Array<{
+    at?: number;
+    latencyMs?: number | null;
+    status?: string;
+    errorClass?: string | null;
+  }>;
   days?: Array<{ dayStart?: number; day?: number; checks?: number; uptime?: number }>;
   nextBefore?: number | null;
   loadedAt?: number;
