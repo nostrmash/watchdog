@@ -431,6 +431,11 @@ echo "dashboard, monitor overview and public status on D1"
 curl -sS -D "$persist/root.headers" -o /dev/null "$base/"
 curl -sS -D "$persist/dashboard.headers" "$base/dashboard" -o "$persist/dashboard.html"
 curl -sS -D "$persist/status-page.headers" "$base/status" -o "$persist/status-page.html"
+curl -sS -D "$persist/font.headers" "$base/assets/v1/geist.woff2" -o "$persist/geist.woff2"
+curl -sS -D "$persist/favicon.headers" "$base/favicon.ico" -o "$persist/favicon.ico"
+curl -sS -D "$persist/logo.headers" "$base/assets/v1/lockup-dark.svg" -o "$persist/lockup-dark.svg"
+curl -sS -o /dev/null -w "%{http_code}" "$base/assets/v1/missing.svg" >"$persist/asset-missing.code"
+curl -sS -o /dev/null -w "%{http_code}" "$base/brand/BRANDING.md" >"$persist/brand-dir.code"
 curl -sS -H "$status_auth_header" "$base/v1/monitors?days=90" -o "$persist/overview.json"
 curl -sS -o /dev/null -w "%{http_code}" "$base/v1/monitors" >"$persist/overview-anonymous.code"
 curl -sS -o /dev/null -w "%{http_code}" -H "$status_auth_header" "$base/v1/monitors?days=7" >"$persist/overview-bad.code"
@@ -448,11 +453,28 @@ for name, view, title in (
     assert " 200" in headers.splitlines()[0], headers
     assert "content-type: text/html; charset=utf-8" in headers, headers
     assert "content-security-policy: default-src 'none'; script-src 'sha256-" in headers, headers
+    assert "img-src 'self' data:" in headers, headers
+    assert "font-src 'self'" in headers, headers
     assert "x-content-type-options: nosniff" in headers, headers
     html = (persist / f"{name}.html").read_text()
     assert html.startswith("<!doctype html>"), html[:80]
     assert f'<body data-view="{view}">' in html and f"<title>{title}</title>" in html, name
+    assert 'href="/favicon.svg"' in html, name
     assert "runtime-operator-token" not in html and "runtime-status-token" not in html, name
+font = (persist / "font.headers").read_text().lower()
+assert " 200" in font.splitlines()[0], font
+assert "content-type: font/woff2" in font, font
+assert "immutable" in font, font
+assert (persist / "geist.woff2").stat().st_size > 0
+favicon = (persist / "favicon.headers").read_text().lower()
+assert " 200" in favicon.splitlines()[0], favicon
+assert "content-type: image/x-icon" in favicon, favicon
+logo = (persist / "logo.headers").read_text().lower()
+assert " 200" in logo.splitlines()[0], logo
+assert "content-type: image/svg+xml" in logo, logo
+assert "Watchdog by NostrMash" in (persist / "lockup-dark.svg").read_text()
+assert (persist / "asset-missing.code").read_text() == "404"
+assert (persist / "brand-dir.code").read_text() == "404"
 root = (persist / "root.headers").read_text().lower()
 assert " 307" in root.splitlines()[0], root
 location = next(line for line in root.splitlines() if line.startswith("location:"))
