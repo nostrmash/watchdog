@@ -172,7 +172,7 @@ async function signIn(page) {
   await page.wait(
     `(() => {
       const headings = [...document.querySelectorAll("h2")].map((node) => node.textContent);
-      return headings.includes("Posture") || headings.includes("Overview");
+      return headings.includes("Posture") || headings.includes("Estate") || headings.includes("Overview");
     })()`,
     30000,
   );
@@ -227,7 +227,10 @@ async function runDashboard(page) {
   await page.wait(
     `(() => {
       const headings = [...document.querySelectorAll("h2")].map((node) => node.textContent);
-      return headings.some((text) => text.startsWith("Open incidents"));
+      return (
+        headings.some((text) => text.startsWith("Open incidents")) ||
+        headings.some((text) => text === "Incident timeline")
+      );
     })()`,
   );
 
@@ -249,16 +252,12 @@ async function runDashboard(page) {
   })()`);
   await page.wait(`document.querySelector('input[type="search"]').value === "sfs"`);
 
-  const csp = await page.eval(`(() => {
-    const violations = [];
-    document.addEventListener("securitypolicyviolation", (event) => {
-      violations.push(event.violatedDirective);
-    });
-    return true;
-  })()`);
-  if (!csp) throw new Error("could not arm CSP listener");
+  const csp = await page.eval(`Array.isArray(document.watchdogCsp)`);
+  if (!csp) throw new Error("dashboard CSP diagnostics were not installed");
+  const recorded = await page.eval(`document.watchdogCsp.length`);
+  if (recorded) throw new Error("dashboard recorded a CSP violation");
 
-  for (const width of [360, 390, 768, 1280, 1440, 1920]) {
+  for (const width of [360, 390, 768, 1024, 1280, 1440, 1920]) {
     await page.send("Emulation.setDeviceMetricsOverride", {
       width,
       height: 800,
@@ -269,6 +268,25 @@ async function runDashboard(page) {
       `document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1`,
     );
     if (!fits) throw new Error("page overflows at " + width);
+    const uptimeFits = await page.eval(`(() => {
+      const cells = [...document.querySelectorAll("td.uptime")];
+      return cells.every((cell) => {
+        const box = cell.getBoundingClientRect();
+        const bars = cell.querySelector(".bars");
+        if (!bars) return true;
+        const graphic = bars.getBoundingClientRect();
+        const marks = [...bars.querySelectorAll(".bar")];
+        const visible = marks.filter((mark) => mark.getBoundingClientRect().width >= 0.4);
+        return (
+          marks.length === 90 &&
+          visible.length === 90 &&
+          graphic.right <= box.right + 1 &&
+          graphic.left >= box.left - 1 &&
+          graphic.width <= box.width + 1
+        );
+      });
+    })()`);
+    if (!uptimeFits) throw new Error("uptime graphic leaves its cell at " + width);
   }
   await page.send("Emulation.clearDeviceMetricsOverride");
 

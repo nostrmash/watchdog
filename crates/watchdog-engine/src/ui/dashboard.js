@@ -1,7 +1,6 @@
 (() => {
   "use strict";
   const {
-    DAY,
     TOKEN_KEY,
     view,
     app,
@@ -16,6 +15,7 @@
     latency,
     deliveryWords,
     checkTypes,
+    kindLabel,
     typePicker,
     explain,
     explainNode,
@@ -31,6 +31,7 @@
     brand,
     icon,
   } = document.watchdogUi;
+  const L = document.watchdogLogic;
 
   /* ---------------------------------------------------------------- */
   /* Operator dashboard                                                */
@@ -71,15 +72,15 @@
   ];
 
   const MONITOR_COLUMNS = [
-    ["Status", "state"],
+    ["Availability", "state"],
     ["Monitor", ""],
-    ["Project", "medium"],
+    ["Security", "medium"],
     ["Last check", "num wide"],
-    ["Latency", "num right wide"],
-    ["Error", "mono wide"],
+    ["Latency", "num right wide optional-latency"],
+    ["Error", "wide optional"],
     ["Daily uptime", "uptime"],
     ["30 days", "num right"],
-    ["90 days", "num right medium"],
+    ["90 days", "num right"],
   ];
 
   const CHECK_COLUMNS = [
@@ -139,6 +140,7 @@
       fieldErrors: {},
       error: "",
       rosterPhase: "",
+      editingRoute: false,
     },
     tab: "overview",
     monitorFilter: "",
@@ -156,7 +158,15 @@
     deliveryFilter: "all",
     theme: storedTheme(),
     collapsed: false,
-    evidence: { incidents: false, failed: false, deliveries: false },
+    timelineRange: "",
+    settingsFormOpen: false,
+    evidence: {
+      incidents: L.emptyEvidence(),
+      failed: L.emptyEvidence(),
+      deliveries: L.emptyEvidence(),
+      overview: L.emptyEvidence(),
+    },
+    expandedDelivery: {},
   };
 
   const INCIDENT_QUICK_FILTERS = [
@@ -173,6 +183,7 @@
     ["degraded", "Degraded"],
     ["security", "Security gap"],
     ["maintenance", "Maintenance"],
+    ["paused", "Paused"],
   ];
 
   const DASHBOARD_TABS = [
@@ -309,8 +320,14 @@
       dismissed: [],
       failedCounts: { active: 0, dismissed: 0 },
       deliveries: [],
-      evidence: { incidents: false, failed: false, deliveries: false },
+      evidence: {
+        incidents: L.emptyEvidence(),
+        failed: L.emptyEvidence(),
+        deliveries: L.emptyEvidence(),
+        overview: L.emptyEvidence(),
+      },
       expanded: {},
+      expandedDelivery: {},
       detail: {},
       message: null,
       loadError: "",
@@ -331,6 +348,7 @@
       fieldErrors: {},
       error: "",
       rosterPhase: "",
+      editingRoute: false,
     };
     state.confirm = null;
     render();
@@ -351,12 +369,20 @@
         return;
       }
       if (!overview.ok) {
-        state.loadError = "The server answered " + overview.status + ". Showing the last result.";
+        state.evidence.overview = L.applyEvidence(
+          state.evidence.overview,
+          { ok: false, error: "overview" },
+          Date.now(),
+        );
+        state.loadError = state.overview
+          ? "The latest monitor refresh failed. Showing the last successful observation, marked stale."
+          : "The server answered " + overview.status + ".";
         return;
       }
       state.loadError = "";
       state.refreshes += 1;
       state.overview = overview.data;
+      state.evidence.overview = L.applyEvidence(state.evidence.overview, { ok: true }, Date.now());
       if (wantDaily) {
         state.firstDay = overview.data.firstDay;
         state.daily = {};
@@ -380,8 +406,19 @@
         const partial = [];
         if (open.ok) {
           state.openIncidents = open.data.incidents || [];
-          state.evidence.incidents = true;
-        } else partial.push("open incidents");
+          state.evidence.incidents = L.applyEvidence(
+            state.evidence.incidents,
+            { ok: true },
+            Date.now(),
+          );
+        } else {
+          state.evidence.incidents = L.applyEvidence(
+            state.evidence.incidents,
+            { ok: false, error: "incidents" },
+            Date.now(),
+          );
+          partial.push("open incidents");
+        }
         if (closed.ok) state.closedIncidents = closed.data.incidents || [];
         else if (state.closedIncidents.length) partial.push("closed incidents");
         if (failed.ok) {
@@ -390,18 +427,36 @@
             active: failed.data.active || 0,
             dismissed: failed.data.dismissed || 0,
           };
-          state.evidence.failed = true;
-        } else partial.push("delivery failures");
+          state.evidence.failed = L.applyEvidence(state.evidence.failed, { ok: true }, Date.now());
+        } else {
+          state.evidence.failed = L.applyEvidence(
+            state.evidence.failed,
+            { ok: false, error: "failed" },
+            Date.now(),
+          );
+          partial.push("delivery failures");
+        }
         if (dismissed.ok) state.dismissed = dismissed.data.alerts || [];
         if (deliveries.ok) {
           state.deliveries = deliveries.data.deliveries || [];
-          state.evidence.deliveries = true;
-        } else partial.push("delivery evidence");
+          state.evidence.deliveries = L.applyEvidence(
+            state.evidence.deliveries,
+            { ok: true },
+            Date.now(),
+          );
+        } else {
+          state.evidence.deliveries = L.applyEvidence(
+            state.evidence.deliveries,
+            { ok: false, error: "deliveries" },
+            Date.now(),
+          );
+          partial.push("delivery evidence");
+        }
         if (partial.length) {
           state.loadError =
-            "Some data could not be refreshed (" +
+            "Some evidence could not be refreshed (" +
             partial.join(", ") +
-            "). Showing the last result.";
+            "). Last successful observations remain visible and are marked stale.";
         }
         await loadManage();
         if (state.tab === "settings" && state.settingsSection === "alerts") {
@@ -415,7 +470,13 @@
         signOut("The server could not be reached. Nothing was signed in.");
         return;
       }
-      state.loadError = "The server could not be reached. Showing the last result.";
+      state.evidence.overview = L.applyEvidence(
+        state.evidence.overview,
+        { ok: false, error: "unreachable" },
+        Date.now(),
+      );
+      state.loadError =
+        "The server could not be reached. Showing the last successful observation, marked stale.";
     } finally {
       state.busy = false;
       state.signingIn = false;
@@ -605,24 +666,24 @@
   }
 
   function themeButton() {
-    const next = state.theme === "system" ? "light" : state.theme === "light" ? "dark" : "system";
-    const label =
-      state.theme === "system"
-        ? "Theme: system"
-        : state.theme === "light"
-          ? "Theme: light"
-          : "Theme: dark";
-    return el("button", {
-      type: "button",
-      "data-key": "theme",
-      text: label,
-      title: "Switch theme",
-      onclick: () => {
-        state.theme = next;
-        applyTheme(next);
-        render();
-      },
-    });
+    return el(
+      "div",
+      { class: "theme-switch", role: "group", "aria-label": "Theme" },
+      ["system", "light", "dark"].map((value) =>
+        el("button", {
+          type: "button",
+          class: state.theme === value ? "active" : "",
+          "data-key": "theme:" + value,
+          "aria-pressed": state.theme === value ? "true" : "false",
+          text: value === "system" ? "System" : value === "light" ? "Light" : "Dark",
+          onclick: () => {
+            state.theme = value;
+            applyTheme(value);
+            render();
+          },
+        }),
+      ),
+    );
   }
 
   function signInView() {
@@ -705,7 +766,8 @@
     const active = state.deliveries.filter(
       (row) => row && (row.state === "retrying" || row.state === "queued"),
     ).length;
-    return { total: state.failed.length + active, active };
+    const failed = L.reportedCount(state.failed.length, state.failedCounts.active).total;
+    return { total: failed + active, active, failed };
   }
 
   function navAttention(tabId) {
@@ -721,20 +783,17 @@
     return null;
   }
 
-  /* A service can be up while its advisory feed is old. That is not a healthy shield. */
-  function advisoryGap(monitor) {
-    return (
-      !monitor.maintenance &&
-      monitor.status !== "disabled" &&
-      Boolean(monitor.security) &&
-      (monitor.security.coverage !== "complete" ||
-        monitor.security.advisoriesStale ||
-        monitor.security.releasesStale)
-    );
+  function evidenceReady(name) {
+    return L.evidenceCurrent(state.evidence[name]);
   }
 
-  function advisoryLabel(security) {
-    return security.errorCode || "advisories " + security.coverage;
+  function evidenceHeld(name) {
+    return L.evidenceKnown(state.evidence[name]);
+  }
+
+  /* A service can be up while its advisory feed is old. That is not a healthy shield. */
+  function advisoryGap(monitor) {
+    return L.coverageGap(monitor);
   }
 
   /* The windows of one monitor, and the control that starts one. */
@@ -847,7 +906,44 @@
   }
 
   function detailView(monitor) {
-    return el("div", { class: "detail-panel" }, maintenanceView(monitor), historyView(monitor));
+    const availability = L.availabilityOf(monitor);
+    const coverage = monitor.security ? L.coverageOf(monitor.security) : null;
+    return el(
+      "div",
+      { class: "detail-panel" },
+      el(
+        "div",
+        { class: "facts" },
+        el(
+          "div",
+          {},
+          el("div", { class: "small muted", text: "Availability" }),
+          el("span", { class: "pill " + availability.kind, text: availability.label }),
+        ),
+        el(
+          "div",
+          {},
+          el("div", { class: "small muted", text: "Security coverage" }),
+          coverage
+            ? el("span", { class: "pill " + coverage.kind, text: coverage.label })
+            : el("div", { text: "No vendor feed" }),
+        ),
+        el(
+          "div",
+          {},
+          el("div", { class: "small muted", text: "Last check" }),
+          el("div", {
+            class: "telemetry",
+            text: ago(
+              monitor.lastCheckAt,
+              (state.overview && state.overview.generatedAt) || Date.now(),
+            ),
+          }),
+        ),
+      ),
+      historyView(monitor),
+      maintenanceView(monitor),
+    );
   }
 
   function historyView(monitor) {
@@ -892,7 +988,12 @@
           "div",
           {},
           el("div", { class: "small muted", text: "Last success" }),
-          el("div", { text: ago(monitor.lastSuccessAt, Date.now()) }),
+          el("div", {
+            text: ago(
+              monitor.lastSuccessAt,
+              (state.overview && state.overview.generatedAt) || Date.now(),
+            ),
+          }),
         ),
         el(
           "div",
@@ -928,25 +1029,36 @@
     );
   }
 
+  function recordedPercent(ratio, days) {
+    const coverage = L.uptimeCoverage(days);
+    const value = percent(ratio);
+    if (!coverage.partial) return value;
+    return [
+      value,
+      el("div", {
+        class: "small muted",
+        text: coverage.recorded === 0 ? "no history" : coverage.recorded + "d",
+      }),
+    ];
+  }
+
+  function monitorProject(id) {
+    const overview = state.overview || { monitors: [], projects: [] };
+    const monitor = overview.monitors.find((item) => item.id === id);
+    if (monitor) return projectName(monitor.projectId);
+    const project = overview.projects.find((item) => "test-" + item.id === id);
+    return project ? project.name : "";
+  }
+
   function monitorRows(monitor, now) {
-    const gap = advisoryGap(monitor);
-    const stale = Boolean(monitor.stale) && monitor.status !== "down" && !monitor.maintenance;
-    const [kind, label] = monitor.maintenance
-      ? ["info", "Maintenance"]
-      : stale
-        ? ["warn", "Stale"]
-        : gap
-          ? ["warn", advisoryLabel(monitor.security)]
-          : STATUS[monitor.status] || STATUS.unknown;
+    const availability = L.availabilityOf(monitor);
+    const coverage = monitor.security ? L.coverageOf(monitor.security) : null;
     const daily = state.daily[monitor.id] || {};
     const uptime = daily.uptime || {};
     const open = Boolean(state.expanded[monitor.id]);
     const rows = [
       tableRow(MONITOR_COLUMNS, [
-        [
-          el("span", { class: "pill " + kind, text: label }),
-          gap ? el("div", { class: "small muted", text: "service is up" }) : null,
-        ],
+        el("span", { class: "pill " + availability.kind, text: availability.label }),
         [
           el("button", {
             class: "link monitor-name",
@@ -957,14 +1069,8 @@
             onclick: () => toggle(monitor.id),
           }),
           el("div", {
-            class: "small muted mono",
-            text:
-              monitor.id +
-              " \u00b7 " +
-              monitor.kind +
-              (monitor.public ? " \u00b7 public" : "") +
-              " \u00b7 last success " +
-              ago(monitor.lastSuccessAt, now),
+            class: "small muted",
+            text: kindLabel(monitor.kind) + (monitor.public ? " \u00b7 public" : ""),
           }),
           monitor.maintenance
             ? el("div", {
@@ -973,13 +1079,19 @@
               })
             : null,
         ],
-        projectName(monitor.projectId),
+        coverage
+          ? el("span", {
+              class: "pill " + coverage.kind,
+              text: coverage.label,
+              title: coverage.detail,
+            })
+          : el("span", { class: "muted", text: "\u2014" }),
         ago(monitor.lastCheckAt, now),
         latency(monitor.latencyMs),
-        monitor.errorClass || "—",
+        monitor.errorClass || "\u2014",
         bars(state.firstDay, daily.days),
-        percent(uptime["30d"]),
-        percent(uptime["90d"]),
+        recordedPercent(uptime["30d"], daily.days),
+        recordedPercent(uptime["90d"], daily.days),
       ]),
     ];
     if (open) {
@@ -1023,6 +1135,7 @@
       return monitor.status === "degraded" || monitor.status === "misconfigured";
     }
     if (kind === "security") return advisoryGap(monitor);
+    if (kind === "paused") return monitor.enabled === false || monitor.status === "disabled";
     return true;
   }
 
@@ -1083,6 +1196,12 @@
     if (state.loadError && !overview) {
       return { kind: "bad", text: "Dashboard data could not be loaded." };
     }
+    if (state.evidence.overview.stale || state.evidence.overview.failed) {
+      return {
+        kind: "warn",
+        text: "Monitor evidence is stale. The last successful observation is shown and is not a current all-clear.",
+      };
+    }
     if (!overview.monitoringEnabled) {
       return {
         kind: "warn",
@@ -1108,19 +1227,24 @@
       };
     }
     if (down > 0) {
+      const open = state.operator && evidenceHeld("incidents") ? state.openIncidents.length : 0;
       return {
         kind: "bad",
         text:
           down +
           " monitor" +
           (down === 1 ? " is" : "s are") +
-          " down. Open Monitors to inspect checks and history.",
+          " down" +
+          (open ? " and " + open + " incident" + (open === 1 ? " is" : "s are") + " open" : "") +
+          ". Open Monitors to inspect checks and history.",
       };
     }
-    if (state.operator && !state.evidence.incidents) {
+    if (state.operator && !evidenceReady("incidents")) {
       return {
         kind: "warn",
-        text: "Incident evidence is unavailable. An empty list is not proof that nothing is open.",
+        text: evidenceHeld("incidents")
+          ? "Incident evidence is stale. An earlier list is not proof of the current incident state."
+          : "Incident evidence is unavailable. An empty list is not proof that nothing is open.",
       };
     }
     if (state.operator && state.openIncidents.length > 0) {
@@ -1134,10 +1258,10 @@
           ". Review incidents and acknowledge or silence reminders.",
       };
     }
-    if (state.operator && (!state.evidence.deliveries || !state.evidence.failed)) {
+    if (state.operator && (!evidenceReady("deliveries") || !evidenceReady("failed"))) {
       return {
         kind: "warn",
-        text: "Delivery evidence is unavailable. Relay acceptance cannot be assumed.",
+        text: "Delivery evidence is unavailable or stale. Relay acceptance cannot be assumed.",
       };
     }
     if (active > 0) {
@@ -1188,13 +1312,14 @@
           " lack complete vendor security coverage.",
       };
     }
-    if (state.operator && state.failed.length > 0) {
+    const failedTotal = L.reportedCount(state.failed.length, state.failedCounts.active).total;
+    if (state.operator && failedTotal > 0) {
       return {
         kind: "warn",
         text:
-          state.failed.length +
+          failedTotal +
           " terminal delivery failure" +
-          (state.failed.length === 1 ? "" : "s") +
+          (failedTotal === 1 ? "" : "s") +
           " on record.",
       };
     }
@@ -1218,6 +1343,162 @@
       kind: "ok",
       text: "Infrastructure is current, monitoring is fresh, and no open incident or delivery failure is recorded.",
     };
+  }
+
+  function overviewMetrics(overview, monitors) {
+    const running = monitors.filter((monitor) => monitor.enabled && !monitor.maintenance);
+    const down = running.filter((monitor) => monitor.status === "down").length;
+    const degraded = running.filter(
+      (monitor) => monitor.status === "degraded" || monitor.status === "misconfigured",
+    ).length;
+    const paused = overview.monitors.filter(
+      (monitor) => !monitor.enabled || monitor.status === "disabled",
+    ).length;
+    const maintenance = overview.monitors.filter((monitor) => monitor.maintenance).length;
+    const gaps = running.filter(advisoryGap).length;
+    const open = evidenceHeld("incidents") ? state.openIncidents.length : null;
+    const stale =
+      state.evidence.overview.stale ||
+      state.evidence.overview.failed ||
+      monitors.some((monitor) => monitor.stale);
+    const cells = [
+      ["Running", String(running.length), stale || !running.length ? "warn" : "", "monitors"],
+      ["Down", String(down), down ? "bad" : stale ? "warn" : "ok", "monitors"],
+      ["Degraded", String(degraded), degraded || stale ? "warn" : "ok", "monitors"],
+      [
+        "Incidents",
+        open === null ? "—" : String(open),
+        open === null || stale ? "warn" : open ? "bad" : "ok",
+        "incidents",
+      ],
+      ["Coverage gaps", String(gaps), gaps || stale ? "warn" : "ok", "security"],
+      [
+        "Paused / maint.",
+        paused + maintenance ? String(paused + maintenance) : "0",
+        stale ? "warn" : "",
+        "monitors",
+      ],
+    ];
+    return el(
+      "div",
+      { class: "metrics", role: "group", "aria-label": "Operational summary" },
+      cells.map(([label, value, kind, tab]) =>
+        el(
+          "button",
+          {
+            type: "button",
+            class: "metric " + kind,
+            onclick: () => navigate(tab),
+          },
+          el("span", { class: "kicker", text: label }),
+          el("span", { class: "value", text: value }),
+        ),
+      ),
+    );
+  }
+
+  function estateSection(overview) {
+    return el(
+      "section",
+      { class: "card" },
+      el(
+        "header",
+        {},
+        el("h2", { text: "Estate" }),
+        el("span", {
+          class: "small muted",
+          text: overview.monitors.length + " configured monitors",
+        }),
+      ),
+      el(
+        "div",
+        { class: "body estate" },
+        overview.projects.map((project) => {
+          const rows = overview.monitors.filter((monitor) => monitor.projectId === project.id);
+          return el(
+            "div",
+            { class: "estate-project" },
+            el(
+              "header",
+              {},
+              el("strong", { text: project.name }),
+              el("span", {
+                class: "small muted",
+                text: rows.length + (rows.length === 1 ? " monitor" : " monitors"),
+              }),
+            ),
+            rows.map((monitor) => {
+              const availability = L.availabilityOf(monitor);
+              const coverage = monitor.security ? L.coverageOf(monitor.security) : null;
+              const staleEvidence = state.evidence.overview.stale || state.evidence.overview.failed;
+              return el(
+                "button",
+                {
+                  type: "button",
+                  class: "estate-row link",
+                  onclick: () => navigate("monitors", monitor.id),
+                },
+                el("span", {
+                  class: "pill " + (staleEvidence ? "warn" : availability.kind),
+                  text: staleEvidence ? availability.label + " · stale" : availability.label,
+                }),
+                el("span", { text: monitor.name }),
+                coverage
+                  ? el("span", {
+                      class: "pill " + (staleEvidence ? "warn" : coverage.kind),
+                      text: staleEvidence ? coverage.label + " · stale" : coverage.label,
+                    })
+                  : el("span", { class: "muted small", text: "—" }),
+                el("span", { class: "telemetry", text: latency(monitor.latencyMs) }),
+              );
+            }),
+          );
+        }),
+      ),
+    );
+  }
+
+  function recentContext() {
+    if (!state.operator || !evidenceHeld("incidents")) return null;
+    const closed = state.closedIncidents.slice(0, 4);
+    if (closed.length === 0) return null;
+    return el(
+      "section",
+      { class: "card" },
+      el("header", {}, el("h2", { text: "Recent recoveries" })),
+      el(
+        "div",
+        { class: "body coverage-list" },
+        closed.map((incident) =>
+          el(
+            "button",
+            {
+              type: "button",
+              class: "coverage-row link",
+              onclick: () => navigate("incidents"),
+            },
+            el("span", {
+              class: "pill " + (SEVERITY[incident.severity] || "plain"),
+              text: incident.severity,
+            }),
+            el(
+              "span",
+              {},
+              el("strong", { text: monitorName(incident.monitorId) }),
+              el("span", {
+                class: "small muted",
+                text:
+                  " · closed" +
+                  (typeof incident.durationMs === "number"
+                    ? " after " + duration(incident.durationMs)
+                    : "") +
+                  (incident.closeReason ? " · " + incident.closeReason : ""),
+              }),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   function operatorBanner(overview, monitors) {
@@ -1281,20 +1562,30 @@
     const advisory = running.filter((monitor) => advisoryGap(monitor)).length;
     const scheduler = overview.scheduler || {};
     const schedulerState = scheduler.state || "uninitialized";
+    const overviewStale = state.evidence.overview.stale || state.evidence.overview.failed;
     const revisionDrift =
       typeof scheduler.catalogRevision === "number" &&
       typeof scheduler.headRevision === "number" &&
       scheduler.catalogRevision !== scheduler.headRevision;
     const rows = [
       {
-        kind: overview.monitoringEnabled && schedulerState === "fresh" ? "ok" : "bad",
+        kind:
+          overview.monitoringEnabled && schedulerState === "fresh" && !overviewStale
+            ? "ok"
+            : overview.monitoringEnabled
+              ? "warn"
+              : "bad",
         label: "Checks",
         detail:
-          overview.monitoringEnabled && schedulerState === "fresh"
+          overview.monitoringEnabled && schedulerState === "fresh" && !overviewStale
             ? "Last cycle " + ago(scheduler.successAt, overview.generatedAt)
-            : overview.monitoringEnabled
-              ? "Scheduler is " + schedulerState
-              : "Monitoring is off",
+            : overview.monitoringEnabled && overviewStale
+              ? "Last successful cycle " +
+                ago(scheduler.successAt, overview.generatedAt) +
+                " · current refresh is stale"
+              : overview.monitoringEnabled
+                ? "Scheduler is " + schedulerState
+                : "Monitoring is off",
       },
       {
         kind: overview.alertsEnabled ? "ok" : "warn",
@@ -1307,7 +1598,7 @@
             ? "warn"
             : down > 0
               ? "bad"
-              : stale > 0 || unknown > 0 || notHealthy > 0
+              : overviewStale || stale > 0 || unknown > 0 || notHealthy > 0
                 ? "warn"
                 : "ok",
         label: "Infrastructure",
@@ -1316,35 +1607,39 @@
             ? "No enabled monitor is running"
             : down > 0
               ? countPhrase(down, "monitor down", "monitors down")
-              : stale > 0
-                ? countPhrase(stale, "stale check", "stale checks")
-                : unknown > 0
-                  ? countPhrase(
-                      unknown,
-                      "monitor with unknown status",
-                      "monitors with unknown status",
-                    )
-                  : notHealthy > 0
-                    ? countPhrase(notHealthy, "monitor not healthy", "monitors not healthy")
-                    : countPhrase(
-                        running.length,
-                        "running monitor current",
-                        "running monitors current",
-                      ),
+              : overviewStale
+                ? "Last successful observation is stale"
+                : stale > 0
+                  ? countPhrase(stale, "stale check", "stale checks")
+                  : unknown > 0
+                    ? countPhrase(
+                        unknown,
+                        "monitor with unknown status",
+                        "monitors with unknown status",
+                      )
+                    : notHealthy > 0
+                      ? countPhrase(notHealthy, "monitor not healthy", "monitors not healthy")
+                      : countPhrase(
+                          running.length,
+                          "running monitor current",
+                          "running monitors current",
+                        ),
       },
       {
-        kind: secured.length === 0 ? "" : advisory === 0 ? "ok" : "warn",
+        kind: secured.length === 0 ? "" : overviewStale || advisory > 0 ? "warn" : "ok",
         label: "Security feeds",
         detail:
           secured.length === 0
             ? "No vendor security monitor is configured"
-            : advisory > 0
-              ? countPhrase(
-                  advisory,
-                  "service lacks fresh advisory coverage",
-                  "services lack fresh advisory coverage",
-                )
-              : "Vendor advisory feeds are complete",
+            : overviewStale
+              ? "Last successful coverage is stale"
+              : advisory > 0
+                ? countPhrase(
+                    advisory,
+                    "service lacks fresh advisory coverage",
+                    "services lack fresh advisory coverage",
+                  )
+                : "Vendor advisory feeds are complete",
       },
     ];
     if (state.operator) {
@@ -1352,7 +1647,7 @@
         (row) => row && (row.state === "retrying" || row.state === "queued"),
       ).length;
       rows.push({
-        kind: !state.evidence.deliveries
+        kind: !evidenceReady("deliveries")
           ? "warn"
           : activeDelivery === 0 && state.failed.length === 0
             ? "ok"
@@ -1360,27 +1655,35 @@
               ? "bad"
               : "warn",
         label: "Delivery",
-        detail: !state.evidence.deliveries
-          ? "Delivery evidence is unavailable"
+        detail: !evidenceReady("deliveries")
+          ? evidenceHeld("deliveries")
+            ? "Delivery evidence is stale"
+            : "Delivery evidence is unavailable"
           : activeDelivery > 0
             ? countPhrase(
                 activeDelivery,
                 "alert still retrying or queued",
                 "alerts still retrying or queued",
               )
-            : state.failed.length
+            : L.reportedCount(state.failed.length, state.failedCounts.active).total
               ? countPhrase(
-                  state.failed.length,
+                  L.reportedCount(state.failed.length, state.failedCounts.active).total,
                   "terminal failure on record",
                   "terminal failures on record",
                 )
               : "No delivery problems in the outbox",
       });
       rows.push({
-        kind: !state.evidence.incidents ? "warn" : state.openIncidents.length === 0 ? "ok" : "bad",
+        kind: !evidenceReady("incidents")
+          ? "warn"
+          : state.openIncidents.length === 0
+            ? "ok"
+            : "bad",
         label: "Incidents",
-        detail: !state.evidence.incidents
-          ? "Incident evidence is unavailable"
+        detail: !evidenceReady("incidents")
+          ? evidenceHeld("incidents")
+            ? "Incident evidence is stale"
+            : "Incident evidence is unavailable"
           : state.openIncidents.length === 0
             ? "Nothing open"
             : countPhrase(
@@ -1451,10 +1754,13 @@
       .slice()
       .sort(
         (left, right) =>
-          monitorRank(left) - monitorRank(right) || left.name.localeCompare(right.name),
+          monitorRank(left) - monitorRank(right) ||
+          left.name.localeCompare(right.name, undefined, { numeric: true, sensitivity: "base" }),
       );
-    const shown = ranked.filter((monitor) => monitorRank(monitor) < 4).slice(0, 8);
-    const list = shown.length ? shown : ranked.slice(0, 6);
+    const needing = ranked.filter((monitor) => monitorRank(monitor) < 4);
+    const shown = needing.slice(0, 8);
+    const counts = L.countSummary(needing.length, shown.length);
+    const list = shown.length ? shown : ranked.slice(0, 8);
     return el(
       "section",
       { class: "card" },
@@ -1464,9 +1770,9 @@
         el("h2", { text: "Infrastructure" }),
         el("span", {
           class: "small muted",
-          text: shown.length
-            ? shown.length + " monitor" + (shown.length === 1 ? "" : "s") + " need review"
-            : "Running monitors are current",
+          text: needing.length
+            ? counts.label + " monitor" + (needing.length === 1 ? " needs" : "s need") + " review"
+            : ranked.length + " running monitor" + (ranked.length === 1 ? "" : "s"),
         }),
       ),
       list.length === 0
@@ -1475,11 +1781,8 @@
             "div",
             { class: "body coverage-list" },
             list.map((monitor) => {
-              const [kind, label] = monitor.maintenance
-                ? ["info", "Maintenance"]
-                : monitor.stale
-                  ? ["warn", "Stale"]
-                  : STATUS[monitor.status] || STATUS.unknown;
+              const availability = L.availabilityOf(monitor);
+              const staleEvidence = state.evidence.overview.stale || state.evidence.overview.failed;
               return el(
                 "button",
                 {
@@ -1487,7 +1790,10 @@
                   class: "coverage-row link",
                   onclick: () => navigate("monitors", monitor.id),
                 },
-                el("span", { class: "pill " + kind, text: label }),
+                el("span", {
+                  class: "pill " + (staleEvidence ? "warn" : availability.kind),
+                  text: staleEvidence ? availability.label + " · stale" : availability.label,
+                }),
                 el(
                   "span",
                   {},
@@ -1508,109 +1814,241 @@
     );
   }
 
-  function exceptionsSection(overview, monitors) {
-    const groups = [];
-    function group(key, kind, title, action) {
-      let found = null;
-      for (const item of groups) {
-        if (item.key === key) found = item;
-      }
-      if (!found) {
-        found = { key: key, kind: kind, title: title, details: [], action: action };
-        groups.push(found);
-      }
-      if (kind === "bad") found.kind = "bad";
-      return found;
-    }
+  function attentionQueue(overview, monitors) {
+    const items = [];
     const running = monitors.filter((monitor) => monitor.enabled && !monitor.maintenance);
+    if (state.operator && evidenceHeld("incidents")) {
+      for (const incident of state.openIncidents) {
+        items.push(
+          L.attentionItem({
+            key: "incident:" + incident.id,
+            bucket: incident.severity === "critical" ? "incident_critical" : "incident",
+            kind: incident.severity === "critical" ? "bad" : "warn",
+            title: monitorName(incident.monitorId),
+            service: monitorName(incident.monitorId),
+            project: projectName(
+              ((overview.monitors || []).find((monitor) => monitor.id === incident.monitorId) || {})
+                .projectId,
+            ),
+            detail:
+              (incident.severity === "critical" ? "Critical" : "Open") +
+              " incident. " +
+              (incident.openReason || incident.kind) +
+              (typeof incident.ackedAt === "number" ? " Acknowledged." : " Unacknowledged."),
+            age: ago(incident.openedAt, overview.generatedAt),
+            action: () => navigate("incidents"),
+            sort: incident.id,
+          }),
+        );
+      }
+    }
     for (const monitor of running) {
       if (monitor.status === "down") {
-        group(monitor.id, "bad", monitor.name, () => navigate("monitors", monitor.id)).details.push(
-          "Down. Last check " +
-            ago(monitor.lastCheckAt, overview.generatedAt) +
-            (monitor.errorClass ? ". " + monitor.errorClass : "") +
-            ".",
-        );
-      } else if (monitor.status === "degraded" || monitor.status === "misconfigured") {
-        group(monitor.id, "warn", monitor.name, () =>
-          navigate("monitors", monitor.id),
-        ).details.push(
-          (STATUS[monitor.status] || STATUS.unknown)[1] +
-            (monitor.errorClass && monitor.errorClass !== monitor.status
-              ? ". " + monitor.errorClass
-              : "") +
-            ".",
-        );
-      } else if (monitor.status === "unknown") {
-        group(monitor.id, "warn", monitor.name, () =>
-          navigate("monitors", monitor.id),
-        ).details.push("Status is unknown. Missing evidence is not a healthy result.");
-      } else if (monitor.stale) {
-        group(monitor.id, "warn", monitor.name, () =>
-          navigate("monitors", monitor.id),
-        ).details.push("No recent check inside its window.");
-      } else if (advisoryGap(monitor)) {
-        group(monitor.id, "warn", monitor.name, () => navigate("security")).details.push(
-          advisoryLabel(monitor.security) + ". The service may still be up.",
-        );
-      }
-    }
-    if (state.operator) {
-      for (const incident of state.openIncidents) {
-        const item = group(
-          incident.monitorId,
-          incident.severity === "critical" ? "bad" : "warn",
-          monitorName(incident.monitorId),
-          () => navigate("incidents"),
-        );
-        item.details.push("Open incident. " + (incident.openReason || incident.kind));
-      }
-      for (const alert of state.failed.slice(0, 5)) {
-        group(alert.monitorId, "bad", monitorName(alert.monitorId), () =>
-          navigate("notifications"),
-        ).details.push(
-          "Delivery failed for " +
-            (alert.destination || "a destination") +
-            ": " +
-            (typeof alert.lastError === "string" ? alert.lastError : "terminal failure") +
-            ".",
+        items.push(
+          L.attentionItem({
+            key: "down:" + monitor.id,
+            bucket: "down",
+            kind: "bad",
+            title: monitor.name,
+            service: monitor.name,
+            project: projectName(monitor.projectId),
+            detail:
+              "Service is down. Last check " +
+              ago(monitor.lastCheckAt, overview.generatedAt) +
+              (monitor.errorClass ? ". " + monitor.errorClass : "") +
+              ".",
+            age: ago(monitor.lastCheckAt, overview.generatedAt),
+            action: () => navigate("monitors", monitor.id),
+            sort: monitor.id,
+          }),
         );
       }
     }
     const scheduler = overview.scheduler || {};
     if (overview.monitoringEnabled && scheduler.state === "stale") {
-      group("scheduler", "bad", "Watchdog scheduler is stale", () =>
-        navigate("system"),
-      ).details.push(
-        "Last successful cycle " + ago(scheduler.successAt, overview.generatedAt) + ".",
+      items.push(
+        L.attentionItem({
+          key: "scheduler",
+          bucket: "impairment",
+          kind: "bad",
+          title: "Watchdog scheduler is stale",
+          detail: "Last successful cycle " + ago(scheduler.successAt, overview.generatedAt) + ".",
+          action: () => navigate("system"),
+        }),
       );
     }
     if (!overview.monitoringEnabled) {
-      group("monitoring", "warn", "Monitoring is disabled", () => navigate("system")).details.push(
-        "Checks are not running on this installation.",
+      items.push(
+        L.attentionItem({
+          key: "monitoring",
+          bucket: "impairment",
+          kind: "warn",
+          title: "Monitoring is disabled",
+          detail: "Checks are not running on this installation.",
+          action: () => navigate("system"),
+        }),
       );
-    }
-    if (state.operator && !state.evidence.incidents) {
-      group("incidents-missing", "warn", "Incident evidence unavailable", () =>
-        navigate("incidents"),
-      ).details.push("The incident list could not be read. This is not an all-clear.");
-    }
-    if (state.operator && !state.evidence.failed) {
-      group("delivery-missing", "warn", "Delivery evidence unavailable", () =>
-        navigate("notifications"),
-      ).details.push("Failed-alert evidence could not be read.");
-    }
-    if (overview.monitoringEnabled && (overview.scheduler || {}).state === "uninitialized") {
-      group("scheduler-new", "warn", "Scheduler has not completed", () =>
-        navigate("system"),
-      ).details.push("No successful check cycle is recorded yet.");
     }
     if (!overview.alertsEnabled) {
-      group("alerts", "warn", "Alerting is paused", () => navigate("system")).details.push(
-        "Failures can still be recorded. Pages are not being sent.",
+      items.push(
+        L.attentionItem({
+          key: "alerts",
+          bucket: "impairment",
+          kind: "warn",
+          title: "Alerting is paused",
+          detail: "Failures can still be recorded. Pages are not being sent.",
+          action: () => navigate("system"),
+        }),
       );
     }
-    if (groups.length === 0) {
+    if (state.operator && !evidenceReady("incidents")) {
+      items.push(
+        L.attentionItem({
+          key: "incidents-missing",
+          bucket: "impairment",
+          kind: "warn",
+          title: evidenceHeld("incidents")
+            ? "Incident evidence is stale"
+            : "Incident evidence unavailable",
+          detail: "An empty or previous list is not proof that nothing is open.",
+          action: () => navigate("incidents"),
+        }),
+      );
+    }
+    if (state.operator && !evidenceReady("failed")) {
+      items.push(
+        L.attentionItem({
+          key: "delivery-missing",
+          bucket: "impairment",
+          kind: "warn",
+          title: evidenceHeld("failed")
+            ? "Delivery evidence is stale"
+            : "Delivery evidence unavailable",
+          detail: "Failed-alert evidence could not be refreshed.",
+          action: () => navigate("notifications"),
+        }),
+      );
+    }
+    if (state.evidence.overview.stale) {
+      items.push(
+        L.attentionItem({
+          key: "overview-stale",
+          bucket: "stale",
+          kind: "warn",
+          title: "Monitor evidence is stale",
+          detail: "The last successful observation is shown. This is not a current all-clear.",
+          action: () => navigate("system"),
+        }),
+      );
+    }
+    for (const monitor of running) {
+      if (monitor.status === "unknown") {
+        items.push(
+          L.attentionItem({
+            key: "unknown:" + monitor.id,
+            bucket: "stale",
+            kind: "warn",
+            title: monitor.name,
+            service: monitor.name,
+            project: projectName(monitor.projectId),
+            detail: "Status is unknown. Missing evidence is not a healthy result.",
+            age: ago(monitor.lastCheckAt, overview.generatedAt),
+            action: () => navigate("monitors", monitor.id),
+            sort: monitor.id,
+          }),
+        );
+      } else if (monitor.stale && monitor.status !== "down") {
+        items.push(
+          L.attentionItem({
+            key: "stale:" + monitor.id,
+            bucket: "stale",
+            kind: "warn",
+            title: monitor.name,
+            service: monitor.name,
+            project: projectName(monitor.projectId),
+            detail: "No recent check inside its window.",
+            age: ago(monitor.lastCheckAt, overview.generatedAt),
+            action: () => navigate("monitors", monitor.id),
+            sort: monitor.id,
+          }),
+        );
+      }
+    }
+    for (const monitor of running) {
+      if (monitor.status === "degraded" || monitor.status === "misconfigured") {
+        items.push(
+          L.attentionItem({
+            key: "degraded:" + monitor.id,
+            bucket: "degraded",
+            kind: "warn",
+            title: monitor.name,
+            service: monitor.name,
+            project: projectName(monitor.projectId),
+            detail:
+              (STATUS[monitor.status] || STATUS.unknown)[1] +
+              (monitor.errorClass && monitor.errorClass !== monitor.status
+                ? ". " + monitor.errorClass
+                : "") +
+              ".",
+            age: ago(monitor.lastCheckAt, overview.generatedAt),
+            action: () => navigate("monitors", monitor.id),
+            sort: monitor.id,
+          }),
+        );
+      }
+    }
+    for (const monitor of running) {
+      if (advisoryGap(monitor) && monitor.status !== "down") {
+        const coverage = L.coverageOf(monitor.security);
+        items.push(
+          L.attentionItem({
+            key: "security:" + monitor.id,
+            bucket: "security",
+            kind: "warn",
+            title: monitor.name,
+            service: monitor.name,
+            project: projectName(monitor.projectId),
+            detail:
+              "Security coverage is " +
+              (coverage ? coverage.label.toLowerCase() : "incomplete") +
+              ". Availability is " +
+              L.availabilityOf(monitor).label.toLowerCase() +
+              ".",
+            action: () => navigate("security"),
+            sort: monitor.id,
+          }),
+        );
+      }
+    }
+    if (state.operator && evidenceHeld("failed")) {
+      for (const alert of state.failed) {
+        items.push(
+          L.attentionItem({
+            key: "failed:" + alert.id,
+            bucket: "warning",
+            kind: "warn",
+            title: monitorName(alert.monitorId),
+            service: monitorName(alert.monitorId),
+            detail:
+              "Delivery failed for " +
+              transportName(alert.destination) +
+              ": " +
+              (typeof alert.lastError === "string" ? alert.lastError : "terminal failure") +
+              ".",
+            action: () => navigate("notifications"),
+            sort: alert.id,
+          }),
+        );
+      }
+    }
+    return L.dedupeAttention(L.sortAttention(items));
+  }
+
+  function exceptionsSection(overview, monitors) {
+    const items = attentionQueue(overview, monitors);
+    const shown = items.slice(0, 12);
+    const counts = L.countSummary(items.length, shown.length);
+    if (items.length === 0) {
       const health = operatorHealth(overview, monitors);
       return el(
         "section",
@@ -1630,22 +2068,35 @@
     return el(
       "section",
       { class: "card" },
-      el("header", {}, el("h2", { text: "Needs attention (" + groups.length + ")" })),
+      el("header", {}, el("h2", { text: "Needs attention (" + counts.label + ")" })),
       el(
         "div",
-        { class: "body exception-list" },
-        groups.map((item) =>
+        { class: "body attention-list" },
+        shown.map((item) =>
           el(
-            "div",
-            { class: "exception " + item.kind },
-            el("strong", { text: item.title }),
-            item.details.map((detail) => el("p", { class: "small muted", text: detail })),
-            el("button", {
+            "button",
+            {
               type: "button",
-              class: "link",
-              text: "Investigate",
+              class: "attention-row link " + item.kind,
               onclick: item.action,
+            },
+            el("span", {
+              class: "pill " + item.kind,
+              text: L.attentionLabel(item),
             }),
+            el(
+              "span",
+              {},
+              el("strong", { text: item.title }),
+              el("div", {
+                class: "small muted",
+                text:
+                  (item.project ? item.project + " · " : "") +
+                  item.detail +
+                  (item.age ? " · " + item.age : ""),
+              }),
+            ),
+            el("span", { class: "small", text: "Investigate" }),
           ),
         ),
       ),
@@ -1680,14 +2131,15 @@
       ["Coverage", ""],
       ["Advisories", "num wide"],
       ["Releases", "num wide"],
+      ["Last success", "num wide"],
       ["Evidence", ""],
     ];
     const rows = [];
     for (const monitor of overview.monitors) {
       if (!monitor.security) continue;
       const sec = monitor.security;
-      const stale = sec.advisoriesStale || sec.releasesStale || sec.coverage !== "complete";
-      const [kind, label] = STATUS[monitor.status] || STATUS.unknown;
+      const availability = L.availabilityOf(monitor);
+      const coverage = L.coverageOf(sec);
       rows.push(
         tableRow(columns, [
           el("button", {
@@ -1696,14 +2148,22 @@
             text: monitor.name,
             onclick: () => navigate("monitors", monitor.id),
           }),
-          el("span", { class: "pill " + kind, text: label }),
+          el("span", { class: "pill " + availability.kind, text: availability.label }),
           el("span", {
-            class: "pill " + (sec.coverage === "complete" && !stale ? "ok" : "warn"),
-            text: sec.coverage || "unknown",
+            class: "pill " + ((coverage && coverage.kind) || ""),
+            text: (coverage && coverage.label) || "Unknown",
           }),
-          ago(sec.advisoriesCheckedAt, overview.generatedAt),
-          ago(sec.releasesCheckedAt, overview.generatedAt),
-          securityNote(sec),
+          L.feedStateLabel(sec.advisoriesState) +
+            " · " +
+            ago(sec.advisoriesCheckedAt, overview.generatedAt),
+          L.feedStateLabel(sec.releasesState) +
+            " · " +
+            ago(sec.releasesCheckedAt, overview.generatedAt),
+          ago(sec.succeededAt, overview.generatedAt),
+          el("span", {
+            class: "small evidence-copy",
+            text: (coverage && coverage.detail) || securityNote(sec),
+          }),
         ]),
       );
     }
@@ -1726,9 +2186,60 @@
     const system = state.system;
     if (!system)
       return el("p", { class: "muted", text: "Loading transport and heartbeat details\u2026" });
-    const projects = (system.transports && system.transports.projects) || [];
+    const projects = L.transportProjects(system.transports);
     const diagnostics = (system.diagnostics && system.diagnostics.monitors) || [];
     const hearts = diagnostics.filter((monitor) => monitor.heartbeat);
+    const transportColumns = [
+      ["Project", ""],
+      ["Channel", ""],
+      ["Readiness", ""],
+      ["Message evidence", "wide"],
+      ["Push evidence", "wide"],
+    ];
+    const transportRows = [];
+    for (const project of projects) {
+      if (project.channels.length === 0) {
+        transportRows.push(
+          tableRow(transportColumns, [
+            projectName(project.projectId) || project.projectId,
+            "—",
+            el("span", {
+              class: "pill",
+              text:
+                project.contract === "health" ? project.sampleStatus || "Unknown" : "No history",
+            }),
+            project.contract === "health"
+              ? "Transport health has not been sampled."
+              : "No historical outbox row is stored for this project.",
+            "Device delivery is not observable from this view.",
+          ]),
+        );
+      }
+      for (const channel of project.channels) {
+        transportRows.push(
+          tableRow(transportColumns, [
+            projectName(project.projectId) || project.projectId,
+            transportName(channel.name),
+            el("span", {
+              class: "pill " + L.healthKind(channel.health),
+              text: L.healthLabel(channel.health),
+            }),
+            channel.lastMessageAt
+              ? "Last accepted message " + ago(channel.lastMessageAt, now)
+              : channel.messageState
+                ? L.stageLabel(channel.messageState)
+                : channel.historicalState
+                  ? L.outboxLabel(channel.historicalState)
+                  : "No application-message evidence",
+            channel.lastPushAt
+              ? "Last accepted push trigger " + ago(channel.lastPushAt, now)
+              : channel.pushState
+                ? L.stageLabel(channel.pushState)
+                : "No push-trigger evidence. Relay acceptance is not device delivery.",
+          ]),
+        );
+      }
+    }
     return el(
       "div",
       {},
@@ -1737,42 +2248,13 @@
         "section",
         { class: "card" },
         el("header", {}, el("h2", { text: "Transports" })),
-        projects.length === 0
+        el("p", {
+          class: "small muted body-pad",
+          text: "Current transport readiness, historical relay acceptance, and device delivery are separate. A relay-accepted message is not proof that a phone displayed it.",
+        }),
+        transportRows.length === 0
           ? el("p", { class: "empty", text: "No transport evidence is stored." })
-          : el(
-              "div",
-              { class: "body exception-list" },
-              projects.map((project) => {
-                const deliveries = project.latestDeliveries || [];
-                const sample = project.sampleStatus ? "Sample " + project.sampleStatus + "." : "";
-                return el(
-                  "div",
-                  { class: "exception" },
-                  el("strong", {
-                    text: projectName(project.projectId) || project.name || "Project",
-                  }),
-                  sample ? el("p", { class: "small muted", text: sample }) : null,
-                  deliveries.length === 0
-                    ? el("p", {
-                        class: "small muted",
-                        text: "No recorded delivery for this project.",
-                      })
-                    : deliveries.map((row) =>
-                        el("p", {
-                          class: "small",
-                          text:
-                            (row.destination || "destination") +
-                            ": " +
-                            (row.state || "unknown") +
-                            (typeof row.updatedAt === "number"
-                              ? ", " + ago(row.updatedAt, now)
-                              : "") +
-                            ".",
-                        }),
-                      ),
-                );
-              }),
-            ),
+          : table(transportColumns, transportRows),
       ),
       el(
         "section",
@@ -1780,29 +2262,46 @@
         el("header", {}, el("h2", { text: "Heartbeats" })),
         hearts.length === 0
           ? el("p", { class: "empty", text: "No signed heartbeat monitor is enabled." })
-          : el(
-              "div",
-              { class: "body exception-list" },
-              hearts.map((monitor) =>
-                el(
-                  "div",
-                  { class: "exception" },
-                  el("strong", { text: monitor.id }),
-                  el("p", {
-                    class: "small muted",
-                    text:
-                      "Last heartbeat " +
-                      (typeof monitor.heartbeat.receivedAt === "number"
-                        ? ago(monitor.heartbeat.receivedAt, now)
-                        : "not received yet") +
-                      ". Progress changed " +
-                      (typeof monitor.heartbeat.progressChangedAt === "number"
-                        ? ago(monitor.heartbeat.progressChangedAt, now)
-                        : "not received yet") +
-                      ".",
-                  }),
-                ),
-              ),
+          : table(
+              [
+                ["Monitor", ""],
+                ["Last heartbeat", "num"],
+                ["Progress changed", "num"],
+                ["Freshness", ""],
+              ],
+              hearts.map((monitor) => {
+                const beat = monitor.heartbeat || {};
+                const received = beat.receivedAt;
+                const progress = beat.progressChangedAt;
+                const staleAfter = (beat.staleAfterSeconds || 0) * 1000;
+                const stale =
+                  typeof received === "number" && staleAfter > 0 && now - received > staleAfter;
+                const fresh = typeof received === "number" && !stale;
+                const label = !fresh
+                  ? typeof received === "number"
+                    ? "Stale"
+                    : "Unknown"
+                  : beat.idle
+                    ? "Idle, healthy"
+                    : "Fresh";
+                return tableRow(
+                  [
+                    ["Monitor", ""],
+                    ["Last heartbeat", "num"],
+                    ["Progress changed", "num"],
+                    ["Freshness", ""],
+                  ],
+                  [
+                    monitor.id,
+                    typeof received === "number" ? ago(received, now) : "Not received yet",
+                    typeof progress === "number" ? ago(progress, now) : "No progress recorded",
+                    el("span", {
+                      class: "pill " + (stale ? "warn" : fresh ? "ok" : ""),
+                      text: label,
+                    }),
+                  ],
+                );
+              }),
             ),
       ),
     );
@@ -1827,7 +2326,14 @@
               : scheduler.state === "stale"
                 ? "bad"
                 : "warn"),
-          text: scheduler.state || "uninitialized",
+          text:
+            scheduler.state === "fresh"
+              ? "Fresh"
+              : scheduler.state === "stale"
+                ? "Stale"
+                : scheduler.state === "uninitialized"
+                  ? "Not started"
+                  : scheduler.state || "Unknown",
         }),
         "Last success " + ago(scheduler.successAt, now),
       ]),
@@ -1893,6 +2399,21 @@
           class: "small muted body-pad",
           text: "Dashboard data generated " + clock(now) + ".",
         }),
+        document.watchdogCsp && document.watchdogCsp.length
+          ? el("p", {
+              class: "small muted body-pad",
+              text:
+                document.watchdogCsp.length +
+                " content-security-policy violation" +
+                (document.watchdogCsp.length === 1 ? "" : "s") +
+                " recorded in this session. Directives: " +
+                document.watchdogCsp.map((item) => item.directive).join(", ") +
+                ".",
+            })
+          : el("p", {
+              class: "small muted body-pad",
+              text: "No content-security-policy violation has been recorded in this session.",
+            }),
       ),
       systemExtras(now),
     );
@@ -1905,7 +2426,8 @@
         .filter((monitor) => monitor.projectId === project.id && monitorMatches(monitor))
         .sort(
           (left, right) =>
-            monitorRank(left) - monitorRank(right) || left.name.localeCompare(right.name),
+            monitorRank(left) - monitorRank(right) ||
+            left.name.localeCompare(right.name, undefined, { numeric: true, sensitivity: "base" }),
         );
       if (monitors.length === 0) continue;
       rows.push(
@@ -2003,6 +2525,10 @@
 
   function incidentView(incident, now) {
     const minutes = state.silence[incident.id] || SILENCE_CHOICES[0][0];
+    const live = ((state.overview && state.overview.monitors) || []).find(
+      (monitor) => monitor.id === incident.monitorId,
+    );
+    const availability = live ? L.availabilityOf(live) : null;
     const select = el(
       "select",
       {
@@ -2036,8 +2562,23 @@
         }),
         el("span", {
           class: "muted small",
-          text: incident.kind + ", open for " + duration(now - incident.openedAt),
+          text:
+            (incident.kind ? incident.kind.replace(/_/g, " ") : "incident") +
+            ", open for " +
+            duration(now - incident.openedAt),
         }),
+        availability
+          ? el("span", {
+              class: "pill " + availability.kind,
+              text: "Service " + availability.label.toLowerCase(),
+            })
+          : null,
+        live && live.status === "healthy"
+          ? el("span", {
+              class: "small muted",
+              text: "The monitor has recovered. The incident stays open until it is closed.",
+            })
+          : null,
         el("span", {
           class: "pill " + (typeof incident.ackedAt === "number" ? "ok" : "warn"),
           text: typeof incident.ackedAt === "number" ? "Acknowledged" : "Unacknowledged",
@@ -2129,55 +2670,144 @@
 
   function timelineCard(now) {
     const incidents = state.openIncidents.concat(state.closedIncidents);
-    if (incidents.length === 0) return null;
-    const start = now - 30 * DAY;
-    const span = 30 * DAY;
+    const range = state.timelineRange || L.preferredTimelineRange(incidents, now);
+    const span = L.timelineSpan(range);
+    const start = now - span;
     const names = [];
+    const monitors = (state.overview && state.overview.monitors) || [];
+    for (const monitor of monitors) {
+      if (names.indexOf(monitor.name) === -1) names.push(monitor.name);
+    }
     for (const incident of incidents) {
       const name = monitorName(incident.monitorId);
       if (names.indexOf(name) === -1) names.push(name);
     }
-    const width = 640;
-    const label = 168;
-    const rowHeight = 24;
-    const height = names.length * rowHeight + 24;
+    if (names.length === 0) return null;
+    const width = 960;
+    const label = 210;
+    const rowHeight = 32;
+    const axis = 28;
+    const height = names.length * rowHeight + axis;
     const marks = [
-      svgEl("text", { x: String(label), y: String(height - 4), class: "axis" }, utcDate(start)),
+      svgEl("line", {
+        x1: String(label),
+        y1: String(height - axis + 8),
+        x2: String(width),
+        y2: String(height - axis + 8),
+        stroke: "var(--border-strong)",
+      }),
       svgEl(
         "text",
-        { x: String(label + (width - label) / 2), y: String(height - 4), class: "axis" },
+        { x: String(label), y: String(height - 6), class: "axis", "font-size": "12" },
+        utcDate(start),
+      ),
+      svgEl(
+        "text",
+        {
+          x: String(label + (width - label) / 2),
+          y: String(height - 6),
+          class: "axis",
+          "font-size": "12",
+        },
         utcDate(start + span / 2),
       ),
-      svgEl("text", { x: String(width - 72), y: String(height - 4), class: "axis" }, "Today"),
+      svgEl(
+        "text",
+        { x: String(width - 72), y: String(height - 6), class: "axis", "font-size": "12" },
+        "Today",
+      ),
     ];
     names.forEach((name, index) => {
-      marks.push(svgEl("text", { x: "0", y: String(index * rowHeight + 16), class: "axis" }, name));
+      const shown = name.length > 34 ? name.slice(0, 33) + "\u2026" : name;
+      marks.push(
+        svgEl(
+          "text",
+          { x: "0", y: String(index * rowHeight + 20), class: "axis", "font-size": "12" },
+          shown,
+          svgEl("title", {}, name),
+        ),
+      );
+      marks.push(
+        svgEl("line", {
+          x1: String(label),
+          y1: String(index * rowHeight + rowHeight),
+          x2: String(width),
+          y2: String(index * rowHeight + rowHeight),
+          stroke: "var(--border)",
+        }),
+      );
     });
+    const spans = [];
     for (const incident of incidents) {
       const end = typeof incident.closedAt === "number" ? incident.closedAt : now;
       if (end < start || incident.openedAt > now) continue;
       const opened = Math.max(incident.openedAt, start);
       const x = label + ((opened - start) / span) * (width - label);
-      const bar = Math.max(((Math.min(end, now) - opened) / span) * (width - label), 8);
+      const trueWidth = ((Math.min(end, now) - opened) / span) * (width - label);
+      const enlarged = trueWidth < 10;
+      const bar = Math.max(trueWidth, 10);
       const lane = names.indexOf(monitorName(incident.monitorId));
+      if (lane < 0) continue;
+      const open = incident.status === "open";
+      const summary =
+        monitorName(incident.monitorId) +
+        " · " +
+        (open ? "open" : "closed") +
+        " · " +
+        duration(end - incident.openedAt) +
+        (enlarged ? " · marker enlarged for visibility" : "");
+      spans.push(summary);
       marks.push(
-        svgEl("rect", {
-          x: x.toFixed(1),
-          y: lane * rowHeight + 6,
-          width: bar.toFixed(1),
-          height: 12,
-          rx: 1,
-          fill: incident.status === "open" ? "var(--bad)" : "var(--none)",
-        }),
+        svgEl(
+          "rect",
+          {
+            x: x.toFixed(1),
+            y: lane * rowHeight + 8,
+            width: bar.toFixed(1),
+            height: 16,
+            fill: open ? "var(--bad)" : "var(--none)",
+            stroke: enlarged ? "var(--text)" : "none",
+            "stroke-width": enlarged ? "1" : "0",
+            tabindex: "0",
+            role: "img",
+            "aria-label": summary,
+          },
+          svgEl("title", {}, summary),
+        ),
       );
     }
     return el(
       "section",
       { class: "card" },
-      el("header", {}, el("h2", { text: "Incident timeline" })),
+      el(
+        "header",
+        {},
+        el("h2", { class: "grow", text: "Incident timeline" }),
+        el(
+          "div",
+          { class: "chip-row", role: "group", "aria-label": "Timeline range" },
+          [
+            ["24h", "24 hours"],
+            ["7d", "7 days"],
+            ["30d", "30 days"],
+          ].map(([id, label]) =>
+            el("button", {
+              type: "button",
+              class: "chip" + (range === id ? " active" : ""),
+              "aria-pressed": range === id ? "true" : "false",
+              "data-key": "timeline:" + id,
+              text: label,
+              onclick: () => {
+                state.timelineRange = id;
+                render();
+              },
+            }),
+          ),
+        ),
+      ),
       el(
         "div",
-        { class: "body" },
+        { class: "body timeline" },
         svgEl(
           "svg",
           {
@@ -2185,16 +2815,40 @@
             viewBox: "0 0 " + width + " " + height,
             role: "img",
             "aria-label":
-              "Incidents over the last 30 days, one lane per monitor. Open incidents are marked in the outage colour.",
+              "Incidents over the last " +
+              range +
+              ", one lane per monitor. Open incidents are marked in the outage colour.",
           },
           marks,
         ),
         el("p", {
           class: "small muted",
-          text: "Last 30 days. A red bar is still open. A gray bar has closed. Missing intervals are not drawn as failures.",
+          text:
+            incidents.length === 0
+              ? "Last " +
+                range +
+                ". No incident is stored in this window. Empty lanes are not drawn as failures."
+              : "Last " +
+                range +
+                ". A red bar is still open. A gray bar has closed. Bars shorter than 10 px are enlarged for visibility and do not represent a longer duration. Missing intervals are not drawn as failures.",
         }),
+        spans.length
+          ? el(
+              "ul",
+              { class: "timeline-spans" },
+              spans.map((text) => el("li", { text: text })),
+            )
+          : null,
       ),
     );
+  }
+
+  function transportName(value) {
+    const found = TRANSPORTS.find(([id]) => id === value);
+    if (found) return found[1];
+    if (value === "nostr") return "Nostr";
+    if (value === "marmot") return "Marmot group";
+    return value || "destination";
   }
 
   function deliveryRowKind(row) {
@@ -2203,15 +2857,6 @@
     if (stateName === "failed" || stateName === "dead_letter") return "bad";
     if (stateName === "relay_accepted") return "info";
     return "warn";
-  }
-
-  function stageLine(label, value) {
-    return el(
-      "div",
-      { class: "stage" },
-      el("span", { class: "kicker", text: label }),
-      el("span", { class: "telemetry", text: value || "no evidence" }),
-    );
   }
 
   function deliveryVisible(row) {
@@ -2279,6 +2924,15 @@
         class: "small muted body-pad",
         text: "Each row is a stored outbox attempt. Application-message and push evidence are listed separately. Relay acceptance is not phone delivery, and an unobservable push outcome is not a displayed notification.",
       }),
+      state.deliveries.length >= 40 || sorted.length
+        ? el("p", {
+            class: "small muted body-pad",
+            text:
+              state.deliveries.length >= 40
+                ? "Showing the latest " + state.deliveries.length + " stored attempts."
+                : sorted.length + " attempt" + (sorted.length === 1 ? "" : "s") + " in this view.",
+          })
+        : null,
       el(
         "div",
         { class: "row" },
@@ -2340,112 +2994,163 @@
       ),
       sorted.length === 0
         ? el("p", { class: "empty", text: "No delivery is stored in the outbox." })
-        : el(
-            "div",
-            { class: "body delivery-list" },
-            sorted.map((row) => {
+        : table(
+            [
+              ["", ""],
+              ["Updated", "num"],
+              ["Monitor", ""],
+              ["Transport", ""],
+              ["Outbox", ""],
+              ["Message", "wide"],
+              ["Push", "wide"],
+              ["Outcome", ""],
+              ["Details", ""],
+              ["Actions", ""],
+            ],
+            sorted.flatMap((row) => {
               const failed = failedIds[row.id];
               const reason = row.lastError || (failed && failed.lastError) || "";
-              const attempts = row.attemptCount || (failed && failed.attemptCount) || 0;
-              const updated = row.updatedAt || 0;
-              const daysLeft = updated
-                ? Math.max(0, 30 - Math.floor((Date.now() - updated) / 86400000))
-                : 30;
-              const incidentId = row.incidentId || (failed && failed.incidentId) || "";
-              const closed = state.closedIncidents.some((item) => item.id === incidentId);
-              const old = updated && Date.now() - updated > 86400000 && closed;
-              return el(
-                "div",
-                { class: "delivery-row" + (old ? " muted" : "") },
-                row.state === "failed"
-                  ? el("input", {
-                      type: "checkbox",
-                      "aria-label": "Select " + monitorName(row.monitorId),
-                      checked: state.dismissPick[row.id] ? true : false,
-                      onchange: (event) => {
-                        state.dismissPick[row.id] = event.target.checked;
-                      },
-                    })
-                  : null,
-                el("span", {
-                  class: "pill " + deliveryRowKind(row),
-                  text: deliveryWords(row.words, row.state),
-                }),
-                el(
-                  "div",
-                  { class: "grow small" },
-                  el("button", {
-                    type: "button",
-                    class: "link",
-                    text: monitorName(row.monitorId),
-                    onclick: () => navigate("monitors", row.monitorId),
-                  }),
-                  stageLine("Outbox", row.state || "unknown"),
-                  stageLine("Message", row.messageState || "no application-message evidence"),
-                  stageLine("Push", row.pushState || "no push evidence"),
-                  el(
-                    "div",
-                    { class: "delivery-facts muted" },
-                    el("span", { text: row.destination || "destination" }),
-                    updated ? el("span", { text: clock(updated) }) : null,
-                    attempts
-                      ? el("span", {
-                          text: attempts === 1 ? "1 attempt" : attempts + " attempts",
+              const stage = L.deliveryStage(row.state, row.messageState, row.pushState);
+              const open = Boolean(state.expandedDelivery[row.id]);
+              const rows = [
+                tableRow(
+                  [
+                    ["", ""],
+                    ["Updated", "num"],
+                    ["Monitor", ""],
+                    ["Transport", ""],
+                    ["Outbox", ""],
+                    ["Message", "wide"],
+                    ["Push", "wide"],
+                    ["Outcome", ""],
+                    ["Details", ""],
+                    ["Actions", ""],
+                  ],
+                  [
+                    row.state === "failed"
+                      ? el("input", {
+                          type: "checkbox",
+                          "aria-label": "Select " + monitorName(row.monitorId),
+                          checked: state.dismissPick[row.id] ? true : false,
+                          onchange: (event) => {
+                            state.dismissPick[row.id] = event.target.checked;
+                          },
                         })
-                      : null,
-                    row.state === "failed" || row.state === "dismissed"
-                      ? el("span", {
-                          text: "Removed automatically in " + daysLeft + " days",
-                        })
-                      : null,
-                    reason ? el("span", { class: "delivery-reason", text: explain(reason) }) : null,
-                  ),
-                ),
-                row.state === "dismissed"
-                  ? rowActions([
+                      : "",
+                    row.updatedAt ? clock(row.updatedAt) : "\u2014",
+                    [
                       el("button", {
                         type: "button",
-                        "data-key": "restore:" + row.id,
-                        text: "Restore",
-                        disabled: state.acting,
-                        onclick: () =>
-                          act(
-                            "Restore",
-                            "The failure is back in Needs attention.",
-                            "/v1/outbox/" + encodeURIComponent(row.id) + "/restore",
-                          ),
+                        class: "link",
+                        text: monitorName(row.monitorId),
+                        onclick: () => navigate("monitors", row.monitorId),
                       }),
-                    ])
-                  : failedIds[row.id]
-                    ? rowActions([
-                        el("button", {
+                      el("div", {
+                        class: "small muted",
+                        text:
+                          (monitorProject(row.monitorId) || "Unknown project") +
+                          (row.incidentId ? " · incident" : ""),
+                      }),
+                    ],
+                    transportName(row.destination),
+                    el("span", {
+                      class: "pill " + deliveryRowKind(row),
+                      text: stage.outboxLabel,
+                    }),
+                    stage.messageLabel,
+                    stage.pushLabel,
+                    stage.relayAccepted ? "Accepted by relay" : stage.outboxLabel,
+                    el("button", {
+                      type: "button",
+                      class: "link",
+                      "aria-expanded": open ? "true" : "false",
+                      text: open ? "Hide details" : "Details",
+                      onclick: () => {
+                        state.expandedDelivery[row.id] = !open;
+                        render();
+                      },
+                    }),
+                    row.state === "dismissed"
+                      ? el("button", {
                           type: "button",
-                          "data-key": "retry:" + row.id,
-                          text: "Retry",
+                          "data-key": "restore:" + row.id,
+                          text: "Restore",
                           disabled: state.acting,
                           onclick: () =>
                             act(
-                              "Retry",
-                              "Alert queued again. It returns to this list if delivery fails again.",
-                              "/v1/outbox/" + encodeURIComponent(row.id) + "/retry",
+                              "Restore",
+                              "The failure is back in Needs attention.",
+                              "/v1/outbox/" + encodeURIComponent(row.id) + "/restore",
                             ),
-                        }),
-                        el("button", {
-                          type: "button",
-                          "data-key": "dismiss:" + row.id,
-                          text: "Dismiss",
-                          disabled: state.acting,
-                          onclick: () =>
-                            act(
-                              "Dismiss",
-                              "Dismissed. It stays under Dismissed and is removed 30 days after it failed.",
-                              "/v1/outbox/" + encodeURIComponent(row.id) + "/ack",
-                            ),
-                        }),
-                      ])
-                    : null,
-              );
+                        })
+                      : failedIds[row.id]
+                        ? el(
+                            "div",
+                            { class: "row" },
+                            el("button", {
+                              type: "button",
+                              "data-key": "retry:" + row.id,
+                              text: "Retry",
+                              disabled: state.acting,
+                              onclick: () =>
+                                act(
+                                  "Retry",
+                                  "Alert queued again. It returns to this list if delivery fails again.",
+                                  "/v1/outbox/" + encodeURIComponent(row.id) + "/retry",
+                                ),
+                            }),
+                            el("button", {
+                              type: "button",
+                              "data-key": "dismiss:" + row.id,
+                              text: "Dismiss",
+                              disabled: state.acting,
+                              onclick: () =>
+                                act(
+                                  "Dismiss",
+                                  "Dismissed. It stays under Dismissed and is removed 30 days after it failed.",
+                                  "/v1/outbox/" + encodeURIComponent(row.id) + "/ack",
+                                ),
+                            }),
+                          )
+                        : "\u2014",
+                  ],
+                ),
+              ];
+              if (open) {
+                rows.push(
+                  el(
+                    "tr",
+                    { class: "detail" },
+                    el(
+                      "td",
+                      { colspan: "10" },
+                      el("p", {
+                        class: "small",
+                        text:
+                          "Outbox " +
+                          stage.outboxLabel +
+                          ". Message " +
+                          stage.messageLabel +
+                          ". Push " +
+                          stage.pushLabel +
+                          ". " +
+                          stage.deviceLabel +
+                          (reason ? ". " + explain(reason) : "") +
+                          ". Raw states: outbox " +
+                          (row.state || "unknown") +
+                          ", message " +
+                          (row.messageState || "none") +
+                          ", push " +
+                          (row.pushState || "none") +
+                          ".",
+                      }),
+                    ),
+                  ),
+                );
+              }
+              return rows;
             }),
+            "delivery",
           ),
     );
   }
@@ -2542,6 +3247,19 @@
         typeof incident.ackedAt !== "number" &&
         !(typeof incident.silencedUntil === "number" && incident.silencedUntil > now),
     );
+    if (state.openIncidents.length === 0) {
+      return evidenceReady("incidents")
+        ? null
+        : el(
+            "section",
+            { class: "card" },
+            el("header", {}, el("h2", { text: "Open incidents" })),
+            el("p", {
+              class: "empty",
+              text: "Incident evidence is unavailable or stale. An empty list is not proof that nothing is open.",
+            }),
+          );
+    }
     return el(
       "section",
       { class: "card" },
@@ -2557,30 +3275,35 @@
         }),
       ),
       el("div", { class: "body filter-row" }, incidentFilterChips()),
-      state.openIncidents.length === 0
+      filtered.length === 0
         ? el("p", {
             class: "empty",
-            text: state.evidence.incidents
-              ? "No incident is open."
-              : "Incident evidence is unavailable. An empty list is not proof that nothing is open.",
+            text: "No open incident matches this filter.",
           })
-        : filtered.length === 0
-          ? el("p", {
-              class: "empty",
-              text: "No open incident matches this filter.",
-            })
-          : el(
-              "div",
-              {},
-              bucket("Needs action", active),
-              bucket("Acknowledged", acknowledged),
-              bucket("Silenced", silenced),
-            ),
+        : el(
+            "div",
+            {},
+            bucket("Needs action", active),
+            bucket("Acknowledged", acknowledged),
+            bucket("Silenced", silenced),
+          ),
     );
   }
 
   function closedIncidentsCard() {
-    if (state.closedIncidents.length === 0) return null;
+    if (state.closedIncidents.length === 0) {
+      return el(
+        "section",
+        { class: "card" },
+        el("header", {}, el("h2", { text: "Recent incidents" })),
+        el("p", {
+          class: "empty",
+          text: evidenceReady("incidents")
+            ? "No closed incident is stored in the recorded history."
+            : "Closed-incident evidence is unavailable or stale.",
+        }),
+      );
+    }
     return el(
       "section",
       { class: "card" },
@@ -3131,6 +3854,7 @@
     draft.monitorSeverity = monitor.severity || "critical";
     draft.monitorPublic = monitor.public ? "yes" : "";
     draft.monitorSecret = "";
+    state.settingsFormOpen = true;
     render();
   }
 
@@ -3244,7 +3968,26 @@
       el(
         "div",
         { class: "body" },
-        el("p", { class: "small" }, el("a", { href: "/setup", text: "Add a service" })),
+        el(
+          "div",
+          { class: "row" },
+          el("a", { href: "/setup", text: "Add a service" }),
+          el("button", {
+            type: "button",
+            "data-key": "settings-form",
+            text:
+              state.settingsFormOpen || draft.monitorId
+                ? "Hide monitor form"
+                : "Edit or add a monitor",
+            onclick: () => {
+              state.settingsFormOpen = !(state.settingsFormOpen || draft.monitorId);
+              if (!state.settingsFormOpen) {
+                draft.monitorId = "";
+              }
+              render();
+            },
+          }),
+        ),
         projects.map((project) =>
           el(
             "div",
@@ -3304,7 +4047,7 @@
                       " · " +
                       (paused ? "paused" : (live && live.status) || "on") +
                       " · " +
-                      (monitor.kind || "http") +
+                      kindLabel(monitor.kind) +
                       " · " +
                       (monitor.url || monitor.address || "") +
                       " · every " +
@@ -3375,7 +4118,7 @@
                       class: "pill " + (monitor.enabled ? "ok" : "plain"),
                       text: monitor.enabled ? "On" : "Paused",
                     }),
-                    monitor.kind || "http",
+                    kindLabel(monitor.kind),
                     el("button", {
                       type: "button",
                       text: monitor.enabled ? "Pause" : "Resume",
@@ -3394,76 +4137,89 @@
               ),
             )
           : null,
-        el("h3", { text: draft.monitorId ? "Edit a monitor" : "Monitor" }),
-        manageField("monitorId", "Monitor id"),
-        manageProjectField("monitorProject", "Project"),
-        manageField("monitorName", "Monitor name"),
-        types.length
-          ? typePicker("manage:monitorKind", kind, types, (next) => {
-              draft.monitorKind = next;
-              render();
-            })
-          : el("p", {
-              class: "small muted",
-              text: "Reading which check types this server can run.",
-            }),
-        settingsTypeFields(),
-        el("button", {
-          type: "button",
-          text: "Try this check",
-          disabled: state.acting,
-          onclick: async () => {
-            const result = await api("/v1/operator/monitors/try", {
-              method: "POST",
-              body: monitorDraftBody(),
-            });
-            state.manage.note = result.ok
-              ? "This check was tried once and was not saved. Result: " +
-                ((result.data && result.data.status) || "unknown") +
-                "."
-              : (result.data && result.data.error) || "The check was not tried.";
-            state.manage.noteKind = result.ok ? "ok" : "bad";
-            render();
-          },
-        }),
-        el("button", {
-          type: "button",
-          text: "Save monitor",
-          disabled: state.acting,
-          onclick: () => {
-            const body = monitorDraftBody();
-            const errors = {};
-            if (!body.id) errors.monitorId = "Enter a monitor id.";
-            else {
-              const idProblem = manageProblem("monitorId", body.id);
-              if (idProblem) errors.monitorId = idProblem;
-            }
-            if (!body.name) errors.monitorName = "Enter a monitor name.";
-            if (!body.project) errors.monitorProject = "Choose a project.";
-            const urlProblem = manageProblem("monitorUrl", body.url);
-            if (urlProblem) errors.monitorUrl = urlProblem;
-            const intervalProblem = manageProblem("monitorInterval", draft.monitorInterval || "");
-            if (intervalProblem) errors.monitorInterval = intervalProblem;
-            const failureProblem = manageProblem("monitorFailure", draft.monitorFailure || "");
-            if (failureProblem) errors.monitorFailure = failureProblem;
-            const recoveryProblem = manageProblem("monitorRecovery", draft.monitorRecovery || "");
-            if (recoveryProblem) errors.monitorRecovery = recoveryProblem;
-            if (Object.keys(errors).length) {
-              state.manage.fieldErrors = errors;
-              state.manage.note = "Fix the marked fields. Nothing was saved.";
-              state.manage.noteKind = "bad";
-              render();
-              return;
-            }
-            state.manage.fieldErrors = {};
-            const existing = monitors.some((monitor) => monitor.id === body.id);
-            return manageChange(
-              existing ? "/v1/operator/monitors/edit" : "/v1/operator/monitors",
-              body,
-              "Monitor saved.",
-            );
-          },
-        }),
+        state.settingsFormOpen || draft.monitorId
+          ? [
+              el("h3", { text: draft.monitorId ? "Edit a monitor" : "Add a monitor" }),
+              manageField("monitorId", "Monitor id"),
+              manageProjectField("monitorProject", "Project"),
+              manageField("monitorName", "Monitor name"),
+              types.length
+                ? typePicker("manage:monitorKind", kind, types, (next) => {
+                    draft.monitorKind = next;
+                    render();
+                  })
+                : el("p", {
+                    class: "small muted",
+                    text: "Reading which check types this server can run.",
+                  }),
+              settingsTypeFields(),
+              el("button", {
+                type: "button",
+                text: "Try this check",
+                disabled: state.acting,
+                onclick: async () => {
+                  const result = await api("/v1/operator/monitors/try", {
+                    method: "POST",
+                    body: monitorDraftBody(),
+                  });
+                  state.manage.note = result.ok
+                    ? "This check was tried once and was not saved. Result: " +
+                      ((result.data && result.data.status) || "unknown") +
+                      "."
+                    : (result.data && result.data.error) || "The check was not tried.";
+                  state.manage.noteKind = result.ok ? "ok" : "bad";
+                  render();
+                },
+              }),
+              el("button", {
+                type: "button",
+                text: "Save monitor",
+                disabled: state.acting,
+                onclick: () => {
+                  const body = monitorDraftBody();
+                  const errors = {};
+                  if (!body.id) errors.monitorId = "Enter a monitor id.";
+                  else {
+                    const idProblem = manageProblem("monitorId", body.id);
+                    if (idProblem) errors.monitorId = idProblem;
+                  }
+                  if (!body.name) errors.monitorName = "Enter a monitor name.";
+                  if (!body.project) errors.monitorProject = "Choose a project.";
+                  const urlProblem = manageProblem("monitorUrl", body.url);
+                  if (urlProblem) errors.monitorUrl = urlProblem;
+                  const intervalProblem = manageProblem(
+                    "monitorInterval",
+                    draft.monitorInterval || "",
+                  );
+                  if (intervalProblem) errors.monitorInterval = intervalProblem;
+                  const failureProblem = manageProblem(
+                    "monitorFailure",
+                    draft.monitorFailure || "",
+                  );
+                  if (failureProblem) errors.monitorFailure = failureProblem;
+                  const recoveryProblem = manageProblem(
+                    "monitorRecovery",
+                    draft.monitorRecovery || "",
+                  );
+                  if (recoveryProblem) errors.monitorRecovery = recoveryProblem;
+                  if (Object.keys(errors).length) {
+                    state.manage.fieldErrors = errors;
+                    state.manage.note = "Fix the marked fields. Nothing was saved.";
+                    state.manage.noteKind = "bad";
+                    render();
+                    return;
+                  }
+                  state.manage.fieldErrors = {};
+                  const existing = monitors.some((monitor) => monitor.id === body.id);
+                  return manageChange(
+                    existing ? "/v1/operator/monitors/edit" : "/v1/operator/monitors",
+                    body,
+                    "Monitor saved.",
+                  );
+                },
+              }),
+            ]
+          : null,
       ),
     );
   }
@@ -3566,126 +4322,144 @@
                 ),
               );
             }),
-        el("h3", { text: "Notification route" }),
-        manageProjectField("routeProject", "Project"),
-        manageField("recipient", "Recipient public key"),
-        manageField("groupName", "Group name"),
-        manageField("webhookUrl", "Webhook URL"),
-        manageField("telegramCredential", "Telegram credential id"),
-        manageField("telegramChat", "Telegram chat id"),
-        manageField("emailCredential", "Email credential id"),
-        manageField("emailRecipients", "Email recipients, comma separated"),
         el(
-          "label",
-          { class: "small" },
-          el("input", {
-            "data-key": "manage:group",
-            type: "checkbox",
-            checked: draft.group ? true : false,
-            onchange: (event) => {
-              draft.group = event.target.checked;
+          "details",
+          {
+            class: "settings-block",
+            open: state.manage.editingRoute ? true : false,
+            ontoggle: (event) => {
+              state.manage.editingRoute = event.target.open;
             },
-          }),
-          " Use a group conversation",
-        ),
-        el("button", {
-          type: "button",
-          text: "Save route",
-          disabled: state.acting,
-          onclick: () =>
-            manageChange(
-              "/v1/operator/routes",
-              {
-                project: (draft.routeProject || "").trim(),
-                recipient: (draft.recipient || "").trim(),
-                conversation: draft.group ? "group" : "direct",
-                groupName: (draft.groupName || "").trim(),
-                webhookUrl: (draft.webhookUrl || "").trim(),
-                telegramCredential: (draft.telegramCredential || "").trim(),
-                telegramChat: (draft.telegramChat || "").trim(),
-                emailCredential: (draft.emailCredential || "").trim(),
-                emailRecipients: (draft.emailRecipients || "")
-                  .split(",")
-                  .map((item) => item.trim())
-                  .filter(Boolean),
+          },
+          el("summary", { text: "Edit notification route" }),
+          manageProjectField("routeProject", "Project"),
+          el("h3", { text: "Nostr" }),
+          manageField("recipient", "Recipient public key"),
+          el(
+            "label",
+            { class: "small" },
+            el("input", {
+              "data-key": "manage:group",
+              type: "checkbox",
+              checked: draft.group ? true : false,
+              onchange: (event) => {
+                draft.group = event.target.checked;
               },
-              "Notification route saved. Direct conversation is the default.",
-            ),
-        }),
-        el("h3", { text: "Group roster" }),
-        el(
-          "ol",
-          { class: "setup-steps" },
-          ["prepare", "qualified", "committed"].map((phase, index) =>
-            el(
-              "li",
-              {},
-              el("span", {
-                class: "pill " + (state.manage.rosterPhase === phase ? "info" : "plain"),
-                text:
-                  index +
-                  1 +
-                  ". " +
-                  (phase === "qualified"
-                    ? "Qualification"
-                    : phase.charAt(0).toUpperCase() + phase.slice(1)),
-              }),
-            ),
+            }),
+            " Use a group conversation",
           ),
-        ),
-        el("p", {
-          class: "small",
-          text: "Prepare opens a new conversation for the whole roster. The current conversation stays active until you commit. A direct conversation is refused. A removed account keeps messages it already decrypted. Saving the notification route does not change the conversation.",
-        }),
-        el(
-          "label",
-          { class: "small" },
-          "Roster, one public key per line",
-          el("textarea", {
-            "data-key": "manage:roster",
-            rows: "4",
-            autocomplete: "off",
-            value: state.manage.draft.roster || "",
-            oninput: (event) => {
-              state.manage.draft.roster = event.target.value;
-            },
-          }),
-        ),
-        manageField("rosterOperation", "Transition id"),
-        el(
-          "div",
-          { class: "row" },
+          draft.group ? manageField("groupName", "Group name") : null,
+          el("h3", { text: "Webhook" }),
+          manageField("webhookUrl", "Webhook URL"),
+          el("h3", { text: "Telegram" }),
+          manageField("telegramCredential", "Telegram credential id"),
+          manageField("telegramChat", "Telegram chat id"),
+          el("h3", { text: "Email" }),
+          manageField("emailCredential", "Email credential id"),
+          manageField("emailRecipients", "Email recipients, comma separated"),
           el("button", {
             type: "button",
-            text: "Prepare",
-            disabled: state.acting,
-            onclick: () => changeRoster("prepare"),
-          }),
-          el("button", {
-            type: "button",
-            text: "Send qualification",
-            disabled: state.acting,
-            onclick: () => changeRoster("test"),
-          }),
-          el("button", {
-            type: "button",
-            class: "danger",
-            text: "Commit",
+            text: "Save route",
             disabled: state.acting,
             onclick: () =>
-              askConfirm(
-                "Commit the roster",
-                "The new conversation becomes active. A removed account keeps messages it already decrypted.",
-                "Commit",
-                () => changeRoster("commit"),
+              manageChange(
+                "/v1/operator/routes",
+                {
+                  project: (draft.routeProject || "").trim(),
+                  recipient: (draft.recipient || "").trim(),
+                  conversation: draft.group ? "group" : "direct",
+                  groupName: (draft.groupName || "").trim(),
+                  webhookUrl: (draft.webhookUrl || "").trim(),
+                  telegramCredential: (draft.telegramCredential || "").trim(),
+                  telegramChat: (draft.telegramChat || "").trim(),
+                  emailCredential: (draft.emailCredential || "").trim(),
+                  emailRecipients: (draft.emailRecipients || "")
+                    .split(",")
+                    .map((item) => item.trim())
+                    .filter(Boolean),
+                },
+                "Notification route saved. Direct conversation is the default.",
               ),
           }),
-          el("button", {
-            type: "button",
-            text: "Cancel",
-            disabled: state.acting,
-            onclick: () => changeRoster("cancel"),
+        ),
+        el(
+          "details",
+          { class: "settings-block" },
+          el("summary", { text: "Change group roster" }),
+          el(
+            "ol",
+            { class: "setup-steps" },
+            ["prepare", "qualified", "committed"].map((phase, index) =>
+              el(
+                "li",
+                {},
+                el("span", {
+                  class: "pill " + (state.manage.rosterPhase === phase ? "info" : "plain"),
+                  text:
+                    index +
+                    1 +
+                    ". " +
+                    (phase === "qualified"
+                      ? "Qualification"
+                      : phase.charAt(0).toUpperCase() + phase.slice(1)),
+                }),
+              ),
+            ),
+          ),
+          el("p", {
+            class: "small",
+            text: "Prepare opens a new conversation for the whole roster. The current conversation stays active until you commit. A direct conversation is refused. A removed account keeps messages it already decrypted. Saving the notification route does not change the conversation.",
           }),
+          el(
+            "label",
+            { class: "small" },
+            "Roster, one public key per line",
+            el("textarea", {
+              "data-key": "manage:roster",
+              rows: "4",
+              autocomplete: "off",
+              value: state.manage.draft.roster || "",
+              oninput: (event) => {
+                state.manage.draft.roster = event.target.value;
+              },
+            }),
+          ),
+          manageField("rosterOperation", "Transition id"),
+          el(
+            "div",
+            { class: "row" },
+            el("button", {
+              type: "button",
+              text: "Prepare",
+              disabled: state.acting,
+              onclick: () => changeRoster("prepare"),
+            }),
+            el("button", {
+              type: "button",
+              text: "Send qualification",
+              disabled: state.acting,
+              onclick: () => changeRoster("test"),
+            }),
+            el("button", {
+              type: "button",
+              class: "danger",
+              text: "Commit",
+              disabled: state.acting,
+              onclick: () =>
+                askConfirm(
+                  "Commit the roster",
+                  "The new conversation becomes active. A removed account keeps messages it already decrypted.",
+                  "Commit",
+                  () => changeRoster("commit"),
+                ),
+            }),
+            el("button", {
+              type: "button",
+              text: "Cancel",
+              disabled: state.acting,
+              onclick: () => changeRoster("cancel"),
+            }),
+          ),
         ),
       ),
     );
@@ -3914,13 +4688,15 @@
             )
           : null,
         operatorBanner(overview, enabled),
+        overviewMetrics(overview, enabled),
         el(
           "div",
           { class: "command" },
           exceptionsSection(overview, enabled),
           postureSection(overview, enabled),
         ),
-        coverageSection(overview, enabled),
+        estateSection(overview),
+        recentContext(),
       ];
     }
     if (tab === "monitors") return [monitorsCard(overview)];
@@ -3954,13 +4730,23 @@
   }
 
   function installationPills(overview) {
-    const checks = overview.monitoringEnabled ? "Checks on" : "Checks off";
+    const scheduler = overview.scheduler || {};
+    const stale =
+      overview.monitoringEnabled &&
+      (scheduler.state === "stale" ||
+        state.evidence.overview.stale ||
+        state.evidence.overview.failed);
+    const checks = !overview.monitoringEnabled
+      ? "Checks off"
+      : stale
+        ? "Checks stale"
+        : "Checks on";
     const alerts = overview.alertsEnabled ? "Alerts on" : "Alerts off";
     return el(
       "div",
       { class: "row installation-pills" },
       el("span", {
-        class: "pill plain " + (overview.monitoringEnabled ? "ok" : "warn"),
+        class: "pill plain " + (!overview.monitoringEnabled || stale ? "warn" : "ok"),
         text: checks,
       }),
       el("span", {
@@ -4096,6 +4882,19 @@
           "div",
           { class: "topbar" },
           el(
+            "a",
+            {
+              class: "topbar-brand",
+              href: "#overview",
+              "aria-label": "Watchdog by NostrMash",
+              onclick: (event) => {
+                event.preventDefault();
+                navigate("overview");
+              },
+            },
+            brand("compact"),
+          ),
+          el(
             "div",
             { class: "grow" },
             el("h1", { id: "section-heading", tabindex: "-1", text: sectionTitle() }),
@@ -4108,22 +4907,28 @@
                 text:
                   "Updated " +
                   ago(overview.generatedAt, Date.now()) +
-                  (state.loadError ? " · last successful data" : ""),
+                  (state.evidence.overview.stale || state.loadError
+                    ? " · stale last successful data"
+                    : ""),
               }),
               installationPills(overview),
             ),
           ),
-          state.busy ? el("span", { class: "small muted", text: "Refreshing\u2026" }) : null,
-          themeButton(),
-          el("button", {
-            type: "button",
-            "data-key": "refresh",
-            text: "Refresh",
-            disabled: state.busy,
-            title: "Refresh (R)",
-            onclick: () => refresh(true),
-          }),
-          el("button", { type: "button", text: "Sign out", onclick: () => signOut("") }),
+          el(
+            "div",
+            { class: "topbar-actions" },
+            state.busy ? el("span", { class: "small muted", text: "Refreshing\u2026" }) : null,
+            themeButton(),
+            el("button", {
+              type: "button",
+              "data-key": "refresh",
+              text: "Refresh",
+              disabled: state.busy,
+              title: "Refresh (R)",
+              onclick: () => refresh(true),
+            }),
+            el("button", { type: "button", text: "Sign out", onclick: () => signOut("") }),
+          ),
         ),
         el(
           "main",
