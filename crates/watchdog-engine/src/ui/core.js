@@ -484,13 +484,19 @@
             failed: days.filter((ratio) => typeof ratio === "number" && ratio < 1).length,
             partial: false,
           };
+    const slot = 2;
+    const gap = 0.7;
+    bars.seq = (bars.seq || 0) + 1;
+    const patternId = "uptime-missing-" + String(bars.seq);
     return el(
       "div",
       { class: "uptime-cell" },
-      el(
-        "div",
+      svgEl(
+        "svg",
         {
           class: "bars",
+          viewBox: "0 0 " + Math.max(days.length, 1) * slot + " 18",
+          preserveAspectRatio: "none",
           role: "img",
           "aria-label":
             "Daily uptime for the last " +
@@ -501,20 +507,48 @@
             coverage.failed +
             " of them had failed checks. Missing days are not uptime.",
         },
-        days.map((ratio, index) =>
-          el("button", {
-            type: "button",
-            class: "bar " + (dayClass(ratio) || "empty"),
-            title:
-              utcDate(firstDay + index * DAY) +
-              ": " +
-              (typeof ratio === "number" ? percent(ratio) : "no data"),
-            "aria-label":
-              utcDate(firstDay + index * DAY) +
-              ": " +
-              (typeof ratio === "number" ? percent(ratio) : "no data"),
-          }),
+        svgEl(
+          "defs",
+          {},
+          svgEl(
+            "pattern",
+            {
+              id: patternId,
+              width: "1.2",
+              height: "1.2",
+              patternUnits: "userSpaceOnUse",
+              patternTransform: "rotate(-45)",
+            },
+            svgEl("rect", {
+              width: "0.45",
+              height: "1.2",
+              fill: "var(--border-strong)",
+            }),
+          ),
         ),
+        days.map((ratio, index) => {
+          const kind = dayClass(ratio) || "empty";
+          const height = kind === "ok" ? 18 : kind === "warn" ? 12 : kind === "bad" ? 7 : 8;
+          const label =
+            utcDate(firstDay + index * DAY) +
+            ": " +
+            (typeof ratio === "number" ? percent(ratio) : "no data");
+          return svgEl(
+            "rect",
+            {
+              class: "bar " + kind,
+              x: String(index * slot),
+              y: String(18 - height),
+              width: String(slot - gap),
+              height: String(height),
+              fill: kind === "empty" ? "url(#" + patternId + ")" : undefined,
+              tabindex: "0",
+              role: "img",
+              "aria-label": label,
+            },
+            svgEl("title", {}, label),
+          );
+        }),
       ),
       coverage.partial || coverage.recorded === 0
         ? el("span", {
@@ -557,13 +591,13 @@
     );
   }
 
-  function table(columns, rows) {
+  function table(columns, rows, className) {
     return el(
       "div",
       { class: "scroll" },
       el(
         "table",
-        { class: "stack" },
+        { class: "stack" + (className ? " " + className : "") },
         el(
           "thead",
           {},

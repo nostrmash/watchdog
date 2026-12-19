@@ -3059,7 +3059,7 @@
                     }),
                     stage.messageLabel,
                     stage.pushLabel,
-                    stage.relayAccepted ? "Relay accepted" : stage.outboxLabel,
+                    stage.relayAccepted ? "Accepted by relay" : stage.outboxLabel,
                     el("button", {
                       type: "button",
                       class: "link",
@@ -3150,6 +3150,7 @@
               }
               return rows;
             }),
+            "delivery",
           ),
     );
   }

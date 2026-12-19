@@ -187,9 +187,11 @@ async function assertUptimeFits(page) {
       const bars = cell.querySelector(".bars");
       if (!bars) return true;
       const graphic = bars.getBoundingClientRect();
-      const count = bars.querySelectorAll(".bar").length;
+      const marks = [...bars.querySelectorAll(".bar")];
+      const visible = marks.filter((mark) => mark.getBoundingClientRect().width >= 0.4);
       return (
-        count === 90 &&
+        marks.length === 90 &&
+        visible.length === 90 &&
         graphic.right <= box.right + 1 &&
         graphic.left >= box.left - 1 &&
         graphic.width <= box.width + 1

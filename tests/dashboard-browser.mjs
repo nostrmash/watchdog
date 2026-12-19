@@ -257,7 +257,7 @@ async function runDashboard(page) {
   const recorded = await page.eval(`document.watchdogCsp.length`);
   if (recorded) throw new Error("dashboard recorded a CSP violation");
 
-  for (const width of [360, 390, 768, 1280, 1440, 1920]) {
+  for (const width of [360, 390, 768, 1024, 1280, 1440, 1920]) {
     await page.send("Emulation.setDeviceMetricsOverride", {
       width,
       height: 800,
@@ -275,9 +275,11 @@ async function runDashboard(page) {
         const bars = cell.querySelector(".bars");
         if (!bars) return true;
         const graphic = bars.getBoundingClientRect();
-        const count = bars.querySelectorAll(".bar").length;
+        const marks = [...bars.querySelectorAll(".bar")];
+        const visible = marks.filter((mark) => mark.getBoundingClientRect().width >= 0.4);
         return (
-          count === 90 &&
+          marks.length === 90 &&
+          visible.length === 90 &&
           graphic.right <= box.right + 1 &&
           graphic.left >= box.left - 1 &&
           graphic.width <= box.width + 1
