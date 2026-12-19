@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   deliveriesSchema,
+  diagnosticsSchema,
   failedAlertsSchema,
   incidentsSchema,
   installationSchema,
   onboardingSchema,
   overviewSchema,
   parseBody,
+  transportsSchema,
 } from "./schemas";
 
 const overview = {
@@ -101,5 +103,15 @@ describe("onboarding and installation schemas", () => {
         settings: [],
       }).ok,
     ).toBe(false);
+  });
+
+  it("rejects a missing diagnostics collection", () => {
+    expect(parseBody(diagnosticsSchema, {}).ok).toBe(false);
+  });
+
+  it("rejects a missing transports collection", () => {
+    expect(parseBody(transportsSchema, { contract: "watchdog-transport-health-v1" }).ok).toBe(
+      false,
+    );
   });
 });

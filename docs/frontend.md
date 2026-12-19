@@ -16,29 +16,38 @@ cargo build -p watchdog-native
 
 ## Architecture
 
-- `frontend/src/App.tsx` is the shell. It renders sign-in, loading, or the current section from the operator store.
-- `frontend/src/console/store.tsx` owns the session, refresh cycle and operator actions.
+- `frontend/src/App.tsx` is the shell. It renders sign-in, loading, or the current section from the operator session.
+- `frontend/src/console/operator.tsx` owns the React session state. Views still write through a compatibility proxy while the remaining section modules are converted to ordinary React updates.
+- `frontend/src/console/session.tsx` owns the theme preference.
+- `frontend/src/console/store.tsx` owns the refresh cycle and operator actions.
 - `frontend/src/console/` holds one module per operator section.
 - `frontend/src/model/` is the typed presentation model. It decides what evidence means. It does not fetch.
 - `frontend/src/api/schemas.ts` validates critical API bodies before the page treats them as evidence.
+- `frontend/src/query/` reads those validated bodies through TanStack Query, with session-scoped cache keys.
+- `frontend/src/forms/` holds the Zod schemas used by React Hook Form.
 - `frontend/src/ui/core.tsx` holds shared markup: tables, charts, notices and the wordmark.
+- `frontend/src/ui/icon.tsx` is the Lucide icon set used by the console chrome.
 - The Rust API remains authoritative for monitoring, incidents, authorization and delivery.
 
-A refresh notifies React. It does not rebuild the document underneath a field the operator is editing.
+A refresh notifies React. It does not rebuild the document underneath a field the operator is editing. Writes during render are rejected. Last-known nested evidence is stored as plain data, so a failed refresh cannot leave a proxy in the snapshot.
 
 ## Policy
 
 The dashboard policy allows the hashed theme boot script and `'self'` for the hashed console files. It does not allow `unsafe-inline` or `unsafe-eval`. Console CSS is a same-origin file. Setup and status keep their inline hashes.
 
+The previous dashboard authorized inline scripts by hash. The React console serves the same-origin compiled files instead. Embedded asset routes serve only the files produced by the Vite build. They do not accept operator-supplied script or style content.
+
 ## Dependencies
 
-Adopted: React 19.3.1, React DOM, Vite, TypeScript, Vitest, Zod, TanStack Query.
+Adopted: React 19.3.1, React DOM, Vite, TypeScript, Vitest, Zod, TanStack Query, React Hook Form, `@hookform/resolvers`, and Lucide React.
 
-Zod validates critical operator responses at runtime. A missing collection or a malformed row is not treated as an empty healthy list. Zod runs in jitless mode so the strict Content Security Policy is not asked to allow `eval` or `Function`. TanStack Query owns the operator reads, session-scoped cache keys and cancellation. The presentation model still decides what missing or stale evidence means.
+Zod validates critical operator responses at runtime. A missing collection or a malformed row is not treated as an empty healthy list. Zod runs in jitless mode so the strict Content Security Policy is not asked to allow `eval` or `Function`. TanStack Query owns the operator reads, session-scoped cache keys and cancellation. The presentation model still decides what missing or stale evidence means. React Hook Form owns the monitor and route forms, including dirty state and field errors. Lucide supplies the navigation and action icons. The Octant logomark, wordmark and favicon stay as the original brand assets.
 
 The compiled console is judged by gzip transfer size. About 200 kB gzip is the initial target. 300 kB gzip is the architecture-review threshold.
 
-Not yet finished in this revision: React Hook Form, Radix primitives, Lucide icons, and a full replacement of the mutable operator store. TanStack Table and TanStack Virtual remain under evaluation against realistic inventories.
+Radix dialogs were evaluated and not adopted: the current confirmation control is a native `<dialog>`, and Radix injected an inline style that the dashboard `style-src` policy blocks. TanStack Table and TanStack Virtual remain unused. A 500-monitor inventory currently renders about 57,000 DOM nodes, and a search of that inventory still completes in about 32 ms. Virtualization would reduce the DOM, but it would also need a CSP-safe positioning model and the same keyboard access the current table already has.
+
+The operator store is only partly replaced. Section views still read and write the compatibility proxy, and `render()` remains as a redraw hook for cases such as the incident timeline resize. Completing that conversion is remaining work.
 
 ## Decision
 
