@@ -658,4 +658,30 @@ mod tests {
     fn random_nostr_keys_from(secret: &SecretKey) -> Keys {
         Keys::new(NostrSecret::from_slice(&secret.secret_bytes()).unwrap())
     }
+
+    #[test]
+    fn push_hkdf_and_aead_reject_the_wrong_key_and_keep_the_wire_length() {
+        let shared = [0x11; 32];
+        let first = derive_key(&shared).unwrap();
+        let second = derive_key(&shared).unwrap();
+        assert_eq!(first, second);
+        let other = derive_key(&[0x12; 32]).unwrap();
+        assert_ne!(first, other);
+
+        let server_secret = secret_with_parity(Parity::Even);
+        let secp = Secp256k1::new();
+        let server_public = SecpPublicKey::from_secret_key(&secp, &server_secret);
+        let (server_xonly, _) = server_public.x_only_public_key();
+        let server_hex = hex::encode(server_xonly.serialize());
+        let token = b"fcm-device-token".to_vec();
+        let encrypted = encrypt_token(Platform::Fcm, &token, &server_hex).unwrap();
+        assert_eq!(encrypted.len(), ENCRYPTED_TOKEN_LEN);
+        let (_, opened) = decrypt_token(&encrypted, server_secret.as_ref()).unwrap();
+        assert_eq!(opened, token);
+        let mut tampered = encrypted.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(decrypt_token(&tampered, server_secret.as_ref()).is_err());
+        assert!(decrypt_token(&encrypted[..encrypted.len() - 1], server_secret.as_ref()).is_err());
+    }
 }
