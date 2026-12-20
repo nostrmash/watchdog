@@ -938,11 +938,24 @@ export function reconcileDeliveryEvidence(input: DeliveryEvidenceInput) {
   if (failures !== "current" || dismissedState !== "current" || attempts !== "current") {
     uncertain.push("One or more delivery sources are not current.");
   }
-  const rows = (input.rows || []).map((row) => {
+  const sourceRows = [...(input.rows || [])];
+  for (const alert of input.failed || []) {
+    if (alert.id && !sourceRows.some((row) => row.id === alert.id)) sourceRows.push(alert);
+  }
+  for (const alert of input.dismissedRows || []) {
+    if (alert.id && !sourceRows.some((row) => row.id === alert.id)) sourceRows.push(alert);
+  }
+  const rows = sourceRows.map((row) => {
     const id = row.id || "";
     const active = failures === "current" && failedNow.has(id);
     const dismissed = dismissedState === "current" && dismissedNow.has(id);
     if (attempts === "current" && (row.state === "retrying" || row.state === "queued")) {
+      if (active || dismissed) {
+        uncertain.push(
+          id + " is queued or retrying while a terminal failure record is also current.",
+        );
+        return { id, state: "uncertain", uncertain: true };
+      }
       return { id, state: row.state, uncertain: false };
     }
     if (active && dismissed) {
@@ -1076,14 +1089,19 @@ export function deliveryPosture(
   } else if (unrecognized > 0 || reconciled.uncertain) {
     kind = "warn";
     label =
-      unrecognized > 0 && !reconciled.notes.some((note) => /disagree|incomplete|both/.test(note))
+      unrecognized > 0 &&
+      !reconciled.notes.some((note) => /disagree|incomplete|both|queued/.test(note))
         ? "Unrecognized"
         : "Uncertain";
+  } else if (capped && knownActive === 0 && knownFailed === 0) {
+    kind = "warn";
+    label = "Uncertain";
   } else {
     kind = "ok";
     label = "Clear";
   }
   const total = knownActive + knownFailed;
+  const uncertainClear = kind === "warn" && (label === "Uncertain" || label === "Unrecognized");
   return {
     state: worst,
     current,
@@ -1101,15 +1119,21 @@ export function deliveryPosture(
         ? null
         : total > 0
           ? {
-              text: String(total) + (current ? "" : "?"),
+              text: String(total) + (current && !uncertainClear ? "" : "?"),
               kind: knownFailed > 0 ? "bad" : "warn",
               label:
                 countPhrase(total, "delivery problem", "delivery problems") +
-                (current ? "" : ", not current"),
+                (current && !uncertainClear ? "" : ", not current"),
             }
-          : current
+          : current && !uncertainClear
             ? null
-            : { text: "?", kind: "warn", label: "delivery evidence is not current" },
+            : {
+                text: "?",
+                kind: "warn",
+                label: uncertainClear
+                  ? "delivery evidence is uncertain"
+                  : "delivery evidence is not current",
+              },
   };
 }
 

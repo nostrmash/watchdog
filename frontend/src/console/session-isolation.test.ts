@@ -10,7 +10,8 @@ import {
 import { operatorKeys } from "../query/keys";
 import { dismissSelected } from "./notifications";
 import { loadAlertReadiness } from "./settings-data";
-import { act, refresh, signOut } from "./store";
+import { act, askConfirm, refresh, signOut } from "./store";
+import { loadManage } from "./settings-data";
 import { captureSessionOp, sessionOpCurrent } from "./session-op";
 import { resetOperatorQueries } from "../query/client";
 import { overview, openIncidents, seedOperatorCache } from "../query/server";
@@ -329,5 +330,73 @@ describe("bulk dismiss isolation", () => {
     expect(state.token).toBe("token-b");
     expect(state.undoIds).toEqual([]);
     expect(state.message).toBeNull();
+  });
+
+  it("does not run a delayed confirmation under a replacement session", () => {
+    beginSession();
+    update((draft) => {
+      draft.token = "token-a";
+    });
+    let ran = false;
+    askConfirm("Dismiss", "Dismiss", "Dismiss", () => {
+      ran = true;
+    });
+    const action = state.confirm?.action;
+    signOut();
+    beginSession();
+    update((draft) => {
+      draft.token = "token-b";
+    });
+    action?.();
+    expect(ran).toBe(false);
+    expect(state.token).toBe("token-b");
+  });
+
+  it("does not continue catalog refresh into a later session", async () => {
+    beginSession();
+    update((draft) => {
+      draft.token = "token-a";
+      draft.operator = true;
+      draft.tab = "settings";
+    });
+    const seen: string[] = [];
+    let release: (() => void) | undefined;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        seen.push(String((init?.headers as Headers | undefined)?.get?.("authorization") || ""));
+        if (String(path) === "/v1/operator/catalog") await pending;
+        if (String(path) === "/v1/operator/catalog") {
+          return jsonResponse(200, {
+            revision: 1,
+            document: JSON.stringify({
+              version: 1,
+              layer: "operator",
+              projects: [{ id: "orders", name: "Orders" }],
+              monitors: [],
+            }),
+          });
+        }
+        if (String(path) === "/v1/operator/revisions") {
+          return jsonResponse(200, { active: 1, revisions: [] });
+        }
+        return jsonResponse(200, { credentials: [] });
+      }),
+    );
+    const running = loadManage();
+    signOut();
+    beginSession();
+    update((draft) => {
+      draft.token = "token-b";
+      draft.operator = true;
+    });
+    release?.();
+    await running;
+    expect(seen.every((value) => value === "Bearer token-a" || value === "")).toBe(true);
+    expect(state.token).toBe("token-b");
+    expect(state.manage.catalogKnown).toBe(false);
   });
 });

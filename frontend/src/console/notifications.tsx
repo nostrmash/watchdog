@@ -99,7 +99,7 @@ export function deliveryRows() {
   }
   if (server.evidence().failed.ok) {
     for (const alert of server.failed()) {
-      if (!listed[alert.id]) add(alert, "failed");
+      if (!listed[alert.id]) add(alert, decided[alert.id] || "failed");
     }
   }
   const dismissed =
@@ -198,8 +198,21 @@ export function dismissOlder() {
         { olderThanDays: 7 },
       );
       if (!sessionOpCurrent(op) || outcome !== "ok") return;
+      await refresh(false);
+      if (!sessionOpCurrent(op)) return;
+      const dismissed = new Set(server.dismissed().map((alert) => alert.id));
+      const confirmed = ids.filter((id) => dismissed.has(id));
       update((draft) => {
-        draft.undoIds = ids;
+        draft.undoIds = confirmed;
+        if (confirmed.length !== ids.length) {
+          draft.message = [
+            "bad",
+            confirmed.length +
+              " of " +
+              ids.length +
+              " older failures are confirmed dismissed. Undo restores only those confirmed records.",
+          ];
+        }
       });
     },
   );

@@ -351,11 +351,13 @@ function restoreAlert(outbox, id) {
 }
 
 function retryAlert(outbox, id) {
-  const row = outbox.failed.find((item) => item.id === id);
-  if (!row) return false;
+  const index = outbox.failed.findIndex((item) => item.id === id);
+  if (index < 0) return false;
+  outbox.failed.splice(index, 1);
   for (const delivery of outbox.deliveries) {
-    if (delivery.id === id) delivery.state = "retrying";
+    if (delivery.id === id) delivery.state = "queued";
   }
+  recount(outbox);
   return true;
 }
 

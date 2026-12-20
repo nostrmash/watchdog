@@ -114,7 +114,7 @@ export async function operatorWrite(
   if (!stillCurrent(op)) return result;
   if (authFailed(op, result.status, result.data.error)) return result;
   if (result.status === 409) {
-    await loadManage();
+    await loadManage(op);
     if (!stillCurrent(op)) return result;
     update((draft) => {
       draft.manage.dirty = true;
@@ -179,6 +179,7 @@ export async function manageChange(
           reviewedRevision: draft.manage.observedRevision,
           session: op.session,
           stale: false,
+          after,
         };
       });
     } else if (result.ok) {
@@ -188,6 +189,13 @@ export async function manageChange(
         draft.manage.dirty = Boolean(draft.settingsFormOpen || draft.manage.editingRoute);
       });
       if (after) after(result.data || {});
+    } else if (result.invalid) {
+      update((draft) => {
+        draft.manage.note =
+          "The acknowledgement could not be read. The change may already have been saved. The catalog will be re-read.";
+        draft.manage.noteKind = "bad";
+      });
+      await loadManage(op);
     } else if (!state.manage.note) {
       update((draft) => {
         draft.manage.note =
@@ -202,12 +210,12 @@ export async function manageChange(
         "The server could not be reached. The change may already have been saved. The catalog will be re-read.";
       draft.manage.noteKind = "bad";
     });
-    await loadManage();
+    await loadManage(op);
   }
   if (!stillCurrent(op)) return false;
   try {
     await refresh(false);
-    if (path === "/v1/operator/settings") await loadInstallation();
+    if (path === "/v1/operator/settings") await loadInstallation(op);
   } finally {
     if (stillCurrent(op)) {
       update((draft) => {
@@ -246,15 +254,26 @@ export function confirmConflictOverwrite() {
     reviewedRevision: held.reviewedRevision,
     session: held.session,
     stale: held.stale,
+    after: held.after,
   };
   const op = captureSessionOp();
   if (pending.session !== op.session) return;
-  if (pending.stale || pending.reviewedRevision !== state.manage.observedRevision) {
+  const latest = server.catalogRevision();
+  const catalogRead = server.evidence().catalog;
+  if (!catalogRead.ok || catalogRead.stale) {
+    update((draft) => {
+      draft.manage.note =
+        "The latest catalog could not be confirmed. Reload the catalog before overwriting.";
+      draft.manage.noteKind = "bad";
+    });
+    return;
+  }
+  if (pending.stale || pending.reviewedRevision !== latest) {
     update((draft) => {
       if (!draft.manage.conflict) return;
       draft.manage.conflict = {
         ...draft.manage.conflict,
-        observedRevision: draft.manage.observedRevision,
+        observedRevision: latest,
         stale: true,
       };
       draft.manage.note =
@@ -278,14 +297,14 @@ export function confirmConflictOverwrite() {
       if (
         !state.manage.conflict ||
         state.manage.conflict.reviewedRevision !== reviewed ||
-        state.manage.observedRevision !== reviewed
+        server.catalogRevision() !== reviewed
       ) {
         update((draft) => {
           if (!draft.manage.conflict) return;
           draft.manage.conflict = {
             ...draft.manage.conflict,
-            observedRevision: draft.manage.observedRevision,
-            reviewedRevision: draft.manage.observedRevision,
+            observedRevision: server.catalogRevision(),
+            reviewedRevision: server.catalogRevision(),
             stale: true,
           };
         });
@@ -296,7 +315,7 @@ export function confirmConflictOverwrite() {
         draft.manage.baseRevision = reviewed;
         draft.manage.conflict = null;
       });
-      void manageChange(pending.path, pending.body, pending.done, undefined, reviewed);
+      void manageChange(pending.path, pending.body, pending.done, pending.after, reviewed);
     },
   );
 }

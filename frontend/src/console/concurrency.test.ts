@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { beginSession, endSession, state, update } from "./operator";
+import { signOut } from "./store";
 import {
   confirmConflictOverwrite,
   holdCatalogBase,
@@ -9,6 +10,8 @@ import {
 import { conflictRows } from "./settings-fields";
 import { currentSession } from "./operator";
 import { loadManage } from "./settings-data";
+import { queryClient, resetOperatorQueries } from "../query/client";
+import { operatorKeys } from "../query/keys";
 
 const catalogDocument = JSON.stringify({
   version: 1,
@@ -26,8 +29,17 @@ function jsonResponse(status: number, body: unknown) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  resetOperatorQueries();
+  signOut();
   endSession();
 });
+
+function seedCatalog(revision: number) {
+  queryClient.setQueryData(operatorKeys.catalog(currentSession()), {
+    revision,
+    document: catalogDocument,
+  });
+}
 
 describe("configuration concurrency", () => {
   it("does not resubmit a conflicting write against a newer revision", async () => {
@@ -176,6 +188,7 @@ describe("configuration concurrency", () => {
         stale: false,
       };
     });
+    seedCatalog(6);
     update((draft) => {
       draft.manage.observedRevision = 6;
       if (draft.manage.conflict) {
@@ -221,6 +234,7 @@ describe("configuration concurrency", () => {
         stale: false,
       };
     });
+    seedCatalog(5);
     const posts: Array<{ expectedRevision: unknown }> = [];
     vi.stubGlobal(
       "fetch",
@@ -342,5 +356,72 @@ describe("configuration concurrency", () => {
     );
     expect(rows.find((row) => row[0] === "Secret")).toEqual(["Secret", "Hidden", "stored"]);
     expect(rows.find((row) => row[0] === "URL")?.[1]).toBe("https://new.example/ready");
+  });
+
+  it("continues the original workflow after a successful reviewed overwrite", async () => {
+    beginSession();
+    let continued = false;
+    update((draft) => {
+      draft.token = "operator-token";
+      draft.operator = true;
+      draft.manage.catalogKnown = true;
+      draft.manage.revision = 4;
+      draft.manage.baseRevision = 4;
+      draft.manage.observedRevision = 5;
+      draft.settingsFormOpen = true;
+      draft.manage.conflict = {
+        path: "/v1/operator/monitors",
+        body: { id: "orders-web" },
+        done: "Monitor saved.",
+        expectedRevision: 4,
+        observedRevision: 5,
+        reviewedRevision: 5,
+        session: currentSession(),
+        stale: false,
+        after: () => {
+          continued = true;
+        },
+      };
+    });
+    seedCatalog(5);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (String(path) === "/v1/operator/monitors") {
+          return jsonResponse(200, { revision: 6 });
+        }
+        if (String(path) === "/v1/monitors" || String(path).indexOf("/v1/monitors?") === 0) {
+          return jsonResponse(200, {
+            generatedAt: 1,
+            operator: true,
+            monitoringEnabled: true,
+            alertsEnabled: true,
+            recording: true,
+            projects: [],
+            monitors: [],
+          });
+        }
+        if (String(path) === "/v1/operator/catalog") {
+          return jsonResponse(200, { revision: 6, document: catalogDocument });
+        }
+        if (String(path) === "/v1/operator/revisions") {
+          return jsonResponse(200, { active: 6, revisions: [{ id: 6 }] });
+        }
+        return jsonResponse(200, {
+          credentials: [],
+          incidents: [],
+          truncated: false,
+          alerts: [],
+          active: 0,
+          dismissed: 0,
+          deliveries: [],
+        });
+      }),
+    );
+    confirmConflictOverwrite();
+    state.confirm?.action();
+    await vi.waitFor(() => {
+      expect(continued).toBe(true);
+    });
   });
 });

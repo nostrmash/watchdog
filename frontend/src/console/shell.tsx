@@ -208,19 +208,51 @@ export function pageNotices() {
           onClick={async () => {
             const op = captureSessionOp();
             const ids = state.undoIds.slice();
-            update((draft) => {
-              draft.undoIds = [];
-            });
+            const remaining: string[] = [];
+            let restored = 0;
+            let failed = 0;
+            let unknown = 0;
             for (const id of ids) {
               if (!sessionOpCurrent(op)) return;
-              await api("/v1/outbox/" + encodeURIComponent(id) + "/restore", {
-                method: "POST",
-                body: {},
-                token: op.token,
-                signal: op.signal,
-              });
+              try {
+                const result = await api("/v1/outbox/" + encodeURIComponent(id) + "/restore", {
+                  method: "POST",
+                  body: {},
+                  token: op.token,
+                  signal: op.signal,
+                });
+                if (!sessionOpCurrent(op)) return;
+                if (result.ok) restored += 1;
+                else if (result.invalid) {
+                  unknown += 1;
+                  remaining.push(id);
+                } else {
+                  failed += 1;
+                  remaining.push(id);
+                }
+              } catch {
+                if (!sessionOpCurrent(op)) return;
+                unknown += 1;
+                remaining.push(id);
+              }
             }
             if (!sessionOpCurrent(op)) return;
+            update((draft) => {
+              draft.undoIds = remaining;
+              if (failed || unknown) {
+                draft.message = [
+                  "bad",
+                  restored +
+                    " restored, " +
+                    failed +
+                    " failed, " +
+                    unknown +
+                    " unconfirmed. Undo keeps the records that still need restoration.",
+                ];
+              } else if (restored) {
+                draft.message = ["ok", "Dismissed failures restored."];
+              }
+            });
             await refresh(false);
           }}
         >

@@ -24,6 +24,7 @@ const SECRET_FIELDS = /secret|token|password|credential|key|nsec/i;
 
 function shown(value: unknown, field?: string) {
   if (field && SECRET_FIELDS.test(field) && value != null && value !== "") return "Hidden";
+  if (typeof value === "string" && /:\/\/[^/\s]+:[^/\s]+@/.test(value)) return "Hidden";
   if (value == null || value === "") return "—";
   if (Array.isArray(value)) return value.join(", ") || "—";
   if (typeof value === "boolean") return value ? "yes" : "no";
@@ -46,7 +47,7 @@ export function conflictRows() {
   const conflict = state.manage.conflict;
   if (!conflict) return [];
   const body = conflict.body || {};
-  const latest = state.manage.observedLayer;
+  const latest = server.catalogLayer() || state.manage.observedLayer;
   const rows: Array<[string, string, string]> = [];
   const id = typeof body.id === "string" ? body.id : "";
   const projectId = typeof body.project === "string" ? body.project : "";
