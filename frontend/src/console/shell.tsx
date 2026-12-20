@@ -41,6 +41,7 @@ import {
   state,
   update,
 } from "./store";
+import { captureSessionOp, sessionOpCurrent } from "./session-op";
 import { useOperator } from "./operator";
 import { systemPanel } from "./system";
 
@@ -204,16 +205,21 @@ export function pageNotices() {
           type="button"
           data-key="undo-dismiss"
           onClick={async () => {
+            const op = captureSessionOp();
             const ids = state.undoIds.slice();
             update((draft) => {
               draft.undoIds = [];
             });
             for (const id of ids) {
+              if (!sessionOpCurrent(op)) return;
               await api("/v1/outbox/" + encodeURIComponent(id) + "/restore", {
                 method: "POST",
                 body: {},
+                token: op.token,
+                signal: op.signal,
               });
             }
+            if (!sessionOpCurrent(op)) return;
             await refresh(false);
           }}
         >

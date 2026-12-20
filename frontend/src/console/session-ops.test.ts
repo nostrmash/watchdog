@@ -54,7 +54,7 @@ describe("session-bound operations", () => {
       "fetch",
       vi.fn(async () => {
         await pending;
-        return jsonResponse(200, { ok: true });
+        return jsonResponse(200, { id: "inc-1", monitorId: "orders-web", status: "acked" });
       }),
     );
     const running = act("Acknowledge", "Acknowledged.", "/v1/incidents/inc-1/ack");

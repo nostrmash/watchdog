@@ -179,6 +179,9 @@ export type CatalogConflict = {
   done: string;
   expectedRevision: number | null;
   observedRevision: number | null;
+  reviewedRevision: number | null;
+  session: string;
+  stale: boolean;
 };
 
 export type ManageState = {
@@ -210,6 +213,7 @@ export type ManageState = {
   rosterTarget?: string;
   editingRoute: string;
   dirty: boolean;
+  catalogKnown: boolean;
   tried?: [string, string] | null;
   trying?: boolean;
 };

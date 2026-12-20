@@ -1,5 +1,5 @@
 import type { ManageState, Project } from "./types";
-import { readCatalogDocument } from "../api/contracts";
+import { readCatalogLayer } from "../api/contracts";
 import {
   fetchCatalog,
   fetchCredentials,
@@ -17,7 +17,8 @@ import { captureSessionOp, sessionOpCurrent } from "./session-op";
 import { mark } from "./evidence";
 import { signOut } from "./store";
 
-function expireIfUnauthorized(error: unknown) {
+function expireIfUnauthorized(op: ReturnType<typeof captureSessionOp>, error: unknown) {
+  if (!sessionOpCurrent(op)) return false;
   if (!(error instanceof OperatorAuthError)) return false;
   if (error.status === 401) {
     signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
@@ -82,12 +83,9 @@ export async function loadManage() {
          That is a read that succeeded. A saved document without its
          collections is not an empty catalog. */
     let layer: ManageState["layer"] = null;
-    let documentOk = true;
-    if (typeof catalog.document === "string" && catalog.document) {
-      const parsed = readCatalogDocument(catalog.document);
-      if (!parsed) documentOk = false;
-      else layer = parsed as ManageState["layer"];
-    }
+    const catalogLayer = readCatalogLayer(catalog.revision, catalog.document);
+    const documentOk = catalogLayer.kind !== "malformed";
+    if (catalogLayer.kind === "present") layer = catalogLayer.document as ManageState["layer"];
     if (!documentOk) {
       mark("catalog", false);
       update((draft) => {
@@ -97,9 +95,20 @@ export async function loadManage() {
       mark("catalog", true);
       const latest = typeof catalog.revision === "number" ? catalog.revision : null;
       update((draft) => {
+        draft.manage.catalogKnown = true;
         draft.manage.observedRevision = latest;
         draft.manage.observedLayer = layer;
         draft.manage.error = "";
+        if (draft.manage.conflict && draft.manage.conflict.reviewedRevision !== latest) {
+          draft.manage.conflict = {
+            ...draft.manage.conflict,
+            observedRevision: latest,
+            stale: true,
+          };
+          draft.manage.note =
+            "The catalog changed again while the overwrite confirmation was open. Review the newly observed revision before overwriting.";
+          draft.manage.noteKind = "bad";
+        }
         const holding =
           draft.manage.dirty || draft.settingsFormOpen || Boolean(draft.manage.editingRoute);
         /* An open or dirty form keeps its base revision. Polling may
@@ -130,7 +139,7 @@ export async function loadManage() {
     }
   } catch (error) {
     if (!stillCurrent(generation, session) || !sessionOpCurrent(op)) return;
-    if (expireIfUnauthorized(error)) return;
+    if (expireIfUnauthorized(op, error)) return;
     mark("catalog", false);
     update((draft) => {
       draft.manage.credentialsKnown = false;
@@ -171,7 +180,8 @@ export async function loadAlertReadiness() {
           staleTime: 0,
         });
       } catch (error) {
-        if (expireIfUnauthorized(error)) return;
+        if (!stillCurrent(generation, session) || !sessionOpCurrent(op)) return;
+        if (expireIfUnauthorized(op, error)) return;
         /* A failed project read keeps the last known onboarding evidence. */
       }
       if (!stillCurrent(generation, session) || !sessionOpCurrent(op)) return;
@@ -217,7 +227,7 @@ export async function loadInstallation() {
     });
   } catch (error) {
     if (!stillCurrent(generation, session) || !sessionOpCurrent(op)) return;
-    if (expireIfUnauthorized(error)) return;
+    if (expireIfUnauthorized(op, error)) return;
     mark("installation", false);
     update((draft) => {
       draft.installationError =

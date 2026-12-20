@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { beginSession, endSession, state, update } from "./operator";
-import { holdCatalogBase, manageChange, operatorWrite } from "./settings-actions";
+import {
+  confirmConflictOverwrite,
+  holdCatalogBase,
+  manageChange,
+  operatorWrite,
+} from "./settings-actions";
+import { currentSession } from "./operator";
 import { loadManage } from "./settings-data";
 
 function jsonResponse(status: number, body: unknown) {
@@ -23,6 +29,7 @@ describe("configuration concurrency", () => {
       draft.manage.revision = 4;
       draft.manage.baseRevision = 4;
       draft.manage.observedRevision = 4;
+      draft.manage.catalogKnown = true;
     });
     const posts: Array<{ expectedRevision: unknown }> = [];
     vi.stubGlobal(
@@ -63,6 +70,7 @@ describe("configuration concurrency", () => {
       draft.operator = true;
       draft.manage.revision = 4;
       draft.manage.baseRevision = 4;
+      draft.manage.catalogKnown = true;
       draft.settingsFormOpen = true;
       draft.manage.dirty = true;
     });
@@ -95,6 +103,7 @@ describe("configuration concurrency", () => {
       draft.token = "operator-token";
       draft.manage.revision = 4;
       draft.manage.baseRevision = 4;
+      draft.manage.catalogKnown = true;
     });
     vi.stubGlobal(
       "fetch",
@@ -117,5 +126,138 @@ describe("configuration concurrency", () => {
     await manageChange("/v1/operator/monitors/pause", { id: "orders-web" }, "Monitor paused.");
     expect(state.manage.note).toMatch(/may already have been saved/);
     expect(state.manage.note).not.toMatch(/Nothing was changed/);
+  });
+
+  it("does not treat an unread catalog revision as an authoritative absent catalog", async () => {
+    beginSession();
+    update((draft) => {
+      draft.token = "operator-token";
+      draft.manage.catalogKnown = false;
+      draft.manage.revision = null;
+      draft.manage.baseRevision = null;
+    });
+    const posts: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_path: string, init?: RequestInit) => {
+        posts.push(init?.body);
+        return jsonResponse(200, { revision: 1 });
+      }),
+    );
+    const result = await operatorWrite("/v1/operator/monitors/pause", { id: "orders-web" });
+    expect(result.data.error).toBe("catalog_revision_unknown");
+    expect(posts).toEqual([]);
+  });
+
+  it("pins overwrite consent to the reviewed revision and rejects a later poll", async () => {
+    beginSession();
+    update((draft) => {
+      draft.token = "operator-token";
+      draft.manage.catalogKnown = true;
+      draft.manage.revision = 4;
+      draft.manage.baseRevision = 4;
+      draft.manage.observedRevision = 5;
+      draft.manage.conflict = {
+        path: "/v1/operator/monitors/pause",
+        body: { id: "orders-web" },
+        done: "Monitor paused.",
+        expectedRevision: 4,
+        observedRevision: 5,
+        reviewedRevision: 5,
+        session: currentSession(),
+        stale: false,
+      };
+    });
+    update((draft) => {
+      draft.manage.observedRevision = 6;
+      if (draft.manage.conflict) {
+        draft.manage.conflict = {
+          ...draft.manage.conflict,
+          observedRevision: 6,
+          stale: true,
+        };
+      }
+    });
+    const posts: Array<{ expectedRevision: unknown }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_path: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || "{}")) as { expectedRevision?: unknown };
+        posts.push({ expectedRevision: body.expectedRevision });
+        return jsonResponse(200, { revision: 7 });
+      }),
+    );
+    confirmConflictOverwrite();
+    expect(state.confirm).toBeNull();
+    expect(state.manage.conflict?.stale).toBe(true);
+    expect(posts).toEqual([]);
+  });
+
+  it("overwrites only the exact reviewed revision", async () => {
+    beginSession();
+    update((draft) => {
+      draft.token = "operator-token";
+      draft.operator = true;
+      draft.manage.catalogKnown = true;
+      draft.manage.revision = 4;
+      draft.manage.baseRevision = 4;
+      draft.manage.observedRevision = 5;
+      draft.manage.conflict = {
+        path: "/v1/operator/monitors/pause",
+        body: { id: "orders-web" },
+        done: "Monitor paused.",
+        expectedRevision: 4,
+        observedRevision: 5,
+        reviewedRevision: 5,
+        session: currentSession(),
+        stale: false,
+      };
+    });
+    const posts: Array<{ expectedRevision: unknown }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (String(path) === "/v1/operator/monitors/pause") {
+          const body = JSON.parse(String(init?.body || "{}")) as { expectedRevision?: unknown };
+          posts.push({ expectedRevision: body.expectedRevision });
+          return jsonResponse(200, { revision: 6 });
+        }
+        if (String(path) === "/v1/monitors" || String(path).indexOf("/v1/monitors?") === 0) {
+          return jsonResponse(200, {
+            generatedAt: 1,
+            operator: true,
+            monitoringEnabled: true,
+            alertsEnabled: true,
+            recording: true,
+            projects: [],
+            monitors: [],
+          });
+        }
+        if (String(path) === "/v1/operator/catalog") {
+          return jsonResponse(200, {
+            revision: 6,
+            document: JSON.stringify({ projects: [{ id: "orders" }], monitors: [] }),
+          });
+        }
+        if (String(path) === "/v1/operator/revisions") {
+          return jsonResponse(200, { active: 6, revisions: [{ id: 6 }] });
+        }
+        return jsonResponse(200, {
+          credentials: [],
+          incidents: [],
+          truncated: false,
+          alerts: [],
+          active: 0,
+          dismissed: 0,
+          deliveries: [],
+        });
+      }),
+    );
+    confirmConflictOverwrite();
+    expect(state.confirm?.label).toBe("Overwrite reviewed revision");
+    state.confirm?.action();
+    await vi.waitFor(() => {
+      expect(posts).toEqual([{ expectedRevision: 5 }]);
+    });
   });
 });

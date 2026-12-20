@@ -1,5 +1,5 @@
 import type { AlertRoute, Monitor, Project } from "./types";
-import { fetchHistory, OperatorReadError } from "../query/fetchers";
+import { fetchHistory, OperatorAuthError, OperatorReadError } from "../query/fetchers";
 import { queryClient } from "../query/client";
 import { operatorKeys } from "../query/keys";
 import { clock, explain } from "../ui/core";
@@ -59,6 +59,13 @@ export function releaseCatalogBase() {
 }
 
 function writeRevision() {
+  if (
+    !state.manage.catalogKnown &&
+    state.manage.revision == null &&
+    state.manage.baseRevision == null
+  ) {
+    return undefined;
+  }
   if (state.manage.dirty || state.settingsFormOpen || state.manage.editingRoute) {
     return state.manage.baseRevision ?? state.manage.revision;
   }
@@ -85,6 +92,14 @@ export async function operatorWrite(
 ) {
   const op = captureSessionOp();
   const revision = expectedRevision === undefined ? writeRevision() : expectedRevision;
+  if (revision === undefined) {
+    return {
+      status: 0,
+      ok: false,
+      data: { error: "catalog_revision_unknown" },
+      invalid: false,
+    };
+  }
   update((draft) => {
     draft.manage.dirty = true;
     if (draft.manage.baseRevision == null) draft.manage.baseRevision = revision;
@@ -92,6 +107,7 @@ export async function operatorWrite(
   const result = await api(path, {
     method: "POST",
     token: op.token,
+    signal: op.signal,
     body: Object.assign({ expectedRevision: revision }, body || {}),
   });
   if (!stillCurrent(op)) return result;
@@ -126,10 +142,19 @@ export async function manageChange(
   body: Record<string, unknown> | undefined,
   done: string,
   after?: (data: Record<string, unknown>) => void,
+  pinnedRevision?: number | null,
 ) {
   if (state.acting) return;
   const op = captureSessionOp();
-  const expected = writeRevision();
+  const expected = pinnedRevision === undefined ? writeRevision() : pinnedRevision;
+  if (expected === undefined) {
+    update((draft) => {
+      draft.manage.note =
+        "The catalog revision is not known. Reload the catalog before saving a change.";
+      draft.manage.noteKind = "bad";
+    });
+    return false;
+  }
   update((draft) => {
     draft.acting = true;
     draft.manage.note = "";
@@ -148,8 +173,11 @@ export async function manageChange(
           path,
           body: body || {},
           done,
-          expectedRevision: expected,
+          expectedRevision: expected ?? null,
           observedRevision: draft.manage.observedRevision,
+          reviewedRevision: draft.manage.observedRevision,
+          session: op.session,
+          stale: false,
         };
       });
     } else if (result.ok) {
@@ -206,23 +234,83 @@ export function reloadConflictCatalog() {
 }
 
 export function confirmConflictOverwrite() {
-  const pending = state.manage.conflict;
-  if (!pending) return;
+  const held = state.manage.conflict;
+  if (!held) return;
+  const pending = {
+    path: held.path,
+    body: { ...held.body },
+    done: held.done,
+    expectedRevision: held.expectedRevision,
+    observedRevision: held.observedRevision,
+    reviewedRevision: held.reviewedRevision,
+    session: held.session,
+    stale: held.stale,
+  };
+  const op = captureSessionOp();
+  if (pending.session !== op.session) return;
+  if (pending.stale || pending.reviewedRevision !== state.manage.observedRevision) {
+    update((draft) => {
+      if (!draft.manage.conflict) return;
+      draft.manage.conflict = {
+        ...draft.manage.conflict,
+        observedRevision: draft.manage.observedRevision,
+        stale: true,
+      };
+      draft.manage.note =
+        "The catalog changed again while the overwrite confirmation was open. Review the newly observed revision before overwriting.";
+      draft.manage.noteKind = "bad";
+    });
+    return;
+  }
+  const reviewed = pending.reviewedRevision;
+  update((draft) => {
+    draft.manage.note = "";
+  });
   askConfirm(
-    "Overwrite the newer catalog?",
+    "Overwrite the reviewed catalog?",
     "Another change is already stored as revision " +
-      String(pending.observedRevision ?? "unknown") +
-      ". Overwriting sends your earlier draft against that newer revision.",
-    "Overwrite",
+      String(reviewed ?? "unknown") +
+      ". Overwriting sends your earlier draft against that exact reviewed revision.",
+    "Overwrite reviewed revision",
     () => {
+      if (!sessionOpCurrent(op)) return;
+      if (
+        !state.manage.conflict ||
+        state.manage.conflict.reviewedRevision !== reviewed ||
+        state.manage.observedRevision !== reviewed
+      ) {
+        update((draft) => {
+          if (!draft.manage.conflict) return;
+          draft.manage.conflict = {
+            ...draft.manage.conflict,
+            observedRevision: draft.manage.observedRevision,
+            reviewedRevision: draft.manage.observedRevision,
+            stale: true,
+          };
+        });
+        return;
+      }
       update((draft) => {
-        draft.manage.revision = draft.manage.observedRevision;
-        draft.manage.baseRevision = draft.manage.observedRevision;
+        draft.manage.revision = reviewed;
+        draft.manage.baseRevision = reviewed;
         draft.manage.conflict = null;
       });
-      void manageChange(pending.path, pending.body, pending.done);
+      void manageChange(pending.path, pending.body, pending.done, undefined, reviewed);
     },
   );
+}
+
+export function reviewLatestConflict() {
+  update((draft) => {
+    if (!draft.manage.conflict) return;
+    draft.manage.conflict = {
+      ...draft.manage.conflict,
+      observedRevision: draft.manage.observedRevision,
+      reviewedRevision: draft.manage.observedRevision,
+      stale: false,
+    };
+    draft.manage.note = "";
+  });
 }
 
 export function rosterKeys() {
@@ -266,6 +354,7 @@ export async function changeRoster(action: string) {
     const result = await api("/v1/diagnostics/marmot/onboard", {
       method: "POST",
       token: op.token,
+      signal: op.signal,
       body: {
         projectId: (state.manage.draft.routeProject || "").trim(),
         operationId: (state.manage.draft.rosterOperation || "").trim(),
@@ -348,7 +437,10 @@ export async function showHistory(id: string) {
     });
   } catch (error) {
     if (!stillCurrent(op)) return;
-    if (error instanceof OperatorReadError && error.status === 401) {
+    if (
+      (error instanceof OperatorAuthError && error.status === 401) ||
+      (error instanceof OperatorReadError && error.status === 401)
+    ) {
       authFailed(op, 401, "unauthorized");
       return;
     }
@@ -505,6 +597,7 @@ export async function tryMonitor(values?: MonitorFormValues) {
     const result = await api("/v1/operator/monitors/try", {
       method: "POST",
       token: op.token,
+      signal: op.signal,
       body: values ? monitorCheckBody(values) : monitorDraftBody(),
     });
     if (!stillCurrent(op)) return;

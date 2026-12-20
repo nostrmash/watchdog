@@ -2,7 +2,18 @@ import type { Delivery, FailedAlert, Overview } from "./types";
 import * as L from "../model/model";
 import { countPhrase, explain, notice, tableCells, table, icon, fieldValue } from "../ui/core";
 import { card, chips, deliveryModel, ev, fact, kpi, pill, stamp, status } from "./pieces";
-import { ATTEMPT_LIMIT, TRANSPORTS, act, askConfirm, sendTest, state, update } from "./store";
+import {
+  ATTEMPT_LIMIT,
+  TRANSPORTS,
+  act,
+  actDetailed,
+  askConfirm,
+  refresh,
+  sendTest,
+  state,
+  update,
+} from "./store";
+import { captureSessionOp, sessionOpCurrent } from "./session-op";
 
 /* ---------------------------------------------------------------- */
 /* Notifications                                                     */
@@ -82,7 +93,7 @@ export function deliveryRows() {
     for (const row of state.deliveries) {
       listed[row.id] = true;
       const stateName = decided[row.id] || row.state || "unknown";
-      add(row, stateName === "uncertain" ? row.state || "unknown" : stateName);
+      add(row, stateName);
     }
   }
   if (state.evidence.failed.ok) {
@@ -120,7 +131,8 @@ export function deliveryRows() {
 export function deliveryMatches(item: { state: string; origin: { type: string } }, filter: string) {
   if (filter === "dismissed") return item.state === "dismissed";
   if (item.state === "dismissed") return false;
-  if (filter === "problem") return /^(queued|retrying|failed|dead_letter)$/.test(item.state);
+  if (filter === "problem")
+    return /^(queued|retrying|failed|dead_letter|uncertain)$/.test(item.state);
   if (filter === "accepted") return item.state === "relay_accepted";
   if (filter === "test") return item.origin.type === "Test alert";
   return true;
@@ -175,15 +187,18 @@ export function dismissOlder() {
       " older than 7 days leave the badge. They stay under Dismissed and can be restored.",
     "Dismiss old failures",
     async () => {
+      const op = captureSessionOp();
       const ids = older.map((alert) => alert.id);
-      const done = await act("Dismiss", "Old failures dismissed.", "/v1/outbox/failed/dismiss", {
-        olderThanDays: 7,
+      const outcome = await actDetailed(
+        "Dismiss",
+        "Old failures dismissed.",
+        "/v1/outbox/failed/dismiss",
+        { olderThanDays: 7 },
+      );
+      if (!sessionOpCurrent(op) || outcome !== "ok") return;
+      update((draft) => {
+        draft.undoIds = ids;
       });
-      if (done) {
-        update((draft) => {
-          draft.undoIds = ids;
-        });
-      }
     },
   );
 }
@@ -195,17 +210,64 @@ export function dismissSelected(ids: string[]) {
       " the badge. They stay under Dismissed and can be restored.",
     "Dismiss selected",
     async () => {
+      if (state.acting) return;
+      const op = captureSessionOp();
+      update((draft) => {
+        draft.acting = true;
+        draft.message = null;
+      });
+      const succeeded: string[] = [];
+      const failed: string[] = [];
+      const unknown: string[] = [];
       for (const id of ids) {
-        await act(
+        if (!sessionOpCurrent(op)) return;
+        const outcome = await actDetailed(
           "Dismiss",
           "Selected failures dismissed.",
           "/v1/outbox/" + encodeURIComponent(id) + "/ack",
+          undefined,
+          op,
         );
+        if (outcome === "cancelled") return;
+        if (outcome === "ok") succeeded.push(id);
+        else if (outcome === "unknown") unknown.push(id);
+        else failed.push(id);
       }
+      if (!sessionOpCurrent(op)) return;
       update((draft) => {
-        draft.undoIds = ids;
-        draft.dismissPick = {};
+        draft.undoIds = succeeded;
+        for (const id of succeeded) delete draft.dismissPick[id];
+        if (unknown.length) {
+          draft.message = [
+            "bad",
+            succeeded.length +
+              " dismissed, " +
+              failed.length +
+              " failed, " +
+              unknown.length +
+              " unconfirmed. Undo restores only the confirmed dismissals.",
+          ];
+        } else if (failed.length) {
+          draft.message = [
+            "bad",
+            succeeded.length +
+              " dismissed and " +
+              failed.length +
+              " failed. Undo restores only the confirmed dismissals.",
+          ];
+        } else if (succeeded.length) {
+          draft.message = ["ok", "Selected failures dismissed."];
+        }
       });
+      try {
+        await refresh(false);
+      } finally {
+        if (sessionOpCurrent(op)) {
+          update((draft) => {
+            draft.acting = false;
+          });
+        }
+      }
     },
   );
 }

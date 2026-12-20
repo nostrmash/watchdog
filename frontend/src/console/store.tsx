@@ -30,6 +30,7 @@ import { freshEvidence, freshManage } from "./operator-state";
 import { mark } from "./evidence";
 import { loadAlertReadiness, loadInstallation, loadManage } from "./settings-data";
 import { captureSessionOp, sessionOpCurrent, type SessionOp } from "./session-op";
+import { freshOperatorState } from "./operator-state";
 import type {
   Delivery,
   FailedAlert,
@@ -74,16 +75,25 @@ function expireSession(op: SessionOp, status: number, error: unknown) {
 export const view = "operator";
 
 export function beginSession() {
+  const token = state.token;
+  const theme = state.theme;
+  const collapsed = state.collapsed;
+  const publicStatus = state.publicStatus;
+  const tab = state.tab;
+  const settingsSection = state.settingsSection;
+  const signingIn = state.signingIn;
   openSession();
   resetOperatorQueries();
   update((draft) => {
-    draft.busy = false;
-    draft.acting = false;
-    draft.installationLoading = false;
-    draft.readinessLoading = false;
-    draft.systemLoading = false;
-    draft.test.sending = false;
-    draft.manage.trying = false;
+    Object.assign(draft, freshOperatorState(), {
+      token,
+      theme,
+      collapsed,
+      publicStatus,
+      tab,
+      settingsSection,
+      signingIn,
+    });
   });
 }
 
@@ -312,10 +322,15 @@ export function navigate(tab: string, monitorId?: string, filter?: string) {
 }
 
 export function askConfirm(title: string, body: string, label: string, action: () => void) {
-  const active = document.activeElement;
-  const root = document.getElementById("app");
+  const active = typeof document === "undefined" ? null : document.activeElement;
+  const root = typeof document === "undefined" ? null : document.getElementById("app");
   let confirmReturn = "confirm-return";
-  if (active instanceof HTMLElement && root && root.contains(active)) {
+  if (
+    typeof HTMLElement !== "undefined" &&
+    active instanceof HTMLElement &&
+    root &&
+    root.contains(active)
+  ) {
     if (!active.dataset.key) active.setAttribute("data-key", "confirm-return");
     confirmReturn = active.dataset.key || "confirm-return";
   }
@@ -343,48 +358,18 @@ export function storeToken(token: string) {
 }
 
 export function signOut(reason?: string) {
+  const theme = state.theme;
+  const collapsed = state.collapsed;
+  const publicStatus = state.publicStatus;
   storeToken("");
   endSession();
   resetOperatorQueries();
   update((draft) => {
-    Object.assign(draft, {
-      token: "",
+    Object.assign(draft, freshOperatorState(), {
       signInError: reason || "",
-      bootError: "",
-      signingIn: false,
-      overview: null,
-      daily: {},
-      openIncidents: [],
-      closedIncidents: [],
-      closedTruncated: false,
-      failed: [],
-      dismissed: [],
-      failedCounts: { active: 0, dismissed: 0 },
-      deliveries: [],
-      evidence: freshEvidence(),
-      readiness: {},
-      system: { transports: null, diagnostics: null },
-      installation: null,
-      installationError: "",
-      installationLoading: false,
-      readinessLoading: false,
-      systemLoading: false,
-      busy: false,
-      acting: false,
-      expanded: {},
-      expandedDelivery: {},
-      expandedSecurity: {},
-      dismissPick: {},
-      undoIds: [],
-      detail: {},
-      message: null,
-      refreshes: 0,
-      monitorFilterKind: "all",
-      monitorFilter: "",
-      monitorProject: "",
-      incidentFilter: "all",
-      manage: freshManage(),
-      confirm: null,
+      theme,
+      collapsed,
+      publicStatus,
     });
   });
   clearMessageTimer();
@@ -399,12 +384,14 @@ export async function read(
   path: string,
   keep: (data: JsonObject) => boolean | void,
 ) {
+  const op = captureSessionOp();
   let result;
   try {
-    result = await api(path);
+    result = await api(path, { token: op.token, signal: op.signal });
   } catch {
-    result = { ok: false, status: 0, data: {} };
+    result = { ok: false, status: 0, data: {}, invalid: false };
   }
+  if (!opCurrent(op)) return result;
   if (!result.ok) {
     mark(name, false);
     return result;
@@ -429,23 +416,23 @@ export function markAllFailed() {
 }
 
 async function readQuery<T>(
+  op: SessionOp,
   name: keyof OperatorState["evidence"],
   key: readonly unknown[],
   load: (signal: AbortSignal) => Promise<T>,
   keep: (data: T) => void,
 ) {
-  const generation = currentGeneration();
   try {
     const data = await queryClient.fetchQuery({
       queryKey: key,
       queryFn: ({ signal }) => load(signal),
       staleTime: 0,
     });
-    if (generation !== currentGeneration()) return;
+    if (!opCurrent(op)) return;
     keep(data);
     mark(name, true);
   } catch (error) {
-    if (generation !== currentGeneration()) return;
+    if (!opCurrent(op)) return;
     if (error instanceof OperatorAuthError) throw error;
     mark(name, false);
   }
@@ -456,9 +443,9 @@ export async function refresh(withDaily?: boolean) {
   update((draft) => {
     draft.busy = true;
   });
-  const generation = currentGeneration();
-  const sessionId = currentSession();
-  const token = state.token;
+  const op = captureSessionOp();
+  const sessionId = op.session;
+  const token = op.token;
   try {
     const wantDaily = withDaily || state.refreshes % DAILY_EVERY === 0;
     let held: Overview | null = null;
@@ -470,7 +457,7 @@ export async function refresh(withDaily?: boolean) {
         staleTime: 0,
       })) as Overview;
     } catch (error) {
-      if (generation !== currentGeneration()) return;
+      if (!opCurrent(op)) return;
       if (error instanceof OperatorAuthError && error.status === 401) {
         signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
         return;
@@ -483,7 +470,7 @@ export async function refresh(withDaily?: boolean) {
       else markAllFailed();
       return;
     }
-    if (generation !== currentGeneration()) return;
+    if (!opCurrent(op)) return;
     update((draft) => {
       draft.bootError = "";
       draft.evidence.overview = L.applyEvidence(draft.evidence.overview, { ok: true }, Date.now());
@@ -506,8 +493,9 @@ export async function refresh(withDaily?: boolean) {
     if (state.operator) {
       await Promise.all([
         readQuery(
+          op,
           "incidents",
-          operatorKeys.incidents(currentSession(), "open"),
+          operatorKeys.incidents(sessionId, "open"),
           (signal) => fetchIncidents(token, "open", 100, signal),
           (data) => {
             update((draft) => {
@@ -517,8 +505,9 @@ export async function refresh(withDaily?: boolean) {
           },
         ),
         readQuery(
+          op,
           "closed",
-          operatorKeys.incidents(currentSession(), "closed"),
+          operatorKeys.incidents(sessionId, "closed"),
           (signal) => fetchIncidents(token, "closed", CLOSED_LIMIT, signal),
           (data) => {
             update((draft) => {
@@ -528,8 +517,9 @@ export async function refresh(withDaily?: boolean) {
           },
         ),
         readQuery(
+          op,
           "failed",
-          operatorKeys.failed(currentSession(), false),
+          operatorKeys.failed(sessionId, false),
           (signal) => fetchFailed(token, false, signal),
           (data) => {
             update((draft) => {
@@ -539,8 +529,9 @@ export async function refresh(withDaily?: boolean) {
           },
         ),
         readQuery(
+          op,
           "dismissed",
-          operatorKeys.failed(currentSession(), true),
+          operatorKeys.failed(sessionId, true),
           (signal) => fetchFailed(token, true, signal),
           (data) => {
             update((draft) => {
@@ -549,8 +540,9 @@ export async function refresh(withDaily?: boolean) {
           },
         ),
         readQuery(
+          op,
           "deliveries",
-          operatorKeys.deliveries(currentSession()),
+          operatorKeys.deliveries(sessionId),
           (signal) => fetchDeliveries(token, signal),
           (data) => {
             update((draft) => {
@@ -561,6 +553,7 @@ export async function refresh(withDaily?: boolean) {
       ]);
       /* The catalog changes only when the operator changes it, so a poll
            reads it on Settings and otherwise only until it is held. */
+      if (!opCurrent(op)) return;
       if (state.tab === "settings" || state.manage.dirty || !state.evidence.catalog.ok) {
         await loadManage();
       }
@@ -575,7 +568,7 @@ export async function refresh(withDaily?: boolean) {
     }
     if (withDaily) Object.keys(state.expanded).forEach((id) => loadDetail(id));
   } catch (error) {
-    if (generation !== currentGeneration()) return;
+    if (!opCurrent(op)) return;
     if (error instanceof OperatorAuthError && error.status === 401) {
       signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
       return;
@@ -587,7 +580,7 @@ export async function refresh(withDaily?: boolean) {
     if (!state.overview) bootFailed("The server could not be reached.");
     else markAllFailed();
   } finally {
-    if (generation === currentGeneration()) {
+    if (opCurrent(op)) {
       update((draft) => {
         draft.busy = false;
         draft.signingIn = false;
@@ -665,22 +658,24 @@ export async function loadSystem(_quiet?: boolean) {
   try {
     await Promise.all([
       readQuery(
+        op,
         "transports",
         operatorKeys.transports(session),
         (signal) => fetchTransports(op.token, signal),
         (data) => {
-          if (!stillCurrent(generation, session)) return;
+          if (!opCurrent(op)) return;
           update((draft) => {
             draft.system.transports = data;
           });
         },
       ),
       readQuery(
+        op,
         "diagnostics",
         operatorKeys.diagnostics(session),
         (signal) => fetchDiagnostics(op.token, signal),
         (data) => {
-          if (!stillCurrent(generation, session)) return;
+          if (!opCurrent(op)) return;
           update((draft) => {
             draft.system.diagnostics = data;
           });
@@ -736,26 +731,60 @@ export function monitorName(id?: string) {
   return project ? "Test alert for " + (project.name || project.id) : id || "";
 }
 
-export async function act(label: string, done: string, path: string, body?: unknown) {
-  if (state.acting) return false;
-  const op = captureSessionOp();
-  update((draft) => {
-    draft.acting = true;
-    draft.message = null;
-  });
-  let ok = false;
+export type ActOutcome = "ok" | "failed" | "cancelled" | "unknown";
+
+export async function act(
+  label: string,
+  done: string,
+  path: string,
+  body?: unknown,
+  held?: SessionOp,
+): Promise<boolean> {
+  const outcome = await actDetailed(label, done, path, body, held);
+  return outcome === "ok";
+}
+
+export async function actDetailed(
+  label: string,
+  done: string,
+  path: string,
+  body?: unknown,
+  held?: SessionOp,
+): Promise<ActOutcome> {
+  if (state.acting && !held) return "cancelled";
+  const op = held || captureSessionOp();
+  if (!held) {
+    update((draft) => {
+      draft.acting = true;
+      draft.message = null;
+    });
+  }
+  let outcome: ActOutcome = "failed";
   try {
-    const result = await api(path, { method: "POST", body, token: op.token });
-    if (!opCurrent(op)) return false;
-    ok = result.ok;
-    if (expireSession(op, result.status, result.data.error)) return false;
+    const result = await api(path, {
+      method: "POST",
+      body,
+      token: op.token,
+      signal: op.signal,
+    });
+    if (!opCurrent(op)) return "cancelled";
+    if (expireSession(op, result.status, result.data.error)) return "cancelled";
     if (result.ok) {
+      outcome = "ok";
       update((draft) => {
         draft.message = ["ok", done];
-        if (path.indexOf("/ack") !== -1) {
+        if (path.indexOf("/v1/outbox/") === 0 && path.indexOf("/ack") !== -1) {
           const id = path.split("/").slice(-2)[0] || "";
           draft.undoIds = [decodeURIComponent(id)];
         }
+      });
+    } else if (result.invalid) {
+      outcome = "unknown";
+      update((draft) => {
+        draft.message = [
+          "bad",
+          label + " may already have been applied. The acknowledgement could not be read.",
+        ];
       });
     } else {
       update((draft) => {
@@ -767,7 +796,8 @@ export async function act(label: string, done: string, path: string, body?: unkn
       });
     }
   } catch {
-    if (!opCurrent(op)) return false;
+    if (!opCurrent(op)) return "cancelled";
+    outcome = "unknown";
     update((draft) => {
       draft.message = [
         "bad",
@@ -776,28 +806,30 @@ export async function act(label: string, done: string, path: string, body?: unkn
       ];
     });
   }
-  if (!opCurrent(op)) return false;
-  const shown = state.message;
-  clearMessageTimer();
-  messageTimer = setTimeout(() => {
-    messageTimer = null;
-    if (!opCurrent(op)) return;
-    if (state.message === shown) {
-      update((draft) => {
-        draft.message = null;
-      });
-    }
-  }, 8000);
-  try {
-    await refresh(false);
-  } finally {
-    if (opCurrent(op)) {
-      update((draft) => {
-        draft.acting = false;
-      });
+  if (!opCurrent(op)) return "cancelled";
+  if (!held) {
+    const shown = state.message;
+    clearMessageTimer();
+    messageTimer = setTimeout(() => {
+      messageTimer = null;
+      if (!opCurrent(op)) return;
+      if (state.message === shown) {
+        update((draft) => {
+          draft.message = null;
+        });
+      }
+    }, 8000);
+    try {
+      await refresh(false);
+    } finally {
+      if (opCurrent(op)) {
+        update((draft) => {
+          draft.acting = false;
+        });
+      }
     }
   }
-  return ok;
+  return outcome;
 }
 
 export function testOutcome(id: unknown, delivery: unknown): [string, string] {
@@ -834,6 +866,7 @@ export async function sendTest() {
     const result = await api("/v1/diagnostics/test-alert", {
       method: "POST",
       token: op.token,
+      signal: op.signal,
       body: { projectId: state.test.projectId, transport: state.test.transport },
     });
     if (!opCurrent(op)) return;

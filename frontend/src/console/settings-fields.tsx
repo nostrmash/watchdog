@@ -15,14 +15,30 @@ import {
   monitorCheckBody,
   projectIds,
   reloadConflictCatalog,
+  reviewLatestConflict,
   tryMonitor,
 } from "./settings-actions";
 
-function shown(value: unknown) {
+const SECRET_FIELDS = /secret|token|password|credential|key|nsec/i;
+
+function shown(value: unknown, field?: string) {
+  if (field && SECRET_FIELDS.test(field) && value != null && value !== "") return "Hidden";
   if (value == null || value === "") return "—";
   if (Array.isArray(value)) return value.join(", ") || "—";
   if (typeof value === "boolean") return value ? "yes" : "no";
   return String(value);
+}
+
+function pushChanged(
+  rows: Array<[string, string, string]>,
+  field: string,
+  draft: unknown,
+  latest: unknown,
+) {
+  const left = shown(draft, field);
+  const right = shown(latest, field);
+  if (left === right && rows.length > 0) return;
+  rows.push([field, left, right]);
 }
 
 function conflictRows() {
@@ -48,13 +64,27 @@ function conflictRows() {
     return rows;
   }
   if (conflict.path.endsWith("/monitors/edit") || conflict.path === "/v1/operator/monitors") {
-    rows.push(["Name", shown(body.name), shown(storedMonitor?.name)]);
-    rows.push([
+    pushChanged(rows, "Name", body.name, storedMonitor?.name);
+    pushChanged(rows, "Project", body.project, storedMonitor?.project || storedMonitor?.projectId);
+    pushChanged(rows, "Kind", body.kind, storedMonitor?.kind);
+    pushChanged(
+      rows,
       "Target",
-      shown(body.url || body.address),
-      shown(storedMonitor?.url || storedMonitor?.address),
-    ]);
-    rows.push(["Interval", shown(body.intervalSeconds), shown(storedMonitor?.intervalSeconds)]);
+      body.url || body.address,
+      storedMonitor?.url || storedMonitor?.address,
+    );
+    pushChanged(rows, "Interval", body.intervalSeconds, storedMonitor?.intervalSeconds);
+    pushChanged(rows, "Failure threshold", body.failureThreshold, storedMonitor?.failureThreshold);
+    pushChanged(
+      rows,
+      "Recovery threshold",
+      body.recoveryThreshold,
+      storedMonitor?.recoveryThreshold,
+    );
+    pushChanged(rows, "Severity", body.severity, storedMonitor?.severity);
+    pushChanged(rows, "Public", body.public, storedMonitor?.public);
+    pushChanged(rows, "Expected status", body.expectedStatus, storedMonitor?.expectedStatus);
+    pushChanged(rows, "Secret", body.secret, storedMonitor ? "stored" : "");
     return rows;
   }
   if (conflict.path.endsWith("/projects/rename")) {
@@ -63,9 +93,20 @@ function conflictRows() {
     return rows;
   }
   if (conflict.path.endsWith("/routes")) {
-    rows.push(["Project", shown(projectId), shown(projectId)]);
-    rows.push(["Recipient", shown(body.recipient), shown(storedRoute?.recipient)]);
-    rows.push(["Conversation", shown(body.conversation), shown(storedRoute?.conversation)]);
+    pushChanged(rows, "Project", projectId, projectId);
+    pushChanged(rows, "Recipient", body.recipient, storedRoute?.recipient);
+    pushChanged(rows, "Conversation", body.conversation, storedRoute?.conversation);
+    pushChanged(rows, "Group name", body.groupName, storedRoute?.groupName);
+    pushChanged(rows, "Webhook", body.webhookUrl, storedRoute?.webhookUrl);
+    pushChanged(rows, "Telegram chat", body.telegramChat, storedRoute?.telegramChat);
+    pushChanged(
+      rows,
+      "Telegram credential",
+      body.telegramCredential,
+      storedRoute?.telegramCredential,
+    );
+    pushChanged(rows, "Email credential", body.emailCredential, storedRoute?.emailCredential);
+    pushChanged(rows, "Email recipients", body.emailRecipients, storedRoute?.emailRecipients);
     return rows;
   }
   if (id) rows.push(["Target", shown(id), shown(storedMonitor?.name || storedProject?.name || id)]);
@@ -95,9 +136,13 @@ export function manageNote() {
           <div className="conflict-body">
             <p>
               Configuration revision {String(state.manage.conflict.expectedRevision ?? "none")} is
-              no longer current. The latest stored revision is{" "}
-              {String(state.manage.conflict.observedRevision ?? "unknown")}. Your draft is kept and
-              was not resent.
+              no longer current. The reviewed revision is{" "}
+              {String(state.manage.conflict.reviewedRevision ?? "unknown")}. The latest stored
+              revision is {String(state.manage.conflict.observedRevision ?? "unknown")}. Your draft
+              is kept and was not resent.
+              {state.manage.conflict.stale
+                ? " The catalog changed again after this conflict was shown. Review the newly observed revision before overwriting."
+                : ""}
             </p>
             {comparison.length ? (
               <table className="conflict-compare">
@@ -125,16 +170,38 @@ export function manageNote() {
                 data-key="conflict-reload"
                 onClick={() => reloadConflictCatalog()}
               >
-                Reload latest catalog
+                Reload and discard local changes
               </button>
               <button
                 type="button"
-                className="danger"
-                data-key="conflict-overwrite"
-                onClick={() => confirmConflictOverwrite()}
+                data-key="conflict-edit"
+                onClick={() => {
+                  update((draft) => {
+                    draft.manage.conflict = null;
+                    draft.manage.note = "";
+                  });
+                }}
               >
-                Overwrite newer revision
+                Return to editing
               </button>
+              {state.manage.conflict.stale ? (
+                <button
+                  type="button"
+                  data-key="conflict-review"
+                  onClick={() => reviewLatestConflict()}
+                >
+                  Review newly observed revision
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="danger"
+                  data-key="conflict-overwrite"
+                  onClick={() => confirmConflictOverwrite()}
+                >
+                  Overwrite reviewed revision
+                </button>
+              )}
             </div>
           </div>
         </div>

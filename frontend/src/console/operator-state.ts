@@ -38,6 +38,7 @@ export function freshManage(): ManageState {
     rosterPhase: "",
     editingRoute: "",
     dirty: false,
+    catalogKnown: false,
   };
 }
 
