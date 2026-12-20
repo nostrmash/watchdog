@@ -13,7 +13,7 @@ rust-version = "1.94"
 base64 = "0.22"
 cgka-engine = { git = "https://github.com/marmot-protocol/mdk", rev = "ca52a04718628f08ed76b777df9c444594074182" }
 cgka-traits = { git = "https://github.com/marmot-protocol/mdk", rev = "ca52a04718628f08ed76b777df9c444594074182" }
-chacha20poly1305 = "0.10"
+chacha20poly1305 = "0.11"
 hex = "0.4"
 hkdf = "0.12"
 k256 = { version = "0.14", default-features = false, features = ["schnorr"] }
