@@ -23,7 +23,7 @@ pub fn seal_secret(
     let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|_| StoreError::Invalid)?;
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            &Nonce::from(nonce),
             Payload {
                 msg: secret.as_bytes(),
                 aad: id.as_bytes(),
@@ -43,9 +43,10 @@ pub fn open_secret(
         return Err(StoreError::Invalid);
     }
     let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|_| StoreError::Invalid)?;
+    let nonce = Nonce::try_from(nonce).map_err(|_| StoreError::Invalid)?;
     let plain = cipher
         .decrypt(
-            Nonce::from_slice(nonce),
+            &nonce,
             Payload {
                 msg: ciphertext,
                 aad: id.as_bytes(),
