@@ -30,9 +30,13 @@ jobs:
         run: |
           npm install --global "$(node -p "require('./package.json').packageManager")"
           pnpm install --frozen-lockfile
+          pnpm --dir frontend install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm typecheck
+      - run: pnpm --dir frontend typecheck
       - run: pnpm test:tools
+      - run: pnpm --dir frontend test
+      - run: pnpm --dir frontend build
 
       - name: Install Chrome
         id: chrome
@@ -78,6 +82,17 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Build the operator console
+        run: |
+          npm install --global "$(node -p "require('./package.json').packageManager")"
+          sh scripts/build-console.sh
+
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
@@ -91,11 +106,6 @@ jobs:
 
       - name: Release binary
         run: cargo build --locked --release -p watchdog-native
-
-      - name: Install Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: "22"
 
       - name: Install Chrome
         id: chrome
@@ -165,6 +175,17 @@ jobs:
           tool: cargo-llvm-cov@0.9.4
           fallback: none
 
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Build the operator console
+        run: |
+          npm install --global "$(node -p "require('./package.json').packageManager")"
+          sh scripts/build-console.sh
+
       # Host line coverage of the main workspace. The wasm32-only Worker
       # handlers and D1 adapter are not compiled here; the workerd job runs
       # them. Raise the floor when coverage rises and never lower it.
@@ -199,6 +220,17 @@ jobs:
             . -> target
             crates/watchdog-marmot-worker -> target
 
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Build the operator console
+        run: |
+          npm install --global "$(node -p "require('./package.json').packageManager")"
+          sh scripts/build-console.sh
+
       - name: Main workspace on Rust 1.91
         env:
           RUSTUP_TOOLCHAIN: "1.91.0"
@@ -229,6 +261,17 @@ jobs:
           toolchain: "1.100.0"
           targets: wasm32-unknown-unknown
           components: llvm-tools, clippy
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Build the operator console
+        run: |
+          npm install --global "$(node -p "require('./package.json').packageManager")"
+          sh scripts/build-console.sh
 
       - name: Cache Rust dependencies
         uses: ./.github/actions/rust-cache
@@ -402,7 +445,13 @@ jobs:
       - name: Install Node
         uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Build the operator console
+        run: |
+          npm install --global "$(node -p "require('./package.json').packageManager")"
+          sh scripts/build-console.sh
 
       - name: Cache Rust dependencies
         uses: ./.github/actions/rust-cache
@@ -457,7 +506,13 @@ jobs:
       - name: Install Node
         uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Build the operator console
+        run: |
+          npm install --global "$(node -p "require('./package.json').packageManager")"
+          sh scripts/build-console.sh
 
       - name: Install pinned Odin
         run: |
@@ -563,7 +618,13 @@ jobs:
       - name: Install Node
         uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Build the operator console
+        run: |
+          npm install --global "$(node -p "require('./package.json').packageManager")"
+          sh scripts/build-console.sh
 
       # The production deploy build restores this same class after CI has
       # saved it for the qualified commit's dependency set.

@@ -138,6 +138,7 @@ pub(super) async fn handle(
         value = onboarding(&loaded.book, &request, observation);
         let store = d1_store::D1Store::new(db);
         attach_test(&store, project, &mut value).await;
+        attach_effective(env, &loaded, project, &mut value);
     }
     if !matches!(
         action,
@@ -648,6 +649,20 @@ fn onboarding(
         object.insert("revision".into(), json!(book.active_id()));
     }
     status
+}
+
+fn attach_effective(env: &Env, loaded: &LoadedBook, project: &str, status: &mut Value) {
+    let vars = super::process_vars(env);
+    let secrets = loaded.book.opened_secrets();
+    let get = |key: &str| {
+        operator::resolve_setting(
+            key,
+            &|name| vars.get(name).cloned().unwrap_or_default(),
+            &watchdog_core::catalog::overlay_map(),
+            &secrets,
+        )
+    };
+    operator::attach_effective_routes(status, &get, project);
 }
 
 async fn attach_test(store: &d1_store::D1Store<'_>, project: &str, status: &mut Value) {

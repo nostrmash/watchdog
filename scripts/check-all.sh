@@ -64,6 +64,11 @@ marmot_helper=crates/watchdog-marmot/Cargo.toml
 
 # The two Marmot workspaces are not rustfmt-formatted, and CI does not run
 # clippy on them, so format and lint cover the main workspace only.
+if has pnpm; then
+  step "operator console" sh scripts/build-console.sh
+else
+  skip "operator console" "pnpm"
+fi
 step "main: format" cargo fmt --all -- --check
 step "main: clippy" cargo clippy --locked --workspace --all-targets -- -D warnings
 step "main: clippy, Worker for wasm32" \

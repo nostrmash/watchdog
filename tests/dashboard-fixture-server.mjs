@@ -32,7 +32,72 @@ export function pageSources(uiDir) {
   return { style, core, dashboard };
 }
 
+function compiledConsoleDir(uiDir) {
+  if (uiDir && existsSync(join(uiDir, ".vite/manifest.json"))) return uiDir;
+  if (uiDir) return null;
+  return join(root, "crates/watchdog-engine/ui-dist");
+}
+
+function consoleManifest(uiDir) {
+  const dir = compiledConsoleDir(uiDir);
+  if (!dir) return null;
+  const file = join(dir, ".vite/manifest.json");
+  if (!existsSync(file)) return null;
+  const manifest = JSON.parse(readFileSync(file, "utf8"));
+  const entry = manifest["index.html"];
+  if (!entry || !entry.file || !entry.css || !entry.css[0]) return null;
+  return {
+    script: "/assets/console/" + entry.file,
+    style: "/assets/console/" + entry.css[0],
+    styles: entry.css.map((file) => "/assets/console/" + file),
+    dir,
+  };
+}
+
+function consoleAssetName(pathname) {
+  if (!pathname.startsWith("/assets/console/")) return null;
+  const name = pathname.slice("/assets/console/".length);
+  if (!name || name.includes("..") || name.startsWith("/") || name.includes("\\")) return null;
+  return name;
+}
+
+function consoleContentType(name) {
+  if (name.endsWith(".css")) return "text/css; charset=utf-8";
+  if (name.endsWith(".js")) return "text/javascript; charset=utf-8";
+  if (name.endsWith(".svg")) return "image/svg+xml";
+  if (name.endsWith(".png")) return "image/png";
+  if (name.endsWith(".woff2")) return "font/woff2";
+  if (name.endsWith(".json") || name.endsWith(".map")) return "application/json";
+  return "application/octet-stream";
+}
+
 export function pageHtml(uiDir) {
+  const compiled = consoleManifest(uiDir);
+  if (compiled) {
+    const policy =
+      "default-src 'none'; script-src 'sha256-" +
+      sha256Base64(THEME_BOOT) +
+      "' 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+    const html =
+      '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n' +
+      '<meta name="viewport" content="width=device-width, initial-scale=1">\n' +
+      '<meta name="color-scheme" content="light dark">\n' +
+      '<meta name="robots" content="noindex">\n' +
+      "<title>Watchdog</title>\n" +
+      '<link rel="icon" href="/favicon.svg" type="image/svg+xml">\n' +
+      '<link rel="icon" href="/favicon.ico" sizes="any">\n' +
+      '<link rel="apple-touch-icon" href="/apple-touch-icon.png">\n' +
+      "<script>" +
+      THEME_BOOT +
+      "</script>\n" +
+      compiled.styles.map((href) => '<link rel="stylesheet" href="' + href + '">').join("\n") +
+      '\n</head>\n<body data-view="operator">\n' +
+      '<noscript><p class="notice warn">This page needs JavaScript.</p></noscript>\n' +
+      '<div id="app"></div>\n<script type="module" src="' +
+      compiled.script +
+      '"></script>\n</body>\n</html>\n';
+    return { html, policy, compiled };
+  }
   const { style, core, dashboard } = pageSources(uiDir);
   const policy =
     "default-src 'none'; script-src 'sha256-" +
@@ -112,6 +177,7 @@ function normalize(options) {
   return {
     refuse: given.refuse || {},
     fail,
+    malform: given.malform || {},
     delays: typeof delay === "number" ? (delay > 0 ? { "*": delay } : {}) : delay,
   };
 }
@@ -119,7 +185,11 @@ function normalize(options) {
 export function startFixtureServer(options) {
   const port = (options && options.port) || 0;
   const uiDir = options && options.uiDir;
-  const state = { name: (options && options.fixture) || "healthy", ...normalize(options) };
+  const state = {
+    name: (options && options.fixture) || "healthy",
+    ...normalize(options),
+    outbox: cloneOutbox(fixture((options && options.fixture) || "healthy")),
+  };
   const requests = [];
   const server = createServer((request, response) => {
     const url = new URL(request.url || "/", "http://127.0.0.1");
@@ -141,6 +211,27 @@ export function startFixtureServer(options) {
       response.end(readFileSync(join(assets, file)));
       return;
     }
+    if (url.pathname.startsWith("/assets/console/")) {
+      const compiled = consoleManifest(uiDir);
+      const name = consoleAssetName(url.pathname);
+      const file = compiled && name ? join(compiled.dir, name) : "";
+      if (
+        !compiled ||
+        !name ||
+        !existsSync(file) ||
+        name === "source.sha256" ||
+        name.startsWith(".")
+      ) {
+        json(response, 404, { error: "not_found" });
+        return;
+      }
+      response.writeHead(200, {
+        "content-type": consoleContentType(name),
+        "cache-control": "public, max-age=31536000, immutable",
+      });
+      response.end(readFileSync(file));
+      return;
+    }
     if (!url.pathname.startsWith("/v1/")) {
       json(response, 404, { error: "not_found" });
       return;
@@ -154,6 +245,11 @@ export function startFixtureServer(options) {
     const answer = () => {
       if (state.fail.some((rule) => matches(rule, target))) {
         json(response, 503, { error: "unavailable" });
+        return;
+      }
+      const malformed = Object.keys(state.malform).find((key) => matches(key, target));
+      if (malformed) {
+        json(response, 200, state.malform[malformed]);
         return;
       }
       const refused = Object.keys(state.refuse).find((key) => matches(key, target));
@@ -177,23 +273,97 @@ export function startFixtureServer(options) {
         requests,
         /* `options.fail` lists routes that answer 503. `options.refuse` maps a
            route to the status and error code it answers with, as a server
-           that declines the route by name does. `options.delay` is a number
-           of milliseconds for every route, or a map of route to delay. */
+           that declines the route by name does. `options.malform` maps a
+           route to an HTTP 200 body that is not valid evidence.
+           `options.delay` is a number of milliseconds for every route, or a
+           map of route to delay. */
         setFixture(name, options) {
           state.name = name;
           Object.assign(state, normalize(options));
+          state.outbox = cloneOutbox(fixture(name));
         },
       });
     });
   });
 }
 
+function cloneOutbox(data) {
+  return {
+    failed: (data.failed || []).map((row) => ({ ...row })),
+    dismissed: (data.dismissed || []).map((row) => ({ ...row })),
+    deliveries: (data.deliveries || []).map((row) => ({ ...row })),
+    failedCounts: {
+      active: data.failedCounts ? data.failedCounts.active : 0,
+      dismissed: data.failedCounts ? data.failedCounts.dismissed : 0,
+    },
+  };
+}
+
+function recount(outbox) {
+  outbox.failedCounts = { active: outbox.failed.length, dismissed: outbox.dismissed.length };
+}
+
+function dismissAlert(outbox, id) {
+  const index = outbox.failed.findIndex((row) => row.id === id);
+  if (index < 0) return false;
+  const [row] = outbox.failed.splice(index, 1);
+  row.dismissedAt = Date.now();
+  outbox.dismissed.unshift(row);
+  for (const delivery of outbox.deliveries) {
+    if (delivery.id === id) delivery.dismissedAt = row.dismissedAt;
+  }
+  recount(outbox);
+  return true;
+}
+
+function restoreAlert(outbox, id) {
+  const index = outbox.dismissed.findIndex((row) => row.id === id);
+  if (index < 0) return false;
+  const [row] = outbox.dismissed.splice(index, 1);
+  delete row.dismissedAt;
+  outbox.failed.unshift(row);
+  for (const delivery of outbox.deliveries) {
+    if (delivery.id === id) delete delivery.dismissedAt;
+  }
+  recount(outbox);
+  return true;
+}
+
+function retryAlert(outbox, id) {
+  const row = outbox.failed.find((item) => item.id === id);
+  if (!row) return false;
+  for (const delivery of outbox.deliveries) {
+    if (delivery.id === id) delivery.state = "retrying";
+  }
+  return true;
+}
+
 function serveApi(url, request, response, state) {
   const data = fixture(state.name);
+  const outbox = state.outbox || cloneOutbox(data);
   if (request.method === "POST") {
-    /* The fixtures are read-only. An action is acknowledged and changes nothing. */
     if (url.pathname === "/v1/diagnostics/test-alert") {
       json(response, 202, { alertId: "alt_fixture_test", deliveryState: "relay_accepted" });
+      return;
+    }
+    const action = url.pathname.match(/^\/v1\/outbox\/([^/]+)\/(ack|restore|retry)$/);
+    if (action) {
+      const id = decodeURIComponent(action[1]);
+      const ok =
+        action[2] === "ack"
+          ? dismissAlert(outbox, id)
+          : action[2] === "restore"
+            ? restoreAlert(outbox, id)
+            : retryAlert(outbox, id);
+      json(response, ok ? 200 : 404, ok ? { ok: true } : { error: "not_found" });
+      return;
+    }
+    if (url.pathname === "/v1/outbox/failed/dismiss") {
+      const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      for (const row of outbox.failed.slice()) {
+        if ((row.updatedAt || 0) <= cutoff) dismissAlert(outbox, row.id);
+      }
+      json(response, 200, { ok: true });
       return;
     }
     json(response, 200, { ok: true, revision: data.catalog.revision });
@@ -217,14 +387,14 @@ function serveApi(url, request, response, state) {
   if (url.pathname === "/v1/outbox/failed") {
     const dismissed = url.searchParams.get("dismissed") === "true";
     json(response, 200, {
-      alerts: dismissed ? data.dismissed : data.failed,
-      active: data.failedCounts.active,
-      dismissed: data.failedCounts.dismissed,
+      alerts: dismissed ? outbox.dismissed : outbox.failed,
+      active: outbox.failedCounts.active,
+      dismissed: outbox.failedCounts.dismissed,
     });
     return;
   }
   if (url.pathname === "/v1/outbox/evidence") {
-    json(response, 200, { deliveries: data.deliveries, limit: 40 });
+    json(response, 200, { deliveries: outbox.deliveries, limit: 40 });
     return;
   }
   if (url.pathname === "/v1/status/transports") {
@@ -239,8 +409,16 @@ function serveApi(url, request, response, state) {
     json(response, 200, {
       runtime: "native",
       version: "fixture",
-      checks: { effective: data.overview.monitoringEnabled, environment: true },
-      alerts: { effective: data.overview.alertsEnabled, environment: true },
+      checks: {
+        environment: true,
+        page: data.overview.monitoringEnabled,
+        effective: data.overview.monitoringEnabled,
+      },
+      alerts: {
+        environment: true,
+        page: data.overview.alertsEnabled,
+        effective: data.overview.alertsEnabled,
+      },
       retention: { failedAlertDays: 30, closedIncidentDays: 90 },
       settings: [
         { name: "WATCHDOG_ENABLED", value: "true", source: "environment" },
@@ -260,7 +438,7 @@ function serveApi(url, request, response, state) {
     return;
   }
   if (url.pathname === "/v1/operator/revisions") {
-    json(response, 200, { revisions: data.catalog.revisions });
+    json(response, 200, { active: data.catalog.revision, revisions: data.catalog.revisions });
     return;
   }
   if (url.pathname === "/v1/operator/credentials") {
@@ -276,10 +454,20 @@ function serveApi(url, request, response, state) {
   if (history) {
     const stored = (data.historyBy && data.historyBy[history[1]]) || data.history;
     if (history[2] === "uptime") {
-      json(response, 200, { windows: stored.windows, days: stored.days });
+      json(response, 200, {
+        monitorId: history[1],
+        recording: true,
+        windows: stored.windows,
+        days: stored.days,
+      });
       return;
     }
-    json(response, 200, { checks: stored.checks, nextBefore: stored.nextBefore || null });
+    json(response, 200, {
+      monitorId: history[1],
+      recording: true,
+      checks: stored.checks,
+      nextBefore: stored.nextBefore || null,
+    });
     return;
   }
   json(response, 404, { error: "not_found" });

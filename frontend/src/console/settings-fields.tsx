@@ -1,0 +1,273 @@
+import type { Monitor, Project } from "./types";
+import { explain, explainNode, fieldValue, notice } from "../ui/core";
+import { card, ev, pill, sealMissing } from "./pieces";
+import { MonitorForm } from "./MonitorForm";
+import { RouteForm } from "./RouteForm";
+import type { RouteFormValues } from "../forms/schemas";
+import * as L from "../model/model";
+import { state, update } from "./store";
+import {
+  changeRoster,
+  closeMonitorForm,
+  manageChange,
+  manageProblem,
+  monitorCheckBody,
+  projectIds,
+  tryMonitor,
+} from "./settings-actions";
+
+export function manageNote() {
+  if (!state.manage.note) return null;
+  return notice(state.manage.noteKind || "warn", explainNode(state.manage.note));
+}
+
+export function manageField(
+  key: string,
+  label: string,
+  options?: {
+    wide?: boolean;
+    type?: string;
+    numeric?: boolean;
+    disabled?: boolean;
+    hint?: string;
+  },
+) {
+  const more = options || {};
+  const problem = state.manage.fieldErrors[key] || "";
+  const id = "manage-" + key;
+  return (
+    <label className={"field" + (more.wide ? " wide-field" : "")} htmlFor={id}>
+      {label}
+      <input
+        key={"manage:" + key}
+        id={id}
+        data-key={"manage:" + key}
+        type={more.type || "text"}
+        autoComplete={more.type === "password" ? "new-password" : "off"}
+        spellCheck="false"
+        inputMode={more.numeric ? "numeric" : undefined}
+        disabled={more.disabled || undefined}
+        value={state.manage.draft[key] || ""}
+        aria-invalid={problem ? "true" : undefined}
+        aria-describedby={problem ? id + "-error" : more.hint ? id + "-hint" : undefined}
+        onInput={(event) => {
+          const value = fieldValue(event);
+          const next = manageProblem(key, value);
+          update((draft) => {
+            draft.manage.draft[key] = value;
+            if (next) draft.manage.fieldErrors[key] = next;
+            else delete draft.manage.fieldErrors[key];
+          });
+        }}
+      />
+      {problem ? (
+        <span id={id + "-error"} className="field-error" role="alert">
+          {problem}
+        </span>
+      ) : more.hint ? (
+        <span id={id + "-hint"} className="hint">
+          {more.hint}
+        </span>
+      ) : null}
+    </label>
+  );
+}
+
+export function manageSelect(
+  key: string,
+  label: string,
+  options: Array<[string, string]>,
+  fallback?: string,
+) {
+  const current = state.manage.draft[key] || fallback || "";
+  const problem = state.manage.fieldErrors[key] || "";
+  return (
+    <label className="field">
+      {label}
+      <select
+        key={"manage:" + key}
+        data-key={"manage:" + key}
+        aria-invalid={problem ? "true" : undefined}
+        onChange={(event) => {
+          const value = fieldValue(event);
+          update((draft) => {
+            draft.manage.draft[key] = value;
+            delete draft.manage.fieldErrors[key];
+          });
+        }}
+      >
+        {options.map(([value, text]) => (
+          <option value={value} selected={value === current}>
+            {text}
+          </option>
+        ))}
+      </select>
+      {problem ? (
+        <span className="field-error" role="alert">
+          {problem}
+        </span>
+      ) : null}
+    </label>
+  );
+}
+
+export function monitorCheckFields(kind: string) {
+  const fields: import("react").ReactNode[] = [];
+  const has = (list: string[]) => list.indexOf(kind) !== -1;
+  if (
+    has([
+      "http",
+      "http_json",
+      "nostr_relay",
+      "blossom",
+      "lightning",
+      "esplora",
+      "alby_hub",
+      "btcpay",
+    ])
+  ) {
+    fields.push(manageField("monitorUrl", "HTTPS URL", { wide: true }));
+  }
+  if (has(["tcp", "dns", "tls_expiry", "electrum"])) {
+    fields.push(
+      manageField("monitorAddress", kind === "dns" ? "DNS name" : "Host and port", {
+        wide: true,
+      }),
+    );
+  }
+  if (kind === "http_json") {
+    fields.push(manageField("monitorPredicate", "JSON field, starting with /"));
+    fields.push(manageField("monitorEquals", "Expected value"));
+  }
+  if (kind === "http") {
+    fields.push(manageField("monitorBody", "Text the body must contain", { wide: true }));
+    fields.push(manageField("monitorStatus", "Expected status", { numeric: true }));
+    fields.push(
+      manageField("monitorLatency", "Latency limit in milliseconds", {
+        numeric: true,
+        hint: "0 sets no limit.",
+      }),
+    );
+  }
+  if (kind === "dns") {
+    fields.push(manageField("monitorRecord", "Record type"));
+    fields.push(manageField("monitorExpected", "Expected answer"));
+  }
+  if (kind === "tls_expiry") {
+    fields.push(manageField("monitorWarn", "Warn this many days before expiry", { numeric: true }));
+  }
+  if (kind === "blossom")
+    fields.push(manageField("monitorSha", "Expected SHA-256 digest", { wide: true }));
+  if (has(["lightning", "alby_hub", "btcpay", "http"])) {
+    fields.push(
+      manageField(
+        "monitorSecret",
+        kind === "lightning" ? "Read-only macaroon" : "API key or token",
+        {
+          type: "password",
+          wide: true,
+          hint: "Stored sealed and never shown again." + (kind === "http" ? " Optional." : ""),
+        },
+      ),
+    );
+  }
+  if (kind === "alby_hub") {
+    fields.push(manageField("monitorProfile", "Routing profile"));
+    fields.push(manageField("monitorHub", "Hub name"));
+    fields.push(manageField("monitorRegion", "Hub region"));
+  }
+  return fields;
+}
+
+export function routeForm(project: Project) {
+  return (
+    <RouteForm
+      key={project.id}
+      project={project}
+      onSave={(values: RouteFormValues) => {
+        manageChange(
+          "/v1/operator/routes",
+          {
+            project: project.id,
+            recipient: values.recipient.trim(),
+            conversation: values.group ? "group" : "direct",
+            groupName: values.groupName.trim(),
+            webhookUrl: values.webhookUrl.trim(),
+            telegramCredential: values.telegramCredential.trim(),
+            telegramChat: values.telegramChat.trim(),
+            emailCredential: values.emailCredential.trim(),
+            emailRecipients: values.emailRecipients
+              .split(",")
+              .map((item) => item.trim())
+              .filter(Boolean),
+          },
+          "Notification route saved. Direct conversation is the default.",
+          () => {
+            update((draft) => {
+              draft.manage.editingRoute = "";
+              draft.manage.dirty = false;
+            });
+          },
+        );
+      }}
+      onRoster={(action) => {
+        void changeRoster(action);
+      }}
+    />
+  );
+}
+
+export function monitorForm(saved: Monitor[] | Monitor | null) {
+  return (
+    <MonitorForm
+      key={state.manage.draft.monitorEditing || "new-monitor"}
+      saved={saved}
+      projects={projectIds()}
+      onSave={(values, existing) => {
+        manageChange(
+          existing ? "/v1/operator/monitors/edit" : "/v1/operator/monitors",
+          monitorCheckBody(values),
+          "Monitor saved.",
+          closeMonitorForm,
+        );
+      }}
+      onTry={(values) => {
+        void tryMonitor(values);
+      }}
+      onClose={() => {
+        closeMonitorForm();
+        update((draft) => {
+          draft.focusReturn = "settings-form";
+        });
+      }}
+    />
+  );
+}
+
+/* The state of the catalog read, as the note a settings card shows
+     instead of an empty list. */
+export function catalogGate(title: string) {
+  const read = ev("catalog");
+  if (state.evidence.catalog.ok) return null;
+  return card(
+    title,
+    null,
+    <p className="empty">
+      {read === "loading"
+        ? "Reading the catalog\u2026"
+        : sealMissing()
+          ? "Not available without the catalog seal key. Nothing here is known to be empty."
+          : "The catalog could not be read" +
+            (state.manage.error
+              ? " (" + explain(state.manage.error).replace(/\.$/, "") + ")"
+              : "") +
+            ". Nothing here is known to be empty."}
+    </p>,
+  );
+}
+
+export function catalogStale() {
+  return ev("catalog") === "stale"
+    ? pill("warn", L.evidenceNote(state.evidence.catalog, Date.now()))
+    : null;
+}

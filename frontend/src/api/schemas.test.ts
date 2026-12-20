@@ -1,0 +1,176 @@
+import { describe, expect, it } from "vitest";
+import { readCatalogDocument } from "./contracts";
+import {
+  credentialsSchema,
+  deliveriesSchema,
+  diagnosticsSchema,
+  failedAlertsSchema,
+  historySchema,
+  incidentsSchema,
+  installationSchema,
+  onboardingSchema,
+  overviewSchema,
+  parseBody,
+  revisionsSchema,
+  transportsSchema,
+} from "./schemas";
+
+const overview = {
+  generatedAt: 1_700_000_000_000,
+  operator: true,
+  monitoringEnabled: true,
+  alertsEnabled: false,
+  recording: true,
+  projects: [{ id: "orders", name: "Orders" }],
+  monitors: [{ id: "orders-web", enabled: true, status: "healthy" }],
+};
+
+describe("overview schema", () => {
+  it("accepts a complete overview", () => {
+    expect(parseBody(overviewSchema, overview).ok).toBe(true);
+  });
+
+  it("rejects a missing monitors collection", () => {
+    const body = { ...overview };
+    delete (body as { monitors?: unknown }).monitors;
+    expect(parseBody(overviewSchema, body).ok).toBe(false);
+  });
+
+  it("rejects a missing monitoringEnabled flag", () => {
+    const body = { ...overview };
+    delete (body as { monitoringEnabled?: unknown }).monitoringEnabled;
+    expect(parseBody(overviewSchema, body).ok).toBe(false);
+  });
+
+  it("rejects a missing alertsEnabled flag", () => {
+    const body = { ...overview };
+    delete (body as { alertsEnabled?: unknown }).alertsEnabled;
+    expect(parseBody(overviewSchema, body).ok).toBe(false);
+  });
+
+  it("rejects an invalid generatedAt timestamp", () => {
+    expect(parseBody(overviewSchema, { ...overview, generatedAt: "now" }).ok).toBe(false);
+  });
+
+  it("rejects a malformed monitor row", () => {
+    expect(
+      parseBody(overviewSchema, {
+        ...overview,
+        monitors: [{ id: "orders-web", enabled: "yes", status: "healthy" }],
+      }).ok,
+    ).toBe(false);
+  });
+});
+
+describe("incident and delivery schemas", () => {
+  it("treats a confirmed empty incident list as valid", () => {
+    expect(parseBody(incidentsSchema, { incidents: [], truncated: false }).ok).toBe(true);
+  });
+
+  it("rejects a missing incidents collection", () => {
+    expect(parseBody(incidentsSchema, { truncated: false }).ok).toBe(false);
+  });
+
+  it("rejects a malformed incident row", () => {
+    expect(parseBody(incidentsSchema, { incidents: [{ id: 12 }], truncated: false }).ok).toBe(
+      false,
+    );
+  });
+
+  it("rejects an incident with an invalid timestamp", () => {
+    expect(
+      parseBody(incidentsSchema, {
+        incidents: [{ id: "inc-1", openedAt: "yesterday" }],
+        truncated: false,
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("rejects missing failed-alert counts", () => {
+    expect(parseBody(failedAlertsSchema, { alerts: [] }).ok).toBe(false);
+  });
+
+  it("rejects a missing deliveries collection", () => {
+    expect(parseBody(deliveriesSchema, {}).ok).toBe(false);
+  });
+
+  it("rejects a missing truncated flag", () => {
+    expect(parseBody(incidentsSchema, { incidents: [] }).ok).toBe(false);
+  });
+
+  it("rejects an empty incident identifier", () => {
+    expect(parseBody(incidentsSchema, { incidents: [{ id: "" }], truncated: false }).ok).toBe(
+      false,
+    );
+  });
+
+  it("treats a confirmed empty delivery list as valid", () => {
+    expect(parseBody(deliveriesSchema, { deliveries: [] }).ok).toBe(true);
+  });
+});
+
+describe("onboarding and installation schemas", () => {
+  it("requires the effective route block", () => {
+    expect(parseBody(onboardingSchema, { join: "joined" }).ok).toBe(false);
+  });
+
+  it("requires installation checks and alerts", () => {
+    expect(
+      parseBody(installationSchema, {
+        runtime: "native",
+        settings: [],
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("rejects a missing diagnostics collection", () => {
+    expect(parseBody(diagnosticsSchema, {}).ok).toBe(false);
+  });
+
+  it("rejects a missing transports collection", () => {
+    expect(parseBody(transportsSchema, { contract: "watchdog-transport-health-v1" }).ok).toBe(
+      false,
+    );
+  });
+
+  it("rejects a missing credentials collection", () => {
+    expect(parseBody(credentialsSchema, {}).ok).toBe(false);
+  });
+
+  it("rejects a missing revisions collection", () => {
+    expect(parseBody(revisionsSchema, { active: 1 }).ok).toBe(false);
+  });
+
+  it("rejects history without a checks collection", () => {
+    expect(parseBody(historySchema, { monitorId: "orders-web" }).ok).toBe(false);
+  });
+
+  it("rejects a history check with an invalid timestamp", () => {
+    expect(
+      parseBody(historySchema, {
+        monitorId: "orders-web",
+        checks: [{ at: "now", status: "healthy" }],
+      }).ok,
+    ).toBe(false);
+  });
+});
+
+describe("catalog document", () => {
+  it("accepts a saved catalog with empty collections", () => {
+    expect(
+      readCatalogDocument(
+        JSON.stringify({ version: 1, layer: "operator", projects: [], monitors: [] }),
+      ),
+    ).toEqual({ version: 1, layer: "operator", projects: [], monitors: [] });
+  });
+
+  it("rejects a saved catalog with a missing monitors collection", () => {
+    expect(readCatalogDocument(JSON.stringify({ projects: [{ id: "orders" }] }))).toBeNull();
+  });
+
+  it("rejects a saved catalog with a malformed monitor row", () => {
+    expect(
+      readCatalogDocument(JSON.stringify({ projects: [{ id: "orders" }], monitors: [{}] })),
+    ).toBeNull();
+  });
+});

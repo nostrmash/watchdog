@@ -1277,6 +1277,130 @@ pub fn onboarding(
     status
 }
 
+fn fingerprint(value: &str) -> String {
+    let text = value.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    if text.len() <= 12 {
+        return "configured".into();
+    }
+    format!("{}…{}", &text[..6], &text[text.len() - 4..])
+}
+
+fn channel_enabled(
+    settings: &crate::settings::Settings,
+    get: &impl Fn(&str) -> String,
+    project_id: &str,
+    pick: impl Fn(&crate::settings::TransportRoute) -> bool,
+) -> bool {
+    use crate::domain::Severity;
+    [Severity::Info, Severity::Warning, Severity::Critical]
+        .into_iter()
+        .any(|severity| {
+            pick(&crate::settings::route_for(
+                settings, get, project_id, severity,
+            ))
+        })
+}
+
+fn source_of(get: &impl Fn(&str) -> String, key: &str) -> &'static str {
+    if get(key).is_empty() {
+        "default"
+    } else {
+        "environment"
+    }
+}
+
+/// Sanitized effective alert routes for one project. Catalog fields stay on
+/// the onboarding document; this block says what delivery actually uses.
+pub fn effective_alert_routes(
+    get: &impl Fn(&str) -> String,
+    project_id: &str,
+    catalog_recipient: &str,
+    catalog_sender: bool,
+) -> Value {
+    let settings = crate::settings::load_settings(get);
+    let recipients = crate::catalog::project_recipient_values(
+        &get("PROJECT_RECIPIENTS"),
+        &get("ADMIN_NPUB"),
+        project_id,
+    )
+    .unwrap_or_default();
+    let env_recipient = recipients.first().cloned().unwrap_or_default();
+    let catalog_set = !catalog_recipient.trim().is_empty();
+    let runtime_set = !env_recipient.is_empty();
+    let source = match (catalog_set, runtime_set) {
+        (true, true) if catalog_recipient.trim() != env_recipient.trim() => "merged",
+        (true, _) => "catalog",
+        (false, true) => "environment",
+        (false, false) => "none",
+    };
+    let sender_env = crate::catalog::projects()
+        .into_iter()
+        .find(|project| project.id == project_id)
+        .is_some_and(|project| !get(&project.sender_secret).is_empty());
+    json!({
+        "recipient": {
+            "configured": catalog_set || runtime_set,
+            "source": source,
+            "editable": source != "environment",
+            "fingerprint": fingerprint(if catalog_set { catalog_recipient } else { &env_recipient }),
+        },
+        "sender": {
+            "configured": catalog_sender || sender_env,
+            "source": if catalog_sender { "catalog" } else if sender_env { "environment" } else { "none" },
+        },
+        "channels": {
+            "marmot": {
+                "enabled": channel_enabled(&settings, get, project_id, |route| route.marmot),
+                "required": settings.marmot_enabled,
+                "source": source_of(get, "ENABLE_MARMOT"),
+            },
+            "nip17": {
+                "enabled": channel_enabled(&settings, get, project_id, |route| route.nip17),
+                "required": !settings.marmot_enabled && settings.nip17_enabled,
+                "source": source_of(get, "ENABLE_NIP17"),
+            },
+            "telegram": {
+                "enabled": channel_enabled(&settings, get, project_id, |route| route.telegram),
+                "required": false,
+                "source": source_of(get, &format!("NOTIFY_{}_TELEGRAM", project_id.to_ascii_uppercase().replace('-', "_"))),
+            },
+            "webhook": {
+                "enabled": channel_enabled(&settings, get, project_id, |route| route.webhook),
+                "required": false,
+                "source": "default",
+            },
+            "email": {
+                "enabled": channel_enabled(&settings, get, project_id, |route| route.email),
+                "required": false,
+                "source": "default",
+            },
+        },
+        "alertsEnabled": settings.alerts_enabled,
+        "nip17Enabled": settings.nip17_enabled,
+        "marmotEnabled": settings.marmot_enabled,
+    })
+}
+
+pub fn attach_effective_routes(
+    status: &mut Value,
+    get: &impl Fn(&str) -> String,
+    project_id: &str,
+) {
+    let catalog_recipient = status
+        .get("recipientKey")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let catalog_sender = status.get("sender") == Some(&Value::Bool(true));
+    let effective = effective_alert_routes(get, project_id, &catalog_recipient, catalog_sender);
+    if let Some(object) = status.as_object_mut() {
+        object.insert("effective".into(), effective);
+    }
+}
+
 pub fn readiness_summary(status: &Value) -> String {
     let mut lines = Vec::new();
     if status.get("project") == Some(&Value::Bool(true)) {
@@ -3246,5 +3370,25 @@ mod tests {
             push_test_acceptance_word(Some("relay_accepted"), Some("unobservable"), "retrying"),
             "accepted"
         );
+    }
+
+    #[test]
+    fn effective_routes_see_an_environment_recipient_the_catalog_does_not_store() {
+        let get = |key: &str| match key {
+            "PROJECT_RECIPIENTS" => r#"{"orders":"npub1envrecipientonlyxxxxxxxxxxxx"}"#.to_string(),
+            "SFS_BOT_NSEC" | "ORDERS_BOT_NSEC" => "nsec-not-returned".into(),
+            "ENABLE_MARMOT" => "true".into(),
+            _ => String::new(),
+        };
+        let view = effective_alert_routes(&get, "orders", "", false);
+        assert_eq!(view["recipient"]["configured"], true);
+        assert_eq!(view["recipient"]["source"], "environment");
+        assert_eq!(view["recipient"]["editable"], false);
+        let text = view.to_string();
+        assert!(!text.contains("nsec"));
+        assert!(!text.contains("npub1envrecipientonlyxxxxxxxxxxxx"));
+        let catalog = effective_alert_routes(&get, "orders", "npub1catalogrecipient", true);
+        assert_eq!(catalog["recipient"]["source"], "merged");
+        assert_eq!(catalog["sender"]["configured"], true);
     }
 }

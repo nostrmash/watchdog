@@ -366,6 +366,7 @@ impl SqliteStore {
                     message_state: row.get(5)?,
                     push_state: row.get(6)?,
                     updated_at: row.get(7)?,
+                    dismissed_at: row.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

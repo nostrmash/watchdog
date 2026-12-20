@@ -355,6 +355,7 @@ impl D1Store<'_> {
                 message_state: row["message_state"].as_str().map(str::to_string),
                 push_state: row["push_state"].as_str().map(str::to_string),
                 updated_at: as_i64(&row["updated_at"]),
+                dismissed_at: as_opt_i64(&row["operator_ack_at"]),
             })
             .collect())
     }

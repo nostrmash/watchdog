@@ -49,8 +49,18 @@ FROM chef AS planner
 COPY . .
 RUN cargo chef prepare --recipe-path /tmp/recipe-main.json
 
+FROM public.ecr.aws/docker/library/node:26.13.1-bookworm AS console
+WORKDIR /src
+RUN npm install --global pnpm@12.21.0
+COPY frontend ./frontend
+RUN pnpm --dir frontend install --frozen-lockfile && pnpm --dir frontend build
+
 FROM chef AS build
 COPY --from=planner /tmp/recipe-main.json /tmp/recipe-main.json
+# The engine build script validates a prebuilt console. Copy those files
+# before cargo-chef compiles the workspace crate, and never install Node here.
+COPY frontend ./frontend
+COPY --from=console /src/crates/watchdog-engine/ui-dist ./crates/watchdog-engine/ui-dist
 RUN cargo chef cook --release --locked --package watchdog-native --recipe-path /tmp/recipe-main.json
 # Build the helper from the real tree. A dummy core compiled into the helper
 # target directory is reused after the real sources are copied, and the release
@@ -59,6 +69,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY migrations ./migrations
 COPY schema ./schema
+COPY frontend ./frontend
+COPY --from=console /src/crates/watchdog-engine/ui-dist ./crates/watchdog-engine/ui-dist
 RUN cargo build --release --locked -p watchdog-native \
     && cargo build --release --locked --manifest-path crates/watchdog-marmot/Cargo.toml --bin watchdog-marmot
 

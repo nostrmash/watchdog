@@ -19,7 +19,7 @@ probes/mdk-engine      compile probe for cgka-engine, not a running group
 
 Incident thresholds, monitor status, alert text, SSRF checks, heartbeat canonicalization, and NIP-17 construction are not copied per deployment. `OperationalStore` is an async trait of domain operations. `SqliteStore` implements it when the `sqlite` feature is on. `D1Store` implements it in the Worker. rusqlite is not a dependency of the wasm graph. The official MDK store stays in `watchdog-marmot` because its SQLCipher `libsqlite3-sys` cannot be linked beside the operational SQLite.
 
-The HTTP API is shared as well. `watchdog-engine` turns a parsed request into a response, and each runtime only maps its own request type onto it. The operator dashboard and the public status page are part of that crate: one HTML document each, embedded at build time with its style and script, served by both runtimes and fed by the same JSON routes.
+The HTTP API is shared as well. `watchdog-engine` turns a parsed request into a response, and each runtime only maps its own request type onto it. The operator dashboard is a React console compiled by Vite and embedded as hashed same-origin files. Setup and the public status page stay one HTML document each, with their style and script inline. Both runtimes serve those pages and the same JSON routes.
 
 ## Notification transports
 

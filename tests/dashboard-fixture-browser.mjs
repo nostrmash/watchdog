@@ -31,7 +31,12 @@ let fixture = null;
 /* A new signed-in page on one fixture. `fail` and `delay` apply from the
    first request, so a scenario can start from a failed or slow first read. */
 async function fresh(name, options = {}) {
-  fixture.setFixture(name, { fail: options.fail || [], delay: options.delay || 0 });
+  fixture.setFixture(name, {
+    fail: options.fail || [],
+    delay: options.delay || 0,
+    malform: options.malform || {},
+    refuse: options.refuse || {},
+  });
   const errors = [];
   const page = await openPage(
     launched,
@@ -283,6 +288,31 @@ try {
         shown,
       );
       expect(view.attention.length === 0, "the queue is empty again", view.attention);
+      await close(page);
+    },
+  );
+
+  await suite.scenario(
+    "incident-malformed",
+    "HTTP 200 with a missing incidents collection is not an all-clear",
+    async () => {
+      const page = await fresh("healthy");
+      await refresh(page, fixture, "healthy", {
+        malform: { "/v1/incidents?status=open": { truncated: false } },
+      });
+      const view = await snapshot(page);
+      const shown = incidentIndicators(view);
+      expect(
+        shown.kpi.tone === "warn" && shown.kpi.note.startsWith("Last known"),
+        "the last known zero is marked as not current",
+        shown.kpi,
+      );
+      expect(
+        !view.banners.some((banner) => banner.tone === "ok"),
+        "no all-clear banner remains",
+        view.banners,
+      );
+      expect(!has(view.text, "No incident is open."), "nothing states that no incident is open");
       await close(page);
     },
   );
@@ -847,13 +877,13 @@ try {
       "email without recipients is not ready",
       email,
     );
-    const orders = await channel(page, "orders", "nip17");
+    const orders = await channel(page, "orders", "marmot");
     expect(
       orders.status[0].text === "Not configured" && orders.status[0].tone !== "bad",
       "a route never set up is not configured",
       orders,
     );
-    const ledger = await channel(page, "ledger", "nip17");
+    const ledger = await channel(page, "ledger", "marmot");
     expect(
       ledger.status[0].text === "Unable to verify" && ledger.status[0].tone === "warn",
       "an unreadable authority is neither joined nor not joined",
@@ -970,7 +1000,7 @@ try {
         "a last known ready route can still be tested",
         other.buttons,
       );
-      const ledger = await channel(page, "ledger", "nip17");
+      const ledger = await channel(page, "ledger", "marmot");
       expect(
         ledger.status[0].text.startsWith("Unable to verify"),
         "an unverified route stays unverified",
@@ -1137,8 +1167,11 @@ try {
         `fetch("/dashboard").then((answer) => answer.headers.get("content-security-policy"))`,
       );
       expect(
-        (policy.match(/'sha256-/g) || []).length === 4 && !/unsafe|https?:|\*/.test(policy),
-        "the policy names hashes only",
+        (policy.match(/'sha256-/g) || []).length === 1 &&
+          /script-src 'sha256-[^']+' 'self'/.test(policy) &&
+          /style-src 'self'/.test(policy) &&
+          !/unsafe|https?:|\*/.test(policy),
+        "the policy names the theme boot hash and same-origin console files",
         policy.replace(/sha256-[^']+/g, "sha256-…"),
       );
       let view = await snapshot(page);
@@ -1236,6 +1269,33 @@ try {
         "the console is not shown",
       );
       await close(denied);
+    },
+  );
+
+  await suite.scenario(
+    "boot-malformed",
+    "a first overview with a missing monitors collection does not open the console",
+    async () => {
+      const page = await fresh("healthy", {
+        malform: {
+          "/v1/monitors": {
+            generatedAt: 1,
+            operator: true,
+            monitoringEnabled: true,
+            alertsEnabled: true,
+            recording: true,
+            projects: [],
+          },
+        },
+        wait: false,
+      });
+      await page.wait(
+        `document.querySelector('[data-key="refresh"]') !== null && document.querySelector(".shell") === null`,
+      );
+      const text = await page.text();
+      expect(has(text, "Try again"), "the page offers a retry", text.slice(0, 300));
+      expect(!has(text, "Checks on"), "the malformed overview is not shown as healthy", text);
+      await close(page);
     },
   );
 
@@ -1397,9 +1457,9 @@ try {
       );
       await go(page, "settings/alerts");
       await page.wait(`!document.getElementById("app").textContent.includes("Loading")`);
-      const nostr = await row(page, "channel:smartflowsocial:nip17");
+      const nostr = await row(page, "channel:smartflowsocial:marmot");
       expect(
-        nostr.status[0].text === "Not configured" && nostr.status[0].tone === "plain",
+        nostr && nostr.status[0].text === "Not configured" && nostr.status[0].tone === "plain",
         "an unset route is not configured, not a failure",
         nostr,
       );
@@ -1484,6 +1544,99 @@ try {
   );
 
   await suite.scenario(
+    "settings-malformed",
+    "a catalog document without its collections is not an empty service list",
+    async () => {
+      const page = await fresh("healthy", {
+        hash: "settings/services",
+        malform: {
+          "/v1/operator/catalog": {
+            revision: 4,
+            document: JSON.stringify({ version: 1, projects: [{ id: "smartflowsocial" }] }),
+          },
+        },
+      });
+      const view = await snapshot(page);
+      expect(
+        has(view.text, "Nothing here is known to be empty") && !has(view.text, "Built-in monitors"),
+        "a catalog without its collections is not shown as an empty service list",
+        view.text.slice(0, 400),
+      );
+      await close(page);
+    },
+  );
+
+  await suite.scenario(
+    "delivery-7",
+    "dismissed historical failures are not active problems",
+    async () => {
+      const page = await fresh("dismissed-history");
+      let view = await snapshot(page);
+      const shown = deliveryIndicators(view);
+      expect(
+        shown.posture.label === "Clear" && shown.posture.tone === "ok",
+        "overview delivery is clear when every failure is dismissed",
+        shown.posture,
+      );
+      expect(!shown.nav.badge, "the navigation badge is empty", shown.nav);
+      await go(page, "notifications");
+      view = await snapshot(page);
+      expect(
+        view.kpis["Terminal failures"].value === "0",
+        "terminal failures stay at zero",
+        view.kpis["Terminal failures"],
+      );
+      expect(
+        view.kpis.Dismissed.value === "2",
+        "dismissed failures stay counted",
+        view.kpis.Dismissed,
+      );
+      const allRows = await page.eval(
+        `[...document.querySelectorAll('tr[data-key^="delivery:"]')].map((node) => node.textContent)`,
+      );
+      expect(
+        allRows.every((text) => !/\bFailed\b/.test(text)),
+        "the all filter does not list dismissed rows as Failed",
+        allRows,
+      );
+      await page.eval(`document.querySelector('[data-key="delivery-chip:dismissed"]').click()`);
+      await settle(page);
+      const dismissed = await page.eval(
+        `[...document.querySelectorAll('tr[data-key^="delivery:"]')].map((node) => node.textContent)`,
+      );
+      expect(
+        dismissed.length === 2 && dismissed.every((text) => /Dismissed/.test(text)),
+        "dismissed failures remain restorable under Dismissed",
+        dismissed,
+      );
+      await close(page);
+    },
+  );
+
+  await suite.scenario(
+    "readiness-5",
+    "an environment recipient is not reported as unconfigured",
+    async () => {
+      const page = await fresh("env-route", { hash: "settings/alerts" });
+      await page.wait(`!document.getElementById("app").textContent.includes("Checking readiness")`);
+      const marmot = await channel(page, "smartflowsocial", "marmot");
+      expect(
+        marmot.status[0].text !== "Not configured",
+        "Marmot is not called unconfigured when the environment holds the recipient",
+        marmot,
+      );
+      expect(has(marmot.text, "environment"), "the source of the route is named", marmot);
+      const nip17 = await channel(page, "smartflowsocial", "nip17");
+      expect(
+        nip17.status[0].text === "Ready" && nip17.status[0].tone === "ok",
+        "NIP-17 identity can be ready without treating history as phone delivery",
+        nip17,
+      );
+      await close(page);
+    },
+  );
+
+  await suite.scenario(
     "read-token",
     "the read token view claims only what it can read",
     async () => {
@@ -1508,6 +1661,112 @@ try {
         view.nav.settings === undefined && view.nav.notifications === undefined,
         "operator sections are not offered",
         Object.keys(view.nav),
+      );
+      await close(page);
+    },
+  );
+
+  await suite.scenario(
+    "delivery-8",
+    "dismiss, restore and retry change the active failure list",
+    async () => {
+      const page = await fresh("delivery-matrix", { hash: "notifications" });
+      await click(page, "dismiss:out-failed-web");
+      await settle(page);
+      let view = await snapshot(page);
+      expect(
+        has(view.text, "Dismissed."),
+        "dismissing a failure offers undo",
+        view.text.slice(0, 300),
+      );
+      expect(
+        view.kpis["Terminal failures"].value === "2",
+        "the dismissed failure leaves the active count",
+        view.kpis["Terminal failures"],
+      );
+      await click(page, "undo-dismiss");
+      await settle(page);
+      view = await snapshot(page);
+      expect(
+        view.kpis["Terminal failures"].value === "3",
+        "undo restores the failure to the active count",
+        view.kpis["Terminal failures"],
+      );
+      await click(page, "retry:out-failed-web");
+      await settle(page);
+      const retried = await row(page, "delivery:out-failed-web");
+      expect(
+        retried && /Retrying|Queued/.test(retried.text),
+        "retry moves the attempt out of a terminal failure",
+        retried,
+      );
+      await page.eval(`document.querySelector('[data-key="delivery-chip:dismissed"]').click()`);
+      await settle(page);
+      await click(page, "restore:out-dismissed-1");
+      await settle(page);
+      view = await snapshot(page);
+      expect(
+        view.kpis.Dismissed.value === "1",
+        "restoring a dismissed failure lowers the dismissed count",
+        view.kpis.Dismissed,
+      );
+      await close(page);
+    },
+  );
+
+  await suite.scenario(
+    "delivery-malformed",
+    "a missing deliveries collection is not a clear delivery posture",
+    async () => {
+      const page = await fresh("healthy", {
+        hash: "notifications",
+        malform: { "/v1/outbox/evidence": {} },
+      });
+      const view = await snapshot(page);
+      expect(
+        view.posture.Delivery === undefined || view.posture.Delivery.tone !== "ok",
+        "malformed delivery evidence is not called clear",
+        view.posture,
+      );
+      expect(
+        has(view.text, "unavailable") || has(view.text, "could not") || has(view.text, "not"),
+        "the page says the delivery evidence was not read",
+        view.text.slice(0, 400),
+      );
+      await close(page);
+    },
+  );
+
+  await suite.scenario("session-1", "an expired operator session returns to sign-in", async () => {
+    const page = await fresh("healthy");
+    fixture.setFixture("healthy", { refuse: { "*": [401, "unauthorized"] } });
+    await click(page, "refresh");
+    await page.wait(`document.querySelector(".signin") !== null`, 8000);
+    const text = await page.eval(`document.getElementById("app").textContent`);
+    expect(has(text, "Operator console"), "the expired session shows sign-in", text.slice(0, 200));
+    expect(!has(text, "Sign out"), "the dashboard is no longer shown", text.slice(0, 200));
+    await close(page);
+  });
+
+  await suite.scenario(
+    "session-2",
+    "a late refresh cannot reopen a signed-out console",
+    async () => {
+      const page = await fresh("healthy");
+      fixture.setFixture("healthy", { delay: { "/v1/monitors": 700 } });
+      await click(page, "refresh");
+      await click(page, "signout");
+      await delay(900);
+      const text = await page.eval(`document.getElementById("app").textContent`);
+      expect(
+        has(text, "Operator console"),
+        "sign-out stays in place after a late answer",
+        text.slice(0, 200),
+      );
+      expect(
+        !has(text, "Needs attention"),
+        "late evidence does not restore the dashboard",
+        text.slice(0, 200),
       );
       await close(page);
     },

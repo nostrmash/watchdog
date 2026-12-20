@@ -141,7 +141,7 @@ FROM alert_outbox WHERE state = 'failed' AND operator_ack_at IS NOT NULL ORDER B
 FROM alert_outbox WHERE state = 'failed'";
 
     /// Recent delivery rows without payload text, newest first.
-    LIST_EVIDENCE = "SELECT id, incident_id, monitor_id, destination, state, message_state, push_state, updated_at
+    LIST_EVIDENCE = "SELECT id, incident_id, monitor_id, destination, state, message_state, push_state, updated_at, operator_ack_at
 FROM alert_outbox ORDER BY updated_at DESC LIMIT 40";
 
     /// The newest row for one destination. The error text is classified by the

@@ -11,10 +11,35 @@ export default tseslint.config(
       "crates/watchdog-marmot-worker/worker/build/**",
       "coverage/**",
       "**/target/**",
+      "frontend/node_modules/**",
+      "frontend/dist/**",
+      "crates/watchdog-engine/ui-dist/**",
     ],
   },
   {
-    files: ["scripts/**/*.mjs", "tests/**/*.mjs", "crates/watchdog-marmot-worker/worker/*.mjs"],
+    files: ["frontend/**/*.{js,mjs,ts,tsx}"],
+    languageOptions: {
+      globals: {
+        document: "readonly",
+        fetch: "readonly",
+        localStorage: "readonly",
+        location: "readonly",
+        sessionStorage: "readonly",
+        window: "readonly",
+        URLSearchParams: "readonly",
+        setTimeout: "readonly",
+        setInterval: "readonly",
+        clearInterval: "readonly",
+      },
+    },
+  },
+  {
+    files: [
+      "scripts/**/*.mjs",
+      "tests/**/*.mjs",
+      "frontend/scripts/**/*.mjs",
+      "crates/watchdog-marmot-worker/worker/*.mjs",
+    ],
     languageOptions: {
       globals: {
         Buffer: "readonly",
