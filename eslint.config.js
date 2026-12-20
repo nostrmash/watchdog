@@ -34,6 +34,21 @@ export default tseslint.config(
     },
   },
   {
+    files: ["tests/playwright/**/*.mjs", "playwright.config.mjs"],
+    languageOptions: {
+      globals: {
+        document: "readonly",
+        window: "readonly",
+        getComputedStyle: "readonly",
+        localStorage: "readonly",
+        sessionStorage: "readonly",
+        Node: "readonly",
+        process: "readonly",
+        console: "readonly",
+      },
+    },
+  },
+  {
     files: [
       "scripts/**/*.mjs",
       "tests/**/*.mjs",

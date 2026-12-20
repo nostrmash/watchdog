@@ -238,6 +238,31 @@ export function startFixtureServer(options) {
       response.end(readFileSync(file));
       return;
     }
+    /* Playwright switches fixtures through this loopback-only control route.
+       Existing Chrome suites keep calling setFixture in process. The route is
+       off unless the test runner asks for it, and production never serves it. */
+    if (process.env.WATCHDOG_FIXTURE_CONTROL === "1" && url.pathname === "/__playwright/fixture") {
+      if (request.method === "GET") {
+        json(response, 200, { name: state.name, requests: requests.slice() });
+        return;
+      }
+      if (request.method === "POST") {
+        const raw = await readBody(request);
+        let body;
+        try {
+          body = raw ? JSON.parse(raw) : {};
+        } catch {
+          json(response, 400, { error: "invalid_json" });
+          return;
+        }
+        applyFixture(state, body.fixture || state.name, body);
+        requests.length = 0;
+        json(response, 200, { name: state.name });
+        return;
+      }
+      json(response, 405, { error: "method_not_allowed" });
+      return;
+    }
     if (!url.pathname.startsWith("/v1/")) {
       json(response, 404, { error: "not_found" });
       return;
@@ -296,18 +321,22 @@ export function startFixtureServer(options) {
            `options.delay` is a number of milliseconds for every route, or a
            map of route to delay. */
         setFixture(name, options) {
-          const next = fixture(name);
-          state.name = name;
-          Object.assign(state, normalize(options));
-          state.outbox = cloneOutbox(next);
-          state.catalogRevision = next.catalog.revision;
-          state.catalogLayer = next.catalog.layer;
-          state.catalogRevisions = (next.catalog.revisions || []).slice();
-          state.body = "";
+          applyFixture(state, name, options);
         },
       });
     });
   });
+}
+
+function applyFixture(state, name, options) {
+  const next = fixture(name);
+  state.name = name;
+  Object.assign(state, normalize(options));
+  state.outbox = cloneOutbox(next);
+  state.catalogRevision = next.catalog.revision;
+  state.catalogLayer = next.catalog.layer;
+  state.catalogRevisions = (next.catalog.revisions || []).slice();
+  state.body = "";
 }
 
 function cloneOutbox(data) {

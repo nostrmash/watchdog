@@ -46,7 +46,9 @@ export function DeferredBars({
       {visible ? (
         (bars(firstDay, daily, detail) as ReactNode)
       ) : (
-        <span aria-label="Daily uptime, last 90 days">90-day uptime</span>
+        <span role="img" aria-label="Daily uptime, last 90 days">
+          90-day uptime
+        </span>
       )}
     </span>
   );
