@@ -200,7 +200,7 @@ export function alertsCard() {
         catalogStale(),
       ],
       <p className="card-note">
-        {"Readiness is what the server can verify now. A saved optional channel is Configured, and only a test alert shows that it delivers. A channel that is not set up is Not configured, which is not a failure." +
+        {"Readiness is what the server can verify now. A configured recipient is not a reachable recipient, a configured sender is not a usable sender identity, and relay acceptance is not device delivery. A saved optional channel is Configured, and only a test alert shows that the relay or service accepted it. A successful test does not prove a later page will arrive. A channel that is not set up is Not configured, which is not a failure." +
           (routeState === "unavailable"
             ? " The catalog could not be read, so saved routes are not known."
             : "")}

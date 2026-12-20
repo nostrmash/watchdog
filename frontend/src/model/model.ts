@@ -941,6 +941,9 @@ export function reconcileDeliveryEvidence(input: DeliveryEvidenceInput) {
     const id = row.id || "";
     const active = failures === "current" && failedNow.has(id);
     const dismissed = dismissedState === "current" && dismissedNow.has(id);
+    if (attempts === "current" && (row.state === "retrying" || row.state === "queued")) {
+      return { id, state: row.state, uncertain: false };
+    }
     if (active && dismissed) {
       uncertain.push(id + " is listed as both an active failure and a dismissal.");
       return { id, state: "uncertain", uncertain: true };

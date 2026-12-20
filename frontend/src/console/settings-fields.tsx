@@ -1,4 +1,4 @@
-import type { Monitor, Project } from "./types";
+import type { AlertRoute, Monitor, Project } from "./types";
 import { explain, explainNode, fieldValue, notice } from "../ui/core";
 import { card, ev, pill, sealMissing } from "./pieces";
 import { MonitorForm } from "./MonitorForm";
@@ -18,11 +18,66 @@ import {
   tryMonitor,
 } from "./settings-actions";
 
+function shown(value: unknown) {
+  if (value == null || value === "") return "—";
+  if (Array.isArray(value)) return value.join(", ") || "—";
+  if (typeof value === "boolean") return value ? "yes" : "no";
+  return String(value);
+}
+
+function conflictRows() {
+  const conflict = state.manage.conflict;
+  if (!conflict) return [];
+  const body = conflict.body || {};
+  const latest = state.manage.observedLayer;
+  const rows: Array<[string, string, string]> = [];
+  const id = typeof body.id === "string" ? body.id : "";
+  const projectId = typeof body.project === "string" ? body.project : "";
+  const storedMonitor = (latest?.monitors || []).find((row) => row.id === id);
+  const storedProject = (latest?.projects || []).find((row) => row.id === (id || projectId));
+  const storedRoute = (latest?.routes || {})[projectId] as AlertRoute | undefined;
+  const paused = Boolean(id && (latest?.paused || []).indexOf(id) >= 0);
+
+  if (conflict.path.endsWith("/monitors/pause") || conflict.path.endsWith("/monitors/resume")) {
+    rows.push(["Monitor", shown(id), shown(storedMonitor?.name || id)]);
+    rows.push(["Paused", conflict.path.endsWith("/pause") ? "yes" : "no", paused ? "yes" : "no"]);
+    return rows;
+  }
+  if (conflict.path.endsWith("/monitors/remove")) {
+    rows.push(["Monitor", shown(storedMonitor?.name || id), storedMonitor ? "present" : "absent"]);
+    return rows;
+  }
+  if (conflict.path.endsWith("/monitors/edit") || conflict.path === "/v1/operator/monitors") {
+    rows.push(["Name", shown(body.name), shown(storedMonitor?.name)]);
+    rows.push([
+      "Target",
+      shown(body.url || body.address),
+      shown(storedMonitor?.url || storedMonitor?.address),
+    ]);
+    rows.push(["Interval", shown(body.intervalSeconds), shown(storedMonitor?.intervalSeconds)]);
+    return rows;
+  }
+  if (conflict.path.endsWith("/projects/rename")) {
+    rows.push(["Project", shown(id), shown(storedProject?.id || id)]);
+    rows.push(["Name", shown(body.name), shown(storedProject?.name)]);
+    return rows;
+  }
+  if (conflict.path.endsWith("/routes")) {
+    rows.push(["Project", shown(projectId), shown(projectId)]);
+    rows.push(["Recipient", shown(body.recipient), shown(storedRoute?.recipient)]);
+    rows.push(["Conversation", shown(body.conversation), shown(storedRoute?.conversation)]);
+    return rows;
+  }
+  if (id) rows.push(["Target", shown(id), shown(storedMonitor?.name || storedProject?.name || id)]);
+  return rows;
+}
+
 export function manageNote() {
   if (!state.manage.note && !state.manage.conflict && !state.manage.catalogChanged) return null;
+  const comparison = conflictRows();
   return (
     <>
-      {state.manage.note
+      {state.manage.note && !state.manage.conflict
         ? notice(state.manage.noteKind || "warn", explainNode(state.manage.note))
         : null}
       {state.manage.catalogChanged && !state.manage.conflict
@@ -36,29 +91,51 @@ export function manageNote() {
           )
         : null}
       {state.manage.conflict ? (
-        <div className="notice bad" role="alert">
-          <p>
-            Configuration revision {String(state.manage.conflict.expectedRevision ?? "none")} is no
-            longer current. The latest stored revision is{" "}
-            {String(state.manage.conflict.observedRevision ?? "unknown")}. Your draft is kept and
-            was not resent.
-          </p>
-          <div className="row">
-            <button
-              type="button"
-              data-key="conflict-reload"
-              onClick={() => reloadConflictCatalog()}
-            >
-              Reload latest catalog
-            </button>
-            <button
-              type="button"
-              className="danger"
-              data-key="conflict-overwrite"
-              onClick={() => confirmConflictOverwrite()}
-            >
-              Overwrite newer revision
-            </button>
+        <div className="notice bad conflict-notice" role="alert">
+          <div className="conflict-body">
+            <p>
+              Configuration revision {String(state.manage.conflict.expectedRevision ?? "none")} is
+              no longer current. The latest stored revision is{" "}
+              {String(state.manage.conflict.observedRevision ?? "unknown")}. Your draft is kept and
+              was not resent.
+            </p>
+            {comparison.length ? (
+              <table className="conflict-compare">
+                <thead>
+                  <tr>
+                    <th>Field</th>
+                    <th>Your draft</th>
+                    <th>Latest catalog</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {comparison.map(([field, draft, latest]) => (
+                    <tr key={field}>
+                      <td>{field}</td>
+                      <td>{draft}</td>
+                      <td>{latest}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : null}
+            <div className="row">
+              <button
+                type="button"
+                data-key="conflict-reload"
+                onClick={() => reloadConflictCatalog()}
+              >
+                Reload latest catalog
+              </button>
+              <button
+                type="button"
+                className="danger"
+                data-key="conflict-overwrite"
+                onClick={() => confirmConflictOverwrite()}
+              >
+                Overwrite newer revision
+              </button>
+            </div>
           </div>
         </div>
       ) : null}

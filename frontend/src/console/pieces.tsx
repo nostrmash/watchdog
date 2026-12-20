@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
+import { Sheet } from "../ui/primitives";
 import * as L from "../model/model";
 import { countPhrase, ago, clock, notice, brand, icon } from "../ui/core";
 import type { ChipOption, CountCell, Incident, Monitor, Overview, Scheduler } from "./types";
@@ -584,11 +585,29 @@ export function navBar() {
   );
 }
 
-export function mobileNav() {
+export function MobileNav() {
   const { tab } = currentRoute();
+  const [open, setOpen] = useState(false);
+  const current = DASHBOARD_TABS.find(([id]) => id === tab);
   return (
     <nav className="mobile-nav" aria-label="Sections">
-      {navLinks(tab)}
+      <button
+        type="button"
+        className="mobile-nav-toggle"
+        data-key="mobile-nav"
+        aria-expanded={open ? "true" : "false"}
+        aria-controls="mobile-nav-sheet"
+        onClick={() => setOpen(true)}
+      >
+        {icon(tab)}
+        <span>{current ? current[1] : "Sections"}</span>
+        <span className="muted">All sections</span>
+      </button>
+      <Sheet open={open} title="Sections" onClose={() => setOpen(false)}>
+        <div id="mobile-nav-sheet" className="mobile-nav-list" onClick={() => setOpen(false)}>
+          {navLinks(tab)}
+        </div>
+      </Sheet>
     </nav>
   );
 }

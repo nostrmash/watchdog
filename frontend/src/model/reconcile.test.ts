@@ -35,6 +35,18 @@ describe("delivery reconciliation", () => {
     expect(result.rows[0]?.state).toBe("failed");
   });
 
+  it("keeps a retrying attempt visible while the failure list is still current", () => {
+    const result = reconcileDeliveryEvidence({
+      attempts: current,
+      failures: current,
+      dismissed: current,
+      rows: [{ id: "out-1", state: "retrying" }],
+      failed: [{ id: "out-1", state: "failed" }],
+      dismissedRows: [],
+    });
+    expect(result.rows[0]?.state).toBe("retrying");
+  });
+
   it("marks contradictory current sources as uncertain", () => {
     const result = reconcileDeliveryEvidence({
       attempts: current,

@@ -20,7 +20,7 @@ import {
   card,
   ev,
   evidenceNotice,
-  mobileNav,
+  MobileNav,
   navBar,
   operatorBanner,
   operatorHealth,
@@ -328,7 +328,7 @@ export function DashboardView() {
             </button>
           </div>
         </header>
-        {mobileNav()}
+        <MobileNav />
         <main className="page" id="dashboard-main">
           {pageNotices()}
           {tabPanels(overview)}

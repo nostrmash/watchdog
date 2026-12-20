@@ -18,6 +18,7 @@ import {
   icon,
   fieldValue,
 } from "../ui/core";
+import { DeferredBars } from "../ui/deferred-bars";
 import { byRank, monitorRank } from "./overview";
 import { advisoryGap, card, chips, ev, fact, pill, since, stamp, status, textLink } from "./pieces";
 import {
@@ -543,7 +544,7 @@ export function monitorRows(monitor: Monitor, now: number) {
         coverageStatus(monitor),
         since(monitor.lastCheckAt, now),
         latency(monitor.latencyMs),
-        bars(state.firstDay, daily.days),
+        <DeferredBars firstDay={state.firstDay} daily={daily.days} />,
         recordedPercent(uptime["30d"], daily.days),
         recordedPercent(uptime["90d"], daily.days),
       ])}
