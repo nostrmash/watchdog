@@ -5176,7 +5176,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "hex",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "js-sys",
  "regex",
  "serde",
