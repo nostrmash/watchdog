@@ -27,7 +27,7 @@
     "dev": "pnpm migrate:local && wrangler dev --local",
     "start": "pnpm dev",
     "test": "cargo test --locked --workspace && pnpm test:tools",
-    "test:tools": "node --test tests/heartbeat-client.mjs tests/operator.mjs tests/score-whitenoise.mjs tests/dashboard-logic.mjs",
+    "test:tools": "node --test tests/heartbeat-client.mjs tests/operator.mjs tests/score-whitenoise.mjs tests/dashboard-logic.mjs tests/operator-contract.mjs",
     "build:console": "pnpm --dir frontend install --frozen-lockfile && pnpm --dir frontend build",
     "test:console": "pnpm --dir frontend test && pnpm --dir frontend typecheck",
     "test:dashboard-screenshots": "node tests/dashboard-screenshots.mjs",
