@@ -27,11 +27,10 @@ import {
   update,
 } from "./operator";
 import { freshEvidence, freshManage } from "./operator-state";
-import { mark } from "./evidence";
 import { loadAlertReadiness, loadInstallation, loadManage } from "./settings-data";
 import { captureSessionOp, sessionOpCurrent, type SessionOp } from "./session-op";
 import { freshOperatorState } from "./operator-state";
-import type { MonitorDetail, OperatorState, Overview } from "./types";
+import type { Overview } from "./types";
 
 export { currentGeneration, currentSession, restoreFocus, state, update };
 export { api } from "./api";
@@ -273,7 +272,7 @@ export function syncRoute() {
     }
     if (route.tab === "settings") draft.settingsSection = route.settingsSection;
   });
-  if (route.monitorId && !state.detail[route.monitorId]) loadDetail(route.monitorId);
+  if (route.monitorId && !server.detail(route.monitorId).windows) loadDetail(route.monitorId);
   if (route.tab === "system") loadSystem();
   if (route.tab === "settings") {
     loadInstallation();
@@ -327,9 +326,18 @@ export function askConfirm(title: string, body: string, label: string, action: (
     if (!active.dataset.key) active.setAttribute("data-key", "confirm-return");
     confirmReturn = active.dataset.key || "confirm-return";
   }
+  const op = captureSessionOp();
   update((draft) => {
     draft.confirmReturn = confirmReturn;
-    draft.confirm = { title: title, body: body, label: label, action: action };
+    draft.confirm = {
+      title: title,
+      body: body,
+      label: label,
+      action: () => {
+        if (!sessionOpCurrent(op)) return;
+        action();
+      },
+    };
   });
 }
 
@@ -368,39 +376,6 @@ export function signOut(reason?: string) {
   clearMessageTimer();
 }
 
-export { mark } from "./evidence";
-
-/* Reads one source. A request that cannot be made is a failed read of
-     that source, not a failure of the whole refresh. */
-export async function read(
-  name: keyof OperatorState["evidence"],
-  path: string,
-  keep: (data: JsonObject) => boolean | void,
-) {
-  const op = captureSessionOp();
-  let result;
-  try {
-    result = await api(path, { token: op.token, signal: op.signal });
-  } catch {
-    result = { ok: false, status: 0, data: {}, invalid: false };
-  }
-  if (!opCurrent(op)) return result;
-  if (!result.ok) {
-    mark(name, false);
-    return result;
-  }
-  const kept = keep(result.data);
-  mark(name, kept !== false);
-  return result;
-}
-
-/* Nothing was read in this cycle, so nothing that is held is current. */
-export function markAllFailed() {
-  for (const name of Object.keys(SOURCES) as Array<keyof OperatorState["evidence"]>) {
-    if (server.evidence()[name].tried || name === "overview") mark(name, false);
-  }
-}
-
 async function readQuery<T>(
   op: SessionOp,
   key: readonly unknown[],
@@ -428,13 +403,25 @@ export async function refresh(withDaily?: boolean) {
   const token = op.token;
   try {
     let held: Overview | null = null;
+    const dailyHeld = Boolean(queryClient.getQueryData(operatorKeys.overview(sessionId, true)));
+    const wantDaily =
+      Boolean(withDaily) ||
+      !dailyHeld ||
+      (state.refreshes > 0 && state.refreshes % DAILY_EVERY === 0);
     try {
-      await queryClient.invalidateQueries({ queryKey: ["operator", sessionId] });
       held = (await queryClient.fetchQuery({
-        queryKey: operatorKeys.overview(sessionId, true),
-        queryFn: ({ signal }) => fetchOverview(token, true, signal),
+        queryKey: operatorKeys.overview(sessionId, false),
+        queryFn: ({ signal }) => fetchOverview(token, false, signal),
         staleTime: 0,
       })) as Overview;
+      if (!opCurrent(op)) return;
+      if (wantDaily) {
+        await queryClient.fetchQuery({
+          queryKey: operatorKeys.overview(sessionId, true),
+          queryFn: ({ signal }) => fetchOverview(token, true, signal),
+          staleTime: 0,
+        });
+      }
     } catch (error) {
       if (!opCurrent(op)) return;
       if (error instanceof OperatorAuthError && error.status === 401) {
@@ -482,18 +469,22 @@ export async function refresh(withDaily?: boolean) {
            reads it on Settings and otherwise only until it is held. */
       if (!opCurrent(op)) return;
       if (state.tab === "settings" || state.manage.dirty || !server.evidence().catalog.ok) {
-        await loadManage();
+        await loadManage(op);
       }
+      if (!opCurrent(op)) return;
       /* A page opened on Settings asked for these before the token was
            known to be the operator's, so the refresh asks again. */
-      if (state.tab === "settings") await loadInstallation();
+      if (state.tab === "settings") await loadInstallation(op);
+      if (!opCurrent(op)) return;
       if (state.tab === "settings" && state.settingsSection === "alerts") {
         /* The saved routes show at once. Each project fills in as it answers. */
-        await loadAlertReadiness();
+        await loadAlertReadiness(op);
       }
-      if (state.tab === "system") await loadSystem(true);
+      if (!opCurrent(op)) return;
+      if (state.tab === "system") await loadSystem(true, op);
     }
-    if (withDaily) Object.keys(state.expanded).forEach((id) => loadDetail(id));
+    if (!opCurrent(op)) return;
+    if (withDaily) Object.keys(state.expanded).forEach((id) => loadDetail(id, undefined, op));
   } catch (error) {
     if (!opCurrent(op)) return;
     if (error instanceof OperatorAuthError && error.status === 401) {
@@ -515,24 +506,25 @@ export async function refresh(withDaily?: boolean) {
   }
 }
 
-export async function loadDetail(id: string, before?: number) {
-  const held = state.detail[id];
-  if (!held) {
+export async function loadDetail(id: string, before?: number, held?: SessionOp) {
+  const previous = state.detail[id];
+  if (!previous) {
     update((draft) => {
-      draft.detail[id] = { loading: true };
+      draft.detail[id] = { loading: true, pages: [] };
     });
   }
   const older = Boolean(before);
   const failed = () => {
     if (older) return;
     update((draft) => {
-      const previous = draft.detail[id] || {};
-      draft.detail[id] = previous.windows
-        ? Object.assign({}, previous, { stale: true })
-        : { error: "The history could not be loaded." };
+      const current = draft.detail[id] || {};
+      draft.detail[id] = server.detail(id).windows
+        ? Object.assign({}, current, { loading: false, stale: true })
+        : { error: "The history could not be loaded.", pages: [] };
     });
   };
-  const op = captureSessionOp();
+  const op = held || captureSessionOp();
+  if (!opCurrent(op)) return;
   try {
     const [uptime, history] = await Promise.all([
       older
@@ -551,13 +543,12 @@ export async function loadDetail(id: string, before?: number) {
     if (!opCurrent(op)) return;
     if (history && (older || uptime)) {
       update((draft) => {
-        const previous = draft.detail[id] || {};
+        const current = draft.detail[id] || {};
+        const pages = older ? [...(current.pages || []), before as number] : [];
         draft.detail[id] = {
-          windows: older ? previous.windows : (uptime?.windows as MonitorDetail["windows"]),
-          checks: older ? (previous.checks || []).concat(history.checks) : history.checks,
-          days: older ? previous.days : (uptime?.days as MonitorDetail["days"]),
-          nextBefore: typeof history.nextBefore === "number" ? history.nextBefore : null,
-          loadedAt: older ? previous.loadedAt : Date.now(),
+          loading: false,
+          pages,
+          loadedAt: older ? current.loadedAt : Date.now(),
         };
       });
     } else failed();
@@ -573,11 +564,12 @@ export async function loadDetail(id: string, before?: number) {
 
 /* Transport health and heartbeat diagnostics are two reads. One can fail
      while the other is current. */
-export async function loadSystem(_quiet?: boolean) {
+export async function loadSystem(_quiet?: boolean, held?: SessionOp) {
   if (!state.token || !state.operator || state.systemLoading) return;
-  const op = captureSessionOp();
-  const generation = currentGeneration();
-  const session = currentSession();
+  const op = held || captureSessionOp();
+  if (!opCurrent(op)) return;
+  const generation = op.generation;
+  const session = op.session;
   update((draft) => {
     draft.systemLoading = true;
   });
@@ -779,9 +771,16 @@ export async function sendTest() {
     });
     if (!opCurrent(op)) return;
     if (expireSession(op, result.status, result.data.error)) return;
-    if (result.status === 202) {
+    if (result.ok && result.status === 202) {
       update((draft) => {
         draft.test.result = testOutcome(result.data.alertId, result.data.deliveryState);
+      });
+    } else if (result.invalid) {
+      update((draft) => {
+        draft.test.result = [
+          "bad",
+          "The test alert may already have been stored. The acknowledgement could not be read.",
+        ];
       });
     } else if (result.status === 429) {
       update((draft) => {
@@ -846,6 +845,12 @@ export function startOperator() {
   const onVisible = () => {
     if (!document.hidden && state.token) refresh(false);
   };
+  const onFocus = () => {
+    if (state.token) refresh(false);
+  };
+  const onOnline = () => {
+    if (state.token) refresh(false);
+  };
   const onKey = (event: KeyboardEvent) => {
     if (!state.token || state.busy || state.confirm) return;
     if (event.key !== "r" && event.key !== "R") return;
@@ -858,6 +863,8 @@ export function startOperator() {
   globalThis.addEventListener("hashchange", onHash);
   globalThis.addEventListener("resize", onResize);
   document.addEventListener("visibilitychange", onVisible);
+  globalThis.addEventListener("focus", onFocus);
+  globalThis.addEventListener("online", onOnline);
   document.addEventListener("keydown", onKey);
   refresh(true);
   const status = new AbortController();
@@ -886,6 +893,8 @@ export function startOperator() {
     globalThis.removeEventListener("hashchange", onHash);
     globalThis.removeEventListener("resize", onResize);
     document.removeEventListener("visibilitychange", onVisible);
+    globalThis.removeEventListener("focus", onFocus);
+    globalThis.removeEventListener("online", onOnline);
     document.removeEventListener("keydown", onKey);
   };
 }

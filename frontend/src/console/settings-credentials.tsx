@@ -53,7 +53,7 @@ export function credentialsCard() {
         Secrets are sealed on the server and are never sent to this page. Only ids, purposes and
         public keys are listed.
       </p>,
-      !state.manage.credentialsKnown && rows.length === 0 ? (
+      !server.credentialsHeld() && rows.length === 0 ? (
         <p className="empty">
           {ev("catalog") === "loading"
             ? "Reading credentials\u2026"

@@ -85,12 +85,23 @@ export function overview(): Overview | null {
   const session = sessionKey();
   const daily = cached<OverviewBody>(operatorKeys.overview(session, true));
   const plain = cached<OverviewBody>(operatorKeys.overview(session, false));
-  const dailyAt =
-    queryClient.getQueryState(operatorKeys.overview(session, true))?.dataUpdatedAt || 0;
-  const plainAt =
-    queryClient.getQueryState(operatorKeys.overview(session, false))?.dataUpdatedAt || 0;
-  const chosen = dailyAt >= plainAt ? daily || plain : plain || daily;
-  return (chosen as Overview | undefined) || null;
+  if (!plain && !daily) return null;
+  if (!plain) return daily as Overview;
+  if (!daily) return plain as Overview;
+  const dailyById = new Map((daily.monitors || []).map((monitor) => [monitor.id, monitor]));
+  return {
+    ...(plain as Overview),
+    firstDay: daily.firstDay ?? plain.firstDay,
+    monitors: (plain.monitors || []).map((monitor) => {
+      const held = dailyById.get(monitor.id);
+      if (!held) return monitor as Overview["monitors"][number];
+      return {
+        ...(monitor as Overview["monitors"][number]),
+        uptime: held.uptime ?? monitor.uptime,
+        dailyUptime: held.dailyUptime ?? monitor.dailyUptime,
+      };
+    }),
+  };
 }
 
 export function openIncidents(): Incident[] {
@@ -142,11 +153,34 @@ export function manageLayer(): CatalogLayer | null {
   return catalogLayer() || ui.manage.layer;
 }
 
+let parsedCatalog: {
+  session: string;
+  revision: number | null;
+  document: string | null;
+  layer: CatalogLayer | null;
+} | null = null;
+
 export function catalogLayer(): CatalogLayer | null {
+  const session = sessionKey();
   const body = catalog();
   if (!body) return null;
+  if (
+    parsedCatalog &&
+    parsedCatalog.session === session &&
+    parsedCatalog.revision === body.revision &&
+    parsedCatalog.document === body.document
+  ) {
+    return parsedCatalog.layer;
+  }
   const layer = readCatalogLayer(body.revision, body.document);
-  return layer.kind === "present" ? (layer.document as CatalogLayer) : null;
+  const parsed = layer.kind === "present" ? (layer.document as CatalogLayer) : null;
+  parsedCatalog = {
+    session,
+    revision: body.revision,
+    document: body.document,
+    layer: parsed,
+  };
+  return parsed;
 }
 
 export function catalogRevision(): number | null {
@@ -196,19 +230,39 @@ export function firstDay(): number {
 }
 
 export function detail(monitorId: string): MonitorDetail {
-  const held = currentState().detail[monitorId];
-  if (held) return held;
-  const uptime = cached<UptimeBody>(operatorKeys.uptime(sessionKey(), monitorId));
-  const history = cached<HistoryBody>(operatorKeys.history(sessionKey(), monitorId));
-  if (!uptime && !history) return { loading: true };
+  const session = sessionKey();
+  const ui = currentState().detail[monitorId] || {};
+  const uptime = cached<UptimeBody>(operatorKeys.uptime(session, monitorId));
+  const first = cached<HistoryBody>(operatorKeys.history(session, monitorId));
+  if (!uptime && !first) {
+    if (ui.error) return { error: ui.error };
+    return { loading: ui.loading !== false };
+  }
+  const checks = [...(first?.checks || [])];
+  let nextBefore = typeof first?.nextBefore === "number" ? first.nextBefore : null;
+  for (const before of ui.pages || []) {
+    const page = cached<HistoryBody>(operatorKeys.history(session, monitorId, before));
+    if (!page) break;
+    checks.push(...(page.checks || []));
+    nextBefore = typeof page.nextBefore === "number" ? page.nextBefore : null;
+  }
+  const historyState = queryClient.getQueryState(operatorKeys.history(session, monitorId));
+  const uptimeState = queryClient.getQueryState(operatorKeys.uptime(session, monitorId));
+  const failed = historyState?.status === "error" || uptimeState?.status === "error";
   return {
     windows: uptime?.windows as MonitorDetail["windows"],
     days: uptime?.days as MonitorDetail["days"],
-    checks: history?.checks,
-    nextBefore: typeof history?.nextBefore === "number" ? history.nextBefore : null,
-    loadedAt: queryClient.getQueryState(operatorKeys.history(sessionKey(), monitorId))
-      ?.dataUpdatedAt,
+    checks,
+    nextBefore,
+    pages: ui.pages,
+    loadedAt: historyState?.dataUpdatedAt || uptimeState?.dataUpdatedAt,
+    stale: Boolean(failed && (uptime || first)),
+    error: !uptime && !first && failed ? "The history could not be loaded." : undefined,
   };
+}
+
+export function credentialsHeld(): boolean {
+  return queryEvidence(operatorKeys.credentials(sessionKey())).ok;
 }
 
 function catalogEvidence(session: string): Evidence {

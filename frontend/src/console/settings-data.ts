@@ -12,8 +12,7 @@ import {
 import { queryClient } from "../query/client";
 import { operatorKeys } from "../query/keys";
 import { currentGeneration, currentSession, state, update } from "./operator";
-import { captureSessionOp, sessionOpCurrent } from "./session-op";
-import { mark } from "./evidence";
+import { captureSessionOp, sessionOpCurrent, type SessionOp } from "./session-op";
 import { signOut } from "./store";
 import * as server from "../query/server";
 
@@ -54,12 +53,13 @@ export function alertProjects() {
 /* The catalog, its revisions and the credential list. A failed read keeps
      what is held and marks it, so a route is never shown as absent because
      a request failed. */
-export async function loadManage() {
-  const op = captureSessionOp();
-  const generation = currentGeneration();
-  const session = currentSession();
+export async function loadManage(held?: SessionOp) {
+  const op = held || captureSessionOp();
+  if (!sessionOpCurrent(op)) return;
+  const generation = op.generation;
+  const session = op.session;
   try {
-    const [catalog, revisions, credentials] = await Promise.all([
+    const [catalog] = await Promise.all([
       queryClient.fetchQuery({
         queryKey: operatorKeys.catalog(session),
         queryFn: ({ signal }) => fetchCatalog(op.token, signal),
@@ -82,63 +82,50 @@ export async function loadManage() {
          collections is not an empty catalog. */
     let layer: ManageState["layer"] = null;
     const catalogLayer = readCatalogLayer(catalog.revision, catalog.document);
-    const documentOk = catalogLayer.kind !== "malformed";
-    if (catalogLayer.kind === "present") layer = catalogLayer.document as ManageState["layer"];
-    if (!documentOk) {
-      mark("catalog", false);
+    if (catalogLayer.kind === "malformed") {
       update((draft) => {
         draft.manage.error = "invalid_response";
       });
-    } else {
-      mark("catalog", true);
-      const latest = typeof catalog.revision === "number" ? catalog.revision : null;
-      update((draft) => {
-        draft.manage.catalogKnown = true;
-        draft.manage.observedRevision = latest;
-        draft.manage.observedLayer = layer;
-        draft.manage.error = "";
-        if (draft.manage.conflict && draft.manage.conflict.reviewedRevision !== latest) {
-          draft.manage.conflict = {
-            ...draft.manage.conflict,
-            observedRevision: latest,
-            stale: true,
-          };
-          draft.manage.note =
-            "The catalog changed again while the overwrite confirmation was open. Review the newly observed revision before overwriting.";
-          draft.manage.noteKind = "bad";
-        }
-        const holding =
-          draft.manage.dirty || draft.settingsFormOpen || Boolean(draft.manage.editingRoute);
-        /* An open or dirty form keeps its base revision. Polling may
-           observe a newer catalog, but it must not advance the revision
-           the pending write will send. */
-        if (!holding) {
-          draft.manage.revision = latest;
-          draft.manage.baseRevision = latest;
-          draft.manage.layer = layer;
-          draft.manage.catalogChanged = false;
-        } else {
-          if (draft.manage.baseRevision == null) draft.manage.baseRevision = draft.manage.revision;
-          if (!draft.manage.layer) draft.manage.layer = layer;
-          draft.manage.catalogChanged =
-            draft.manage.baseRevision !== latest || draft.manage.revision !== latest;
-        }
-        draft.manage.revisions = revisions.revisions;
-        draft.manage.credentialsKnown = true;
-        draft.manage.credentials = credentials.credentials;
-      });
+      return;
     }
-    if (!documentOk) {
-      update((draft) => {
-        draft.manage.revisions = revisions.revisions;
-        draft.manage.credentialsKnown = true;
-        draft.manage.credentials = credentials.credentials;
-      });
-    }
+    if (catalogLayer.kind === "present") layer = catalogLayer.document as ManageState["layer"];
+    const latest = typeof catalog.revision === "number" ? catalog.revision : null;
+    update((draft) => {
+      draft.manage.catalogKnown = true;
+      draft.manage.observedRevision = latest;
+      draft.manage.observedLayer = layer;
+      draft.manage.error = "";
+      if (draft.manage.conflict && draft.manage.conflict.reviewedRevision !== latest) {
+        draft.manage.conflict = {
+          ...draft.manage.conflict,
+          observedRevision: latest,
+          stale: true,
+        };
+        draft.manage.note =
+          "The catalog changed again while the overwrite confirmation was open. Review the newly observed revision before overwriting.";
+        draft.manage.noteKind = "bad";
+      }
+      const holding =
+        draft.manage.dirty || draft.settingsFormOpen || Boolean(draft.manage.editingRoute);
+      /* An open or dirty form keeps its base revision. Polling may
+         observe a newer catalog, but it must not advance the revision
+         the pending write will send. */
+      if (!holding) {
+        draft.manage.revision = latest;
+        draft.manage.baseRevision = latest;
+        draft.manage.layer = layer;
+        draft.manage.catalogChanged = false;
+      } else {
+        if (draft.manage.baseRevision == null) draft.manage.baseRevision = draft.manage.revision;
+        if (!draft.manage.layer) draft.manage.layer = layer;
+        draft.manage.catalogChanged =
+          draft.manage.baseRevision !== latest || draft.manage.revision !== latest;
+      }
+      draft.manage.credentialsKnown = true;
+    });
   } catch (error) {
     if (!stillCurrent(generation, session) || !sessionOpCurrent(op)) return;
     if (expireIfUnauthorized(op, error)) return;
-    mark("catalog", false);
     update((draft) => {
       draft.manage.credentialsKnown = false;
       draft.manage.error = error instanceof OperatorReadError ? error.code : "catalog_unavailable";
@@ -148,13 +135,14 @@ export async function loadManage() {
 
 /* One onboarding read per project, four at a time. Each project keeps its
      own evidence, so one slow or failed project does not decide the others. */
-export async function loadAlertReadiness() {
+export async function loadAlertReadiness(held?: SessionOp) {
   if (!state.token || !state.operator || state.readinessLoading) return;
   const projects = alertProjects();
   if (projects.length === 0) return;
-  const op = captureSessionOp();
-  const generation = currentGeneration();
-  const session = currentSession();
+  const op = held || captureSessionOp();
+  if (!sessionOpCurrent(op)) return;
+  const generation = op.generation;
+  const session = op.session;
   update((draft) => {
     draft.readinessLoading = true;
   });
@@ -188,11 +176,12 @@ export async function loadAlertReadiness() {
   }
 }
 
-export async function loadInstallation() {
+export async function loadInstallation(held?: SessionOp) {
   if (!state.token || !state.operator || state.installationLoading) return;
-  const op = captureSessionOp();
-  const generation = currentGeneration();
-  const session = currentSession();
+  const op = held || captureSessionOp();
+  if (!sessionOpCurrent(op)) return;
+  const generation = op.generation;
+  const session = op.session;
   update((draft) => {
     draft.installationLoading = true;
   });
@@ -203,14 +192,12 @@ export async function loadInstallation() {
       staleTime: 0,
     });
     if (!stillCurrent(generation, session) || !sessionOpCurrent(op)) return;
-    mark("installation", true);
     update((draft) => {
       draft.installationError = "";
     });
   } catch (error) {
     if (!stillCurrent(generation, session) || !sessionOpCurrent(op)) return;
     if (expireIfUnauthorized(op, error)) return;
-    mark("installation", false);
     update((draft) => {
       draft.installationError =
         error instanceof OperatorReadError || error instanceof OperatorAuthError

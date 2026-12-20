@@ -1,4 +1,5 @@
 import { api } from "../api/client";
+import { readCatalogLayer } from "../api/contracts";
 import {
   catalogSchema,
   credentialsSchema,
@@ -112,7 +113,13 @@ export async function fetchDeliveries(
 }
 
 export async function fetchCatalog(token: string, signal?: AbortSignal): Promise<CatalogBody> {
-  return parseOrThrow(catalogSchema, await readJson("/v1/operator/catalog", token, signal));
+  const body = parseOrThrow<CatalogBody>(
+    catalogSchema,
+    await readJson("/v1/operator/catalog", token, signal),
+  );
+  const layer = readCatalogLayer(body.revision, body.document);
+  if (layer.kind === "malformed") throw new OperatorReadError(200, "invalid_response");
+  return body;
 }
 
 export async function fetchRevisions(token: string, signal?: AbortSignal): Promise<RevisionsBody> {

@@ -373,7 +373,7 @@ export function maintenanceView(monitor: Monitor) {
 
 export function historyView(monitor: Monitor, now: number) {
   const id = monitor.id;
-  const detail = state.detail[id] || { loading: true };
+  const detail = server.detail(id);
   if (detail.loading)
     return (
       <p className="muted span" role="status">
@@ -385,9 +385,6 @@ export function historyView(monitor: Monitor, now: number) {
       <p className="muted span">
         {detail.error + " "}
         {textLink("Try again", () => {
-          update((draft) => {
-            delete draft.detail[id];
-          });
           loadDetail(id);
         })}
       </p>

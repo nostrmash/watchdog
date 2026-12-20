@@ -158,6 +158,7 @@ export type MonitorDetail = {
   days?: Array<{ dayStart?: number; day?: number; checks?: number; uptime?: number }>;
   nextBefore?: number | null;
   loadedAt?: number;
+  pages?: number[];
 };
 
 export type CatalogLayer = {
@@ -177,6 +178,7 @@ export type CatalogConflict = {
   reviewedRevision: number | null;
   session: string;
   stale: boolean;
+  after?: (data: Record<string, unknown>) => void;
 };
 
 export type ManageState = {

@@ -56,10 +56,16 @@ export function useOperatorServer() {
   useQueries({
     queries: [
       {
+        queryKey: operatorKeys.overview(session, false),
+        queryFn: ({ signal }) => fetchOverview(token, false, signal),
+        enabled,
+        staleTime: 15_000,
+      },
+      {
         queryKey: operatorKeys.overview(session, true),
         queryFn: ({ signal }) => fetchOverview(token, true, signal),
         enabled,
-        staleTime: 15_000,
+        staleTime: 10 * 60_000,
       },
       {
         queryKey: operatorKeys.incidents(session, "open"),
