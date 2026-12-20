@@ -17,6 +17,10 @@ const {
   transportsSchema,
 } = await import("../frontend/src/api/schemas.ts");
 
+function clone(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
 function assertKeys(value, keys, label) {
   assert.equal(typeof value, "object", label);
   assert.notEqual(value, null, label);
@@ -152,24 +156,24 @@ test("a fixture overview that drops monitors is not valid evidence", () => {
 
 test("matching keys with the wrong types are not healthy evidence", () => {
   const healthy = fixture("healthy").overview;
-  const typed = structuredClone(healthy);
+  const typed = clone(healthy);
   typed.generatedAt = "now";
   typed.monitors[0].status = "healthy";
   typed.monitors[0].stale = "no";
   assert.equal(parseBody(overviewSchema, typed).ok, false);
 
-  const unknown = structuredClone(healthy);
+  const unknown = clone(healthy);
   unknown.monitors[0].status = "all-clear";
   assert.equal(parseBody(overviewSchema, unknown).ok, false);
 
-  const staleComplete = structuredClone(healthy);
+  const staleComplete = clone(healthy);
   const secured = staleComplete.monitors.find((monitor) => monitor.security);
   assert.ok(secured, "healthy fixture includes vendor coverage");
   secured.security.coverage = "complete";
   secured.security.advisoriesStale = true;
   assert.equal(parseBody(overviewSchema, staleComplete).ok, false);
 
-  const delivery = structuredClone({ deliveries: fixture("notifications").deliveries });
+  const delivery = clone({ deliveries: fixture("notifications").deliveries });
   if (delivery.deliveries[0]) {
     delivery.deliveries[0].state = "";
     assert.equal(parseBody(deliveriesSchema, delivery).ok, false);
