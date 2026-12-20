@@ -293,4 +293,54 @@ describe("bulk dismiss isolation", () => {
     });
     expect(state.undoIds).toEqual(["out-1"]);
   });
+
+  it("does not let a bulk dismiss continue under a later session", async () => {
+    beginSession();
+    update((draft) => {
+      draft.token = "token-a";
+      draft.operator = true;
+      draft.failed = [
+        { id: "out-1", state: "failed" },
+        { id: "out-2", state: "failed" },
+      ];
+    });
+    const seen: string[] = [];
+    let release: (() => void) | undefined;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        seen.push(String((init?.headers as Headers | undefined)?.get?.("authorization") || ""));
+        if (String(path).indexOf("/out-1/ack") !== -1) {
+          await pending;
+          return jsonResponse(200, { id: "out-1", acknowledged: true });
+        }
+        return jsonResponse(200, { id: "out-2", acknowledged: true });
+      }),
+    );
+    dismissSelected(["out-1", "out-2"]);
+    const confirm = state.confirm;
+    expect(confirm).toBeTruthy();
+    const running = Promise.resolve(confirm?.action());
+    await vi.waitFor(() => {
+      expect(seen.length).toBeGreaterThan(0);
+    });
+    signOut();
+    beginSession();
+    update((draft) => {
+      draft.token = "token-b";
+      draft.operator = true;
+      draft.undoIds = [];
+      draft.message = null;
+    });
+    release?.();
+    await running;
+    expect(seen.every((value) => value === "Bearer token-a" || value === "")).toBe(true);
+    expect(seen.some((value) => value === "Bearer token-b")).toBe(false);
+    expect(state.token).toBe("token-b");
+    expect(state.undoIds).toEqual([]);
+    expect(state.message).toBeNull();
+  });
 });

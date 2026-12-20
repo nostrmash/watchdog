@@ -41,7 +41,7 @@ function pushChanged(
   rows.push([field, left, right]);
 }
 
-function conflictRows() {
+export function conflictRows() {
   const conflict = state.manage.conflict;
   if (!conflict) return [];
   const body = conflict.body || {};
@@ -67,12 +67,20 @@ function conflictRows() {
     pushChanged(rows, "Name", body.name, storedMonitor?.name);
     pushChanged(rows, "Project", body.project, storedMonitor?.project || storedMonitor?.projectId);
     pushChanged(rows, "Kind", body.kind, storedMonitor?.kind);
-    pushChanged(
-      rows,
-      "Target",
-      body.url || body.address,
-      storedMonitor?.url || storedMonitor?.address,
-    );
+    pushChanged(rows, "URL", body.url, storedMonitor?.url);
+    pushChanged(rows, "Address", body.address, storedMonitor?.address);
+    pushChanged(rows, "Predicate", body.predicate, storedMonitor?.predicate);
+    pushChanged(rows, "Predicate equals", body.predicateEquals, storedMonitor?.predicateEquals);
+    pushChanged(rows, "Body contains", body.bodyContains, storedMonitor?.bodyContains);
+    pushChanged(rows, "Expected status", body.expectedStatus, storedMonitor?.expectedStatus);
+    pushChanged(rows, "Max latency", body.maxLatencyMs, storedMonitor?.maxLatencyMs);
+    pushChanged(rows, "Record type", body.recordType, storedMonitor?.recordType);
+    pushChanged(rows, "Expected", body.expected, storedMonitor?.expected);
+    pushChanged(rows, "Warn days", body.warnDays, storedMonitor?.warnDays);
+    pushChanged(rows, "SHA-256", body.sha256, storedMonitor?.sha256);
+    pushChanged(rows, "Routing profile", body.routingProfile, storedMonitor?.routingProfile);
+    pushChanged(rows, "Hub name", body.hubName, storedMonitor?.hubName);
+    pushChanged(rows, "Hub region", body.hubRegion, storedMonitor?.hubRegion);
     pushChanged(rows, "Interval", body.intervalSeconds, storedMonitor?.intervalSeconds);
     pushChanged(rows, "Failure threshold", body.failureThreshold, storedMonitor?.failureThreshold);
     pushChanged(
@@ -83,8 +91,9 @@ function conflictRows() {
     );
     pushChanged(rows, "Severity", body.severity, storedMonitor?.severity);
     pushChanged(rows, "Public", body.public, storedMonitor?.public);
-    pushChanged(rows, "Expected status", body.expectedStatus, storedMonitor?.expectedStatus);
-    pushChanged(rows, "Secret", body.secret, storedMonitor ? "stored" : "");
+    if (body.secret) {
+      rows.push(["Secret", "Hidden", storedMonitor ? "stored" : "—"]);
+    }
     return rows;
   }
   if (conflict.path.endsWith("/projects/rename")) {
@@ -97,15 +106,23 @@ function conflictRows() {
     pushChanged(rows, "Recipient", body.recipient, storedRoute?.recipient);
     pushChanged(rows, "Conversation", body.conversation, storedRoute?.conversation);
     pushChanged(rows, "Group name", body.groupName, storedRoute?.groupName);
-    pushChanged(rows, "Webhook", body.webhookUrl, storedRoute?.webhookUrl);
-    pushChanged(rows, "Telegram chat", body.telegramChat, storedRoute?.telegramChat);
     pushChanged(
       rows,
-      "Telegram credential",
-      body.telegramCredential,
-      storedRoute?.telegramCredential,
+      "Webhook",
+      body.webhookUrl ? "Hidden" : "",
+      storedRoute?.webhookUrl ? "stored" : "",
     );
-    pushChanged(rows, "Email credential", body.emailCredential, storedRoute?.emailCredential);
+    pushChanged(rows, "Telegram chat", body.telegramChat, storedRoute?.telegramChat);
+    if (body.telegramCredential) {
+      rows.push([
+        "Telegram credential",
+        "Hidden",
+        storedRoute?.telegramCredential ? "stored" : "—",
+      ]);
+    }
+    if (body.emailCredential) {
+      rows.push(["Email credential", "Hidden", storedRoute?.emailCredential ? "stored" : "—"]);
+    }
     pushChanged(rows, "Email recipients", body.emailRecipients, storedRoute?.emailRecipients);
     return rows;
   }

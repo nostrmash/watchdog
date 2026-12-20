@@ -6,6 +6,7 @@ import {
   manageChange,
   operatorWrite,
 } from "./settings-actions";
+import { conflictRows } from "./settings-fields";
 import { currentSession } from "./operator";
 import { loadManage } from "./settings-data";
 
@@ -259,5 +260,80 @@ describe("configuration concurrency", () => {
     await vi.waitFor(() => {
       expect(posts).toEqual([{ expectedRevision: 5 }]);
     });
+  });
+
+  it("compares every changed monitor field and hides secrets", () => {
+    beginSession();
+    update((draft) => {
+      draft.token = "operator-token";
+      draft.manage.observedLayer = {
+        projects: [{ id: "orders", name: "Orders" }],
+        monitors: [
+          {
+            id: "orders-web",
+            name: "Orders web",
+            project: "orders",
+            kind: "http",
+            url: "https://old.example/ready",
+            intervalSeconds: 60,
+            failureThreshold: 2,
+            recoveryThreshold: 2,
+            severity: "critical",
+            public: false,
+            expectedStatus: 200,
+            maxLatencyMs: 0,
+            predicate: "/status",
+            predicateEquals: "ok",
+            bodyContains: "ready",
+          },
+        ],
+      };
+      draft.manage.conflict = {
+        path: "/v1/operator/monitors/edit",
+        body: {
+          id: "orders-web",
+          name: "Orders web",
+          project: "orders",
+          kind: "http",
+          url: "https://new.example/ready",
+          intervalSeconds: 120,
+          failureThreshold: 3,
+          recoveryThreshold: 2,
+          severity: "warning",
+          public: true,
+          expectedStatus: 204,
+          maxLatencyMs: 800,
+          predicate: "/health",
+          predicateEquals: "up",
+          bodyContains: "live",
+          secret: "probe-secret",
+        },
+        done: "Monitor saved.",
+        expectedRevision: 4,
+        observedRevision: 5,
+        reviewedRevision: 5,
+        session: currentSession(),
+        stale: false,
+      };
+    });
+    const rows = conflictRows();
+    const fields = rows.map((row) => row[0]);
+    expect(fields).toEqual(
+      expect.arrayContaining([
+        "URL",
+        "Interval",
+        "Failure threshold",
+        "Severity",
+        "Public",
+        "Expected status",
+        "Max latency",
+        "Predicate",
+        "Predicate equals",
+        "Body contains",
+        "Secret",
+      ]),
+    );
+    expect(rows.find((row) => row[0] === "Secret")).toEqual(["Secret", "Hidden", "stored"]);
+    expect(rows.find((row) => row[0] === "URL")?.[1]).toBe("https://new.example/ready");
   });
 });
