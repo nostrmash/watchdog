@@ -2,3 +2,10 @@ allowBuilds:
   esbuild: true
   sharp: true
   workerd: true
+# Parent ranges still resolve vulnerable nested releases. These overrides
+# stay on the patched compatible line until ESLint and Miniflare publish
+# the same versions themselves.
+overrides:
+  cross-spawn: 7.1.2
+  minimatch: 11.0.19
+  ws: 8.23.4

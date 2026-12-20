@@ -3,7 +3,10 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "wrangler": "^4.166.0",
-    "ws": "^8.23.0"
+    "wrangler": "^4.176.0",
+    "ws": "8.23.4"
+  },
+  "overrides": {
+    "ws": "8.23.4"
   }
 }
