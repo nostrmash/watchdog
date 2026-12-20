@@ -165,7 +165,10 @@ export function availabilityOf(monitor: MonitorEvidence | null | undefined) {
     return { kind: "warn", label: "Misconfigured", key: "misconfigured" };
   }
   if (monitor.status === "healthy") return { kind: "ok", label: "Healthy", key: "healthy" };
-  return { kind: "", label: "Unknown", key: "unknown" };
+  if (monitor.status === "unknown" || !monitor.status) {
+    return { kind: "", label: "Unknown", key: "unknown" };
+  }
+  return { kind: "warn", label: "Unrecognized", key: "unrecognized" };
 }
 
 export function coverageOf(security: SecurityEvidence | null | undefined) {
@@ -805,6 +808,7 @@ export function outboxLabel(state: string | null | undefined): string {
   if (state === "retrying") return "Retrying";
   if (state === "failed" || state === "dead_letter") return "Failed";
   if (state === "dismissed") return "Dismissed";
+  if (state === "uncertain") return "Uncertain";
   return state ? state.replace(/_/g, " ") : "Unknown";
 }
 
@@ -851,12 +855,24 @@ export function deliveryStage(state: string | null | undefined, message?: string
   };
 }
 
+export function knownDeliveryState(state: string | null | undefined): boolean {
+  return (
+    state === "queued" ||
+    state === "relay_accepted" ||
+    state === "retrying" ||
+    state === "failed" ||
+    state === "dead_letter" ||
+    state === "dismissed"
+  );
+}
+
 export function deliveryKind(state: string | null | undefined): string {
   /* An alert still on its way is a warning. One that was given up is a failure. */
   if (state === "retrying" || state === "queued") return "warn";
   if (state === "failed" || state === "dead_letter") return "bad";
   if (state === "relay_accepted") return "info";
   if (state === "dismissed") return "plain";
+  if (state === "uncertain" || !state || state === "unknown") return "warn";
   return "warn";
 }
 
@@ -898,6 +914,83 @@ export function deliveryOrigin(
   };
 }
 
+export type DeliveryEvidenceInput = {
+  attempts: Evidence;
+  failures: Evidence;
+  dismissed: Evidence;
+  rows?: DeliveryRow[];
+  failed?: Array<DeliveryRow & { lastError?: string | null }>;
+  dismissedRows?: Array<DeliveryRow & { lastError?: string | null }>;
+};
+
+/* Current active failures win over a stale dismissal list. A stale source
+   cannot hide a restored failure, and contradictory current sources stay
+   visibly uncertain instead of being merged into a guessed state. */
+export function reconcileDeliveryEvidence(input: DeliveryEvidenceInput) {
+  const attempts = evidenceState(input.attempts);
+  const failures = evidenceState(input.failures);
+  const dismissedState = evidenceState(input.dismissed);
+  const failedNow = new Set((input.failed || []).map((row) => row.id).filter(Boolean) as string[]);
+  const dismissedNow = new Set(
+    (input.dismissedRows || []).map((row) => row.id).filter(Boolean) as string[],
+  );
+  const uncertain: string[] = [];
+  if (failures !== "current" || dismissedState !== "current" || attempts !== "current") {
+    uncertain.push("One or more delivery sources are not current.");
+  }
+  const sourceRows = [...(input.rows || [])];
+  for (const alert of input.failed || []) {
+    if (alert.id && !sourceRows.some((row) => row.id === alert.id)) sourceRows.push(alert);
+  }
+  for (const alert of input.dismissedRows || []) {
+    if (alert.id && !sourceRows.some((row) => row.id === alert.id)) sourceRows.push(alert);
+  }
+  const rows = sourceRows.map((row) => {
+    const id = row.id || "";
+    const active = failures === "current" && failedNow.has(id);
+    const dismissed = dismissedState === "current" && dismissedNow.has(id);
+    if (attempts === "current" && (row.state === "retrying" || row.state === "queued")) {
+      if (active || dismissed) {
+        uncertain.push(
+          id + " is queued or retrying while a terminal failure record is also current.",
+        );
+        return { id, state: "uncertain", uncertain: true };
+      }
+      return { id, state: row.state, uncertain: false };
+    }
+    if (active && dismissed) {
+      uncertain.push(id + " is listed as both an active failure and a dismissal.");
+      return { id, state: "uncertain", uncertain: true };
+    }
+    if (active) return { id, state: "failed", uncertain: false };
+    if (dismissed) return { id, state: "dismissed", uncertain: false };
+    if (row.dismissedAt && dismissedState !== "current") {
+      uncertain.push(id + " has a dismissal timestamp from incomplete evidence.");
+      return { id, state: "uncertain", uncertain: true };
+    }
+    if (dismissedState !== "current" && dismissedNow.has(id) && failures === "current") {
+      return { id, state: "uncertain", uncertain: true };
+    }
+    const known = Boolean(row.state && knownDeliveryState(row.state));
+    if (row.state && !known) {
+      uncertain.push(id + " has an unrecognized delivery state.");
+      return { id, state: "uncertain", uncertain: true };
+    }
+    return {
+      id,
+      state: row.state || "unknown",
+      uncertain: false,
+    };
+  });
+  return {
+    rows,
+    uncertain: uncertain.length > 0,
+    notes: uncertain,
+    failedNow,
+    dismissedNow,
+  };
+}
+
 /* The delivery line of the posture panel. Attempt history and failure
      totals are two reads. The line is green only when both are current and
      both are clear. */
@@ -905,22 +998,42 @@ export function deliveryPosture(
   input: {
     attempts: Evidence;
     failures: Evidence;
+    dismissed?: Evidence;
     rows?: DeliveryRow[];
-    failed?: unknown[];
+    failed?: Array<DeliveryRow & { lastError?: string | null }>;
+    dismissedRows?: Array<DeliveryRow & { lastError?: string | null }>;
     failedCounts?: { active?: number };
     limit?: number;
   },
   now: number,
 ) {
+  const reconciled = reconcileDeliveryEvidence({
+    attempts: input.attempts,
+    failures: input.failures,
+    dismissed:
+      input.dismissed ||
+      ({
+        tried: true,
+        ok: true,
+        stale: false,
+        failed: false,
+        observedAt: now,
+        error: "",
+      } satisfies Evidence),
+    rows: input.rows,
+    failed: input.failed,
+    dismissedRows: input.dismissedRows,
+  });
   const attempts = evidenceState(input.attempts);
   const failures = evidenceState(input.failures);
-  const rows = Array.isArray(input.rows) ? input.rows : [];
+  const rows = reconciled.rows;
   const active = rows.filter(
     (row) => row && (row.state === "retrying" || row.state === "queued"),
   ).length;
+  const unrecognized = rows.filter((row) => row && row.uncertain).length;
   const counts = input.failedCounts || {};
   const failed = reportedCount((input.failed || []).length, counts.active).total;
-  const capped = Boolean(input.limit) && rows.length >= (input.limit || 0);
+  const capped = Boolean(input.limit) && (input.rows || []).length >= (input.limit || 0);
   const attemptsKnown = attempts === "current" || attempts === "stale";
   const failuresKnown = failures === "current" || failures === "stale";
   const knownActive = attemptsKnown ? active : 0;
@@ -973,11 +1086,22 @@ export function deliveryPosture(
           : attempts === failures
             ? "Stale"
             : "Partial";
+  } else if (unrecognized > 0 || reconciled.uncertain) {
+    kind = "warn";
+    label =
+      unrecognized > 0 &&
+      !reconciled.notes.some((note) => /disagree|incomplete|both|queued/.test(note))
+        ? "Unrecognized"
+        : "Uncertain";
+  } else if (capped && knownActive === 0 && knownFailed === 0) {
+    kind = "warn";
+    label = "Uncertain";
   } else {
     kind = "ok";
     label = "Clear";
   }
   const total = knownActive + knownFailed;
+  const uncertainClear = kind === "warn" && (label === "Uncertain" || label === "Unrecognized");
   return {
     state: worst,
     current,
@@ -995,15 +1119,21 @@ export function deliveryPosture(
         ? null
         : total > 0
           ? {
-              text: String(total) + (current ? "" : "?"),
+              text: String(total) + (current && !uncertainClear ? "" : "?"),
               kind: knownFailed > 0 ? "bad" : "warn",
               label:
                 countPhrase(total, "delivery problem", "delivery problems") +
-                (current ? "" : ", not current"),
+                (current && !uncertainClear ? "" : ", not current"),
             }
-          : current
+          : current && !uncertainClear
             ? null
-            : { text: "?", kind: "warn", label: "delivery evidence is not current" },
+            : {
+                text: "?",
+                kind: "warn",
+                label: uncertainClear
+                  ? "delivery evidence is uncertain"
+                  : "delivery evidence is not current",
+              },
   };
 }
 

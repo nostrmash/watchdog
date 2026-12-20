@@ -5,7 +5,7 @@ import type {
   ProjectRef,
   SecurityEvidence,
 } from "../model/types";
-import type { JsonObject, OnboardingBody } from "../api/contracts";
+import type { JsonObject } from "../api/contracts";
 
 export type ThemePreference = "light" | "dark" | "system";
 
@@ -158,11 +158,7 @@ export type MonitorDetail = {
   days?: Array<{ dayStart?: number; day?: number; checks?: number; uptime?: number }>;
   nextBefore?: number | null;
   loadedAt?: number;
-};
-
-export type ReadinessSlot = {
-  evidence: Evidence;
-  data: OnboardingBody | null;
+  pages?: number[];
 };
 
 export type CatalogLayer = {
@@ -170,12 +166,29 @@ export type CatalogLayer = {
   monitors?: Monitor[];
   routes?: Record<string, AlertRoute>;
   paused?: string[];
-  removedMonitors?: Array<{ id?: string; name?: string }>;
+  removedMonitors?: string[];
+};
+
+export type CatalogConflict = {
+  path: string;
+  body: Record<string, unknown>;
+  done: string;
+  expectedRevision: number | null;
+  observedRevision: number | null;
+  reviewedRevision: number | null;
+  session: string;
+  stale: boolean;
+  after?: (data: Record<string, unknown>) => void;
 };
 
 export type ManageState = {
   revision: number | null;
+  baseRevision: number | null;
+  observedRevision: number | null;
   layer: CatalogLayer | null;
+  observedLayer: CatalogLayer | null;
+  catalogChanged: boolean;
+  conflict: CatalogConflict | null;
   revisions: JsonObject[];
   credentials: Array<{
     id?: string;
@@ -197,6 +210,7 @@ export type ManageState = {
   rosterTarget?: string;
   editingRoute: string;
   dirty: boolean;
+  catalogKnown: boolean;
   tried?: [string, string] | null;
   trying?: boolean;
 };
@@ -210,6 +224,7 @@ export type ConfirmState = {
 
 export type EvidenceMap = {
   overview: Evidence;
+  daily: Evidence;
   incidents: Evidence;
   closed: Evidence;
   failed: Evidence;
@@ -230,17 +245,6 @@ export type OperatorState = {
   publicStatus: boolean;
   settingsSection: string;
   operator: boolean;
-  overview: Overview | null;
-  daily: Record<string, DailyHold>;
-  firstDay: number;
-  openIncidents: Incident[];
-  openTruncated?: boolean;
-  closedIncidents: Incident[];
-  closedTruncated: boolean;
-  failed: FailedAlert[];
-  dismissed: FailedAlert[];
-  failedCounts: { active: number; dismissed: number };
-  deliveries: Delivery[];
   expanded: Record<string, boolean>;
   detail: Record<string, MonitorDetail>;
   silence: Record<string, number>;
@@ -267,12 +271,9 @@ export type OperatorState = {
   focusReturn?: string;
   undoIds: string[];
   dismissPick: Record<string, boolean>;
-  readiness: Record<string, ReadinessSlot>;
   readinessLoading?: boolean;
   maintenanceNote: Record<string, string>;
-  system: { transports: JsonObject | null; diagnostics: JsonObject | null };
   systemLoading?: boolean;
-  installation: JsonObject | null;
   installationError: string;
   installationLoading?: boolean;
   deliveryFilter: string;

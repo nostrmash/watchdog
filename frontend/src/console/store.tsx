@@ -1,8 +1,8 @@
 import type { JsonObject } from "../api/contracts";
 import { overviewSchema, parseBody } from "../api/schemas";
-import * as L from "../model/model";
 import { TOKEN_KEY, explain } from "../ui/core";
 import { queryClient, resetOperatorQueries } from "../query/client";
+import * as server from "../query/server";
 import {
   fetchDeliveries,
   fetchDiagnostics,
@@ -27,16 +27,10 @@ import {
   update,
 } from "./operator";
 import { freshEvidence, freshManage } from "./operator-state";
-import { mark } from "./evidence";
 import { loadAlertReadiness, loadInstallation, loadManage } from "./settings-data";
-import type {
-  Delivery,
-  FailedAlert,
-  Incident,
-  MonitorDetail,
-  OperatorState,
-  Overview,
-} from "./types";
+import { captureSessionOp, sessionOpCurrent, type SessionOp } from "./session-op";
+import { freshOperatorState } from "./operator-state";
+import type { Overview } from "./types";
 
 export { currentGeneration, currentSession, restoreFocus, state, update };
 export { api } from "./api";
@@ -53,11 +47,46 @@ function clearMessageTimer() {
 function stillCurrent(generation: number, session: string) {
   return generation === currentGeneration() && session === currentSession();
 }
+
+function opCurrent(op: SessionOp) {
+  return sessionOpCurrent(op);
+}
+
+function expireSession(op: SessionOp, status: number, error: unknown) {
+  if (!opCurrent(op)) return true;
+  if (status === 401) {
+    signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
+    return true;
+  }
+  if (status === 503 && error === "not_configured") {
+    signOut("No operator or read token is configured on this server.");
+    return true;
+  }
+  return false;
+}
 export const view = "operator";
 
 export function beginSession() {
+  const token = state.token;
+  const theme = state.theme;
+  const collapsed = state.collapsed;
+  const publicStatus = state.publicStatus;
+  const tab = state.tab;
+  const settingsSection = state.settingsSection;
+  const signingIn = state.signingIn;
   openSession();
   resetOperatorQueries();
+  update((draft) => {
+    Object.assign(draft, freshOperatorState(), {
+      token,
+      theme,
+      collapsed,
+      publicStatus,
+      tab,
+      settingsSection,
+      signingIn,
+    });
+  });
 }
 
 export function bootFailed(text: string) {
@@ -147,6 +176,7 @@ export const SETTINGS_SECTIONS = ["services", "alerts", "credentials", "installa
      failed request marks one source and leaves the others as they are. */
 export const SOURCES = {
   overview: "monitors",
+  daily: "90-day uptime",
   incidents: "open incidents",
   closed: "resolved incidents",
   failed: "delivery failures",
@@ -243,7 +273,7 @@ export function syncRoute() {
     }
     if (route.tab === "settings") draft.settingsSection = route.settingsSection;
   });
-  if (route.monitorId && !state.detail[route.monitorId]) loadDetail(route.monitorId);
+  if (route.monitorId && !server.detail(route.monitorId).windows) loadDetail(route.monitorId);
   if (route.tab === "system") loadSystem();
   if (route.tab === "settings") {
     loadInstallation();
@@ -285,16 +315,30 @@ export function navigate(tab: string, monitorId?: string, filter?: string) {
 }
 
 export function askConfirm(title: string, body: string, label: string, action: () => void) {
-  const active = document.activeElement;
-  const root = document.getElementById("app");
+  const active = typeof document === "undefined" ? null : document.activeElement;
+  const root = typeof document === "undefined" ? null : document.getElementById("app");
   let confirmReturn = "confirm-return";
-  if (active instanceof HTMLElement && root && root.contains(active)) {
+  if (
+    typeof HTMLElement !== "undefined" &&
+    active instanceof HTMLElement &&
+    root &&
+    root.contains(active)
+  ) {
     if (!active.dataset.key) active.setAttribute("data-key", "confirm-return");
     confirmReturn = active.dataset.key || "confirm-return";
   }
+  const op = captureSessionOp();
   update((draft) => {
     draft.confirmReturn = confirmReturn;
-    draft.confirm = { title: title, body: body, label: label, action: action };
+    draft.confirm = {
+      title: title,
+      body: body,
+      label: label,
+      action: () => {
+        if (!sessionOpCurrent(op)) return;
+        action();
+      },
+    };
   });
 }
 
@@ -316,335 +360,253 @@ export function storeToken(token: string) {
 }
 
 export function signOut(reason?: string) {
+  const theme = state.theme;
+  const collapsed = state.collapsed;
+  const publicStatus = state.publicStatus;
   storeToken("");
   endSession();
   resetOperatorQueries();
   update((draft) => {
-    Object.assign(draft, {
-      token: "",
+    Object.assign(draft, freshOperatorState(), {
       signInError: reason || "",
-      bootError: "",
-      signingIn: false,
-      overview: null,
-      daily: {},
-      openIncidents: [],
-      closedIncidents: [],
-      closedTruncated: false,
-      failed: [],
-      dismissed: [],
-      failedCounts: { active: 0, dismissed: 0 },
-      deliveries: [],
-      evidence: freshEvidence(),
-      readiness: {},
-      system: { transports: null, diagnostics: null },
-      installation: null,
-      installationError: "",
-      installationLoading: false,
-      readinessLoading: false,
-      systemLoading: false,
-      busy: false,
-      acting: false,
-      expanded: {},
-      expandedDelivery: {},
-      expandedSecurity: {},
-      dismissPick: {},
-      undoIds: [],
-      detail: {},
-      message: null,
-      refreshes: 0,
-      monitorFilterKind: "all",
-      monitorFilter: "",
-      monitorProject: "",
-      incidentFilter: "all",
-      manage: freshManage(),
-      confirm: null,
+      theme,
+      collapsed,
+      publicStatus,
     });
   });
   clearMessageTimer();
 }
 
-export { mark } from "./evidence";
-
-/* Reads one source. A request that cannot be made is a failed read of
-     that source, not a failure of the whole refresh. */
-export async function read(
-  name: keyof OperatorState["evidence"],
-  path: string,
-  keep: (data: JsonObject) => boolean | void,
-) {
-  let result;
-  try {
-    result = await api(path);
-  } catch {
-    result = { ok: false, status: 0, data: {} };
-  }
-  if (!result.ok) {
-    mark(name, false);
-    return result;
-  }
-  const kept = keep(result.data);
-  mark(name, kept !== false);
-  return result;
-}
-
-/* Nothing was read in this cycle, so nothing that is held is current. */
-export function markAllFailed() {
-  for (const name of Object.keys(SOURCES) as Array<keyof OperatorState["evidence"]>) {
-    if (state.evidence[name].tried || name === "overview") mark(name, false);
-  }
-  update((draft) => {
-    for (const id of Object.keys(draft.readiness)) {
-      const slot = draft.readiness[id];
-      if (!slot) continue;
-      slot.evidence = L.applyEvidence(slot.evidence, { ok: false }, Date.now());
-    }
-  });
-}
-
 async function readQuery<T>(
-  name: keyof OperatorState["evidence"],
+  op: SessionOp,
   key: readonly unknown[],
   load: (signal: AbortSignal) => Promise<T>,
-  keep: (data: T) => void,
 ) {
-  const generation = currentGeneration();
   try {
-    const data = await queryClient.fetchQuery({
+    await queryClient.fetchQuery({
       queryKey: key,
       queryFn: ({ signal }) => load(signal),
       staleTime: 0,
     });
-    if (generation !== currentGeneration()) return;
-    keep(data);
-    mark(name, true);
   } catch (error) {
-    if (generation !== currentGeneration()) return;
+    if (!opCurrent(op)) return;
     if (error instanceof OperatorAuthError) throw error;
-    mark(name, false);
   }
 }
 
-export async function refresh(withDaily?: boolean) {
-  if (!state.token || state.busy) return;
+export async function refresh(withDaily?: boolean): Promise<boolean> {
+  if (!state.token || state.busy) return false;
   update((draft) => {
     draft.busy = true;
   });
-  const generation = currentGeneration();
-  const sessionId = currentSession();
+  const op = captureSessionOp();
+  const sessionId = op.session;
+  const token = op.token;
   try {
-    const wantDaily = withDaily || state.refreshes % DAILY_EVERY === 0;
     let held: Overview | null = null;
+    const dailyHeld = Boolean(queryClient.getQueryData(operatorKeys.overview(sessionId, true)));
+    const wantDaily =
+      Boolean(withDaily) ||
+      !dailyHeld ||
+      (state.refreshes > 0 && state.refreshes % DAILY_EVERY === 0);
     try {
-      await queryClient.invalidateQueries({ queryKey: ["operator", sessionId] });
       held = (await queryClient.fetchQuery({
-        queryKey: operatorKeys.overview(sessionId, Boolean(wantDaily)),
-        queryFn: ({ signal }) => fetchOverview(state.token, Boolean(wantDaily), signal),
+        queryKey: operatorKeys.overview(sessionId, false),
+        queryFn: ({ signal }) => fetchOverview(token, false, signal),
         staleTime: 0,
       })) as Overview;
     } catch (error) {
-      if (generation !== currentGeneration()) return;
+      if (!opCurrent(op)) return false;
       if (error instanceof OperatorAuthError && error.status === 401) {
         signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
-        return;
+        return false;
       }
       if (error instanceof OperatorAuthError && error.code === "not_configured") {
         signOut("No operator or read token is configured on this server.");
-        return;
+        return false;
       }
-      if (!state.overview) bootFailed("The server answered with unreadable monitoring evidence.");
-      else markAllFailed();
-      return;
+      if (!server.overview()) {
+        bootFailed("The server answered with unreadable monitoring evidence.");
+        return false;
+      }
     }
-    if (generation !== currentGeneration()) return;
-    update((draft) => {
-      draft.bootError = "";
-      draft.evidence.overview = L.applyEvidence(draft.evidence.overview, { ok: true }, Date.now());
-      draft.refreshes += 1;
-      draft.overview = held;
-      if (wantDaily && held) {
-        draft.firstDay = held.firstDay || 0;
-        draft.daily = {};
-        for (const monitor of held.monitors) {
-          draft.daily[monitor.id] = { uptime: monitor.uptime, days: monitor.dailyUptime };
+    if (!opCurrent(op)) return false;
+    if (wantDaily) {
+      try {
+        await queryClient.fetchQuery({
+          queryKey: operatorKeys.overview(sessionId, true),
+          queryFn: ({ signal }) => fetchOverview(token, true, signal),
+          staleTime: 0,
+        });
+      } catch (error) {
+        if (!opCurrent(op)) return false;
+        if (error instanceof OperatorAuthError && error.status === 401) {
+          signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
+          return false;
+        }
+        if (error instanceof OperatorAuthError && error.code === "not_configured") {
+          signOut("No operator or read token is configured on this server.");
+          return false;
         }
       }
+    }
+    if (!opCurrent(op)) return false;
+    update((draft) => {
+      draft.bootError = "";
+      draft.refreshes += 1;
       if (!draft.test.projectId && held && held.projects.length > 0) {
         const first = held.projects[0];
         if (first) draft.test.projectId = first.id;
       }
-      /* The read token cannot ask for the rest. */
-      draft.operator = held?.operator === true;
+      /* The read token cannot ask for the rest. A failed live read keeps
+         the last known operator flag. */
+      if (held) draft.operator = held.operator === true;
     });
     if (state.operator) {
       await Promise.all([
-        readQuery(
-          "incidents",
-          operatorKeys.incidents(currentSession(), "open"),
-          (signal) => fetchIncidents(state.token, "open", 100, signal),
-          (data) => {
-            update((draft) => {
-              draft.openIncidents = data.incidents as Incident[];
-              draft.openTruncated = data.truncated;
-            });
-          },
+        readQuery(op, operatorKeys.incidents(sessionId, "open"), (signal) =>
+          fetchIncidents(token, "open", 100, signal),
         ),
-        readQuery(
-          "closed",
-          operatorKeys.incidents(currentSession(), "closed"),
-          (signal) => fetchIncidents(state.token, "closed", CLOSED_LIMIT, signal),
-          (data) => {
-            update((draft) => {
-              draft.closedIncidents = data.incidents as Incident[];
-              draft.closedTruncated = data.truncated;
-            });
-          },
+        readQuery(op, operatorKeys.incidents(sessionId, "closed"), (signal) =>
+          fetchIncidents(token, "closed", CLOSED_LIMIT, signal),
         ),
-        readQuery(
-          "failed",
-          operatorKeys.failed(currentSession(), false),
-          (signal) => fetchFailed(state.token, false, signal),
-          (data) => {
-            update((draft) => {
-              draft.failed = data.alerts as FailedAlert[];
-              draft.failedCounts = { active: data.active, dismissed: data.dismissed };
-            });
-          },
+        readQuery(op, operatorKeys.failed(sessionId, false), (signal) =>
+          fetchFailed(token, false, signal),
         ),
-        readQuery(
-          "dismissed",
-          operatorKeys.failed(currentSession(), true),
-          (signal) => fetchFailed(state.token, true, signal),
-          (data) => {
-            update((draft) => {
-              draft.dismissed = data.alerts as FailedAlert[];
-            });
-          },
+        readQuery(op, operatorKeys.failed(sessionId, true), (signal) =>
+          fetchFailed(token, true, signal),
         ),
-        readQuery(
-          "deliveries",
-          operatorKeys.deliveries(currentSession()),
-          (signal) => fetchDeliveries(state.token, signal),
-          (data) => {
-            update((draft) => {
-              draft.deliveries = data.deliveries as Delivery[];
-            });
-          },
+        readQuery(op, operatorKeys.deliveries(sessionId), (signal) =>
+          fetchDeliveries(token, signal),
         ),
       ]);
       /* The catalog changes only when the operator changes it, so a poll
            reads it on Settings and otherwise only until it is held. */
-      if (state.tab === "settings" || state.manage.dirty || !state.evidence.catalog.ok) {
-        await loadManage();
+      if (!opCurrent(op)) return false;
+      if (state.tab === "settings" || state.manage.dirty || !server.evidence().catalog.ok) {
+        await loadManage(op);
       }
+      if (!opCurrent(op)) return false;
       /* A page opened on Settings asked for these before the token was
            known to be the operator's, so the refresh asks again. */
-      if (state.tab === "settings") await loadInstallation();
+      if (state.tab === "settings") await loadInstallation(op);
+      if (!opCurrent(op)) return false;
       if (state.tab === "settings" && state.settingsSection === "alerts") {
         /* The saved routes show at once. Each project fills in as it answers. */
-        await loadAlertReadiness();
+        await loadAlertReadiness(op);
       }
-      if (state.tab === "system") await loadSystem(true);
+      if (!opCurrent(op)) return false;
+      if (state.tab === "system") await loadSystem(true, op);
     }
-    if (withDaily) Object.keys(state.expanded).forEach((id) => loadDetail(id));
-  } catch {
-    if (!state.overview) bootFailed("The server could not be reached.");
-    else markAllFailed();
+    if (!opCurrent(op)) return false;
+    if (withDaily) Object.keys(state.expanded).forEach((id) => loadDetail(id, undefined, op));
+  } catch (error) {
+    if (!opCurrent(op)) return false;
+    if (error instanceof OperatorAuthError && error.status === 401) {
+      signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
+      return false;
+    }
+    if (error instanceof OperatorAuthError && error.code === "not_configured") {
+      signOut("No operator or read token is configured on this server.");
+      return false;
+    }
+    if (!server.overview()) bootFailed("The server could not be reached.");
+    return false;
   } finally {
-    if (generation === currentGeneration()) {
+    if (opCurrent(op)) {
       update((draft) => {
         draft.busy = false;
         draft.signingIn = false;
       });
     }
   }
+  return opCurrent(op);
 }
 
-export async function loadDetail(id: string, before?: number) {
-  const held = state.detail[id];
-  if (!held) {
+export async function loadDetail(id: string, before?: number, held?: SessionOp) {
+  const previous = state.detail[id];
+  if (!previous) {
     update((draft) => {
-      draft.detail[id] = { loading: true };
+      draft.detail[id] = { loading: true, pages: [] };
     });
   }
   const older = Boolean(before);
   const failed = () => {
     if (older) return;
     update((draft) => {
-      const previous = draft.detail[id] || {};
-      draft.detail[id] = previous.windows
-        ? Object.assign({}, previous, { stale: true })
-        : { error: "The history could not be loaded." };
+      const current = draft.detail[id] || {};
+      draft.detail[id] = server.detail(id).windows
+        ? Object.assign({}, current, { loading: false, stale: true })
+        : { error: "The history could not be loaded.", pages: [] };
     });
   };
+  const op = held || captureSessionOp();
+  if (!opCurrent(op)) return;
   try {
-    const generation = currentGeneration();
-    const sessionId = currentSession();
     const [uptime, history] = await Promise.all([
       older
         ? null
         : queryClient.fetchQuery({
-            queryKey: operatorKeys.uptime(sessionId, id),
-            queryFn: ({ signal }) => fetchUptime(state.token, id, signal),
+            queryKey: operatorKeys.uptime(op.session, id),
+            queryFn: ({ signal }) => fetchUptime(op.token, id, signal),
             staleTime: 0,
           }),
       queryClient.fetchQuery({
-        queryKey: operatorKeys.history(sessionId, id, before),
-        queryFn: ({ signal }) => fetchHistory(state.token, id, before, signal),
+        queryKey: operatorKeys.history(op.session, id, before),
+        queryFn: ({ signal }) => fetchHistory(op.token, id, before, signal),
         staleTime: 0,
       }),
     ]);
-    if (generation !== currentGeneration()) return;
+    if (!opCurrent(op)) return;
     if (history && (older || uptime)) {
       update((draft) => {
-        const previous = draft.detail[id] || {};
+        const current = draft.detail[id] || {};
+        const pages = older ? [...(current.pages || []), before as number] : [];
         draft.detail[id] = {
-          windows: older ? previous.windows : (uptime?.windows as MonitorDetail["windows"]),
-          checks: older ? (previous.checks || []).concat(history.checks) : history.checks,
-          days: older ? previous.days : (uptime?.days as MonitorDetail["days"]),
-          nextBefore: typeof history.nextBefore === "number" ? history.nextBefore : null,
-          loadedAt: older ? previous.loadedAt : Date.now(),
+          loading: false,
+          pages,
+          loadedAt: older ? current.loadedAt : Date.now(),
         };
       });
     } else failed();
-  } catch {
+  } catch (error) {
+    if (!opCurrent(op)) return;
+    if (error instanceof OperatorAuthError) {
+      expireSession(op, error.status, error.code);
+      return;
+    }
     failed();
   }
 }
 
 /* Transport health and heartbeat diagnostics are two reads. One can fail
      while the other is current. */
-export async function loadSystem(_quiet?: boolean) {
+export async function loadSystem(_quiet?: boolean, held?: SessionOp) {
   if (!state.token || !state.operator || state.systemLoading) return;
-  const generation = currentGeneration();
-  const session = currentSession();
+  const op = held || captureSessionOp();
+  if (!opCurrent(op)) return;
+  const generation = op.generation;
+  const session = op.session;
   update((draft) => {
     draft.systemLoading = true;
   });
-  await Promise.all([
-    readQuery(
-      "transports",
-      operatorKeys.transports(session),
-      (signal) => fetchTransports(state.token, signal),
-      (data) => {
-        if (!stillCurrent(generation, session)) return;
-        update((draft) => {
-          draft.system.transports = data;
-        });
-      },
-    ),
-    readQuery(
-      "diagnostics",
-      operatorKeys.diagnostics(session),
-      (signal) => fetchDiagnostics(state.token, signal),
-      (data) => {
-        if (!stillCurrent(generation, session)) return;
-        update((draft) => {
-          draft.system.diagnostics = data;
-        });
-      },
-    ),
-  ]);
-  if (!stillCurrent(generation, session)) return;
+  try {
+    await Promise.all([
+      readQuery(op, operatorKeys.transports(session), (signal) =>
+        fetchTransports(op.token, signal),
+      ),
+      readQuery(op, operatorKeys.diagnostics(session), (signal) =>
+        fetchDiagnostics(op.token, signal),
+      ),
+    ]);
+  } catch (error) {
+    if (!opCurrent(op)) return;
+    if (error instanceof OperatorAuthError) {
+      expireSession(op, error.status, error.code);
+      return;
+    }
+  }
+  if (!stillCurrent(generation, session) || !opCurrent(op)) return;
   update((draft) => {
     draft.systemLoading = false;
   });
@@ -667,46 +629,79 @@ export function toggle(id: string) {
 }
 
 export function projectName(id?: string) {
-  const project = ((state.overview && state.overview.projects) || []).find(
+  const project = ((server.overview() && server.overview()?.projects) || []).find(
     (item) => item.id === id,
   );
   return project?.name || id || "";
 }
 
 export function monitorById(id?: string) {
-  return ((state.overview && state.overview.monitors) || []).find((item) => item.id === id);
+  return ((server.overview() && server.overview()?.monitors) || []).find((item) => item.id === id);
 }
 
 /* A test alert is stored under `test-` and its project id. */
 export function monitorName(id?: string) {
-  const overview = state.overview || { monitors: [], projects: [] };
+  const overview = server.overview() || { monitors: [], projects: [] };
   const monitor = monitorById(id);
   if (monitor) return monitor.name || monitor.id;
   const project = overview.projects.find((item) => "test-" + item.id === id);
   return project ? "Test alert for " + (project.name || project.id) : id || "";
 }
 
-export async function act(label: string, done: string, path: string, body?: unknown) {
-  if (state.acting) return false;
-  update((draft) => {
-    draft.acting = true;
-    draft.message = null;
-  });
-  let ok = false;
+export type ActOutcome = "ok" | "failed" | "cancelled" | "unknown";
+
+export async function act(
+  label: string,
+  done: string,
+  path: string,
+  body?: unknown,
+  held?: SessionOp,
+): Promise<boolean> {
+  const outcome = await actDetailed(label, done, path, body, held);
+  return outcome === "ok";
+}
+
+export async function actDetailed(
+  label: string,
+  done: string,
+  path: string,
+  body?: unknown,
+  held?: SessionOp,
+): Promise<ActOutcome> {
+  if (state.acting && !held) return "cancelled";
+  const op = held || captureSessionOp();
+  if (!held) {
+    update((draft) => {
+      draft.acting = true;
+      draft.message = null;
+    });
+  }
+  let outcome: ActOutcome = "failed";
   try {
-    const result = await api(path, { method: "POST", body });
-    ok = result.ok;
-    if (result.status === 401) {
-      update((draft) => {
-        draft.message = ["bad", label + " needs the operator token."];
-      });
-    } else if (result.ok) {
+    const result = await api(path, {
+      method: "POST",
+      body,
+      token: op.token,
+      signal: op.signal,
+    });
+    if (!opCurrent(op)) return "cancelled";
+    if (expireSession(op, result.status, result.data.error)) return "cancelled";
+    if (result.ok) {
+      outcome = "ok";
       update((draft) => {
         draft.message = ["ok", done];
-        if (path.indexOf("/ack") !== -1) {
+        if (path.indexOf("/v1/outbox/") === 0 && path.indexOf("/ack") !== -1) {
           const id = path.split("/").slice(-2)[0] || "";
           draft.undoIds = [decodeURIComponent(id)];
         }
+      });
+    } else if (result.invalid) {
+      outcome = "unknown";
+      update((draft) => {
+        draft.message = [
+          "bad",
+          label + " may already have been applied. The acknowledgement could not be read.",
+        ];
       });
     } else {
       update((draft) => {
@@ -718,28 +713,41 @@ export async function act(label: string, done: string, path: string, body?: unkn
       });
     }
   } catch {
+    if (!opCurrent(op)) return "cancelled";
+    outcome = "unknown";
     update((draft) => {
-      draft.message = ["bad", label + " failed: the server could not be reached."];
+      draft.message = [
+        "bad",
+        label +
+          " failed: the server could not be reached. The action may already have been applied.",
+      ];
     });
   }
-  const shown = state.message;
-  clearMessageTimer();
-  messageTimer = setTimeout(() => {
-    messageTimer = null;
-    if (state.message === shown) {
-      update((draft) => {
-        draft.message = null;
-      });
+  if (!opCurrent(op)) return "cancelled";
+  if (!held) {
+    const shown = state.message;
+    clearMessageTimer();
+    messageTimer = setTimeout(() => {
+      messageTimer = null;
+      if (!opCurrent(op)) return;
+      if (state.message === shown) {
+        update((draft) => {
+          draft.message = null;
+        });
+      }
+    }, 8000);
+    try {
+      await refresh(false);
+    } finally {
+      if (opCurrent(op)) {
+        update((draft) => {
+          draft.acting = false;
+        });
+      }
     }
-  }, 8000);
-  try {
-    await refresh(false);
-  } finally {
-    update((draft) => {
-      draft.acting = false;
-    });
   }
-  return ok;
+  if (!opCurrent(op)) return "cancelled";
+  return outcome;
 }
 
 export function testOutcome(id: unknown, delivery: unknown): [string, string] {
@@ -767,6 +775,7 @@ export function testOutcome(id: unknown, delivery: unknown): [string, string] {
 
 export async function sendTest() {
   if (state.test.sending) return;
+  const op = captureSessionOp();
   update((draft) => {
     draft.test.result = null;
     draft.test.sending = true;
@@ -774,11 +783,22 @@ export async function sendTest() {
   try {
     const result = await api("/v1/diagnostics/test-alert", {
       method: "POST",
+      token: op.token,
+      signal: op.signal,
       body: { projectId: state.test.projectId, transport: state.test.transport },
     });
-    if (result.status === 202) {
+    if (!opCurrent(op)) return;
+    if (expireSession(op, result.status, result.data.error)) return;
+    if (result.ok && result.status === 202) {
       update((draft) => {
         draft.test.result = testOutcome(result.data.alertId, result.data.deliveryState);
+      });
+    } else if (result.invalid) {
+      update((draft) => {
+        draft.test.result = [
+          "bad",
+          "The test alert may already have been stored. The acknowledgement could not be read.",
+        ];
       });
     } else if (result.status === 429) {
       update((draft) => {
@@ -799,10 +819,15 @@ export async function sendTest() {
       });
     }
   } catch {
+    if (!opCurrent(op)) return;
     update((draft) => {
-      draft.test.result = ["bad", "The server could not be reached. No test alert was sent."];
+      draft.test.result = [
+        "bad",
+        "The server could not be reached. The test alert may already have been stored.",
+      ];
     });
   }
+  if (!opCurrent(op)) return;
   update((draft) => {
     draft.test.sending = false;
   });
@@ -829,7 +854,7 @@ export function startOperator() {
   };
   let lastWidth = document.documentElement.clientWidth;
   const onResize = () => {
-    if (state.tab !== "incidents" || !state.overview) return;
+    if (state.tab !== "incidents" || !server.overview()) return;
     const width = document.documentElement.clientWidth;
     if (width === lastWidth) return;
     lastWidth = width;
@@ -837,6 +862,12 @@ export function startOperator() {
   };
   const onVisible = () => {
     if (!document.hidden && state.token) refresh(false);
+  };
+  const onFocus = () => {
+    if (state.token) refresh(false);
+  };
+  const onOnline = () => {
+    if (state.token) refresh(false);
   };
   const onKey = (event: KeyboardEvent) => {
     if (!state.token || state.busy || state.confirm) return;
@@ -850,6 +881,8 @@ export function startOperator() {
   globalThis.addEventListener("hashchange", onHash);
   globalThis.addEventListener("resize", onResize);
   document.addEventListener("visibilitychange", onVisible);
+  globalThis.addEventListener("focus", onFocus);
+  globalThis.addEventListener("online", onOnline);
   document.addEventListener("keydown", onKey);
   refresh(true);
   const status = new AbortController();
@@ -878,6 +911,8 @@ export function startOperator() {
     globalThis.removeEventListener("hashchange", onHash);
     globalThis.removeEventListener("resize", onResize);
     document.removeEventListener("visibilitychange", onVisible);
+    globalThis.removeEventListener("focus", onFocus);
+    globalThis.removeEventListener("online", onOnline);
     document.removeEventListener("keydown", onKey);
   };
 }

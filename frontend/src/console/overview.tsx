@@ -18,6 +18,7 @@ import {
   status,
   textLink,
 } from "./pieces";
+import * as server from "../query/server";
 import {
   STATUS,
   monitorById,
@@ -56,7 +57,7 @@ export function byRank(left: Monitor, right: Monitor) {
 
 export function overviewMetrics(overview: Overview, monitors: Monitor[]) {
   const now = Date.now();
-  const source = state.evidence.overview;
+  const source = server.evidence().overview;
   const running = runningOf(monitors);
   const down = running.filter((monitor) => monitor.status === "down").length;
   const degraded = running.filter(
@@ -70,7 +71,7 @@ export function overviewMetrics(overview: Overview, monitors: Monitor[]) {
   const gaps = running.filter(advisoryGap).length;
   const incidents = incidentModel();
   const open = state.operator
-    ? L.countCell(state.evidence.incidents, incidents.counts.open, now, {
+    ? L.countCell(server.evidence().incidents, incidents.counts.open, now, {
         nonzero: incidents.counts.critical ? "bad" : "warn",
       })
     : { known: false, value: "\u2014", kind: "", note: "Needs the operator token" };
@@ -149,9 +150,9 @@ export function attentionQueue(overview: Overview, monitors: Monitor[]) {
         fields,
       ),
     );
-  if (state.operator && state.evidence.incidents.ok) {
+  if (state.operator && server.evidence().incidents.ok) {
     const held = ev("incidents") === "current" ? "" : " Last known, not current.";
-    for (const incident of state.openIncidents) {
+    for (const incident of server.openIncidents()) {
       const monitor = monitorById(incident.monitorId);
       const critical = incident.severity === "critical";
       add({
@@ -322,8 +323,8 @@ export function attentionQueue(overview: Overview, monitors: Monitor[]) {
         "notifications",
       );
     }
-    if (state.evidence.failed.ok) {
-      for (const alert of state.failed) {
+    if (server.evidence().failed.ok) {
+      for (const alert of server.failed()) {
         const origin = L.deliveryOrigin(alert, overview.monitors, overview.projects);
         const monitor = monitorById(alert.monitorId);
         add({
@@ -350,7 +351,7 @@ export function attentionQueue(overview: Overview, monitors: Monitor[]) {
           sort: alert.id,
         });
       }
-      const unlisted = L.reportedCount(state.failed.length, state.failedCounts.active);
+      const unlisted = L.reportedCount(server.failed().length, server.failedCounts().active);
       if (unlisted.truncated) {
         add({
           key: "failed-more",
@@ -437,7 +438,7 @@ export function exceptionsSection(overview: Overview, monitors: Monitor[]) {
 export function postureSection(overview: Overview, monitors: Monitor[], wide?: boolean) {
   const now = overview.generatedAt;
   const held = ev("overview") === "current";
-  const lastKnown = "Last known " + ago(state.evidence.overview.observedAt, Date.now()) + ". ";
+  const lastKnown = "Last known " + ago(server.evidence().overview.observedAt, Date.now()) + ". ";
   const running = runningOf(monitors);
   const down = running.filter((monitor) => monitor.status === "down").length;
   const stale = running.filter((monitor) => monitor.stale).length;
@@ -619,7 +620,7 @@ export function estateSection(overview: Overview) {
           countPhrase(groups.length, "project", "projects")}
       </span>,
       <span className="grow" />,
-      held ? null : pill("warn", L.evidenceNote(state.evidence.overview, Date.now())),
+      held ? null : pill("warn", L.evidenceNote(server.evidence().overview, Date.now())),
     ],
     <div className="estate">
       {groups.map(({ project, rows }) => {
@@ -685,17 +686,17 @@ export function estateSection(overview: Overview) {
 }
 
 export function recentContext() {
-  if (!state.operator || !state.evidence.closed.ok) return null;
-  const closed = state.closedIncidents.slice(0, 4);
+  if (!state.operator || !server.evidence().closed.ok) return null;
+  const closed = server.closedIncidents().slice(0, 4);
   if (closed.length === 0) return null;
-  const now = state.overview?.generatedAt ?? Date.now();
+  const now = server.overview()?.generatedAt ?? Date.now();
   return card(
     "Recent recoveries",
     [
       <span className="grow" />,
       ev("closed") === "current"
         ? null
-        : pill("warn", L.evidenceNote(state.evidence.closed, Date.now())),
+        : pill("warn", L.evidenceNote(server.evidence().closed, Date.now())),
       textLink("All incidents", () => navigate("incidents")),
     ],
     <div className="rows">

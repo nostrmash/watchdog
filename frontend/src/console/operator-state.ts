@@ -5,6 +5,7 @@ import type { ManageState, OperatorState } from "./types";
 export function freshEvidence(): OperatorState["evidence"] {
   return {
     overview: L.emptyEvidence(),
+    daily: L.emptyEvidence(),
     incidents: L.emptyEvidence(),
     closed: L.emptyEvidence(),
     failed: L.emptyEvidence(),
@@ -20,7 +21,12 @@ export function freshEvidence(): OperatorState["evidence"] {
 export function freshManage(): ManageState {
   return {
     revision: null,
+    baseRevision: null,
+    observedRevision: null,
     layer: null,
+    observedLayer: null,
+    catalogChanged: false,
+    conflict: null,
     revisions: [],
     credentials: [],
     credentialsKnown: false,
@@ -33,6 +39,7 @@ export function freshManage(): ManageState {
     rosterPhase: "",
     editingRoute: "",
     dirty: false,
+    catalogKnown: false,
   };
 }
 
@@ -46,16 +53,6 @@ export function freshOperatorState(): OperatorState {
     publicStatus: false,
     settingsSection: "services",
     operator: true,
-    overview: null,
-    daily: {},
-    firstDay: 0,
-    openIncidents: [],
-    closedIncidents: [],
-    closedTruncated: false,
-    failed: [],
-    dismissed: [],
-    failedCounts: { active: 0, dismissed: 0 },
-    deliveries: [],
     expanded: {},
     detail: {},
     silence: {},
@@ -76,11 +73,11 @@ export function freshOperatorState(): OperatorState {
     focusHeading: false,
     undoIds: [],
     dismissPick: {},
-    readiness: {},
     maintenanceNote: {},
-    system: { transports: null, diagnostics: null },
-    installation: null,
     installationError: "",
+    installationLoading: false,
+    readinessLoading: false,
+    systemLoading: false,
     deliveryFilter: "all",
     theme: storedTheme(),
     collapsed: false,
@@ -99,13 +96,6 @@ export function freshOperatorState(): OperatorState {
 export function cloneOperatorState(state: OperatorState): OperatorState {
   return {
     ...state,
-    daily: { ...state.daily },
-    openIncidents: state.openIncidents.slice(),
-    closedIncidents: state.closedIncidents.slice(),
-    failed: state.failed.slice(),
-    dismissed: state.dismissed.slice(),
-    failedCounts: { ...state.failedCounts },
-    deliveries: state.deliveries.slice(),
     expanded: { ...state.expanded },
     detail: { ...state.detail },
     silence: { ...state.silence },
@@ -117,17 +107,13 @@ export function cloneOperatorState(state: OperatorState): OperatorState {
       credentials: state.manage.credentials.slice(),
       draft: { ...state.manage.draft },
       fieldErrors: { ...state.manage.fieldErrors },
+      conflict: state.manage.conflict
+        ? { ...state.manage.conflict, body: { ...state.manage.conflict.body } }
+        : null,
     },
     undoIds: state.undoIds.slice(),
     dismissPick: { ...state.dismissPick },
-    readiness: Object.fromEntries(
-      Object.entries(state.readiness).map(([id, slot]) => [
-        id,
-        { evidence: { ...slot.evidence }, data: slot.data ? { ...slot.data } : null },
-      ]),
-    ),
     maintenanceNote: { ...state.maintenanceNote },
-    system: { ...state.system },
     evidence: { ...state.evidence },
     expandedDelivery: { ...state.expandedDelivery },
     expandedSecurity: { ...state.expandedSecurity },

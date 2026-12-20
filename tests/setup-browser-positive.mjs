@@ -261,7 +261,9 @@ async function scenario(session) {
   );
   await page.fill("recipient", recipient);
   await page.click('[data-action="save-recipient"]');
-  await page.wait(`document.getElementById("app").textContent.includes("recipient public key is saved")`);
+  await page.wait(
+    `document.getElementById("app").textContent.includes("recipient public key is saved")`,
+  );
   await page.heading("Where alerts go");
 
   let asked = false;
@@ -317,7 +319,9 @@ async function scenario(session) {
   }
 
   if (!activate) {
-    process.stdout.write(JSON.stringify({ alertId: alertId, monitoring: status.data.monitoring }) + "\n");
+    process.stdout.write(
+      JSON.stringify({ alertId: alertId, monitoring: status.data.monitoring }) + "\n",
+    );
     return;
   }
 
@@ -332,9 +336,7 @@ async function scenario(session) {
   const accepted = await api("/v1/operator/onboarding?project=" + project.id);
   const test = accepted.data.test || {};
   if (test.relay !== "accepted" || test.push !== "accepted") {
-    throw new Error(
-      "test alert was not accepted on relay and push: " + JSON.stringify(test),
-    );
+    throw new Error("test alert was not accepted on relay and push: " + JSON.stringify(test));
   }
 
   const monitoringStepDeadline = Date.now() + 120000;
@@ -375,7 +377,8 @@ try {
   if (!base || !token || !chromeBin) {
     throw new Error("BASE_URL, OPERATOR_TOKEN, and CHROME are required");
   }
-  if (!/^[0-9a-f]{64}$/.test(recipient)) throw new Error("RECIPIENT must be a 64-character public key");
+  if (!/^[0-9a-f]{64}$/.test(recipient))
+    throw new Error("RECIPIENT must be a 64-character public key");
   const launched = await launchChrome();
   await scenario(launched);
 } catch (error) {

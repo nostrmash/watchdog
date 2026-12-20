@@ -76,6 +76,8 @@ export type DeliveryRow = {
   messageState?: string;
   pushState?: string;
   updatedAt?: number;
+  dismissedAt?: number | null;
+  lastError?: string | null;
 };
 
 export type ProjectRef = {

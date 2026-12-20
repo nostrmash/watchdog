@@ -27,7 +27,13 @@ const uiDir = process.env.WATCHDOG_UI_DIR || "";
 const label = process.env.PERF_LABEL || (uiDir ? "baseline" : "current");
 const outDir = process.env.PERF_DIR || join(root, "artifacts/perf");
 const RUNS = Number(process.env.PERF_RUNS || 5);
-const INVENTORIES = ["healthy", "incident-history", "many-monitors", "large-inventory"];
+const INVENTORIES = [
+  "healthy",
+  "incident-history",
+  "many-monitors",
+  "large-inventory",
+  "huge-inventory",
+];
 
 function median(values) {
   const sorted = values.slice().sort((left, right) => left - right);
@@ -220,10 +226,36 @@ async function measureInventory(launched, fixture, name) {
       })()`),
     );
   }
+  /* Search is measured above. Clear it so the scroll traverses the full inventory. */
+  await page.eval(`(() => {
+    const input = document.querySelector('input[type="search"]');
+    if (!input) return;
+    input.value = "";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await settle(page);
   const monitors = await page.eval(`document.querySelectorAll('[data-key^="toggle:"]').length`);
+  const beforeScrollDom = await page.eval(`document.querySelectorAll("*").length`);
+  await page.eval(`(async () => {
+    const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const root = document.scrollingElement || document.documentElement;
+    for (let y = 0; y < root.scrollHeight; y += Math.max(240, window.innerHeight - 80)) {
+      root.scrollTo(0, y);
+      await pause(40);
+    }
+    root.scrollTo(0, root.scrollHeight);
+    await pause(80);
+  })()`);
+  const afterScrollDom = await page.eval(`document.querySelectorAll("*").length`);
+  const afterScrollBars = await page.eval(
+    `document.querySelectorAll(".bars-live, .bars, .bars-placeholder").length`,
+  );
   await page.send("Page.close").catch(() => {});
   return {
     monitorsRendered: monitors,
+    beforeScrollDom,
+    afterScrollDom,
+    afterScrollBars,
     firstDataRenderMs: round(median(first)),
     settledMs: round(median(settled)),
     loadLayoutShift: { score: Math.round(loadShift.score * 10000) / 10000, count: loadShift.count },

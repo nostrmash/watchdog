@@ -18,8 +18,10 @@ import {
   icon,
   fieldValue,
 } from "../ui/core";
+import { DeferredBars } from "../ui/deferred-bars";
 import { byRank, monitorRank } from "./overview";
 import { advisoryGap, card, chips, ev, fact, pill, since, stamp, status, textLink } from "./pieces";
+import * as server from "../query/server";
 import {
   CHECK_COLUMNS,
   MAINTENANCE_CHOICES,
@@ -257,7 +259,7 @@ export function recordedPercent(ratio: unknown, days: unknown) {
 /* The windows of one monitor, and the control that starts one. */
 export function maintenanceView(monitor: Monitor) {
   const id = encodeURIComponent(monitor.id);
-  const windows = (state.overview?.maintenanceWindows || []).filter(
+  const windows = (server.overview()?.maintenanceWindows || []).filter(
     (item) => item.monitorId === monitor.id,
   );
   const lines = windows.map((item) => (
@@ -371,7 +373,7 @@ export function maintenanceView(monitor: Monitor) {
 
 export function historyView(monitor: Monitor, now: number) {
   const id = monitor.id;
-  const detail = state.detail[id] || { loading: true };
+  const detail = server.detail(id);
   if (detail.loading)
     return (
       <p className="muted span" role="status">
@@ -383,9 +385,6 @@ export function historyView(monitor: Monitor, now: number) {
       <p className="muted span">
         {detail.error + " "}
         {textLink("Try again", () => {
-          update((draft) => {
-            delete draft.detail[id];
-          });
           loadDetail(id);
         })}
       </p>
@@ -511,7 +510,7 @@ export function detailView(monitor: Monitor, now: number) {
 }
 
 export function monitorRows(monitor: Monitor, now: number) {
-  const daily = state.daily[monitor.id] || {};
+  const daily = server.daily(monitor.id);
   const uptime = daily.uptime || {};
   const open = Boolean(state.expanded[monitor.id]);
   const trouble = monitor.errorClass && monitor.status !== "healthy" ? monitor.errorClass : "";
@@ -543,7 +542,7 @@ export function monitorRows(monitor: Monitor, now: number) {
         coverageStatus(monitor),
         since(monitor.lastCheckAt, now),
         latency(monitor.latencyMs),
-        bars(state.firstDay, daily.days),
+        <DeferredBars firstDay={server.firstDay()} daily={daily.days} />,
         recordedPercent(uptime["30d"], daily.days),
         recordedPercent(uptime["90d"], daily.days),
       ])}
@@ -682,7 +681,13 @@ export function monitorsCard(overview: Overview) {
       <span className="grow" />,
       ev("overview") === "current"
         ? null
-        : pill("warn", L.evidenceNote(state.evidence.overview, Date.now())),
+        : pill("warn", L.evidenceNote(server.evidence().overview, Date.now())),
+      ev("daily") === "current" || ev("daily") === "loading"
+        ? null
+        : pill(
+            "warn",
+            "Uptime " + L.evidenceNote(server.evidence().daily, Date.now()).toLowerCase(),
+          ),
       overview.recording ? null : pill("warn", "Check history is off", "CHECK_HISTORY=false"),
     ],
     monitorFilterBar(overview, shown),

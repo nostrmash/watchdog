@@ -137,6 +137,45 @@ try {
   /* P0 3.1  Incident evidence never contradicts itself                  */
   /* ------------------------------------------------------------------ */
 
+  await suite.scenario(
+    "overview-live-1",
+    "a failed live refresh cannot stay a current all-clear when historical uptime later succeeds",
+    async () => {
+      const page = await fresh("healthy");
+      let view = await snapshot(page);
+      expect(
+        view.banners.length === 1 && view.banners[0].tone === "ok",
+        "the healthy page starts as an all-clear",
+        view.banners,
+      );
+      await refresh(page, fixture, "healthy", { fail: ["/v1/monitors$"] });
+      view = await snapshot(page);
+      expect(
+        !view.banners.some((banner) => banner.tone === "ok"),
+        "a failed live refresh is not a current all-clear",
+        view.banners,
+      );
+      expect(
+        has(view.text, "not a current all-clear") || has(view.text, "not current"),
+        "the page says the live observation is not current",
+        view.text.slice(0, 400),
+      );
+      expect(
+        view.notices.some((notice) => has(notice.text, "latest refresh failed")),
+        "the notice names the failed live refresh",
+        view.notices,
+      );
+      await refresh(page, fixture, "healthy");
+      view = await snapshot(page);
+      expect(
+        view.banners.length === 1 && view.banners[0].tone === "ok",
+        "recovery restores the all-clear",
+        view.banners,
+      );
+      await close(page);
+    },
+  );
+
   await suite.scenario("incident-1", "first read succeeds with zero incidents", async () => {
     const page = await fresh("healthy");
     let view = await snapshot(page);
@@ -1377,7 +1416,7 @@ try {
 
       await click(page, "remove:sfs-web");
       await page.wait(
-        `document.getElementById("confirm-dialog") && document.getElementById("confirm-dialog").open`,
+        `document.getElementById("confirm-dialog") !== null && document.getElementById("confirm-dialog").contains(document.activeElement)`,
       );
       const dialog = await page.eval(`(() => {
       const box = document.getElementById("confirm-dialog");
@@ -1389,9 +1428,7 @@ try {
     })()`);
       expect(dialog.labelled && dialog.focusInside, "the dialog is named and holds focus", dialog);
       await click(page, "confirm-cancel");
-      await page.wait(
-        `!document.getElementById("confirm-dialog") || !document.getElementById("confirm-dialog").open`,
-      );
+      await page.wait(`document.getElementById("confirm-dialog") === null`);
       expect(
         fixture.requests.filter((line) => line.startsWith("POST")).length === posts,
         "cancel removes nothing",
@@ -1747,6 +1784,144 @@ try {
     expect(!has(text, "Sign out"), "the dashboard is no longer shown", text.slice(0, 200));
     await close(page);
   });
+
+  await suite.scenario(
+    "conflict-1",
+    "a catalog conflict keeps the draft and does not resubmit",
+    async () => {
+      const page = await fresh("healthy", { hash: "settings/services" });
+      fixture.setFixture("healthy", {
+        refuse: { "/v1/operator/monitors/pause": [409, "catalog publish conflict"] },
+      });
+      const before = fixture.requests.filter((line) =>
+        line.startsWith("POST /v1/operator/monitors/pause"),
+      ).length;
+      await click(page, "pause:sfs-web");
+      await page.wait(`document.body.textContent.includes("draft is kept")`, 8000);
+      const posts = fixture.requests.filter((line) =>
+        line.startsWith("POST /v1/operator/monitors/pause"),
+      ).length;
+      expect(posts === before + 1, "the conflicting write is sent once", {
+        before,
+        posts,
+      });
+      const text = await page.eval(`document.getElementById("app").textContent`);
+      expect(
+        has(text, "Reload and discard local changes"),
+        "the conflict offers a reload",
+        text.slice(0, 400),
+      );
+      expect(
+        has(text, "Overwrite reviewed revision"),
+        "an overwrite requires an explicit confirmation",
+        text.slice(0, 400),
+      );
+      expect(
+        has(text, "Your draft"),
+        "the conflict compares the draft with the latest catalog",
+        text,
+      );
+      expect(has(text, "Latest catalog"), "the latest stored values are named", text);
+      await close(page);
+    },
+  );
+
+  await suite.scenario(
+    "conflict-2",
+    "two tabs editing the same catalog cannot silently overwrite each other",
+    async () => {
+      const first = await fresh("healthy", { hash: "settings/services" });
+      const second = await openSigned("settings/services");
+      await second.wait(`document.querySelector('[data-key="pause:sfs-web"]') !== null`, 15000);
+      const before = fixture.requests.filter((line) =>
+        line.startsWith("POST /v1/operator/monitors/pause"),
+      ).length;
+      await click(first, "pause:sfs-web");
+      await first.wait(`document.body.textContent.includes("Monitor paused")`, 8000);
+      await click(second, "pause:nm-api");
+      await second.wait(`document.body.textContent.includes("draft is kept")`, 8000);
+      const posts = fixture.requests.filter((line) =>
+        line.startsWith("POST /v1/operator/monitors/pause"),
+      );
+      expect(posts.length === before + 2, "each tab sent its own write once", {
+        before,
+        posts,
+      });
+      const text = await second.eval(`document.getElementById("app").textContent`);
+      expect(
+        has(text, "Reload and discard local changes"),
+        "the second tab keeps the conflict",
+        text.slice(0, 400),
+      );
+      await close(first);
+      await close(second);
+    },
+  );
+
+  await suite.scenario(
+    "csp-2",
+    "Base UI dialogs stay inside the enforced style policy",
+    async () => {
+      const page = await fresh("healthy", { hash: "settings/services" });
+      await click(page, "remove:sfs-web");
+      await page.wait(`document.getElementById("confirm-dialog") !== null`);
+      const dialog = await page.eval(`({
+        styles: document.querySelectorAll("style").length,
+        csp: document.watchdogCsp || [],
+        inline: [...document.querySelectorAll("[style]")].map((node) => node.getAttribute("style")),
+      })`);
+      expect(dialog.styles === 0, "the confirmation dialog injects no style element", dialog);
+      expect(
+        dialog.csp.length === 0,
+        "the confirmation dialog records no CSP violation",
+        dialog.csp,
+      );
+      await click(page, "confirm-cancel");
+      await page.wait(`document.getElementById("confirm-dialog") === null`);
+      await page.setViewport(390, 844);
+      await click(page, "mobile-nav");
+      await page.wait(`document.querySelector(".sheet") !== null`);
+      const sheet = await page.eval(`({
+        styles: document.querySelectorAll("style").length,
+        csp: document.watchdogCsp || [],
+      })`);
+      expect(sheet.styles === 0, "the section sheet injects no style element", sheet);
+      expect(sheet.csp.length === 0, "the section sheet records no CSP violation", sheet.csp);
+      await page.eval(`(() => {
+        const style = document.createElement("style");
+        style.textContent = "body { outline: 3px solid red; }";
+        document.head.appendChild(style);
+      })()`);
+      await delay(200);
+      const blocked = await page.eval(`document.watchdogCsp || []`);
+      expect(
+        blocked.some((item) => String(item.directive).indexOf("style-src") === 0),
+        "an unapproved style element is still blocked",
+        blocked,
+      );
+      await close(page);
+    },
+  );
+
+  await suite.scenario(
+    "session-3",
+    "sign-out during a delayed mutation cannot rewrite the next session",
+    async () => {
+      const page = await fresh("delivery-matrix", { hash: "notifications" });
+      fixture.setFixture("delivery-matrix", { delay: { "/v1/outbox/": 700 } });
+      await click(page, "dismiss:out-failed-web");
+      await click(page, "signout");
+      await delay(900);
+      const text = await page.eval(`document.getElementById("app").textContent`);
+      expect(has(text, "Operator console"), "sign-out stays in place", text.slice(0, 200));
+      expect(
+        !has(text, "Dismissed."),
+        "the delayed mutation does not restore operator state",
+        text,
+      );
+      await close(page);
+    },
+  );
 
   await suite.scenario(
     "session-2",

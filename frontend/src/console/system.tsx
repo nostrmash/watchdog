@@ -1,10 +1,12 @@
 import type { Monitor } from "./types";
 import type { Overview } from "./types";
+import type { TransportPayload } from "../model/types";
 import * as L from "../model/model";
 import { countPhrase, tableRow, table } from "../ui/core";
 import { transportName } from "./notifications";
 import { card, ev, pill, revisionDrift, since, stamp, status } from "./pieces";
 import { monitorName, projectName, state } from "./store";
+import * as server from "../query/server";
 
 /* ---------------------------------------------------------------- */
 /* System                                                            */
@@ -71,7 +73,9 @@ export function cspCard() {
 export function transportsCard(now: number) {
   const read = ev("transports");
   const note =
-    read === "current" ? null : pill("warn", L.evidenceNote(state.evidence.transports, Date.now()));
+    read === "current"
+      ? null
+      : pill("warn", L.evidenceNote(server.evidence().transports, Date.now()));
   const columns = [
     ["Project", "name"],
     ["Channel", ""],
@@ -80,8 +84,8 @@ export function transportsCard(now: number) {
     ["Push trigger", "optional-2"],
   ];
   const rows = [];
-  if (state.evidence.transports.ok) {
-    for (const project of L.transportProjects(state.system.transports)) {
+  if (server.evidence().transports.ok) {
+    for (const project of L.transportProjects(server.transports() as TransportPayload | null)) {
       const name = projectName(project.projectId) || project.projectId;
       if (project.channels.length === 0) {
         rows.push(
@@ -135,7 +139,7 @@ export function transportsCard(now: number) {
       What each channel last did. Historical relay acceptance is not current readiness, and neither
       is device delivery, which cannot be observed. Readiness per project is under Settings, Alerts.
     </p>,
-    !state.evidence.transports.ok ? (
+    !server.evidence().transports.ok ? (
       <p className="empty">
         {read === "loading"
           ? "Reading transport evidence\u2026"
@@ -154,7 +158,7 @@ export function heartbeatsCard(overview: Overview, now: number) {
   const note =
     read === "current"
       ? null
-      : pill("warn", L.evidenceNote(state.evidence.diagnostics, Date.now()));
+      : pill("warn", L.evidenceNote(server.evidence().diagnostics, Date.now()));
   const configured = overview.monitors.filter(
     (monitor: Monitor) => monitor.kind === "signed_heartbeat",
   );
@@ -165,7 +169,7 @@ export function heartbeatsCard(overview: Overview, now: number) {
     ["Progress changed", "num optional-2"],
   ];
   let body;
-  if (!state.evidence.diagnostics.ok) {
+  if (!server.evidence().diagnostics.ok) {
     body =
       read === "loading" ? (
         <p className="empty">Reading heartbeat evidence…</p>
@@ -187,14 +191,9 @@ export function heartbeatsCard(overview: Overview, now: number) {
         )
       );
   } else {
-    const listed = Array.isArray(state.system.diagnostics?.monitors)
-      ? state.system.diagnostics.monitors
-      : [];
-    const hearts = listed.filter((monitor): monitor is Monitor =>
-      Boolean(
-        monitor && typeof monitor === "object" && "heartbeat" in monitor && monitor.heartbeat,
-      ),
-    );
+    const diagnostics = server.diagnostics();
+    const listed = (Array.isArray(diagnostics?.monitors) ? diagnostics.monitors : []) as Monitor[];
+    const hearts = listed.filter((monitor) => Boolean(monitor && monitor.heartbeat));
     body =
       hearts.length === 0 ? (
         <p className="empty">No signed heartbeat monitor is enabled.</p>
@@ -293,7 +292,7 @@ export function systemPanel(overview: Overview) {
       "Watchdog diagnostics",
       [
         <span className="grow" />,
-        held ? null : pill("warn", L.evidenceNote(state.evidence.overview, Date.now())),
+        held ? null : pill("warn", L.evidenceNote(server.evidence().overview, Date.now())),
       ],
       table(columns, rows),
       <div className="card-foot">

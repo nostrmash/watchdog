@@ -5,6 +5,7 @@ import { tableCells, table, icon } from "../ui/core";
 import { availabilityStatus } from "./monitors";
 import { card, ev, fact, kpi, pill, since, status, textLink } from "./pieces";
 import { navigate, projectName, state, update } from "./store";
+import * as server from "../query/server";
 
 /* ---------------------------------------------------------------- */
 /* Security                                                          */
@@ -30,7 +31,7 @@ export function securityPanel(overview: Overview) {
       tally.incomplete += 1;
     }
   }
-  const source = state.evidence.overview;
+  const source = server.evidence().overview;
   const clock_ = Date.now();
   const cell = (count: number, tone: { nonzero?: string; zero?: string }) =>
     L.countCell(source, count, clock_, tone);

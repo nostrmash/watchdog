@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
+import { Sheet } from "../ui/primitives";
 import * as L from "../model/model";
 import { countPhrase, ago, clock, notice, brand, icon } from "../ui/core";
 import type { ChipOption, CountCell, Incident, Monitor, Overview, Scheduler } from "./types";
@@ -17,6 +18,7 @@ import {
   update,
 } from "./store";
 import { useOperator } from "./operator";
+import * as server from "../query/server";
 
 /* ---------------------------------------------------------------- */
 /* Shared pieces                                                     */
@@ -178,27 +180,29 @@ export function contentWidth() {
   return Math.max(280, Math.min(1680, full - side) - 2 * gutter);
 }
 
-export function ev(name: keyof typeof state.evidence) {
-  return L.evidenceState(state.evidence[name]);
+export function ev(name: keyof ReturnType<typeof server.evidence>) {
+  return L.evidenceState(server.evidence()[name]);
 }
 
 export function incidentModel() {
   return L.incidentSummary(
-    state.evidence.incidents,
-    state.openIncidents,
+    server.evidence().incidents,
+    server.openIncidents(),
     Date.now(),
-    state.openTruncated,
+    server.openTruncated(),
   );
 }
 
 export function deliveryModel() {
   return L.deliveryPosture(
     {
-      attempts: state.evidence.deliveries,
-      failures: state.evidence.failed,
-      rows: state.deliveries,
-      failed: state.failed,
-      failedCounts: state.failedCounts,
+      attempts: server.evidence().deliveries,
+      failures: server.evidence().failed,
+      dismissed: server.evidence().dismissed,
+      rows: server.deliveries(),
+      failed: server.failed(),
+      dismissedRows: server.dismissed(),
+      failedCounts: server.failedCounts(),
       limit: ATTEMPT_LIMIT,
     },
     Date.now(),
@@ -231,14 +235,25 @@ export function sealMissing() {
 
 /* Names every source whose latest read did not succeed. */
 export function evidenceNotice() {
-  if (!state.overview) return null;
+  if (!server.overview()) return null;
   const now = Date.now();
   if (ev("overview") !== "current") {
     return notice(
       "warn",
       "The latest refresh failed. The last successful observation, from " +
-        ago(state.evidence.overview.observedAt, now) +
+        ago(server.evidence().overview.observedAt, now) +
         ", is shown. It is not a current all-clear.",
+    );
+  }
+  const dailyRead = ev("daily");
+  if (dailyRead === "stale" || dailyRead === "unavailable") {
+    return notice(
+      "warn",
+      dailyRead === "stale"
+        ? "The latest 90-day uptime read failed. Live monitoring is current. Uptime totals are last known from " +
+            ago(server.evidence().daily.observedAt, now) +
+            "."
+        : "The 90-day uptime totals could not be read. Live monitoring is current.",
     );
   }
   if (!state.operator) return null;
@@ -248,7 +263,7 @@ export function evidenceNotice() {
     if (SOURCE_TAB[name] !== state.tab) continue;
     if (unsealed && SOURCE_TAB[name] === "settings") continue;
     const read = ev(name);
-    const held = state.evidence[name];
+    const held = server.evidence()[name];
     const source = SOURCES[name] || name;
     if (read === "stale") {
       lost.push(source + " (last known " + ago(held?.observedAt, now) + ")");
@@ -393,12 +408,12 @@ export function operatorHealth(overview: Overview, monitors: Monitor[]) {
   const running = runningOf(monitors);
   const down = running.filter((monitor) => monitor.status === "down").length;
   const stale = running.filter((monitor) => monitor.stale).length;
-  const unsettled = running.filter(
-    (monitor) =>
-      monitor.status === "unknown" ||
-      monitor.status === "misconfigured" ||
-      monitor.status === "degraded",
-  ).length;
+  const unsettled = running.filter((monitor) => {
+    const key = L.availabilityOf(monitor).key;
+    return (
+      key === "unknown" || key === "misconfigured" || key === "degraded" || key === "unrecognized"
+    );
+  }).length;
   const scheduler = overview.scheduler || {};
   const incidents = incidentModel();
   const delivery = deliveryModel();
@@ -407,7 +422,7 @@ export function operatorHealth(overview: Overview, monitors: Monitor[]) {
       kind: "warn",
       text:
         "Monitor evidence is not current. The last successful observation, from " +
-        ago(state.evidence.overview.observedAt, now) +
+        ago(server.evidence().overview.observedAt, now) +
         ", is shown and is not a current all-clear.",
     };
   }
@@ -472,12 +487,18 @@ export function operatorHealth(overview: Overview, monitors: Monitor[]) {
         ". Relay acceptance cannot be assumed.",
     };
   }
+  if (state.operator && delivery.label.indexOf("Unrecognized") === 0) {
+    return {
+      kind: "warn",
+      text: "A stored delivery uses an unrecognized state. That is not a successful delivery.",
+    };
+  }
   if (unsettled > 0) {
     return {
       kind: "warn",
       text:
         countPhrase(unsettled, "monitor is", "monitors are") +
-        " degraded, misconfigured, or unknown.",
+        " degraded, misconfigured, unknown, or unrecognized.",
     };
   }
   if (stale > 0) {
@@ -578,11 +599,41 @@ export function navBar() {
   );
 }
 
-export function mobileNav() {
+export function MobileNav() {
   const { tab } = currentRoute();
+  const [open, setOpen] = useState(false);
+  const current = DASHBOARD_TABS.find(([id]) => id === tab);
+  const incidents = navAttention("incidents");
+  const notifications = navAttention("notifications");
   return (
     <nav className="mobile-nav" aria-label="Sections">
-      {navLinks(tab)}
+      <button
+        type="button"
+        className="mobile-nav-toggle"
+        data-key="mobile-nav"
+        aria-expanded={open ? "true" : "false"}
+        aria-controls="mobile-nav-sheet"
+        onClick={() => setOpen(true)}
+      >
+        {icon(tab)}
+        <span>{current ? current[1] : "Sections"}</span>
+        {incidents ? (
+          <span className={"nav-badge " + incidents.kind} aria-label={incidents.label}>
+            {incidents.text}
+          </span>
+        ) : null}
+        {notifications ? (
+          <span className={"nav-badge " + notifications.kind} aria-label={notifications.label}>
+            {notifications.text}
+          </span>
+        ) : null}
+        <span className="muted">All sections</span>
+      </button>
+      <Sheet open={open} title="Sections" onClose={() => setOpen(false)}>
+        <div id="mobile-nav-sheet" className="mobile-nav-list" onClick={() => setOpen(false)}>
+          {navLinks(tab)}
+        </div>
+      </Sheet>
     </nav>
   );
 }

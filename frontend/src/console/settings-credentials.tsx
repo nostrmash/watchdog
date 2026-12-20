@@ -4,6 +4,7 @@ import { card, ev, status } from "./pieces";
 import { askConfirm, projectName, state } from "./store";
 import { manageChange } from "./settings-actions";
 import { catalogStale, manageNote } from "./settings-fields";
+import * as server from "../query/server";
 
 export function credentialAction(
   row: { id?: string },
@@ -30,7 +31,7 @@ export function credentialAction(
 }
 
 export function credentialsCard() {
-  const rows = state.manage.credentials || [];
+  const rows = server.credentials();
   const columns = [
     ["Credential", "name"],
     ["Project", "wrap"],
@@ -52,7 +53,7 @@ export function credentialsCard() {
         Secrets are sealed on the server and are never sent to this page. Only ids, purposes and
         public keys are listed.
       </p>,
-      !state.manage.credentialsKnown && rows.length === 0 ? (
+      !server.credentialsHeld() && rows.length === 0 ? (
         <p className="empty">
           {ev("catalog") === "loading"
             ? "Reading credentials\u2026"

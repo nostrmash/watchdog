@@ -4,6 +4,7 @@ import { card, ev, fact, pill, sealMissing, status } from "./pieces";
 import { askConfirm, state } from "./store";
 import { manageChange } from "./settings-actions";
 import { manageNote } from "./settings-fields";
+import * as server from "../query/server";
 
 export function switchLine(
   name: string,
@@ -59,7 +60,7 @@ export function switchLine(
 }
 
 export function installationCard() {
-  const view = state.installation;
+  const view = server.installation();
   const read = ev("installation");
   if (!view) {
     return card(
@@ -92,7 +93,7 @@ export function installationCard() {
         <span className="grow" />,
         read === "current"
           ? null
-          : pill("warn", L.evidenceNote(state.evidence.installation, Date.now())),
+          : pill("warn", L.evidenceNote(server.evidence().installation, Date.now())),
       ],
       <dl className="facts body">
         {fact("Runtime", typeof view.runtime === "string" ? view.runtime : "unknown")}

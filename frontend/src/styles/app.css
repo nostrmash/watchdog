@@ -1890,7 +1890,17 @@ fieldset {
 }
 
 /* Dialog, sign-in, loading */
+.confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+}
+
 .confirm {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: 20;
   width: min(440px, calc(100vw - 32px));
   padding: 20px;
   border: 1px solid var(--border-strong);
@@ -1898,10 +1908,96 @@ fieldset {
   background: var(--raised);
   color: var(--text);
   box-shadow: var(--shadow);
+  transform: translate(-50%, -50%);
 }
 
-.confirm::backdrop {
-  background: rgba(0, 0, 0, 0.45);
+.sheet {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 20;
+  max-height: min(80vh, 640px);
+  padding: 16px var(--gutter) 24px;
+  overflow: auto;
+  border-top: 1px solid var(--border-strong);
+  background: var(--raised);
+  color: var(--text);
+}
+
+.sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.mobile-nav-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  max-width: 100%;
+  padding: 0 10px;
+}
+
+.mobile-nav-toggle .nav-badge {
+  flex: 0 0 auto;
+}
+
+.mobile-nav-list {
+  display: grid;
+  gap: 4px;
+}
+
+.mobile-nav-list a {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 10px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.notice.conflict-notice {
+  display: block;
+}
+
+.conflict-body {
+  display: grid;
+  gap: 8px;
+}
+
+.conflict-body p {
+  margin: 0;
+}
+
+.conflict-compare {
+  width: 100%;
+  margin: 0;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.conflict-compare th,
+.conflict-compare td {
+  padding: 4px 8px 4px 0;
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.bars-placeholder,
+.bars-live {
+  display: inline-block;
+  min-width: 8.5rem;
+}
+
+.bars-placeholder {
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .confirm p {
@@ -2112,36 +2208,10 @@ footer {
     top: 0;
     z-index: 4;
     display: flex;
-    gap: 2px;
+    align-items: center;
     padding: 6px var(--gutter);
-    overflow-x: auto;
     border-bottom: 1px solid var(--border);
     background: var(--bg);
-    scrollbar-width: none;
-  }
-
-  .mobile-nav a {
-    display: inline-flex;
-    flex: none;
-    align-items: center;
-    gap: 6px;
-    min-height: 36px;
-    padding: 0 10px;
-    border-radius: var(--radius);
-    color: var(--muted);
-    font-size: 13px;
-    font-weight: 500;
-    text-decoration: none;
-  }
-
-  .mobile-nav a.active {
-    background: var(--surface);
-    color: var(--text);
-    box-shadow: inset 0 0 0 1px var(--border);
-  }
-
-  .mobile-nav .nav-icon {
-    display: none;
   }
 
   .estate {

@@ -40,6 +40,9 @@ export function readEffective(value: unknown): EffectiveRoute | null {
   return parsed.ok ? parsed.data : null;
 }
 
+export type CatalogLayerState =
+  { kind: "absent" } | { kind: "present"; document: CatalogDocument } | { kind: "malformed" };
+
 export function readCatalogDocument(value: unknown): CatalogDocument | null {
   if (typeof value !== "string" || !value) return null;
   try {
@@ -48,4 +51,16 @@ export function readCatalogDocument(value: unknown): CatalogDocument | null {
   } catch {
     return null;
   }
+}
+
+export function readCatalogLayer(
+  revision: number | null,
+  document: string | null,
+): CatalogLayerState {
+  if (revision === null && document === null) return { kind: "absent" };
+  if (typeof revision === "number" && typeof document === "string" && document) {
+    const parsed = readCatalogDocument(document);
+    return parsed ? { kind: "present", document: parsed } : { kind: "malformed" };
+  }
+  return { kind: "malformed" };
 }

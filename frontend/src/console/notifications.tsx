@@ -2,7 +2,19 @@ import type { Delivery, FailedAlert, Overview } from "./types";
 import * as L from "../model/model";
 import { countPhrase, explain, notice, tableCells, table, icon, fieldValue } from "../ui/core";
 import { card, chips, deliveryModel, ev, fact, kpi, pill, stamp, status } from "./pieces";
-import { ATTEMPT_LIMIT, TRANSPORTS, act, askConfirm, sendTest, state, update } from "./store";
+import {
+  ATTEMPT_LIMIT,
+  TRANSPORTS,
+  act,
+  actDetailed,
+  askConfirm,
+  refresh,
+  sendTest,
+  state,
+  update,
+} from "./store";
+import { captureSessionOp, sessionOpCurrent } from "./session-op";
+import * as server from "../query/server";
 
 /* ---------------------------------------------------------------- */
 /* Notifications                                                     */
@@ -43,9 +55,9 @@ export const DELIVERY_FILTERS: Array<[string, string]> = [
 /* Every stored attempt, and each terminal failure the attempt list no
      longer holds. A dismissed failure is listed only under Dismissed. */
 export function deliveryRows() {
-  const overview = state.overview;
+  const overview = server.overview();
   const failed: Record<string, FailedAlert> = {};
-  for (const alert of state.failed) failed[alert.id] = alert;
+  for (const alert of server.failed()) failed[alert.id] = alert;
   const listed: Record<string, boolean> = {};
   const rows: Array<{
     row: Delivery;
@@ -68,31 +80,53 @@ export function deliveryRows() {
       updatedAt: row.updatedAt || 0,
     });
   };
-  const dismissedIds: Record<string, boolean> = {};
-  if (state.evidence.dismissed.ok) {
-    for (const alert of state.dismissed) dismissedIds[alert.id] = true;
-  }
-  if (state.evidence.deliveries.ok) {
-    for (const row of state.deliveries) {
+  const reconciled = L.reconcileDeliveryEvidence({
+    attempts: server.evidence().deliveries,
+    failures: server.evidence().failed,
+    dismissed: server.evidence().dismissed,
+    rows: server.deliveries(),
+    failed: server.failed(),
+    dismissedRows: server.dismissed(),
+  });
+  const decided: Record<string, string> = {};
+  for (const item of reconciled.rows) decided[item.id] = item.state;
+  if (server.evidence().deliveries.ok) {
+    for (const row of server.deliveries()) {
       listed[row.id] = true;
-      const dismissed = Boolean(row.dismissedAt) || dismissedIds[row.id];
-      add(row, dismissed ? "dismissed" : row.state || "unknown");
+      const stateName = decided[row.id] || row.state || "unknown";
+      add(row, stateName);
     }
   }
-  if (state.evidence.failed.ok) {
-    for (const alert of state.failed) if (!listed[alert.id]) add(alert, "failed");
+  if (server.evidence().failed.ok) {
+    for (const alert of server.failed()) {
+      if (!listed[alert.id]) add(alert, decided[alert.id] || "failed");
+    }
   }
-  const dismissed = state.evidence.dismissed.ok
-    ? state.dismissed.map((alert) => ({
-        row: alert,
-        id: alert.id,
-        state: "dismissed",
-        origin: L.deliveryOrigin(alert, overview?.monitors, overview?.projects),
-        failed: null,
-        reason: alert.lastError || "",
-        updatedAt: alert.updatedAt || 0,
-      }))
-    : [];
+  const dismissed =
+    L.evidenceState(server.evidence().dismissed) === "current" ||
+    L.evidenceState(server.evidence().dismissed) === "stale"
+      ? server
+          .dismissed()
+          .filter((alert) => {
+            if (L.evidenceState(server.evidence().failed) === "current" && failed[alert.id]) {
+              return false;
+            }
+            return true;
+          })
+          .map((alert) => ({
+            row: alert,
+            id: alert.id,
+            state:
+              decided[alert.id] === "dismissed" ||
+              (!decided[alert.id] && L.evidenceState(server.evidence().dismissed) === "current")
+                ? "dismissed"
+                : decided[alert.id] || "uncertain",
+            origin: L.deliveryOrigin(alert, overview?.monitors, overview?.projects),
+            failed: null,
+            reason: alert.lastError || "",
+            updatedAt: alert.updatedAt || 0,
+          }))
+      : [];
   const newest = (
     left: { updatedAt: number; id: string },
     right: { updatedAt: number; id: string },
@@ -103,7 +137,8 @@ export function deliveryRows() {
 export function deliveryMatches(item: { state: string; origin: { type: string } }, filter: string) {
   if (filter === "dismissed") return item.state === "dismissed";
   if (item.state === "dismissed") return false;
-  if (filter === "problem") return /^(queued|retrying|failed|dead_letter)$/.test(item.state);
+  if (filter === "problem")
+    return /^(queued|retrying|failed|dead_letter|uncertain)$/.test(item.state);
   if (filter === "accepted") return item.state === "relay_accepted";
   if (filter === "test") return item.origin.type === "Test alert";
   return true;
@@ -151,22 +186,52 @@ export function deliveryDetail(item: {
 
 export function dismissOlder() {
   const cutoff = Date.now() - 7 * L.DAY;
-  const older = state.failed.filter((alert) => (alert.updatedAt || 0) <= cutoff);
+  const older = server.failed().filter((alert) => (alert.updatedAt || 0) <= cutoff);
   askConfirm(
     "Dismiss old failures",
     countPhrase(older.length, "failure", "failures") +
       " older than 7 days leave the badge. They stay under Dismissed and can be restored.",
     "Dismiss old failures",
     async () => {
+      const op = captureSessionOp();
       const ids = older.map((alert) => alert.id);
-      const done = await act("Dismiss", "Old failures dismissed.", "/v1/outbox/failed/dismiss", {
-        olderThanDays: 7,
-      });
-      if (done) {
+      const started = Date.now();
+      const outcome = await actDetailed(
+        "Dismiss",
+        "Old failures dismissed.",
+        "/v1/outbox/failed/dismiss",
+        { olderThanDays: 7 },
+      );
+      if (!sessionOpCurrent(op) || outcome !== "ok") return;
+      await refresh(false);
+      if (!sessionOpCurrent(op)) return;
+      const dismissedRead = server.evidence().dismissed;
+      const reconciled =
+        L.evidenceState(dismissedRead) === "current" && dismissedRead.observedAt >= started;
+      if (!reconciled) {
         update((draft) => {
-          draft.undoIds = ids;
+          draft.undoIds = [];
+          draft.message = [
+            "bad",
+            "The dismiss request was acknowledged, but the dismissed records could not be confirmed from a fresh read. Undo is not offered until those identities are known.",
+          ];
         });
+        return;
       }
+      const dismissed = new Set(server.dismissed().map((alert) => alert.id));
+      const confirmed = ids.filter((id) => dismissed.has(id));
+      update((draft) => {
+        draft.undoIds = confirmed;
+        if (confirmed.length !== ids.length) {
+          draft.message = [
+            "bad",
+            confirmed.length +
+              " of " +
+              ids.length +
+              " older failures are confirmed dismissed. Undo restores only those confirmed records.",
+          ];
+        }
+      });
     },
   );
 }
@@ -178,17 +243,64 @@ export function dismissSelected(ids: string[]) {
       " the badge. They stay under Dismissed and can be restored.",
     "Dismiss selected",
     async () => {
+      if (state.acting) return;
+      const op = captureSessionOp();
+      update((draft) => {
+        draft.acting = true;
+        draft.message = null;
+      });
+      const succeeded: string[] = [];
+      const failed: string[] = [];
+      const unknown: string[] = [];
       for (const id of ids) {
-        await act(
+        if (!sessionOpCurrent(op)) return;
+        const outcome = await actDetailed(
           "Dismiss",
           "Selected failures dismissed.",
           "/v1/outbox/" + encodeURIComponent(id) + "/ack",
+          undefined,
+          op,
         );
+        if (outcome === "cancelled") return;
+        if (outcome === "ok") succeeded.push(id);
+        else if (outcome === "unknown") unknown.push(id);
+        else failed.push(id);
       }
+      if (!sessionOpCurrent(op)) return;
       update((draft) => {
-        draft.undoIds = ids;
-        draft.dismissPick = {};
+        draft.undoIds = succeeded;
+        for (const id of succeeded) delete draft.dismissPick[id];
+        if (unknown.length) {
+          draft.message = [
+            "bad",
+            succeeded.length +
+              " dismissed, " +
+              failed.length +
+              " failed, " +
+              unknown.length +
+              " unconfirmed. Undo restores only the confirmed dismissals.",
+          ];
+        } else if (failed.length) {
+          draft.message = [
+            "bad",
+            succeeded.length +
+              " dismissed and " +
+              failed.length +
+              " failed. Undo restores only the confirmed dismissals.",
+          ];
+        } else if (succeeded.length) {
+          draft.message = ["ok", "Selected failures dismissed."];
+        }
       });
+      try {
+        await refresh(false);
+      } finally {
+        if (sessionOpCurrent(op)) {
+          update((draft) => {
+            draft.acting = false;
+          });
+        }
+      }
     },
   );
 }
@@ -196,34 +308,43 @@ export function dismissSelected(ids: string[]) {
 export function deliverySummary(all: ReturnType<typeof deliveryRows>) {
   const now = Date.now();
   const posture = deliveryModel();
-  const attempts = state.evidence.deliveries;
-  const accepted = state.deliveries.filter((row) => row.state === "relay_accepted").length;
+  const attempts = server.evidence().deliveries;
+  const accepted = all.rows.filter((item) => item.state === "relay_accepted").length;
+  const uncertain =
+    all.rows.some((item) => item.state === "uncertain") || posture.label === "Uncertain";
+  const dismissedCount = all.dismissed.filter((item) => item.state === "dismissed").length;
+  const markUncertain = (cell: ReturnType<typeof L.countCell>) =>
+    uncertain && cell.known
+      ? { ...cell, kind: cell.kind === "bad" ? "bad" : "warn", note: cell.note || "not certain" }
+      : cell;
   return (
     <div className="kpis compact" role="group" aria-label="Delivery summary">
       {kpi(
         "Queued or retrying",
-        L.countCell(attempts, posture.active, now, { nonzero: "warn" }),
+        markUncertain(L.countCell(attempts, posture.active, now, { nonzero: "warn" })),
         posture.capped
-          ? "in the latest " + state.deliveries.length + " attempts"
+          ? "in the latest " + server.deliveries().length + " attempts"
           : "in the outbox now",
       )}
       {kpi(
         "Terminal failures",
-        L.countCell(state.evidence.failed, posture.failed, now),
+        markUncertain(L.countCell(server.evidence().failed, posture.failed, now)),
         "not dismissed",
       )}
       {kpi(
         "Accepted by relay",
-        L.countCell(attempts, accepted, now, { nonzero: "", zero: "" }),
-        "of " + countPhrase(state.deliveries.length, "stored attempt", "stored attempts"),
+        markUncertain(L.countCell(attempts, accepted, now, { nonzero: "", zero: "" })),
+        "of " + countPhrase(server.deliveries().length, "stored attempt", "stored attempts"),
       )}
       {kpi(
         "Dismissed",
-        L.countCell(
-          state.evidence.dismissed,
-          L.reportedCount(all.dismissed.length, state.failedCounts.dismissed).total,
-          now,
-          { nonzero: "", zero: "" },
+        markUncertain(
+          L.countCell(
+            server.evidence().dismissed,
+            L.reportedCount(dismissedCount, server.failedCounts().dismissed).total,
+            now,
+            { nonzero: "", zero: "" },
+          ),
         ),
         "kept 30 days, restorable",
       )}
@@ -247,9 +368,20 @@ export function deliveryCard() {
   const selectable = shown.filter((item) => item.failed);
   const picked = selectable.filter((item) => state.dismissPick[item.id]).map((item) => item.id);
   const cutoff = Date.now() - 7 * L.DAY;
-  const old = state.failed.filter((alert) => (alert.updatedAt || 0) <= cutoff).length;
+  const old = server.failed().filter((alert) => (alert.updatedAt || 0) <= cutoff).length;
   const now = Date.now();
   const notes: string[] = [];
+  const reconciled = L.reconcileDeliveryEvidence({
+    attempts: server.evidence().deliveries,
+    failures: server.evidence().failed,
+    dismissed: server.evidence().dismissed,
+    rows: server.deliveries(),
+    failed: server.failed(),
+    dismissedRows: server.dismissed(),
+  });
+  if (reconciled.uncertain) {
+    notes.push("Delivery sources disagree or are incomplete. The current state is not certain.");
+  }
   for (const [name, label] of [
     ["deliveries", "Attempt history"],
     ["failed", "Failure totals"],
@@ -257,10 +389,10 @@ export function deliveryCard() {
   ] as const) {
     const read = ev(name);
     if (read !== "current")
-      notes.push(label + ": " + L.evidenceNote(state.evidence[name], now).toLowerCase());
+      notes.push(label + ": " + L.evidenceNote(server.evidence()[name], now).toLowerCase());
   }
-  const nothingRead = !state.evidence.deliveries.ok && !state.evidence.failed.ok;
-  const unlisted = L.reportedCount(state.failed.length, state.failedCounts.active);
+  const nothingRead = !server.evidence().deliveries.ok && !server.evidence().failed.ok;
+  const unlisted = L.reportedCount(server.failed().length, server.failedCounts().active);
   const rows = [];
   for (const item of shown) {
     const row = item.row;
@@ -404,9 +536,9 @@ export function deliveryCard() {
     ],
     <p className="card-note">
       {"Each row is one stored outbox attempt. Relay acceptance is not phone delivery: whether a device showed the alert cannot be observed from here." +
-        (state.deliveries.length >= ATTEMPT_LIMIT
+        (server.deliveries().length >= ATTEMPT_LIMIT
           ? " The server lists the latest " +
-            state.deliveries.length +
+            server.deliveries().length +
             " attempts. Older ones are not shown."
           : "") +
         (unlisted.truncated
@@ -426,7 +558,7 @@ export function deliveryCard() {
         },
       )}
     </div>,
-    filter !== "dismissed" && state.evidence.failed.ok && state.failed.length > 0 ? (
+    filter !== "dismissed" && server.evidence().failed.ok && server.failed().length > 0 ? (
       <div className="selection-bar">
         <span role="status">
           {picked.length
@@ -481,7 +613,7 @@ export function deliveryCard() {
           ? ev("deliveries") === "loading"
             ? "Reading delivery evidence\u2026"
             : "Delivery evidence could not be read. An empty list is not proof that nothing failed."
-          : filter === "dismissed" && !state.evidence.dismissed.ok
+          : filter === "dismissed" && !server.evidence().dismissed.ok
             ? "Dismissed failures could not be read."
             : pool.length === 0
               ? filter === "dismissed"
@@ -492,7 +624,7 @@ export function deliveryCard() {
     ) : (
       table(DELIVERY_COLUMNS, rows)
     ),
-    !state.evidence.deliveries.ok && state.evidence.failed.ok && rows.length ? (
+    !server.evidence().deliveries.ok && server.evidence().failed.ok && rows.length ? (
       <p className="card-foot">
         Attempt history could not be read. Only terminal failures are listed.
       </p>

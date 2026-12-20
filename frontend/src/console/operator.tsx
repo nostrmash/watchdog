@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from "react";
 import { cloneOperatorState, freshOperatorState } from "./operator-state";
+import { abortSessionRequests, beginSessionAbort } from "./session-op";
 import type { OperatorState } from "./types";
 
 type OperatorApi = {
@@ -47,11 +48,13 @@ export function beginSession() {
   sessionSerial += 1;
   sessionId = "s" + sessionSerial;
   refreshGeneration += 1;
+  beginSessionAbort();
 }
 
 export function endSession() {
   sessionId = "anonymous";
   refreshGeneration += 1;
+  abortSessionRequests();
 }
 
 function captureFocus() {
@@ -135,6 +138,7 @@ function live(path: PropertyKey[]): unknown {
       get(_, key) {
         if (key === Symbol.toStringTag) return "OperatorState";
         const value = readPath(path.concat(key));
+        if (typeof value === "function") return value;
         if (value && typeof value === "object" && !Array.isArray(value)) {
           return live(path.concat(key));
         }
@@ -177,13 +181,7 @@ export function restoreFocus() {
     const input = root.querySelector("input");
     if (input && document.activeElement !== input) input.focus();
   }
-  const dialog = document.getElementById("confirm-dialog");
-  if (snapshot.confirm && dialog instanceof HTMLDialogElement && !dialog.open) {
-    dialog.showModal();
-    const accept = dialog.querySelector('[data-key="confirm-accept"]');
-    if (accept instanceof HTMLElement) accept.focus();
-    return;
-  }
+  if (snapshot.confirm) return;
   if (back) {
     const node = root.querySelector('[data-key="' + back + '"]');
     if (node instanceof HTMLElement) node.focus();
