@@ -55,3 +55,33 @@ pub fn open_secret(
         .map_err(|_| StoreError::Invalid)?;
     String::from_utf8(plain).map_err(|_| StoreError::Invalid)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sealed_credential_round_trips_and_rejects_the_wrong_binding() {
+        let key = [3u8; 32];
+        let (nonce, ciphertext) = seal_secret(&key, "cred-1", "fixture-secret").unwrap();
+        assert_eq!(
+            open_secret(&key, "cred-1", &nonce, &ciphertext).unwrap(),
+            "fixture-secret"
+        );
+        assert!(open_secret(&key, "cred-2", &nonce, &ciphertext).is_err());
+        assert!(open_secret(&[4u8; 32], "cred-1", &nonce, &ciphertext).is_err());
+        let mut tampered = ciphertext.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(open_secret(&key, "cred-1", &nonce, &tampered).is_err());
+        assert!(open_secret(&key, "cred-1", &nonce[..11], &ciphertext).is_err());
+    }
+
+    #[test]
+    fn credential_sealing_is_deterministic_for_the_same_inputs() {
+        let key = [3u8; 32];
+        let first = seal_secret(&key, "cred-1", "fixture-secret").unwrap();
+        let second = seal_secret(&key, "cred-1", "fixture-secret").unwrap();
+        assert_eq!(first, second);
+    }
+}

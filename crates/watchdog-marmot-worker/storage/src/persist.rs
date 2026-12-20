@@ -163,3 +163,127 @@ fn associated_data(binding: SealBinding<'_>, version: u32) -> Result<Vec<u8>, Pe
     aad.extend_from_slice(binding.account_hex.as_bytes());
     Ok(aad)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+
+    fn hex(bytes: &[u8]) -> String {
+        hex::encode(bytes)
+    }
+
+    #[test]
+    fn chacha20poly1305_matches_rfc_8439_section_2_8_2() {
+        let key = [
+            0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d,
+            0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b,
+            0x9c, 0x9d, 0x9e, 0x9f,
+        ];
+        let nonce = [
+            0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+        ];
+        let aad = [
+            0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
+        ];
+        let plain = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap();
+        let sealed = cipher
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: plain,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            hex(&sealed),
+            "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116\
+             1ae10b594f09e26a7e902ecbd0600691"
+                .replace([' ', '\n', '\\'], "")
+        );
+        let opened = cipher
+            .decrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: &sealed,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        assert_eq!(opened, plain);
+        let mut wrong_aad = aad;
+        wrong_aad[0] ^= 1;
+        assert!(cipher
+            .decrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: &sealed,
+                    aad: &wrong_aad,
+                },
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn a_fixed_nonce_snapshot_fixture_remains_readable() {
+        let key = [7u8; 32];
+        let binding = SealBinding {
+            project_id: "smartflowsocial",
+            account_hex: &"ab".repeat(32),
+        };
+        let document = crate::MemoryMdkStorage::empty().to_document().unwrap();
+        let aad = associated_data(binding, FORMAT_VERSION).unwrap();
+        let plain = serde_json::to_vec(&document).unwrap();
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 3);
+        let nonce = [9u8; 12];
+        let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap();
+        let ciphertext = cipher
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: &compressed,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let mut sealed = Vec::new();
+        sealed.extend_from_slice(MAGIC);
+        sealed.push(FORMAT_VERSION as u8);
+        sealed.push(KEY_VERSION);
+        sealed.extend_from_slice(&nonce);
+        sealed.extend_from_slice(&ciphertext);
+        let opened = open_sealed(&key, binding, &sealed).unwrap();
+        assert_eq!(opened.format, FORMAT_VERSION);
+        assert!(open_sealed(&[8u8; 32], binding, &sealed).is_err());
+        let other = SealBinding {
+            project_id: "other-project",
+            account_hex: binding.account_hex,
+        };
+        assert!(open_sealed(&key, other, &sealed).is_err());
+        let mut truncated = sealed.clone();
+        truncated.pop();
+        assert!(open_sealed(&key, binding, &truncated).is_err());
+        let mut bad_nonce = sealed.clone();
+        bad_nonce[6] ^= 1;
+        assert!(open_sealed(&key, binding, &bad_nonce).is_err());
+    }
+
+    #[test]
+    fn hkdf_sha256_matches_rfc_5869_case_1() {
+        let ikm = [0x0b; 22];
+        let salt = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+        ];
+        let info = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9];
+        let hkdf = hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), &ikm);
+        let mut okm = [0u8; 42];
+        hkdf.expand(&info, &mut okm).unwrap();
+        assert_eq!(
+            hex(&okm),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+    }
+}
