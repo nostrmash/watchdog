@@ -537,4 +537,23 @@ verify_case new-route-regression fail "required route is unavailable"
 verify_case existing-external pass "existing external degradation"
 verify_case external-then-corrupt fail "corrupt storage"
 
+python3 - <<'PY'
+import importlib.util
+spec = importlib.util.spec_from_file_location("production_evidence", "scripts/production_evidence.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+warning = mod.capacity_warning({
+    "warnings": [{
+        "type": "sealedSnapshotBytes",
+        "used": 1215563,
+        "limit": 1500000,
+        "percentage": 81.03753333333333,
+        "level": "warning",
+    }]
+})
+assert warning == "Marmot sealedSnapshotBytes 81.0% (1215563/1500000)", warning
+assert mod.capacity_warning({"warnings": []}) is None
+print("capacity warning names the Marmot reading")
+PY
+
 echo "production evidence ok"

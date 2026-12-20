@@ -173,6 +173,34 @@ export function availabilityOf(monitor: MonitorEvidence | null | undefined) {
 
 export function coverageOf(security: SecurityEvidence | null | undefined) {
   if (!security) return null;
+  if (security.errorCode === "permission_denied") {
+    return {
+      kind: "warn",
+      label: "Credentials",
+      key: "unavailable",
+      detail:
+        "The vendor feed rejected the configured credential. Missing coverage is not a vulnerability and does not mean the service is down.",
+    };
+  }
+  if (security.errorCode === "rate_limited") {
+    return {
+      kind: "warn",
+      label: "Rate limited",
+      key: "unavailable",
+      detail:
+        "The vendor feed is rate limited. Cached results are not current coverage, and missing coverage is not a vulnerability.",
+    };
+  }
+  const cached = security.advisoriesState === "cached" || security.releasesState === "cached";
+  if (cached && security.coverage !== "complete") {
+    return {
+      kind: "warn",
+      label: "Stale",
+      key: "stale",
+      detail:
+        "A cached vendor feed is still stored, and the latest refresh did not make coverage current. Stale evidence is not a clean assessment.",
+    };
+  }
   if (security.errorCode) {
     return {
       kind: "warn",
