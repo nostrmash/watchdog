@@ -353,9 +353,7 @@ async function saveProject(page, project) {
   await page.fill("project", project.id);
   await page.fill("name", project.name);
   await page.click('[data-action="save-project"]');
-  await page.wait(
-    `document.querySelector('[data-project="${project.id}"]')`,
-  );
+  await page.wait(`document.querySelector('[data-project="${project.id}"]')`);
   await page.heading("Service");
 }
 
@@ -376,10 +374,7 @@ async function saveCheck(page, interval) {
   await page.click('[data-action="save-check"]');
   await page.wait(`document.querySelector('[data-ready="check"]')`);
   await page.heading("Where alerts go");
-  await page.wait(
-    `document.getElementById("app").textContent.includes("dedicated sender")`,
-    40000,
-  );
+  await page.wait(`document.getElementById("app").textContent.includes("dedicated sender")`, 40000);
 }
 
 async function assertNotEstablished(page, projectId) {
@@ -420,7 +415,9 @@ async function scenario(session) {
   await other.heading("Service");
   await other.fill("interval", "120");
   await other.click('[data-action="save-check"]');
-  await other.wait(`document.querySelector('[data-key="interval"]') && document.querySelector('[data-key="interval"]').value === "120" || document.getElementById("setup-heading").textContent === "Where alerts go"`);
+  await other.wait(
+    `document.querySelector('[data-key="interval"]') && document.querySelector('[data-key="interval"]').value === "120" || document.getElementById("setup-heading").textContent === "Where alerts go"`,
+  );
   await other.heading("Where alerts go");
 
   await page.click('[data-step="project"]');
@@ -474,7 +471,9 @@ async function scenario(session) {
   );
   await page.fill("recipient", direct.recipient);
   await page.click('[data-action="save-recipient"]');
-  await page.wait(`document.getElementById("app").textContent.includes("recipient public key is saved")`);
+  await page.wait(
+    `document.getElementById("app").textContent.includes("recipient public key is saved")`,
+  );
   await page.heading("Where alerts go");
   await page.click('[data-action="establish"]');
   await page.wait(
@@ -533,7 +532,9 @@ async function scenario(session) {
   await page.fill("groupName", grouped.groupName);
   await page.fill("recipient", grouped.recipient);
   await page.click('[data-action="save-recipient"]');
-  await page.wait(`document.getElementById("app").textContent.includes("recipient public key is saved")`);
+  await page.wait(
+    `document.getElementById("app").textContent.includes("recipient public key is saved")`,
+  );
   await page.heading("Where alerts go");
   if (!(await page.text()).includes("A group name saved only here is not a conversation.")) {
     throw new Error(
