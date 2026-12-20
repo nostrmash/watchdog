@@ -58,6 +58,44 @@ test("missing advisory coverage is not a vulnerability claim", () => {
   assert.doesNotMatch(coverage.detail, /vulnerable/);
 });
 
+test("cached vendor feeds are stale coverage, not a healthy service", () => {
+  const coverage = L.coverageOf({
+    coverage: "unavailable",
+    errorCode: "unavailable",
+    advisoriesState: "cached",
+    releasesState: "cached",
+    advisoriesStale: true,
+    releasesStale: true,
+  });
+  assert.equal(coverage.label, "Stale");
+  assert.equal(coverage.key, "stale");
+  assert.match(coverage.detail, /not a clean assessment/);
+  assert.equal(
+    L.coverageGap({
+      enabled: true,
+      status: "healthy",
+      security: {
+        coverage: "unavailable",
+        errorCode: "unavailable",
+        advisoriesState: "cached",
+        releasesState: "cached",
+      },
+    }),
+    true,
+  );
+});
+
+test("a rejected vendor credential is named separately from a missing feed", () => {
+  assert.equal(
+    L.coverageOf({ coverage: "unavailable", errorCode: "permission_denied" }).label,
+    "Credentials",
+  );
+  assert.equal(
+    L.coverageOf({ coverage: "unavailable", errorCode: "rate_limited" }).label,
+    "Rate limited",
+  );
+});
+
 test("attention ordering puts critical incidents above security gaps", () => {
   const items = L.sortAttention([
     L.attentionItem({

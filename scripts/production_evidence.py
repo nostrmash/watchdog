@@ -454,6 +454,26 @@ def healthy_authority(revision):
     }
 
 
+def capacity_warning(capacity):
+    """Name the Marmot reading that crossed the warning line. A warning stays a warning."""
+    warnings = capacity.get("warnings") if isinstance(capacity, dict) else None
+    if not warnings:
+        return None
+    parts = []
+    for item in warnings:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type") or "storage"
+        used = item.get("used")
+        limit = item.get("limit")
+        percentage = item.get("percentage")
+        if isinstance(percentage, (int, float)) and used is not None and limit is not None:
+            parts.append(f"Marmot {kind} {percentage:.1f}% ({used}/{limit})")
+        else:
+            parts.append(f"Marmot {kind}")
+    return "; ".join(parts) if parts else "storage capacity warning"
+
+
 def project_record(project_id, marmot, health, pending, now_ms):
     """One project's stored authority. A missing sample is not a healthy one."""
     payload = {}
@@ -518,7 +538,7 @@ def project_record(project_id, marmot, health, pending, now_ms):
     else:
         pending_age = None
     capacity = view.get("capacity") if isinstance(view.get("capacity"), dict) else {}
-    warning = "storage capacity warning" if capacity.get("warnings") else None
+    warning = capacity_warning(capacity)
     # Identity is the authenticated authority's own answer. Empty legacy D1
     # columns are not a conversation, and a hex id is not a roster commitment.
     authenticated = binding == "authenticated"
