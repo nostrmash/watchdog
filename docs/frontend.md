@@ -25,6 +25,7 @@ cargo build -p watchdog-native
 - `frontend/src/console/` holds one module per operator section. Settings is split into services, alerts, credentials, installation and history, with the writes in `settings-actions.ts`.
 - `frontend/src/model/` is the typed presentation model. It decides what evidence means. It does not fetch.
 - `frontend/src/api/schemas.ts` validates critical API bodies before the page treats them as evidence.
+- `docs/operator-api-contract.json` lists the keys representative operator endpoints emit. `tests/operator-contract.mjs` checks the dashboard fixtures against that list and against Zod. `crates/watchdog-engine/tests/contract.rs` checks the live handler responses. Extra keys are allowed. A missing required key fails the test.
 - `frontend/src/query/` reads those validated bodies through TanStack Query, with session-scoped cache keys.
 - `frontend/src/forms/` holds the Zod schemas used by React Hook Form.
 - `frontend/src/ui/core.tsx` holds shared markup: tables, charts, notices and the wordmark.

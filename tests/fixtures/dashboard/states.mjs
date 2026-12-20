@@ -82,6 +82,7 @@ function overview(monitors, extra) {
     scheduler: extra.scheduler || {
       state: "fresh",
       successAt: NOW - 7000,
+      error: null,
       catalogRevision: 4,
       headRevision: 4,
     },
@@ -353,6 +354,8 @@ function baseBundle(name, monitors, extra) {
           projectId: "smartflowsocial",
           enabled: true,
           status: "healthy",
+          lastCheckedAt: NOW - 15000,
+          errorCode: null,
           heartbeat: {
             receivedAt: NOW - 15000,
             progressChangedAt: NOW - HOUR,
@@ -374,6 +377,7 @@ function closed(id, monitorId, openedAgo, lastedMs, severity) {
   return {
     id,
     monitorId,
+    projectId: monitorId.indexOf("nm-") === 0 ? "nostrmash" : "smartflowsocial",
     severity: severity || "critical",
     kind: "outage",
     status: "closed",
@@ -385,6 +389,7 @@ function closed(id, monitorId, openedAgo, lastedMs, severity) {
     reminderCount: 0,
     ackedAt: null,
     silencedUntil: null,
+    errorClass: null,
   };
 }
 
@@ -393,12 +398,16 @@ function open(id, monitorId, openedAgo, fields) {
   return {
     id,
     monitorId,
+    projectId:
+      given.projectId || (monitorId.indexOf("nm-") === 0 ? "nostrmash" : "smartflowsocial"),
     severity: given.severity || "critical",
     kind: given.kind || "outage",
     status: "open",
     openedAt: NOW - openedAgo,
     closedAt: null,
+    durationMs: null,
     openReason: given.openReason || "The readiness URL timed out.",
+    closeReason: null,
     errorClass: given.errorClass || "timeout",
     reminderCount: given.reminderCount || 0,
     ackedAt: given.ackedAt || null,
@@ -431,6 +440,7 @@ function failure(id, monitorId, fields) {
     incidentId: fields.incidentId || "",
     dismissedAt: fields.dismissedAt || null,
     lastError: fields.lastError || "relay_rejected",
+    transportFailure: fields.transportFailure || null,
   };
 }
 
@@ -581,6 +591,7 @@ export function fixture(name) {
         scheduler: {
           state: "stale",
           successAt: NOW - 600000,
+          error: null,
           catalogRevision: 4,
           headRevision: 4,
         },
@@ -641,6 +652,7 @@ export function fixture(name) {
             latestDeliveries: [
               {
                 destination: "marmot",
+                alertId: "del-relay",
                 state: "relay_accepted",
                 messageState: "relay_accepted",
                 pushState: "relay_accepted",

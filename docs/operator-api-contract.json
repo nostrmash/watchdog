@@ -1,0 +1,102 @@
+{
+  "note": "Required keys emitted by representative operator endpoints. Runtime Zod validation remains authoritative for the console. Extra keys are allowed.",
+  "overview": {
+    "required": [
+      "generatedAt",
+      "operator",
+      "monitoringEnabled",
+      "alertsEnabled",
+      "recording",
+      "scheduler",
+      "projects",
+      "monitors",
+      "maintenanceWindows"
+    ],
+    "projectRequired": ["id", "name"],
+    "monitorRequired": [
+      "id",
+      "projectId",
+      "name",
+      "kind",
+      "severity",
+      "intervalSeconds",
+      "enabled",
+      "public",
+      "status",
+      "maintenance",
+      "stale",
+      "lastCheckAt",
+      "lastSuccessAt",
+      "latencyMs",
+      "consecutiveFailures",
+      "errorClass",
+      "security"
+    ],
+    "schedulerRequired": ["state", "successAt", "error", "catalogRevision", "headRevision"]
+  },
+  "overviewDays": {
+    "required": ["firstDay"],
+    "monitorRequired": ["uptime", "dailyUptime"]
+  },
+  "incidents": {
+    "required": ["incidents", "limit", "truncated"],
+    "rowRequired": [
+      "id",
+      "monitorId",
+      "projectId",
+      "status",
+      "kind",
+      "severity",
+      "openedAt",
+      "closedAt",
+      "durationMs",
+      "openReason",
+      "closeReason",
+      "reminderCount",
+      "ackedAt",
+      "silencedUntil",
+      "errorClass"
+    ]
+  },
+  "failedAlerts": {
+    "required": ["alerts", "active", "dismissed"],
+    "rowRequired": [
+      "id",
+      "monitorId",
+      "destination",
+      "updatedAt",
+      "attemptCount",
+      "incidentId",
+      "dismissedAt",
+      "lastError",
+      "transportFailure"
+    ]
+  },
+  "deliveries": {
+    "required": ["deliveries"],
+    "rowRequired": [
+      "id",
+      "incidentId",
+      "monitorId",
+      "destination",
+      "state",
+      "messageState",
+      "pushState",
+      "updatedAt",
+      "dismissedAt",
+      "words"
+    ]
+  },
+  "diagnostics": {
+    "required": ["monitors"],
+    "rowRequired": [
+      "id",
+      "projectId",
+      "enabled",
+      "status",
+      "lastCheckedAt",
+      "errorCode",
+      "heartbeat"
+    ]
+  }
+}
