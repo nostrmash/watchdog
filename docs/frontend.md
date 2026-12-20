@@ -54,7 +54,7 @@ Base UI runs under `CSPProvider disableStyleElements`. The confirmation dialog a
 
 ## Dependencies
 
-Adopted: React 19.3.1, React DOM, Vite, TypeScript, Vitest, Zod, TanStack Query, React Hook Form, `@hookform/resolvers`, Lucide React, and `@base-ui/react` 1.10.0.
+Adopted: React 19.3.1, React DOM, Vite, TypeScript, Vitest, Zod, TanStack Query, React Hook Form, `@hookform/resolvers`, Lucide React, and `@base-ui/react` 1.10.0. Playwright 1.66.1 and `@axe-core/playwright` 4.14.1 are test-only dependencies for cross-browser qualification. They are not part of the embedded console.
 
 Zod validates critical operator responses at runtime. A missing collection or a malformed row is not treated as an empty healthy list. A saved catalog document without its project or monitor collections is the same kind of failure. Zod runs in jitless mode so the strict Content Security Policy is not asked to allow `eval` or `Function`. TanStack Query owns the operator reads, session-scoped cache keys and cancellation. The presentation model still decides what missing or stale evidence means. React Hook Form owns the monitor and route forms, including dirty state and field errors. Lucide supplies the navigation and action icons. The Octant logomark, wordmark and favicon stay as the original brand assets.
 
@@ -67,6 +67,14 @@ TanStack Table and TanStack Virtual remain unused. The 90-day strip is the expen
 Section views read authenticated server state from the query cache. They no longer write the session snapshot or call `render()` after an interaction. Settings reads live in `settings-data.ts`, and each settings section is its own view module. The snapshot remains the owner of session and UI state.
 
 On a narrow viewport the sidebar is replaced by a compact section menu. The current section stays named, and incident and notification badges remain visible on the collapsed trigger.
+
+## Cross-browser and contrast qualification
+
+The existing Chrome fixture, layout and screenshot suites stay in place. `pnpm test:dashboard-playwright` adds Playwright coverage for Chromium, Firefox and WebKit against the same sanitized fixture server. It covers sign-in and session termination, Overview, Monitors, Notifications, Settings, catalog conflicts, Base UI dialogs, compact mobile navigation, and stale or unavailable evidence, in both themes.
+
+Playwright WebKit is not native Safari. Real Safari testing remains a separate qualification. On macOS, Playwright WebKit follows Safari's Tab behaviour: links and buttons are skipped unless the operating system keyboard-navigation setting is on. Linux CI WebKit tabs to those controls.
+
+The Playwright scan measures text contrast at 4.5:1 and resolves the combinations axe-core previously left incomplete. Disabled controls stay exempt. Dark chip counts now use the muted text token, and the dark bad navigation badge uses a lighter red so both clear 4.5:1 on raised surfaces. Base UI's WebKit VoiceOver focus guards receive the accessible name `Dialog focus boundary`.
 
 ## Decision
 

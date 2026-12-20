@@ -774,6 +774,17 @@ label {
   text-align: center;
 }
 
+/* Dark raised surfaces left the bad badge just under 4.5:1. */
+:root[data-theme="dark"] .nav-badge.bad {
+  color: #fca5a5;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .nav-badge.bad {
+    color: #fca5a5;
+  }
+}
+
 .shell.collapsed .nav a,
 .shell.collapsed .sidebar-foot button {
   justify-content: center;
@@ -989,7 +1000,7 @@ label {
 
 .chip .count {
   font: 400 12px var(--mono);
-  color: var(--faint);
+  color: var(--muted);
 }
 
 .chip.none {

@@ -1,6 +1,25 @@
 import { AlertDialog } from "@base-ui/react/alert-dialog";
 import { Dialog } from "@base-ui/react/dialog";
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
+
+/* Base UI marks WebKit VoiceOver focus guards as unnamed buttons. Give those
+   sentinels a name so the trap stays usable and the control is announced. */
+function useNamedFocusGuards(open: boolean) {
+  useEffect(() => {
+    if (!open) return;
+    const nameGuards = () => {
+      for (const node of document.querySelectorAll("[data-base-ui-focus-guard]")) {
+        if (!node.getAttribute("aria-label")) {
+          node.setAttribute("aria-label", "Dialog focus boundary");
+        }
+      }
+    };
+    nameGuards();
+    const observer = new MutationObserver(nameGuards);
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [open]);
+}
 
 export function ConfirmAlert({
   open,
@@ -17,6 +36,7 @@ export function ConfirmAlert({
   onCancel: () => void;
   onAccept: () => void;
 }) {
+  useNamedFocusGuards(open);
   return (
     <AlertDialog.Root
       open={open}
@@ -62,6 +82,7 @@ export function Sheet({
   onClose: () => void;
   children: ReactNode;
 }) {
+  useNamedFocusGuards(open);
   return (
     <Dialog.Root
       open={open}

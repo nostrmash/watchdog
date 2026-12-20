@@ -314,18 +314,42 @@ export function navigate(tab: string, monitorId?: string, filter?: string) {
   if (monitorId) focusMonitorRow(monitorId);
 }
 
+/* Safari does not focus a button on click. Remember the last pointer target
+   so a confirmation can return focus to the control that opened it. */
+let lastPointerTarget: HTMLElement | null = null;
+if (typeof document !== "undefined") {
+  document.addEventListener(
+    "pointerdown",
+    (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) {
+        lastPointerTarget = null;
+        return;
+      }
+      const node = target.closest("button, a[href], [data-key]");
+      lastPointerTarget = node instanceof HTMLElement ? node : null;
+    },
+    true,
+  );
+}
+
 export function askConfirm(title: string, body: string, label: string, action: () => void) {
   const active = typeof document === "undefined" ? null : document.activeElement;
   const root = typeof document === "undefined" ? null : document.getElementById("app");
-  let confirmReturn = "confirm-return";
-  if (
+  const focused =
     typeof HTMLElement !== "undefined" &&
     active instanceof HTMLElement &&
     root &&
-    root.contains(active)
-  ) {
-    if (!active.dataset.key) active.setAttribute("data-key", "confirm-return");
-    confirmReturn = active.dataset.key || "confirm-return";
+    root.contains(active) &&
+    active !== document.body
+      ? active
+      : lastPointerTarget && root && root.contains(lastPointerTarget)
+        ? lastPointerTarget
+        : null;
+  let confirmReturn = "confirm-return";
+  if (focused) {
+    if (!focused.dataset.key) focused.setAttribute("data-key", "confirm-return");
+    confirmReturn = focused.dataset.key || "confirm-return";
   }
   const op = captureSessionOp();
   update((draft) => {
