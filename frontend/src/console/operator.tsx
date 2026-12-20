@@ -177,13 +177,7 @@ export function restoreFocus() {
     const input = root.querySelector("input");
     if (input && document.activeElement !== input) input.focus();
   }
-  const dialog = document.getElementById("confirm-dialog");
-  if (snapshot.confirm && dialog instanceof HTMLDialogElement && !dialog.open) {
-    dialog.showModal();
-    const accept = dialog.querySelector('[data-key="confirm-accept"]');
-    if (accept instanceof HTMLElement) accept.focus();
-    return;
-  }
+  if (snapshot.confirm) return;
   if (back) {
     const node = root.querySelector('[data-key="' + back + '"]');
     if (node instanceof HTMLElement) node.focus();

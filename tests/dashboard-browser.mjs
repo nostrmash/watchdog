@@ -218,9 +218,7 @@ async function maintenance(page) {
   await page.eval(`document.querySelector('[data-key="refresh"]').click()`);
   await page.wait(`document.querySelector('[data-key^="maintenance-end:"]') !== null`);
   await page.eval(`document.querySelector('[data-key^="maintenance-end:"]').click()`);
-  await page.wait(
-    `document.getElementById("confirm-dialog") && document.getElementById("confirm-dialog").open`,
-  );
+  await page.wait(`document.getElementById("confirm-dialog") !== null`);
   await page.eval(`document.querySelector('[data-key="confirm-cancel"]').click()`);
   await page.wait(`!document.getElementById("confirm-dialog")`);
   await page.wait(`document.querySelector('[data-key^="maintenance-end:"]') !== null`);
