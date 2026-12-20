@@ -9,17 +9,145 @@ updates:
     groups:
       production-deps:
         dependency-type: production
+        update-types:
+          - minor
+          - patch
       development-deps:
         dependency-type: development
+        update-types:
+          - minor
+          - patch
     ignore:
-      # typescript-eslint 8.73 accepts TypeScript >=4.8.4 <6.1.0.
-      # 6.0.3 is the newest stable release inside that range. 7.0.2 fails lint.
+      # typescript-eslint 8.76 accepts TypeScript >=4.8.4 <6.1.0.
+      # 6.0.3 is the newest stable release inside that range. 7.x fails lint.
       - dependency-name: typescript
         versions:
           - ">=6.1.0"
+
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      frontend:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+    ignore:
+      - dependency-name: typescript
+        versions:
+          - ">=6.1.0"
+
+  - package-ecosystem: npm
+    directory: /crates/watchdog-marmot-worker/worker
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      marmot-worker-js:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      cargo-workspace:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: cargo
+    directory: /crates/watchdog-marmot
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      marmot-helper:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: cargo
+    directory: /crates/watchdog-marmot-worker
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      marmot-worker:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: cargo
+    directory: /probes/mdk-engine
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+    groups:
+      mdk-engine-probe:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: cargo
+    directory: /probes/mdk-storage
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+    groups:
+      mdk-storage-probe:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: cargo
+    directory: /probes/mls-durable
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+    groups:
+      mls-durable-probe:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      docker-bases:
+        patterns:
+          - "*"
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 3
+    groups:
+      github-actions:
+        patterns:
+          - "*"

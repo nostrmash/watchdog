@@ -21,8 +21,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
@@ -31,6 +31,8 @@ jobs:
           npm install --global "$(node -p "require('./package.json').packageManager")"
           pnpm install --frozen-lockfile
           pnpm --dir frontend install --frozen-lockfile
+      - run: pnpm audit
+      - run: pnpm --dir frontend audit
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm --dir frontend typecheck
@@ -40,7 +42,7 @@ jobs:
 
       - name: Install Chrome
         id: chrome
-        uses: browser-actions/setup-chrome@v1
+        uses: browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce # v1
         with:
           chrome-version: stable
 
@@ -66,10 +68,10 @@ jobs:
       actions: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install the pinned toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.100.0"
           components: rustfmt, clippy
@@ -83,7 +85,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Install Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
@@ -109,7 +111,7 @@ jobs:
 
       - name: Install Chrome
         id: chrome
-        uses: browser-actions/setup-chrome@v1
+        uses: browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce # v1
         with:
           chrome-version: stable
 
@@ -143,10 +145,7 @@ jobs:
           cargo deny --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml --config deny.toml check
 
       - name: Known vulnerabilities
-        run: |
-          cargo audit
-          cargo audit --file crates/watchdog-marmot/Cargo.lock
-          cargo audit --file crates/watchdog-marmot-worker/Cargo.lock
+        run: python3 scripts/audit-cargo-lockfiles.py
 
   coverage:
     runs-on: ubuntu-latest
@@ -156,10 +155,10 @@ jobs:
       actions: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install the pinned toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.100.0"
           components: llvm-tools
@@ -176,7 +175,7 @@ jobs:
           fallback: none
 
       - name: Install Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
@@ -200,7 +199,7 @@ jobs:
       actions: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # RUSTUP_TOOLCHAIN overrides rust-toolchain.toml, so each step builds
       # with the rust-version its manifest declares. Install those compilers
@@ -221,7 +220,7 @@ jobs:
             crates/watchdog-marmot-worker -> target
 
       - name: Install Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
@@ -253,17 +252,17 @@ jobs:
       actions: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install the pinned toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.100.0"
           targets: wasm32-unknown-unknown
           components: llvm-tools, clippy
 
       - name: Install Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
@@ -310,7 +309,7 @@ jobs:
       actions: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -433,17 +432,17 @@ jobs:
       actions: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install the pinned toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.100.0"
           targets: wasm32-unknown-unknown
           components: llvm-tools
 
       - name: Install Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
@@ -470,7 +469,7 @@ jobs:
 
       - name: Install Chrome
         id: chrome
-        uses: browser-actions/setup-chrome@v1
+        uses: browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce # v1
         with:
           chrome-version: stable
 
@@ -487,10 +486,10 @@ jobs:
       actions: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install the pinned toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.100.0"
           components: llvm-tools
@@ -504,7 +503,7 @@ jobs:
             crates/watchdog-marmot -> target
 
       - name: Install Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
@@ -587,7 +586,7 @@ jobs:
 
       - name: Install Chrome
         id: chrome
-        uses: browser-actions/setup-chrome@v1
+        uses: browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce # v1
         with:
           chrome-version: stable
 
@@ -606,17 +605,17 @@ jobs:
       actions: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install the pinned toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.100.0"
           targets: wasm32-unknown-unknown
           components: llvm-tools
 
       - name: Install Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
@@ -638,7 +637,9 @@ jobs:
             crates/watchdog-marmot-worker -> target
 
       - name: Install pinned local runtime and build tool
-        run: npm ci --prefix crates/watchdog-marmot-worker/worker
+        run: |
+          npm ci --prefix crates/watchdog-marmot-worker/worker
+          npm audit --prefix crates/watchdog-marmot-worker/worker
 
       - name: Install worker-build
         uses: ./.github/actions/worker-build
@@ -661,7 +662,7 @@ jobs:
 
       - name: Install Chrome
         id: chrome
-        uses: browser-actions/setup-chrome@v1
+        uses: browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce # v1
         with:
           chrome-version: stable
 

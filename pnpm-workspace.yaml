@@ -2,3 +2,13 @@ allowBuilds:
   esbuild: true
   sharp: true
   workerd: true
+# pnpm 12 already defaults to this window. Keep it explicit so a future
+# default change cannot silently admit a same-day release.
+minimumReleaseAge: 1440
+# Parent ranges still resolve vulnerable nested releases. These overrides
+# apply only to the affected ranges until ESLint and Miniflare publish
+# the same versions themselves.
+overrides:
+  "cross-spawn@<7.1.2": 7.1.2
+  "minimatch@<11.0.19": 11.0.19
+  "ws@<8.23.4": 8.23.4

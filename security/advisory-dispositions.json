@@ -1,0 +1,286 @@
+{
+  "updated": "2026-12-20",
+  "policy": "Every cargo-audit warning and vulnerability is recorded here or remediated. JavaScript audits remain blocking and have no exceptions. An accepted vulnerability applies only to the named lockfile, package, version, and advisory, and only until nextReview. Unmaintained notices and unsoundness warnings are tracked separately from confirmed vulnerabilities. This file is not a blanket allowlist.",
+  "findings": [
+    {
+      "id": "RUSTSEC-2026-0574",
+      "kind": "unsound",
+      "package": "heapless",
+      "version": "0.8.0",
+      "lockfiles": [
+        "Cargo.lock",
+        "crates/watchdog-marmot/Cargo.lock",
+        "crates/watchdog-marmot-worker/Cargo.lock",
+        "probes/mdk-engine/Cargo.lock"
+      ],
+      "path": "nostr 0.45.7 rev 4904ffb85f60178375a1dda659a61793f36f03b8 -> faster-hex 0.10.1 -> heapless 0.8.0",
+      "reachability": "Lockfile and compile-graph presence only. Cargo does not honor feature cfg in [target] dependency tables, so faster-hex 0.10.1 always depends on heapless. Watchdog, both Marmot workspaces, and probes/mdk-engine enable nostr std/alloc, which enables faster-hex std/alloc. rustc compiles faster-hex with --cfg feature=alloc and --extern heapless, but faster-hex source compiles the alloc path. Native Watchdog, the native Marmot helper, and the wasm32 watchdog-worker binary contain no heapless symbols. The affected FindMutView::pop API is not compiled into those artifacts.",
+      "blocker": "heapless >=0.9.4 is a semver-incompatible upgrade. faster-hex 1.0 requires Rust 1.95, above the main workspace MSRV of 1.91. faster-hex 2.0 is a further major change. crates.io nostr 0.45.11 allows faster-hex <2.2.0, but replacing the pinned Nostr revision is a protocol change and is not justified solely to clear unreachable unsoundness warnings.",
+      "upstream": "https://github.com/rust-embedded/heapless/pull/710 ; faster-hex 1.0 made heapless optional; track a compatible Nostr revision that no longer resolves faster-hex 0.10.1",
+      "nextReview": "2027-03-20",
+      "mitigation": "Keep faster-hex/alloc enabled on every Watchdog and Marmot build. Do not compile faster-hex without alloc.",
+      "residualRisk": "heapless 0.8.0 remains in the lockfile and is compiled as an unused crate. A future dependency that disables faster-hex alloc, or a Cargo change that starts linking unused crates into the final artifact, would need a fresh review."
+    },
+    {
+      "id": "RUSTSEC-2026-0575",
+      "kind": "unsound",
+      "package": "heapless",
+      "version": "0.8.0",
+      "lockfiles": [
+        "Cargo.lock",
+        "crates/watchdog-marmot/Cargo.lock",
+        "crates/watchdog-marmot-worker/Cargo.lock",
+        "probes/mdk-engine/Cargo.lock"
+      ],
+      "path": "nostr 0.45.7 rev 4904ffb85f60178375a1dda659a61793f36f03b8 -> faster-hex 0.10.1 -> heapless 0.8.0",
+      "reachability": "Same compile path as RUSTSEC-2026-0574. The affected Spsc::peek API is not present in the native Watchdog binary, native Marmot helper, or wasm32 watchdog-worker binary.",
+      "blocker": "Same as RUSTSEC-2026-0574.",
+      "upstream": "https://github.com/rust-embedded/heapless/pull/703",
+      "nextReview": "2027-03-20",
+      "mitigation": "Keep faster-hex/alloc enabled on every Watchdog and Marmot build.",
+      "residualRisk": "Same as RUSTSEC-2026-0574."
+    },
+    {
+      "id": "RUSTSEC-2026-0576",
+      "kind": "unsound",
+      "package": "heapless",
+      "version": "0.8.0",
+      "lockfiles": [
+        "Cargo.lock",
+        "crates/watchdog-marmot/Cargo.lock",
+        "crates/watchdog-marmot-worker/Cargo.lock",
+        "probes/mdk-engine/Cargo.lock"
+      ],
+      "path": "nostr 0.45.7 rev 4904ffb85f60178375a1dda659a61793f36f03b8 -> faster-hex 0.10.1 -> heapless 0.8.0",
+      "reachability": "Same compile path as RUSTSEC-2026-0574. The affected IndexMap::truncate API is not present in the qualified production artifacts.",
+      "blocker": "Same as RUSTSEC-2026-0574.",
+      "upstream": "https://github.com/rust-embedded/heapless/issues/674",
+      "nextReview": "2027-03-20",
+      "mitigation": "Keep faster-hex/alloc enabled on every Watchdog and Marmot build.",
+      "residualRisk": "Same as RUSTSEC-2026-0574."
+    },
+    {
+      "id": "RUSTSEC-2026-0577",
+      "kind": "unsound",
+      "package": "heapless",
+      "version": "0.8.0",
+      "lockfiles": [
+        "Cargo.lock",
+        "crates/watchdog-marmot/Cargo.lock",
+        "crates/watchdog-marmot-worker/Cargo.lock",
+        "probes/mdk-engine/Cargo.lock"
+      ],
+      "path": "nostr 0.45.7 rev 4904ffb85f60178375a1dda659a61793f36f03b8 -> faster-hex 0.10.1 -> heapless 0.8.0",
+      "reachability": "Same compile path as RUSTSEC-2026-0574. The affected Drop and clear APIs are not present in the qualified production artifacts.",
+      "blocker": "Same as RUSTSEC-2026-0574.",
+      "upstream": "https://github.com/rust-embedded/heapless/issues/659 ; https://github.com/rust-embedded/heapless/issues/688",
+      "nextReview": "2027-03-20",
+      "mitigation": "Keep faster-hex/alloc enabled on every Watchdog and Marmot build.",
+      "residualRisk": "Same as RUSTSEC-2026-0574."
+    },
+    {
+      "id": "RUSTSEC-2026-0578",
+      "kind": "unsound",
+      "package": "heapless",
+      "version": "0.8.0",
+      "lockfiles": [
+        "Cargo.lock",
+        "crates/watchdog-marmot/Cargo.lock",
+        "crates/watchdog-marmot-worker/Cargo.lock",
+        "probes/mdk-engine/Cargo.lock"
+      ],
+      "path": "nostr 0.45.7 rev 4904ffb85f60178375a1dda659a61793f36f03b8 -> faster-hex 0.10.1 -> heapless 0.8.0",
+      "reachability": "Same compile path as RUSTSEC-2026-0574. The affected SortedLinkedList::zeroize API is not present in the qualified production artifacts.",
+      "blocker": "Same as RUSTSEC-2026-0574.",
+      "upstream": "https://github.com/rust-embedded/heapless/pull/709",
+      "nextReview": "2027-03-20",
+      "mitigation": "Keep faster-hex/alloc enabled on every Watchdog and Marmot build.",
+      "residualRisk": "Same as RUSTSEC-2026-0574."
+    },
+    {
+      "id": "RUSTSEC-2026-0579",
+      "kind": "unsound",
+      "package": "heapless",
+      "version": "0.8.0",
+      "lockfiles": [
+        "Cargo.lock",
+        "crates/watchdog-marmot/Cargo.lock",
+        "crates/watchdog-marmot-worker/Cargo.lock",
+        "probes/mdk-engine/Cargo.lock"
+      ],
+      "path": "nostr 0.45.7 rev 4904ffb85f60178375a1dda659a61793f36f03b8 -> faster-hex 0.10.1 -> heapless 0.8.0",
+      "reachability": "cargo-audit reports this warning for heapless 0.8.0. The published affected function range for Deque::try_from is >=0.9.2, <0.9.4. The same unused-crate disposition as RUSTSEC-2026-0574 still applies.",
+      "blocker": "Same as RUSTSEC-2026-0574.",
+      "upstream": "https://github.com/rust-embedded/heapless/pull/702",
+      "nextReview": "2027-03-20",
+      "mitigation": "Keep faster-hex/alloc enabled on every Watchdog and Marmot build.",
+      "residualRisk": "Same as RUSTSEC-2026-0574."
+    },
+    {
+      "id": "RUSTSEC-2026-0580",
+      "kind": "unsound",
+      "package": "heapless",
+      "version": "0.8.0",
+      "lockfiles": [
+        "Cargo.lock",
+        "crates/watchdog-marmot/Cargo.lock",
+        "crates/watchdog-marmot-worker/Cargo.lock",
+        "probes/mdk-engine/Cargo.lock"
+      ],
+      "path": "nostr 0.45.7 rev 4904ffb85f60178375a1dda659a61793f36f03b8 -> faster-hex 0.10.1 -> heapless 0.8.0",
+      "reachability": "Same compile path as RUSTSEC-2026-0574. The affected pool APIs are not present in the qualified production artifacts.",
+      "blocker": "Same as RUSTSEC-2026-0574.",
+      "upstream": "https://github.com/rust-embedded/heapless/pull/704",
+      "nextReview": "2027-03-20",
+      "mitigation": "Keep faster-hex/alloc enabled on every Watchdog and Marmot build.",
+      "residualRisk": "Same as RUSTSEC-2026-0574."
+    },
+    {
+      "id": "RUSTSEC-2026-0581",
+      "kind": "unsound",
+      "package": "heapless",
+      "version": "0.8.0",
+      "lockfiles": [
+        "Cargo.lock",
+        "crates/watchdog-marmot/Cargo.lock",
+        "crates/watchdog-marmot-worker/Cargo.lock",
+        "probes/mdk-engine/Cargo.lock"
+      ],
+      "path": "nostr 0.45.7 rev 4904ffb85f60178375a1dda659a61793f36f03b8 -> faster-hex 0.10.1 -> heapless 0.8.0",
+      "reachability": "Same compile path as RUSTSEC-2026-0574. The affected Deque::make_contiguous API is not present in the qualified production artifacts.",
+      "blocker": "Same as RUSTSEC-2026-0574.",
+      "upstream": "https://github.com/rust-embedded/heapless/issues/694 ; https://github.com/rust-embedded/heapless/issues/676",
+      "nextReview": "2027-03-20",
+      "mitigation": "Keep faster-hex/alloc enabled on every Watchdog and Marmot build.",
+      "residualRisk": "Same as RUSTSEC-2026-0574."
+    },
+    {
+      "id": "RUSTSEC-2026-0582",
+      "kind": "unsound",
+      "package": "heapless",
+      "version": "0.8.0",
+      "lockfiles": [
+        "Cargo.lock",
+        "crates/watchdog-marmot/Cargo.lock",
+        "crates/watchdog-marmot-worker/Cargo.lock",
+        "probes/mdk-engine/Cargo.lock"
+      ],
+      "path": "nostr 0.45.7 rev 4904ffb85f60178375a1dda659a61793f36f03b8 -> faster-hex 0.10.1 -> heapless 0.8.0",
+      "reachability": "Same compile path as RUSTSEC-2026-0574. The affected IndexMap::insert API is not present in the qualified production artifacts.",
+      "blocker": "Same as RUSTSEC-2026-0574.",
+      "upstream": "https://github.com/rust-embedded/heapless/issues/672",
+      "nextReview": "2027-03-20",
+      "mitigation": "Keep faster-hex/alloc enabled on every Watchdog and Marmot build.",
+      "residualRisk": "Same as RUSTSEC-2026-0574."
+    },
+    {
+      "id": "RUSTSEC-2026-0459",
+      "kind": "vulnerability",
+      "package": "libsqlite3-sys",
+      "version": "0.38.2",
+      "lockfiles": ["probes/mdk-storage/Cargo.lock"],
+      "acceptedForLockfiles": ["probes/mdk-storage/Cargo.lock"],
+      "path": "probes/mdk-storage -> storage-sqlite from marmot-protocol/mdk rev ca52a04718628f08ed76b777df9c444594074182 -> rusqlite -> crates.io libsqlite3-sys 0.38.2",
+      "reachability": "The probe compiles the pinned MDK StorageProvider as published. Native cargo check succeeds and therefore links the unpatched crate. The wasm32 check still fails later in errno. This probe is not a deployable Watchdog, Marmot helper, or Cloudflare Worker artifact. Production Marmot lockfiles replace the crates.io 0.38.2 package with crates/watchdog-sqlcipher-compat, which re-exports libsqlite3-sys 0.40.0.",
+      "blocker": "Patching the probe with the compatibility crate would stop it from representing the upstream MDK storage stack as published. The probe exists to record that upstream compile path, including the wasm32 errno failure.",
+      "upstream": "https://rustsec.org/advisories/RUSTSEC-2026-0459.html ; production remediation remains crates/watchdog-sqlcipher-compat",
+      "nextReview": "2027-03-20",
+      "mitigation": "Keep the probe unpublished, outside production images and Workers, and audited on every CI run. Do not copy its lockfile into a deployable artifact.",
+      "residualRisk": "A local native compile of the probe links the vulnerable crate. That compile is a research check, not a production runtime."
+    },
+    {
+      "id": "RUSTSEC-2026-0543",
+      "kind": "unmaintained",
+      "package": "chrono",
+      "version": "0.4.46",
+      "lockfiles": [
+        "Cargo.lock",
+        "crates/watchdog-marmot/Cargo.lock",
+        "crates/watchdog-marmot-worker/Cargo.lock",
+        "probes/mls-durable/Cargo.lock"
+      ],
+      "path": "Worker SDK and timestamp formatting",
+      "reachability": "Runtime timestamp formatting. Not used to parse untrusted input.",
+      "blocker": "No fixed chrono release is published.",
+      "upstream": "https://rustsec.org/advisories/RUSTSEC-2026-0543.html",
+      "nextReview": "2027-03-20",
+      "mitigation": "deny.toml continues to ignore only this advisory identifier.",
+      "residualRisk": "Unmaintained crate; no known vulnerability is asserted by this notice."
+    },
+    {
+      "id": "RUSTSEC-2024-0384",
+      "kind": "unmaintained",
+      "package": "instant",
+      "version": "0.1.13",
+      "lockfiles": ["crates/watchdog-marmot/Cargo.lock"],
+      "path": "Native Marmot helper transitive dependency",
+      "reachability": "Present in the helper lockfile. Absent from the main workspace and both deployed WASM workspaces.",
+      "blocker": "No compatible replacement in the pinned MDK/Nostr helper graph.",
+      "upstream": "https://rustsec.org/advisories/RUSTSEC-2024-0384.html",
+      "nextReview": "2027-03-20",
+      "mitigation": "Track with the helper lockfile audit.",
+      "residualRisk": "Unmaintained notice, not a confirmed vulnerability."
+    },
+    {
+      "id": "RUSTSEC-2026-0173",
+      "kind": "unmaintained",
+      "package": "proc-macro-error2",
+      "version": "2.0.1",
+      "lockfiles": [
+        "crates/watchdog-marmot/Cargo.lock",
+        "crates/watchdog-marmot-worker/Cargo.lock",
+        "probes/mdk-engine/Cargo.lock",
+        "probes/mls-durable/Cargo.lock"
+      ],
+      "path": "libcrux/Hax build-time macro support",
+      "reachability": "Build-time only. No request-time call site.",
+      "blocker": "No fixed upgrade is published.",
+      "upstream": "https://rustsec.org/advisories/RUSTSEC-2026-0173.html",
+      "nextReview": "2027-03-20",
+      "mitigation": "Track with lockfile audits.",
+      "residualRisk": "Unmaintained notice, not a confirmed vulnerability."
+    },
+    {
+      "id": "RUSTSEC-2026-0370",
+      "kind": "unmaintained",
+      "package": "zvariant",
+      "version": "5.15.1",
+      "lockfiles": ["crates/watchdog-marmot/Cargo.lock"],
+      "path": "Native Marmot helper Secret Service / D-Bus stack",
+      "reachability": "Linux helper native dependency. Workers have no D-Bus dependency.",
+      "blocker": "Pinned MDK helper graph.",
+      "upstream": "https://rustsec.org/advisories/RUSTSEC-2026-0370.html",
+      "nextReview": "2027-03-20",
+      "mitigation": "Track with the helper lockfile audit.",
+      "residualRisk": "Unmaintained notice, not a confirmed vulnerability."
+    },
+    {
+      "id": "RUSTSEC-2026-0371",
+      "kind": "unmaintained",
+      "package": "zbus_names",
+      "version": "4.3.5",
+      "lockfiles": ["crates/watchdog-marmot/Cargo.lock"],
+      "path": "Native Marmot helper Secret Service / D-Bus stack",
+      "reachability": "Linux helper native dependency. Workers have no D-Bus dependency.",
+      "blocker": "Pinned MDK helper graph.",
+      "upstream": "https://rustsec.org/advisories/RUSTSEC-2026-0371.html",
+      "nextReview": "2027-03-20",
+      "mitigation": "Track with the helper lockfile audit.",
+      "residualRisk": "Unmaintained notice, not a confirmed vulnerability."
+    },
+    {
+      "id": "RUSTSEC-2026-0372",
+      "kind": "unmaintained",
+      "package": "zvariant_derive",
+      "version": "5.15.1",
+      "lockfiles": ["crates/watchdog-marmot/Cargo.lock"],
+      "path": "Native Marmot helper Secret Service / D-Bus stack",
+      "reachability": "Build-time derive for the helper D-Bus stack.",
+      "blocker": "Pinned MDK helper graph.",
+      "upstream": "https://rustsec.org/advisories/RUSTSEC-2026-0372.html",
+      "nextReview": "2027-03-20",
+      "mitigation": "Track with the helper lockfile audit.",
+      "residualRisk": "Unmaintained notice, not a confirmed vulnerability."
+    }
+  ]
+}
