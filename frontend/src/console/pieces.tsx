@@ -245,6 +245,17 @@ export function evidenceNotice() {
         ", is shown. It is not a current all-clear.",
     );
   }
+  const dailyRead = ev("daily");
+  if (dailyRead === "stale" || dailyRead === "unavailable") {
+    return notice(
+      "warn",
+      dailyRead === "stale"
+        ? "The latest 90-day uptime read failed. Live monitoring is current. Uptime totals are last known from " +
+            ago(server.evidence().daily.observedAt, now) +
+            "."
+        : "The 90-day uptime totals could not be read. Live monitoring is current.",
+    );
+  }
   if (!state.operator) return null;
   const lost = [];
   const unsealed = sealMissing();

@@ -224,6 +224,7 @@ export type ConfirmState = {
 
 export type EvidenceMap = {
   overview: Evidence;
+  daily: Evidence;
   incidents: Evidence;
   closed: Evidence;
   failed: Evidence;

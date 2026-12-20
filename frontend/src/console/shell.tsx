@@ -50,6 +50,78 @@ import * as server from "../query/server";
 /* Shell                                                             */
 /* ---------------------------------------------------------------- */
 
+export async function undoDismissed() {
+  if (state.acting || !state.undoIds.length) return;
+  const op = captureSessionOp();
+  const ids = state.undoIds.slice();
+  update((draft) => {
+    draft.acting = true;
+    draft.message = null;
+  });
+  const remaining: string[] = [];
+  let restored = 0;
+  let failed = 0;
+  let unknown = 0;
+  for (const id of ids) {
+    if (!sessionOpCurrent(op)) return;
+    try {
+      const result = await api("/v1/outbox/" + encodeURIComponent(id) + "/restore", {
+        method: "POST",
+        body: {},
+        token: op.token,
+        signal: op.signal,
+      });
+      if (!sessionOpCurrent(op)) return;
+      if (result.status === 401) {
+        signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
+        return;
+      }
+      if (result.status === 503 && result.data.error === "not_configured") {
+        signOut("No operator or read token is configured on this server.");
+        return;
+      }
+      if (result.ok) restored += 1;
+      else if (result.invalid) {
+        unknown += 1;
+        remaining.push(id);
+      } else {
+        failed += 1;
+        remaining.push(id);
+      }
+    } catch {
+      if (!sessionOpCurrent(op)) return;
+      unknown += 1;
+      remaining.push(id);
+    }
+  }
+  if (!sessionOpCurrent(op)) return;
+  update((draft) => {
+    draft.undoIds = remaining;
+    if (failed || unknown) {
+      draft.message = [
+        "bad",
+        restored +
+          " restored, " +
+          failed +
+          " failed, " +
+          unknown +
+          " unconfirmed. Undo keeps the records that still need restoration.",
+      ];
+    } else if (restored) {
+      draft.message = ["ok", "Dismissed failures restored."];
+    }
+  });
+  try {
+    await refresh(false);
+  } finally {
+    if (sessionOpCurrent(op)) {
+      update((draft) => {
+        draft.acting = false;
+      });
+    }
+  }
+}
+
 export function tabPanels(overview: Overview) {
   const enabled = overview.monitors.filter((monitor: Monitor) => monitor.enabled);
   const tab = state.tab;
@@ -205,55 +277,9 @@ export function pageNotices() {
           key={"undo-dismiss"}
           type="button"
           data-key="undo-dismiss"
-          onClick={async () => {
-            const op = captureSessionOp();
-            const ids = state.undoIds.slice();
-            const remaining: string[] = [];
-            let restored = 0;
-            let failed = 0;
-            let unknown = 0;
-            for (const id of ids) {
-              if (!sessionOpCurrent(op)) return;
-              try {
-                const result = await api("/v1/outbox/" + encodeURIComponent(id) + "/restore", {
-                  method: "POST",
-                  body: {},
-                  token: op.token,
-                  signal: op.signal,
-                });
-                if (!sessionOpCurrent(op)) return;
-                if (result.ok) restored += 1;
-                else if (result.invalid) {
-                  unknown += 1;
-                  remaining.push(id);
-                } else {
-                  failed += 1;
-                  remaining.push(id);
-                }
-              } catch {
-                if (!sessionOpCurrent(op)) return;
-                unknown += 1;
-                remaining.push(id);
-              }
-            }
-            if (!sessionOpCurrent(op)) return;
-            update((draft) => {
-              draft.undoIds = remaining;
-              if (failed || unknown) {
-                draft.message = [
-                  "bad",
-                  restored +
-                    " restored, " +
-                    failed +
-                    " failed, " +
-                    unknown +
-                    " unconfirmed. Undo keeps the records that still need restoration.",
-                ];
-              } else if (restored) {
-                draft.message = ["ok", "Dismissed failures restored."];
-              }
-            });
-            await refresh(false);
+          disabled={state.acting}
+          onClick={() => {
+            void undoDismissed();
           }}
         >
           Undo

@@ -118,6 +118,13 @@ function views() {
       prepare: thenFail("critical", [OPEN, CLOSED]),
       state: "incident list last known, the latest read failed",
     });
+    add("States", "stale-live-overview-" + theme, {
+      page: "overview",
+      fixture: "healthy",
+      theme,
+      prepare: thenFail("healthy", ["/v1/monitors$"]),
+      state: "live monitoring last known, the latest live refresh failed",
+    });
   }
   add("States", "loading", {
     page: "overview",

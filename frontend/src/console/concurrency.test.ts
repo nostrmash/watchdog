@@ -358,6 +358,56 @@ describe("configuration concurrency", () => {
     expect(rows.find((row) => row[0] === "URL")?.[1]).toBe("https://new.example/ready");
   });
 
+  it("does not overwrite when the catalog evidence is no longer current", () => {
+    beginSession();
+    update((draft) => {
+      draft.token = "operator-token";
+      draft.manage.catalogKnown = true;
+      draft.manage.observedRevision = 5;
+      draft.manage.conflict = {
+        path: "/v1/operator/monitors/pause",
+        body: { id: "orders-web" },
+        done: "Monitor paused.",
+        expectedRevision: 4,
+        observedRevision: 5,
+        reviewedRevision: 5,
+        session: currentSession(),
+        stale: false,
+      };
+    });
+    confirmConflictOverwrite();
+    expect(state.confirm).toBeNull();
+    expect(state.manage.note).toMatch(/could not be confirmed/);
+  });
+
+  it("does not treat an authoritatively absent catalog as the previously held layer", () => {
+    beginSession();
+    update((draft) => {
+      draft.token = "operator-token";
+      draft.manage.layer = {
+        projects: [{ id: "orders", name: "Orders" }],
+        monitors: [{ id: "orders-web", name: "Orders web" }],
+      };
+      draft.manage.observedLayer = draft.manage.layer;
+      draft.manage.conflict = {
+        path: "/v1/operator/monitors/remove",
+        body: { id: "orders-web" },
+        done: "Monitor removed.",
+        expectedRevision: 4,
+        observedRevision: null,
+        reviewedRevision: null,
+        session: currentSession(),
+        stale: false,
+      };
+    });
+    queryClient.setQueryData(operatorKeys.catalog(currentSession()), {
+      revision: null,
+      document: null,
+    });
+    const rows = conflictRows();
+    expect(rows.find((row) => row[0] === "Monitor")?.[2]).toBe("absent");
+  });
+
   it("continues the original workflow after a successful reviewed overwrite", async () => {
     beginSession();
     let continued = false;

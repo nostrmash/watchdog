@@ -75,18 +75,19 @@ export function queryEvidence(key: readonly unknown[]): Evidence {
   return L.emptyEvidence();
 }
 
-function newerEvidence(left: Evidence, right: Evidence): Evidence {
-  if (!left.tried) return right;
-  if (!right.tried) return left;
-  return right.observedAt >= left.observedAt ? right : left;
-}
+type MergedOverview = {
+  session: string;
+  live: OverviewBody;
+  daily: OverviewBody | undefined;
+  value: Overview;
+  byId: Map<string, Overview["monitors"][number]>;
+};
 
-export function overview(): Overview | null {
-  const session = sessionKey();
-  const daily = cached<OverviewBody>(operatorKeys.overview(session, true));
-  const plain = cached<OverviewBody>(operatorKeys.overview(session, false));
-  if (!plain && !daily) return null;
-  if (!plain) return daily as Overview;
+/* Session-scoped projection. Identity of the cached live and daily bodies
+   is the invalidation key, so a later session cannot reuse this object. */
+let mergedOverview: MergedOverview | null = null;
+
+function mergeOverview(plain: OverviewBody, daily: OverviewBody | undefined): Overview {
   if (!daily) return plain as Overview;
   const dailyById = new Map((daily.monitors || []).map((monitor) => [monitor.id, monitor]));
   return {
@@ -102,6 +103,32 @@ export function overview(): Overview | null {
       };
     }),
   };
+}
+
+function projectedOverview(): MergedOverview | null {
+  const session = sessionKey();
+  const plain = cached<OverviewBody>(operatorKeys.overview(session, false));
+  const daily = cached<OverviewBody>(operatorKeys.overview(session, true));
+  if (!plain) {
+    mergedOverview = null;
+    return null;
+  }
+  if (
+    mergedOverview &&
+    mergedOverview.session === session &&
+    mergedOverview.live === plain &&
+    mergedOverview.daily === daily
+  ) {
+    return mergedOverview;
+  }
+  const value = mergeOverview(plain, daily);
+  const byId = new Map(value.monitors.map((monitor) => [monitor.id, monitor]));
+  mergedOverview = { session, live: plain, daily, value, byId };
+  return mergedOverview;
+}
+
+export function overview(): Overview | null {
+  return projectedOverview()?.value || null;
 }
 
 export function openIncidents(): Incident[] {
@@ -150,6 +177,14 @@ export function manageLayer(): CatalogLayer | null {
   const ui = currentState();
   const holding = ui.manage.dirty || ui.settingsFormOpen || Boolean(ui.manage.editingRoute);
   if (holding && ui.manage.layer) return ui.manage.layer;
+  const body = catalog();
+  if (body) {
+    const layer = readCatalogLayer(body.revision, body.document);
+    if (layer.kind === "absent") return null;
+    if (layer.kind === "present") return catalogLayer();
+  }
+  const held = queryEvidence(operatorKeys.catalog(sessionKey()));
+  if (held.ok && !held.stale) return catalogLayer();
   return catalogLayer() || ui.manage.layer;
 }
 
@@ -220,13 +255,12 @@ export function readiness(projectId: string) {
 }
 
 export function daily(monitorId: string) {
-  const current = overview();
-  const monitor = current?.monitors.find((row) => row.id === monitorId);
+  const monitor = projectedOverview()?.byId.get(monitorId);
   return { uptime: monitor?.uptime, days: monitor?.dailyUptime };
 }
 
 export function firstDay(): number {
-  return overview()?.firstDay || 0;
+  return projectedOverview()?.value.firstDay || 0;
 }
 
 export function detail(monitorId: string): MonitorDetail {
@@ -287,10 +321,8 @@ function catalogEvidence(session: string): Evidence {
 export function evidence(): EvidenceMap {
   const session = sessionKey();
   return {
-    overview: newerEvidence(
-      queryEvidence(operatorKeys.overview(session, true)),
-      queryEvidence(operatorKeys.overview(session, false)),
-    ),
+    overview: queryEvidence(operatorKeys.overview(session, false)),
+    daily: queryEvidence(operatorKeys.overview(session, true)),
     incidents: queryEvidence(operatorKeys.incidents(session, "open")),
     closed: queryEvidence(operatorKeys.incidents(session, "closed")),
     failed: queryEvidence(operatorKeys.failed(session, false)),

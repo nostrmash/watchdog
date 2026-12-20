@@ -137,6 +137,45 @@ try {
   /* P0 3.1  Incident evidence never contradicts itself                  */
   /* ------------------------------------------------------------------ */
 
+  await suite.scenario(
+    "overview-live-1",
+    "a failed live refresh cannot stay a current all-clear when historical uptime later succeeds",
+    async () => {
+      const page = await fresh("healthy");
+      let view = await snapshot(page);
+      expect(
+        view.banners.length === 1 && view.banners[0].tone === "ok",
+        "the healthy page starts as an all-clear",
+        view.banners,
+      );
+      await refresh(page, fixture, "healthy", { fail: ["/v1/monitors$"] });
+      view = await snapshot(page);
+      expect(
+        !view.banners.some((banner) => banner.tone === "ok"),
+        "a failed live refresh is not a current all-clear",
+        view.banners,
+      );
+      expect(
+        has(view.text, "not a current all-clear") || has(view.text, "not current"),
+        "the page says the live observation is not current",
+        view.text.slice(0, 400),
+      );
+      expect(
+        view.notices.some((notice) => has(notice.text, "latest refresh failed")),
+        "the notice names the failed live refresh",
+        view.notices,
+      );
+      await refresh(page, fixture, "healthy");
+      view = await snapshot(page);
+      expect(
+        view.banners.length === 1 && view.banners[0].tone === "ok",
+        "recovery restores the all-clear",
+        view.banners,
+      );
+      await close(page);
+    },
+  );
+
   await suite.scenario("incident-1", "first read succeeds with zero incidents", async () => {
     const page = await fresh("healthy");
     let view = await snapshot(page);

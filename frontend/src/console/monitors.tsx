@@ -682,6 +682,12 @@ export function monitorsCard(overview: Overview) {
       ev("overview") === "current"
         ? null
         : pill("warn", L.evidenceNote(server.evidence().overview, Date.now())),
+      ev("daily") === "current" || ev("daily") === "loading"
+        ? null
+        : pill(
+            "warn",
+            "Uptime " + L.evidenceNote(server.evidence().daily, Date.now()).toLowerCase(),
+          ),
       overview.recording ? null : pill("warn", "Check history is off", "CHECK_HISTORY=false"),
     ],
     monitorFilterBar(overview, shown),

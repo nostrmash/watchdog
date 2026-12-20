@@ -167,7 +167,9 @@ function json(response, status, body) {
 /* A rule is "*" or the start of a path with its query, so one of two reads of
    the same route can fail: "/v1/incidents?status=open". */
 function matches(rule, target) {
-  return rule === "*" || target.startsWith(rule);
+  if (rule === "*") return true;
+  if (rule.endsWith("$")) return target === rule.slice(0, -1);
+  return target.startsWith(rule);
 }
 
 function normalize(options) {

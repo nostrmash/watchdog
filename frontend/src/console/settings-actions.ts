@@ -223,7 +223,7 @@ export async function manageChange(
       });
     }
   }
-  return ok;
+  return stillCurrent(op) ? ok : false;
 }
 
 export function reloadConflictCatalog() {
@@ -260,7 +260,7 @@ export function confirmConflictOverwrite() {
   if (pending.session !== op.session) return;
   const latest = server.catalogRevision();
   const catalogRead = server.evidence().catalog;
-  if (!catalogRead.ok || catalogRead.stale) {
+  if (!catalogRead.ok || catalogRead.stale || catalogRead.failed) {
     update((draft) => {
       draft.manage.note =
         "The latest catalog could not be confirmed. Reload the catalog before overwriting.";
@@ -294,17 +294,20 @@ export function confirmConflictOverwrite() {
     "Overwrite reviewed revision",
     () => {
       if (!sessionOpCurrent(op)) return;
+      const catalogRead = server.evidence().catalog;
       if (
         !state.manage.conflict ||
         state.manage.conflict.reviewedRevision !== reviewed ||
-        server.catalogRevision() !== reviewed
+        server.catalogRevision() !== reviewed ||
+        !catalogRead.ok ||
+        catalogRead.stale ||
+        catalogRead.failed
       ) {
         update((draft) => {
           if (!draft.manage.conflict) return;
           draft.manage.conflict = {
             ...draft.manage.conflict,
             observedRevision: server.catalogRevision(),
-            reviewedRevision: server.catalogRevision(),
             stale: true,
           };
         });
@@ -321,14 +324,25 @@ export function confirmConflictOverwrite() {
 }
 
 export function reviewLatestConflict() {
+  const catalogRead = server.evidence().catalog;
+  const latest = server.catalogRevision();
+  if (!catalogRead.ok || catalogRead.stale || catalogRead.failed) {
+    update((draft) => {
+      draft.manage.note =
+        "The latest catalog could not be confirmed. Reload the catalog before reviewing this conflict.";
+      draft.manage.noteKind = "bad";
+    });
+    return;
+  }
   update((draft) => {
     if (!draft.manage.conflict) return;
     draft.manage.conflict = {
       ...draft.manage.conflict,
-      observedRevision: draft.manage.observedRevision,
-      reviewedRevision: draft.manage.observedRevision,
+      observedRevision: latest,
+      reviewedRevision: latest,
       stale: false,
     };
+    draft.manage.observedRevision = latest;
     draft.manage.note = "";
   });
 }

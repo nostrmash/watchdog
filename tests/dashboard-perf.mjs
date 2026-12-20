@@ -226,6 +226,14 @@ async function measureInventory(launched, fixture, name) {
       })()`),
     );
   }
+  /* Search is measured above. Clear it so the scroll traverses the full inventory. */
+  await page.eval(`(() => {
+    const input = document.querySelector('input[type="search"]');
+    if (!input) return;
+    input.value = "";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await settle(page);
   const monitors = await page.eval(`document.querySelectorAll('[data-key^="toggle:"]').length`);
   const beforeScrollDom = await page.eval(`document.querySelectorAll("*").length`);
   await page.eval(`(async () => {

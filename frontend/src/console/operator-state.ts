@@ -5,6 +5,7 @@ import type { ManageState, OperatorState } from "./types";
 export function freshEvidence(): OperatorState["evidence"] {
   return {
     overview: L.emptyEvidence(),
+    daily: L.emptyEvidence(),
     incidents: L.emptyEvidence(),
     closed: L.emptyEvidence(),
     failed: L.emptyEvidence(),

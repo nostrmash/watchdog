@@ -47,7 +47,11 @@ export function conflictRows() {
   const conflict = state.manage.conflict;
   if (!conflict) return [];
   const body = conflict.body || {};
-  const latest = server.catalogLayer() || state.manage.observedLayer;
+  const catalogRead = server.evidence().catalog;
+  const latest =
+    catalogRead.ok && !catalogRead.stale
+      ? server.catalogLayer()
+      : server.catalogLayer() || state.manage.observedLayer;
   const rows: Array<[string, string, string]> = [];
   const id = typeof body.id === "string" ? body.id : "";
   const projectId = typeof body.project === "string" ? body.project : "";

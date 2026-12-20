@@ -176,6 +176,7 @@ export const SETTINGS_SECTIONS = ["services", "alerts", "credentials", "installa
      failed request marks one source and leaves the others as they are. */
 export const SOURCES = {
   overview: "monitors",
+  daily: "90-day uptime",
   incidents: "open incidents",
   closed: "resolved incidents",
   failed: "delivery failures",
@@ -393,8 +394,8 @@ async function readQuery<T>(
   }
 }
 
-export async function refresh(withDaily?: boolean) {
-  if (!state.token || state.busy) return;
+export async function refresh(withDaily?: boolean): Promise<boolean> {
+  if (!state.token || state.busy) return false;
   update((draft) => {
     draft.busy = true;
   });
@@ -414,29 +415,42 @@ export async function refresh(withDaily?: boolean) {
         queryFn: ({ signal }) => fetchOverview(token, false, signal),
         staleTime: 0,
       })) as Overview;
-      if (!opCurrent(op)) return;
-      if (wantDaily) {
+    } catch (error) {
+      if (!opCurrent(op)) return false;
+      if (error instanceof OperatorAuthError && error.status === 401) {
+        signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
+        return false;
+      }
+      if (error instanceof OperatorAuthError && error.code === "not_configured") {
+        signOut("No operator or read token is configured on this server.");
+        return false;
+      }
+      if (!server.overview()) {
+        bootFailed("The server answered with unreadable monitoring evidence.");
+        return false;
+      }
+    }
+    if (!opCurrent(op)) return false;
+    if (wantDaily) {
+      try {
         await queryClient.fetchQuery({
           queryKey: operatorKeys.overview(sessionId, true),
           queryFn: ({ signal }) => fetchOverview(token, true, signal),
           staleTime: 0,
         });
+      } catch (error) {
+        if (!opCurrent(op)) return false;
+        if (error instanceof OperatorAuthError && error.status === 401) {
+          signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
+          return false;
+        }
+        if (error instanceof OperatorAuthError && error.code === "not_configured") {
+          signOut("No operator or read token is configured on this server.");
+          return false;
+        }
       }
-    } catch (error) {
-      if (!opCurrent(op)) return;
-      if (error instanceof OperatorAuthError && error.status === 401) {
-        signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
-        return;
-      }
-      if (error instanceof OperatorAuthError && error.code === "not_configured") {
-        signOut("No operator or read token is configured on this server.");
-        return;
-      }
-      if (!server.overview())
-        bootFailed("The server answered with unreadable monitoring evidence.");
-      return;
     }
-    if (!opCurrent(op)) return;
+    if (!opCurrent(op)) return false;
     update((draft) => {
       draft.bootError = "";
       draft.refreshes += 1;
@@ -444,8 +458,9 @@ export async function refresh(withDaily?: boolean) {
         const first = held.projects[0];
         if (first) draft.test.projectId = first.id;
       }
-      /* The read token cannot ask for the rest. */
-      draft.operator = held?.operator === true;
+      /* The read token cannot ask for the rest. A failed live read keeps
+         the last known operator flag. */
+      if (held) draft.operator = held.operator === true;
     });
     if (state.operator) {
       await Promise.all([
@@ -467,35 +482,36 @@ export async function refresh(withDaily?: boolean) {
       ]);
       /* The catalog changes only when the operator changes it, so a poll
            reads it on Settings and otherwise only until it is held. */
-      if (!opCurrent(op)) return;
+      if (!opCurrent(op)) return false;
       if (state.tab === "settings" || state.manage.dirty || !server.evidence().catalog.ok) {
         await loadManage(op);
       }
-      if (!opCurrent(op)) return;
+      if (!opCurrent(op)) return false;
       /* A page opened on Settings asked for these before the token was
            known to be the operator's, so the refresh asks again. */
       if (state.tab === "settings") await loadInstallation(op);
-      if (!opCurrent(op)) return;
+      if (!opCurrent(op)) return false;
       if (state.tab === "settings" && state.settingsSection === "alerts") {
         /* The saved routes show at once. Each project fills in as it answers. */
         await loadAlertReadiness(op);
       }
-      if (!opCurrent(op)) return;
+      if (!opCurrent(op)) return false;
       if (state.tab === "system") await loadSystem(true, op);
     }
-    if (!opCurrent(op)) return;
+    if (!opCurrent(op)) return false;
     if (withDaily) Object.keys(state.expanded).forEach((id) => loadDetail(id, undefined, op));
   } catch (error) {
-    if (!opCurrent(op)) return;
+    if (!opCurrent(op)) return false;
     if (error instanceof OperatorAuthError && error.status === 401) {
       signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
-      return;
+      return false;
     }
     if (error instanceof OperatorAuthError && error.code === "not_configured") {
       signOut("No operator or read token is configured on this server.");
-      return;
+      return false;
     }
     if (!server.overview()) bootFailed("The server could not be reached.");
+    return false;
   } finally {
     if (opCurrent(op)) {
       update((draft) => {
@@ -504,6 +520,7 @@ export async function refresh(withDaily?: boolean) {
       });
     }
   }
+  return opCurrent(op);
 }
 
 export async function loadDetail(id: string, before?: number, held?: SessionOp) {
@@ -729,6 +746,7 @@ export async function actDetailed(
       }
     }
   }
+  if (!opCurrent(op)) return "cancelled";
   return outcome;
 }
 

@@ -116,7 +116,11 @@ export function deliveryRows() {
           .map((alert) => ({
             row: alert,
             id: alert.id,
-            state: "dismissed",
+            state:
+              decided[alert.id] === "dismissed" ||
+              (!decided[alert.id] && L.evidenceState(server.evidence().dismissed) === "current")
+                ? "dismissed"
+                : decided[alert.id] || "uncertain",
             origin: L.deliveryOrigin(alert, overview?.monitors, overview?.projects),
             failed: null,
             reason: alert.lastError || "",
@@ -191,6 +195,7 @@ export function dismissOlder() {
     async () => {
       const op = captureSessionOp();
       const ids = older.map((alert) => alert.id);
+      const started = Date.now();
       const outcome = await actDetailed(
         "Dismiss",
         "Old failures dismissed.",
@@ -200,6 +205,19 @@ export function dismissOlder() {
       if (!sessionOpCurrent(op) || outcome !== "ok") return;
       await refresh(false);
       if (!sessionOpCurrent(op)) return;
+      const dismissedRead = server.evidence().dismissed;
+      const reconciled =
+        L.evidenceState(dismissedRead) === "current" && dismissedRead.observedAt >= started;
+      if (!reconciled) {
+        update((draft) => {
+          draft.undoIds = [];
+          draft.message = [
+            "bad",
+            "The dismiss request was acknowledged, but the dismissed records could not be confirmed from a fresh read. Undo is not offered until those identities are known.",
+          ];
+        });
+        return;
+      }
       const dismissed = new Set(server.dismissed().map((alert) => alert.id));
       const confirmed = ids.filter((id) => dismissed.has(id));
       update((draft) => {
@@ -291,33 +309,42 @@ export function deliverySummary(all: ReturnType<typeof deliveryRows>) {
   const now = Date.now();
   const posture = deliveryModel();
   const attempts = server.evidence().deliveries;
-  const accepted = server.deliveries().filter((row) => row.state === "relay_accepted").length;
+  const accepted = all.rows.filter((item) => item.state === "relay_accepted").length;
+  const uncertain =
+    all.rows.some((item) => item.state === "uncertain") || posture.label === "Uncertain";
+  const dismissedCount = all.dismissed.filter((item) => item.state === "dismissed").length;
+  const markUncertain = (cell: ReturnType<typeof L.countCell>) =>
+    uncertain && cell.known
+      ? { ...cell, kind: cell.kind === "bad" ? "bad" : "warn", note: cell.note || "not certain" }
+      : cell;
   return (
     <div className="kpis compact" role="group" aria-label="Delivery summary">
       {kpi(
         "Queued or retrying",
-        L.countCell(attempts, posture.active, now, { nonzero: "warn" }),
+        markUncertain(L.countCell(attempts, posture.active, now, { nonzero: "warn" })),
         posture.capped
           ? "in the latest " + server.deliveries().length + " attempts"
           : "in the outbox now",
       )}
       {kpi(
         "Terminal failures",
-        L.countCell(server.evidence().failed, posture.failed, now),
+        markUncertain(L.countCell(server.evidence().failed, posture.failed, now)),
         "not dismissed",
       )}
       {kpi(
         "Accepted by relay",
-        L.countCell(attempts, accepted, now, { nonzero: "", zero: "" }),
+        markUncertain(L.countCell(attempts, accepted, now, { nonzero: "", zero: "" })),
         "of " + countPhrase(server.deliveries().length, "stored attempt", "stored attempts"),
       )}
       {kpi(
         "Dismissed",
-        L.countCell(
-          server.evidence().dismissed,
-          L.reportedCount(all.dismissed.length, server.failedCounts().dismissed).total,
-          now,
-          { nonzero: "", zero: "" },
+        markUncertain(
+          L.countCell(
+            server.evidence().dismissed,
+            L.reportedCount(dismissedCount, server.failedCounts().dismissed).total,
+            now,
+            { nonzero: "", zero: "" },
+          ),
         ),
         "kept 30 days, restorable",
       )}
