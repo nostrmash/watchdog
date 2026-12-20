@@ -34,11 +34,13 @@ cargo build -p watchdog-native
 
 A refresh notifies React. It does not rebuild the document underneath a field the operator is editing. The snapshot is read-only. Writes during render are rejected. Last-known nested evidence is stored as plain data, so a failed refresh cannot leave a proxy in the snapshot. `render()` remains only for a non-state redraw such as the incident timeline resize.
 
-TanStack Query is the read cache. The session snapshot remains the compatibility view that every section still reads. A second query subscription in the shell would fetch the same overview twice, so the views keep one owner until a section is migrated off the snapshot. Authentication and theme stay in their own providers.
+TanStack Query is the read cache. Session-scoped keys keep one operator's answers out of the next session. The overview query is observed from the shell so a refresh and a view share one cache entry. Other section views still read the session snapshot, which is filled from those same query results. That snapshot is a render projection, not a second fetch owner. Authentication and theme stay in their own providers.
+
+Privileged requests capture the session, generation, token and abort signal that started them. A later session never supplies a token to an earlier operation. Sign-out aborts those requests and clears session-specific UI, including drafts, undo history and cached operator data. Theme preference is kept.
 
 ## Configuration writes
 
-A catalog write sends the revision that was current when the form or action began. Background polling may observe a newer revision, but it does not advance a dirty form's expected revision. HTTP 409 does not reload and resubmit. The draft stays, the conflict panel compares the operator's values with the latest catalog, and the operator must reload the latest catalog or confirm an overwrite of the newer revision. A lost response is reported as possibly saved, not as unchanged.
+A catalog write sends the revision that was current when the form or action began. An unread local revision is not treated as an authoritative absent catalog. Background polling may observe a newer revision, but it does not advance a dirty form's expected revision. HTTP 409 does not reload and resubmit. The draft stays, the conflict panel compares the operator's values with the latest catalog, and overwrite consent is pinned to the exact reviewed revision. If polling observes a further revision while that confirmation is open, the operator must review the newly observed conflict. A lost response is reported as possibly saved, not as unchanged.
 
 ## Policy
 
@@ -58,11 +60,11 @@ The compiled console is judged by gzip transfer size. About 200 kB gzip is the i
 
 Radix Dialog 1.3.6 was evaluated under the same production policy. Opening it injected a scroll-lock `<style>` element whose content depends on the measured scrollbar width, and the browser blocked that element as `style-src-elem`. A fixed hash cannot authorize that dynamic stylesheet. A per-response nonce could, but Base UI already qualifies with `disableStyleElements` and no policy change. Native buttons, inputs and the settings section links stay native.
 
-TanStack Table and TanStack Virtual remain unused. The 90-day strip is the expensive part of a monitor row. Off-screen strips stay as a labelled placeholder until they approach the viewport, which keeps table semantics and keyboard access. A 500-monitor inventory previously rendered about 57,000 DOM nodes; the deferred strips bring that figure down without virtualizing the table.
+TanStack Table and TanStack Virtual remain unused. The 90-day strip is the expensive part of a monitor row. Off-screen strips stay as a labelled placeholder and unmount again after they leave the viewport, which keeps table semantics and keyboard access without unbounded DOM growth. A 500-monitor inventory previously rendered about 57,000 DOM nodes; the deferred strips bring that figure down without virtualizing the table.
 
-Section views still read the session snapshot through a compatibility accessor. They no longer write that snapshot or call `render()` after an interaction. Settings reads live in `settings-data.ts`, and each settings section is its own view module. Removing the snapshot now would mean rewriting every section view at once.
+Section views still read the session snapshot through a compatibility accessor. They no longer write that snapshot or call `render()` after an interaction. Settings reads live in `settings-data.ts`, and each settings section is its own view module. The remaining snapshot is the render projection for section views. Removing it requires migrating those views onto query observers one section at a time, starting with Overview.
 
-On a narrow viewport the sidebar is replaced by a compact section menu. The current section stays named, and incident and notification badges remain visible in the sheet.
+On a narrow viewport the sidebar is replaced by a compact section menu. The current section stays named, and incident and notification badges remain visible on the collapsed trigger.
 
 ## Decision
 

@@ -197,8 +197,10 @@ export function deliveryModel() {
     {
       attempts: state.evidence.deliveries,
       failures: state.evidence.failed,
+      dismissed: state.evidence.dismissed,
       rows: state.deliveries,
       failed: state.failed,
+      dismissedRows: state.dismissed,
       failedCounts: state.failedCounts,
       limit: ATTEMPT_LIMIT,
     },
@@ -589,6 +591,8 @@ export function MobileNav() {
   const { tab } = currentRoute();
   const [open, setOpen] = useState(false);
   const current = DASHBOARD_TABS.find(([id]) => id === tab);
+  const incidents = navAttention("incidents");
+  const notifications = navAttention("notifications");
   return (
     <nav className="mobile-nav" aria-label="Sections">
       <button
@@ -601,6 +605,16 @@ export function MobileNav() {
       >
         {icon(tab)}
         <span>{current ? current[1] : "Sections"}</span>
+        {incidents ? (
+          <span className={"nav-badge " + incidents.kind} aria-label={incidents.label}>
+            {incidents.text}
+          </span>
+        ) : null}
+        {notifications ? (
+          <span className={"nav-badge " + notifications.kind} aria-label={notifications.label}>
+            {notifications.text}
+          </span>
+        ) : null}
         <span className="muted">All sections</span>
       </button>
       <Sheet open={open} title="Sections" onClose={() => setOpen(false)}>

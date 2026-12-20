@@ -71,7 +71,20 @@ export const monitorSchema = z
     enabled: z.boolean(),
     public: z.boolean().optional(),
     status: z.string().min(1),
-    maintenance: z.unknown().optional(),
+    maintenance: z
+      .object({
+        id: z.string().optional(),
+        monitorId: z.string().optional(),
+        until: optionalTimestamp,
+        reason: z.string().optional(),
+        active: z.boolean().optional(),
+        startsAt: optionalTimestamp,
+        endsAt: optionalTimestamp,
+        note: z.string().nullable().optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
     stale: z.boolean().optional(),
     lastCheckAt: optionalTimestamp,
     lastSuccessAt: optionalTimestamp,
@@ -79,8 +92,8 @@ export const monitorSchema = z
     consecutiveFailures: optionalCount,
     errorClass: z.string().nullable().optional(),
     security: securitySchema.nullable().optional(),
-    uptime: z.record(z.string(), z.number().finite().nullable()).optional(),
-    dailyUptime: z.array(z.number().finite().nullable()).optional(),
+    uptime: z.record(z.string(), z.number().finite().min(0).max(1).nullable()).optional(),
+    dailyUptime: z.array(z.number().finite().min(0).max(1).nullable()).optional(),
     heartbeat: z
       .object({
         receivedAt: optionalTimestamp,
@@ -111,7 +124,22 @@ export const overviewSchema = z
       .optional(),
     projects: z.array(projectSchema).superRefine((rows, ctx) => uniqueIds(rows, ctx, "project id")),
     monitors: z.array(monitorSchema).superRefine((rows, ctx) => uniqueIds(rows, ctx, "monitor id")),
-    maintenanceWindows: z.array(z.unknown()).optional(),
+    maintenanceWindows: z
+      .array(
+        z
+          .object({
+            id: z.string().optional(),
+            monitorId: z.string().optional(),
+            until: optionalTimestamp,
+            reason: z.string().optional(),
+            active: z.boolean().optional(),
+            startsAt: optionalTimestamp,
+            endsAt: optionalTimestamp,
+            note: z.string().nullable().optional(),
+          })
+          .passthrough(),
+      )
+      .optional(),
     firstDay: timestamp.optional(),
   })
   .passthrough();
@@ -210,12 +238,30 @@ export const historySchema = z
   })
   .passthrough();
 
+const uptimeRatio = z.number().finite().min(0).max(1).nullable();
+const latencyMs = z.number().finite().nonnegative().nullable();
+
+export const uptimeWindowSchema = z
+  .object({
+    checks: count,
+    healthy: optionalCount,
+    degraded: optionalCount,
+    down: optionalCount,
+    inconclusive: optionalCount,
+    uptime: uptimeRatio,
+    averageLatencyMs: latencyMs.optional(),
+    maxLatencyMs: latencyMs.optional(),
+    date: z.string().min(1).optional(),
+    dayStart: timestamp.optional(),
+  })
+  .passthrough();
+
 export const uptimeSchema = z
   .object({
     monitorId: id,
     recording: z.boolean().optional(),
-    windows: z.record(z.string(), z.unknown()),
-    days: z.array(z.unknown()),
+    windows: z.record(z.string(), uptimeWindowSchema),
+    days: z.array(uptimeWindowSchema),
   })
   .passthrough();
 
@@ -277,8 +323,11 @@ export const catalogSchema = z
   })
   .passthrough()
   .superRefine((value, ctx) => {
-    const absent = value.revision === null && (value.document === null || value.document === "");
-    const present = typeof value.revision === "number" && typeof value.document === "string";
+    const absent = value.revision === null && value.document === null;
+    const present =
+      typeof value.revision === "number" &&
+      typeof value.document === "string" &&
+      value.document.length > 0;
     if (!absent && !present) {
       ctx.addIssue({
         code: "custom",
@@ -390,7 +439,20 @@ export const transportsSchema = z
           .object({
             projectId: id,
             sampleStatus: z.string().optional(),
-            latestDeliveries: z.array(z.unknown()).optional(),
+            latestDeliveries: z
+              .array(
+                z
+                  .object({
+                    destination: z.string().min(1),
+                    alertId: id,
+                    state: z.string().min(1),
+                    messageState: z.string().nullable().optional(),
+                    pushState: z.string().nullable().optional(),
+                    updatedAt: optionalTimestamp,
+                  })
+                  .passthrough(),
+              )
+              .optional(),
             transports: z.record(z.string(), transportEvidenceSchema).optional(),
           })
           .passthrough(),
@@ -423,7 +485,14 @@ export const diagnosticsSchema = z
             status: z.string().min(1),
             lastCheckedAt: optionalTimestamp,
             errorCode: z.string().nullable().optional(),
-            heartbeat: z.unknown().nullable().optional(),
+            heartbeat: z
+              .object({
+                receivedAt: optionalTimestamp,
+                progressChangedAt: optionalTimestamp,
+              })
+              .passthrough()
+              .nullable()
+              .optional(),
           })
           .passthrough(),
       )

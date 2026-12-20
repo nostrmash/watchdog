@@ -59,6 +59,19 @@ describe("delivery reconciliation", () => {
     expect(result.uncertain).toBe(true);
     expect(result.rows[0]?.state).toBe("uncertain");
   });
+
+  it("does not map an unrecognized delivery state back to a healthy outcome", () => {
+    const result = reconcileDeliveryEvidence({
+      attempts: current,
+      failures: current,
+      dismissed: current,
+      rows: [{ id: "out-1", state: "teleported" }],
+      failed: [],
+      dismissedRows: [],
+    });
+    expect(result.rows[0]?.state).toBe("uncertain");
+    expect(result.uncertain).toBe(true);
+  });
 });
 
 describe("unrecognized evidence", () => {

@@ -808,6 +808,7 @@ export function outboxLabel(state: string | null | undefined): string {
   if (state === "retrying") return "Retrying";
   if (state === "failed" || state === "dead_letter") return "Failed";
   if (state === "dismissed") return "Dismissed";
+  if (state === "uncertain") return "Uncertain";
   return state ? state.replace(/_/g, " ") : "Unknown";
 }
 
@@ -871,7 +872,7 @@ export function deliveryKind(state: string | null | undefined): string {
   if (state === "failed" || state === "dead_letter") return "bad";
   if (state === "relay_accepted") return "info";
   if (state === "dismissed") return "plain";
-  if (!state || state === "unknown") return "warn";
+  if (state === "uncertain" || !state || state === "unknown") return "warn";
   return "warn";
 }
 
@@ -952,15 +953,20 @@ export function reconcileDeliveryEvidence(input: DeliveryEvidenceInput) {
     if (dismissed) return { id, state: "dismissed", uncertain: false };
     if (row.dismissedAt && dismissedState !== "current") {
       uncertain.push(id + " has a dismissal timestamp from incomplete evidence.");
-      return { id, state: row.state || "unknown", uncertain: true };
+      return { id, state: "uncertain", uncertain: true };
     }
     if (dismissedState !== "current" && dismissedNow.has(id) && failures === "current") {
-      return { id, state: row.state || "unknown", uncertain: true };
+      return { id, state: "uncertain", uncertain: true };
+    }
+    const known = Boolean(row.state && knownDeliveryState(row.state));
+    if (row.state && !known) {
+      uncertain.push(id + " has an unrecognized delivery state.");
+      return { id, state: "uncertain", uncertain: true };
     }
     return {
       id,
-      state: row.state && knownDeliveryState(row.state) ? row.state : row.state || "unknown",
-      uncertain: Boolean(row.state && !knownDeliveryState(row.state)),
+      state: row.state || "unknown",
+      uncertain: false,
     };
   });
   return {
@@ -979,25 +985,42 @@ export function deliveryPosture(
   input: {
     attempts: Evidence;
     failures: Evidence;
+    dismissed?: Evidence;
     rows?: DeliveryRow[];
-    failed?: unknown[];
+    failed?: Array<DeliveryRow & { lastError?: string | null }>;
+    dismissedRows?: Array<DeliveryRow & { lastError?: string | null }>;
     failedCounts?: { active?: number };
     limit?: number;
   },
   now: number,
 ) {
+  const reconciled = reconcileDeliveryEvidence({
+    attempts: input.attempts,
+    failures: input.failures,
+    dismissed:
+      input.dismissed ||
+      ({
+        tried: true,
+        ok: true,
+        stale: false,
+        failed: false,
+        observedAt: now,
+        error: "",
+      } satisfies Evidence),
+    rows: input.rows,
+    failed: input.failed,
+    dismissedRows: input.dismissedRows,
+  });
   const attempts = evidenceState(input.attempts);
   const failures = evidenceState(input.failures);
-  const rows = Array.isArray(input.rows) ? input.rows : [];
+  const rows = reconciled.rows;
   const active = rows.filter(
     (row) => row && (row.state === "retrying" || row.state === "queued"),
   ).length;
-  const unrecognized = rows.filter(
-    (row) => row && row.state && !knownDeliveryState(row.state),
-  ).length;
+  const unrecognized = rows.filter((row) => row && row.uncertain).length;
   const counts = input.failedCounts || {};
   const failed = reportedCount((input.failed || []).length, counts.active).total;
-  const capped = Boolean(input.limit) && rows.length >= (input.limit || 0);
+  const capped = Boolean(input.limit) && (input.rows || []).length >= (input.limit || 0);
   const attemptsKnown = attempts === "current" || attempts === "stale";
   const failuresKnown = failures === "current" || failures === "stale";
   const knownActive = attemptsKnown ? active : 0;
@@ -1040,9 +1063,6 @@ export function deliveryPosture(
   } else if (knownActive > 0) {
     kind = "warn";
     label = current ? "Sending" : "Sending, partial";
-  } else if (unrecognized > 0) {
-    kind = "warn";
-    label = current ? "Unrecognized" : "Unrecognized, partial";
   } else if (!current) {
     kind = "warn";
     label =
@@ -1053,6 +1073,12 @@ export function deliveryPosture(
           : attempts === failures
             ? "Stale"
             : "Partial";
+  } else if (unrecognized > 0 || reconciled.uncertain) {
+    kind = "warn";
+    label =
+      unrecognized > 0 && !reconciled.notes.some((note) => /disagree|incomplete|both/.test(note))
+        ? "Unrecognized"
+        : "Uncertain";
   } else {
     kind = "ok";
     label = "Clear";

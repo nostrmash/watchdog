@@ -18,12 +18,15 @@ export function DeferredBars({
   const ref = useRef<HTMLSpanElement | null>(null);
   const [visible, setVisible] = useState(Boolean(detail));
   useLayoutEffect(() => {
-    if (detail || visible) return;
+    if (detail) {
+      setVisible(true);
+      return;
+    }
     const node = ref.current;
-    if (node && nearViewport(node)) setVisible(true);
-  }, [detail, visible]);
+    if (node) setVisible(nearViewport(node));
+  }, [detail]);
   useEffect(() => {
-    if (detail || visible) return;
+    if (detail) return;
     const node = ref.current;
     if (!node || typeof IntersectionObserver === "undefined") {
       setVisible(true);
@@ -31,20 +34,20 @@ export function DeferredBars({
     }
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setVisible(true);
-          observer.disconnect();
-        }
+        setVisible(entries.some((entry) => entry.isIntersecting));
       },
       { rootMargin: "240px 0px" },
     );
     observer.observe(node);
     return () => observer.disconnect();
-  }, [detail, visible]);
-  if (visible) return bars(firstDay, daily, detail) as ReactNode;
+  }, [detail]);
   return (
-    <span ref={ref} className="bars-placeholder" aria-label="Daily uptime, last 90 days">
-      90-day uptime
+    <span ref={ref} className={visible ? "bars-live" : "bars-placeholder"}>
+      {visible ? (
+        (bars(firstDay, daily, detail) as ReactNode)
+      ) : (
+        <span aria-label="Daily uptime, last 90 days">90-day uptime</span>
+      )}
     </span>
   );
 }

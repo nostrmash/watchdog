@@ -1768,12 +1768,12 @@ try {
       });
       const text = await page.eval(`document.getElementById("app").textContent`);
       expect(
-        has(text, "Reload latest catalog"),
+        has(text, "Reload and discard local changes"),
         "the conflict offers a reload",
         text.slice(0, 400),
       );
       expect(
-        has(text, "Overwrite newer revision"),
+        has(text, "Overwrite reviewed revision"),
         "an overwrite requires an explicit confirmation",
         text.slice(0, 400),
       );
@@ -1810,7 +1810,7 @@ try {
       });
       const text = await second.eval(`document.getElementById("app").textContent`);
       expect(
-        has(text, "Reload latest catalog"),
+        has(text, "Reload and discard local changes"),
         "the second tab keeps the conflict",
         text.slice(0, 400),
       );

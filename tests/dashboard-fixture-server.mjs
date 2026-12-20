@@ -404,15 +404,22 @@ function serveApi(url, request, response, state) {
           : action[2] === "restore"
             ? restoreAlert(outbox, id)
             : retryAlert(outbox, id);
-      json(response, ok ? 200 : 404, ok ? { ok: true } : { error: "not_found" });
+      const body =
+        action[2] === "ack"
+          ? { id, acknowledged: true }
+          : action[2] === "restore"
+            ? { id, dismissed: false }
+            : { id, status: "queued", mode: "same_operation" };
+      json(response, ok ? 200 : 404, ok ? body : { error: "not_found" });
       return;
     }
     if (url.pathname === "/v1/outbox/failed/dismiss") {
       const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      let dismissed = 0;
       for (const row of outbox.failed.slice()) {
-        if ((row.updatedAt || 0) <= cutoff) dismissAlert(outbox, row.id);
+        if ((row.updatedAt || 0) <= cutoff && dismissAlert(outbox, row.id)) dismissed += 1;
       }
-      json(response, 200, { ok: true });
+      json(response, 200, { dismissed });
       return;
     }
     if (url.pathname === "/v1/operator/monitors/try") {
@@ -423,7 +430,29 @@ function serveApi(url, request, response, state) {
       catalogWrite(state, response);
       return;
     }
-    json(response, 200, { ok: true, revision: state.catalogRevision });
+    const incident = url.pathname.match(/^\/v1\/incidents\/([^/]+)\/(ack|silence)$/);
+    if (incident) {
+      json(response, 200, {
+        id: decodeURIComponent(incident[1]),
+        monitorId: "sfs-web",
+        status: incident[2] === "silence" ? "silenced" : "acked",
+      });
+      return;
+    }
+    const maintenanceEnd = url.pathname.match(/^\/v1\/maintenance\/([^/]+)\/end$/);
+    if (maintenanceEnd) {
+      json(response, 200, { id: decodeURIComponent(maintenanceEnd[1]), status: "ended" });
+      return;
+    }
+    if (/^\/v1\/monitors\/[^/]+\/maintenance$/.test(url.pathname)) {
+      json(response, 201, {
+        id: "mw_fixture",
+        monitorId: decodeURIComponent(url.pathname.split("/")[3] || ""),
+        status: "active",
+      });
+      return;
+    }
+    json(response, 200, { revision: state.catalogRevision });
     return;
   }
   if (url.pathname === "/v1/monitors") {

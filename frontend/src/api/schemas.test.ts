@@ -14,6 +14,7 @@ import {
   parseBody,
   revisionsSchema,
   transportsSchema,
+  uptimeSchema,
 } from "./schemas";
 
 const overview = {
@@ -245,6 +246,34 @@ describe("strict operational contracts", () => {
     expect(parseBody(catalogSchema, { revision: null, document: null }).ok).toBe(true);
     expect(parseBody(catalogSchema, { revision: 4 }).ok).toBe(false);
     expect(parseBody(catalogSchema, { document: "{}" }).ok).toBe(false);
+    expect(parseBody(catalogSchema, { revision: 4, document: "" }).ok).toBe(false);
+    expect(parseBody(catalogSchema, { revision: null, document: "" }).ok).toBe(false);
+  });
+
+  it("rejects malformed nested uptime windows and delivery evidence", () => {
+    expect(
+      parseBody(uptimeSchema, {
+        monitorId: "orders-web",
+        windows: { "24h": { checks: "two" } },
+        days: [],
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseBody(transportsSchema, {
+        contract: "watchdog-transport-evidence-v1",
+        projects: [{ projectId: "orders", latestDeliveries: [{ state: "failed" }] }],
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("accepts a valid uptime window and extra compatible fields", () => {
+    expect(
+      parseBody(uptimeSchema, {
+        monitorId: "orders-web",
+        windows: { "24h": { checks: 2, uptime: 0.5, extra: true } },
+        days: [{ checks: 2, uptime: 0.5, date: "2026-12-19", dayStart: 1 }],
+      }).ok,
+    ).toBe(true);
   });
 
   it("accepts a valid empty delivery collection and extra compatible fields", () => {
