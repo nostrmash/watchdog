@@ -100,9 +100,7 @@ else
 fi
 
 if has_cargo audit; then
-  step "main: known vulnerabilities" cargo audit
-  step "Marmot Worker: known vulnerabilities" cargo audit --file crates/watchdog-marmot-worker/Cargo.lock
-  step "Marmot helper: known vulnerabilities" cargo audit --file crates/watchdog-marmot/Cargo.lock
+  step "Cargo lockfiles: known vulnerabilities" python3 scripts/audit-cargo-lockfiles.py
 else
   skip "known vulnerabilities" "cargo install cargo-audit --version 0.23.0 --locked"
 fi

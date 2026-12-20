@@ -6,8 +6,10 @@
 # are copied. A later source-only change reuses that layer. BuildKit keeps
 # the amd64 and arm64 caches separate in CI.
 # The bases are the Docker Official Images on public ECR, so a build does not
-# request a Docker Hub token.
-FROM public.ecr.aws/docker/library/rust:1.100.0-bookworm AS chef
+# request a Docker Hub token. Each tag is pinned to the verified multi-architecture
+# index digest current on 2026-12-20. Dependabot still watches the tags and can
+# propose a digest update when the official image moves.
+FROM public.ecr.aws/docker/library/rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS chef
 WORKDIR /src
 RUN arch="$(dpkg --print-architecture)" \
     && case "$arch" in \
@@ -49,7 +51,7 @@ FROM chef AS planner
 COPY . .
 RUN cargo chef prepare --recipe-path /tmp/recipe-main.json
 
-FROM public.ecr.aws/docker/library/node:26.13.1-bookworm AS console
+FROM public.ecr.aws/docker/library/node:26.13.1-bookworm@sha256:893ea48106e988a5f91e69629d6472600daa9d0494adf7db87eb0b886ce82255 AS console
 WORKDIR /src
 RUN npm install --global pnpm@12.21.0
 COPY frontend ./frontend
@@ -87,7 +89,7 @@ FROM scratch AS image-test-driver
 COPY --from=image-test-driver-build /out/fixture_exchange /out/fixture_exchange
 ENTRYPOINT ["/out/fixture_exchange"]
 
-FROM public.ecr.aws/docker/library/debian:bookworm-slim
+FROM public.ecr.aws/docker/library/debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 LABEL org.opencontainers.image.title="Watchdog" \
     org.opencontainers.image.description="Infrastructure monitoring with encrypted Nostr alerts." \
     org.opencontainers.image.source="https://github.com/nostrmash/watchdog" \

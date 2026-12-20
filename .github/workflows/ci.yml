@@ -145,10 +145,7 @@ jobs:
           cargo deny --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml --config deny.toml check
 
       - name: Known vulnerabilities
-        run: |
-          cargo audit
-          cargo audit --file crates/watchdog-marmot/Cargo.lock
-          cargo audit --file crates/watchdog-marmot-worker/Cargo.lock
+        run: python3 scripts/audit-cargo-lockfiles.py
 
   coverage:
     runs-on: ubuntu-latest

@@ -47,7 +47,7 @@ On 2026-11-26, with rustc 1.100.0 on `aarch64-apple-darwin`:
 - `cargo check -p watchdog-worker --target wasm32-unknown-unknown` finished successfully. The watchdog Worker has been loaded in local workerd for health and readiness. Its scheduled handler has not been invoked.
 - `probes/mdk-engine` still only reads `DEFAULT_MAX_PAST_EPOCHS`. The OpenMLS execution is `probes/mls-durable`.
 
-`probes/mdk-storage` names `storage_sqlite::SqliteAccountStorage`, the only `StorageProvider` implementation in the pinned tree. On 2026-11-26 `cargo check --manifest-path probes/mdk-storage/Cargo.toml --target wasm32-unknown-unknown` failed while compiling that crate's `rusqlite` dependency (`bundled-sqlcipher-vendored-openssl`):
+`probes/mdk-storage` names `storage_sqlite::SqliteAccountStorage`, the only `StorageProvider` implementation in the pinned tree. It is an upstream compatibility probe, not a deployable Watchdog artifact. Its lockfile still resolves crates.io `libsqlite3-sys` 0.38.2, which `cargo audit` reports as [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html). Production Marmot builds do not use that crate: they patch the same MDK `rusqlite` dependency through `crates/watchdog-sqlcipher-compat` to `libsqlite3-sys` 0.40.0. The probe stays unpatched so the published MDK storage stack can still be compiled as upstream ships it. CI audits that lockfile and records the isolated finding in `security/advisory-dispositions.json`. On 2026-11-26 `cargo check --manifest-path probes/mdk-storage/Cargo.toml --target wasm32-unknown-unknown` failed while compiling that crate's `rusqlite` dependency (`bundled-sqlcipher-vendored-openssl`):
 
 ```text
 error: The target OS is "unknown" or "none", so it's unsupported by the errno crate.
