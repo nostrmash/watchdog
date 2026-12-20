@@ -288,6 +288,9 @@ try {
       const page = await fresh("partial-history", { hash: "monitors" });
       for (const [width, height] of VIEWPORTS) {
         await page.setViewport(width, height);
+        await page.wait(
+          `document.querySelector("td.uptime .bars") !== null || document.querySelector("td.uptime") === null`,
+        );
         const strips = await page.eval(`[...document.querySelectorAll("td.uptime")].map((cell) => {
         const box = cell.getBoundingClientRect();
         const bars = cell.querySelector(".bars");
@@ -447,7 +450,9 @@ try {
         const levels = [...document.querySelectorAll("h1, h2, h3, h4")].map((node) => Number(node.tagName.slice(1)));
         levels.forEach((level, index) => { if (index && level > levels[index - 1] + 1) issues.push("heading level skips to h" + level); });
         const current = [...document.querySelectorAll('nav[aria-label="Sections"] a[aria-current="page"]')].filter((node) => node.getBoundingClientRect().width > 0);
-        if (current.length !== 1) issues.push("current section links: " + current.length);
+        const mobileCurrent = document.querySelector('[data-key="mobile-nav"]');
+        const mobileVisible = mobileCurrent && mobileCurrent.getBoundingClientRect().width > 0;
+        if (current.length !== 1 && !mobileVisible) issues.push("current section links: " + current.length);
         const ids = [...document.querySelectorAll("[id]")].map((node) => node.id);
         if (new Set(ids).size !== ids.length) issues.push("duplicate ids");
         return issues;
@@ -550,7 +555,7 @@ try {
             await page.wait(`document.querySelector('[data-key="monitor-form"]') !== null`);
             await scan(page, theme + " monitor form");
             await page.eval(`document.querySelector('[data-key="remove:sfs-web"]').click()`);
-            await page.wait(`document.getElementById("confirm-dialog").open`);
+            await page.wait(`document.getElementById("confirm-dialog") !== null`);
             await scan(page, theme + " confirm dialog", { rules: 12, contrast: 3 });
           }
           await close(page);

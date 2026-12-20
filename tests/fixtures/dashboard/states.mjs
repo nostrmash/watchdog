@@ -930,12 +930,12 @@ export function fixture(name) {
     );
     return baseBundle("many-findings", monitors);
   }
-  if (name === "many-monitors" || name === "large-inventory") {
-    const count = name === "many-monitors" ? 120 : 500;
+  if (name === "many-monitors" || name === "large-inventory" || name === "huge-inventory") {
+    const count = name === "many-monitors" ? 120 : name === "large-inventory" ? 500 : 1000;
     const projects =
       name === "many-monitors"
         ? PROJECTS
-        : Array.from({ length: 8 }, (_, index) => ({
+        : Array.from({ length: name === "huge-inventory" ? 12 : 8 }, (_, index) => ({
             id: "project-" + (index + 1),
             name: "Fixture project " + (index + 1),
           }));
@@ -1175,6 +1175,7 @@ export const FIXTURE_NAMES = [
   "many-findings",
   "many-monitors",
   "large-inventory",
+  "huge-inventory",
   "incident-history",
   "attention-matrix",
   "readiness",

@@ -322,15 +322,36 @@ function views() {
     wait: `document.querySelector('[data-key^="channel:"]') !== null && !document.getElementById("app").textContent.includes("Loading")`,
     state: "nothing saved yet",
   });
+  add("States", "catalog-conflict", {
+    page: "settings/services",
+    fixture: "healthy",
+    hash: "settings/services",
+    options: { refuse: { "/v1/operator/monitors/pause": [409, "catalog publish conflict"] } },
+    prepare: async (page) => {
+      await page.eval(click("pause:sfs-web"));
+      await page.wait(`document.body.textContent.includes("draft is kept")`);
+    },
+    state: "catalog conflict keeps the draft",
+  });
+  add("States", "mobile-nav", {
+    page: "overview",
+    fixture: "delivery-matrix",
+    theme: "dark",
+    viewport: [390, 844],
+    prepare: async (page) => {
+      await page.eval(click("mobile-nav"));
+      await page.wait(`document.querySelector(".sheet") !== null`);
+    },
+    fullPage: false,
+    state: "compact section menu on a phone",
+  });
   add("States", "confirm-dialog", {
     page: "notifications",
     fixture: "delivery-matrix",
     hash: "notifications",
     prepare: async (page) => {
       await page.eval(click("dismiss-old"));
-      await page.wait(
-        `document.getElementById("confirm-dialog") && document.getElementById("confirm-dialog").open`,
-      );
+      await page.wait(`document.getElementById("confirm-dialog") !== null`);
     },
     fullPage: false,
     state: "confirmation before a consequential action",

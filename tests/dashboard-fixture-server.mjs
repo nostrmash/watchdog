@@ -185,13 +185,17 @@ function normalize(options) {
 export function startFixtureServer(options) {
   const port = (options && options.port) || 0;
   const uiDir = options && options.uiDir;
+  const started = fixture((options && options.fixture) || "healthy");
   const state = {
     name: (options && options.fixture) || "healthy",
     ...normalize(options),
-    outbox: cloneOutbox(fixture((options && options.fixture) || "healthy")),
+    outbox: cloneOutbox(started),
+    catalogRevision: started.catalog.revision,
+    catalogLayer: started.catalog.layer,
+    catalogRevisions: (started.catalog.revisions || []).slice(),
   };
   const requests = [];
-  const server = createServer((request, response) => {
+  const server = createServer(async (request, response) => {
     const url = new URL(request.url || "/", "http://127.0.0.1");
     if (url.pathname === "/dashboard" || url.pathname === "/") {
       const page = pageHtml(uiDir);
@@ -242,6 +246,11 @@ export function startFixtureServer(options) {
     }
     const target = url.pathname + url.search;
     requests.push(request.method + " " + target);
+    if (request.method === "POST") {
+      state.body = await readBody(request);
+    } else {
+      state.body = "";
+    }
     const answer = () => {
       if (state.fail.some((rule) => matches(rule, target))) {
         json(response, 503, { error: "unavailable" });
@@ -254,6 +263,13 @@ export function startFixtureServer(options) {
       }
       const refused = Object.keys(state.refuse).find((key) => matches(key, target));
       if (refused) {
+        if (
+          state.refuse[refused][0] === 409 &&
+          state.refuse[refused][1] === "catalog publish conflict" &&
+          typeof state.catalogRevision === "number"
+        ) {
+          state.catalogRevision += 1;
+        }
         json(response, state.refuse[refused][0], { error: state.refuse[refused][1] });
         return;
       }
@@ -278,9 +294,14 @@ export function startFixtureServer(options) {
            `options.delay` is a number of milliseconds for every route, or a
            map of route to delay. */
         setFixture(name, options) {
+          const next = fixture(name);
           state.name = name;
           Object.assign(state, normalize(options));
-          state.outbox = cloneOutbox(fixture(name));
+          state.outbox = cloneOutbox(next);
+          state.catalogRevision = next.catalog.revision;
+          state.catalogLayer = next.catalog.layer;
+          state.catalogRevisions = (next.catalog.revisions || []).slice();
+          state.body = "";
         },
       });
     });
@@ -338,6 +359,34 @@ function retryAlert(outbox, id) {
   return true;
 }
 
+function readBody(request) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    request.on("error", reject);
+  });
+}
+
+function catalogWrite(state, response) {
+  let body;
+  try {
+    body = state.body ? JSON.parse(state.body) : {};
+  } catch {
+    json(response, 400, { error: "invalid_json" });
+    return;
+  }
+  const expected = body.expectedRevision;
+  if (state.catalogRevision !== expected) {
+    json(response, 409, { error: "catalog publish conflict" });
+    return;
+  }
+  if (typeof state.catalogRevision === "number") state.catalogRevision += 1;
+  else state.catalogRevision = 1;
+  state.catalogRevisions = [{ id: state.catalogRevision }].concat(state.catalogRevisions || []);
+  json(response, 200, { ok: true, revision: state.catalogRevision });
+}
+
 function serveApi(url, request, response, state) {
   const data = fixture(state.name);
   const outbox = state.outbox || cloneOutbox(data);
@@ -366,7 +415,15 @@ function serveApi(url, request, response, state) {
       json(response, 200, { ok: true });
       return;
     }
-    json(response, 200, { ok: true, revision: data.catalog.revision });
+    if (url.pathname === "/v1/operator/monitors/try") {
+      json(response, 200, { status: "healthy" });
+      return;
+    }
+    if (url.pathname.startsWith("/v1/operator/")) {
+      catalogWrite(state, response);
+      return;
+    }
+    json(response, 200, { ok: true, revision: state.catalogRevision });
     return;
   }
   if (url.pathname === "/v1/monitors") {
@@ -432,13 +489,16 @@ function serveApi(url, request, response, state) {
   }
   if (url.pathname === "/v1/operator/catalog") {
     json(response, 200, {
-      revision: data.catalog.revision,
-      document: data.catalog.layer ? JSON.stringify(data.catalog.layer) : null,
+      revision: state.catalogRevision,
+      document: state.catalogLayer ? JSON.stringify(state.catalogLayer) : null,
     });
     return;
   }
   if (url.pathname === "/v1/operator/revisions") {
-    json(response, 200, { active: data.catalog.revision, revisions: data.catalog.revisions });
+    json(response, 200, {
+      active: state.catalogRevision,
+      revisions: state.catalogRevisions,
+    });
     return;
   }
   if (url.pathname === "/v1/operator/credentials") {

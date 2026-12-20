@@ -22,6 +22,7 @@ export const VIEWPORTS = [
   [1024, 768],
   [768, 1024],
   [390, 844],
+  [360, 800],
 ];
 
 export const SECTIONS = [
