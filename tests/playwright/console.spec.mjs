@@ -9,6 +9,16 @@ import {
   watchCsp,
 } from "./helpers.mjs";
 
+const SECTIONS = [
+  ["overview", "Overview"],
+  ["monitors", "Monitors"],
+  ["incidents", "Incidents"],
+  ["security", "Security"],
+  ["notifications", "Notifications"],
+  ["system", "System"],
+  ["settings/services", "Settings"],
+];
+
 test("records the Playwright browser version", async ({ browser, browserName }) => {
   const version = browser.version();
   expect(version, browserName + " reports a version").toMatch(/\d/);
@@ -49,6 +59,32 @@ for (const theme of THEMES) {
       await expect(page.locator('[data-key="pause:sfs-web"]')).toBeVisible();
     },
   );
+
+  test(
+    "every operator section is reachable in the " + theme + " theme",
+    async ({ page, request }) => {
+      await openSigned(page, request, { theme, hash: "overview" });
+      for (const [hash, heading] of SECTIONS) {
+        await page.goto("/dashboard#" + hash);
+        await expect(page.locator("#section-heading")).toHaveText(heading);
+        await expect(page.locator(".shell")).toBeVisible();
+      }
+      await page.goto("/dashboard#settings/installation");
+      await expect(page.locator("#section-heading")).toHaveText("Settings");
+      await expect(page.getByRole("link", { name: "Installation" })).toBeVisible();
+    },
+  );
+
+  test("monitor and project navigation in the " + theme + " theme", async ({ page, request }) => {
+    await openSigned(page, request, { theme, hash: "monitors" });
+    await page.goto("/dashboard#monitors/sfs-web");
+    await expect(page.locator('[data-key="row:sfs-web"]')).toBeVisible();
+    await expect(page.locator('[data-key="row:sfs-web"] .monitor-name')).toBeVisible();
+    await page.goto("/dashboard#security");
+    await expect(page.locator("#section-heading")).toHaveText("Security");
+    await expect(page.locator('[data-key="security:sfs-alby-hub"]')).toBeVisible();
+    await expect(page.getByRole("columnheader", { name: "Coverage" })).toBeVisible();
+  });
 
   test("configuration conflict handling in the " + theme + " theme", async ({ page, request }) => {
     await openSigned(page, request, { theme, hash: "settings/services" });
@@ -95,7 +131,38 @@ for (const theme of THEMES) {
       await expect(page.getByText(/all[- ]clear/i)).toHaveCount(0);
     },
   );
+
+  test(
+    "empty, coverage-gap and error evidence in the " + theme + " theme",
+    async ({ page, request }) => {
+      await openSigned(page, request, { fixture: "empty", theme, hash: "monitors" });
+      await expect(page.getByText("No monitor is configured yet.")).toBeVisible();
+      await expect(page.getByText(/all[- ]clear/i)).toHaveCount(0);
+
+      await openSigned(page, request, { fixture: "coverage-gap", theme, hash: "security" });
+      await expect(page.locator("#section-heading")).toHaveText("Security");
+      await expect(page.getByText(/incomplete|unavailable|stale|partial/i).first()).toBeVisible();
+
+      await setFixture(request, "healthy", { fail: ["/v1/monitors"] });
+      await preparePage(page, { theme, signedIn: true });
+      await page.goto("/dashboard#overview");
+      await page.reload();
+      await expect(page.getByRole("button", { name: "Try again" })).toBeVisible();
+      await expect(page.getByText(/no data to show/i)).toBeVisible();
+      await expect(page.locator(".shell")).toHaveCount(0);
+      await expect(page.getByText(/all[- ]clear/i)).toHaveCount(0);
+    },
+  );
 }
+
+test("loading state is announced before evidence arrives", async ({ page, request }) => {
+  await setFixture(request, "healthy", { delay: { "/v1/monitors": 1_500 } });
+  await preparePage(page, { theme: "light", signedIn: true });
+  const pending = page.goto("/dashboard#overview");
+  await expect(page.getByText("Loading dashboard…")).toBeVisible();
+  await pending;
+  await expect(page.locator("#section-heading")).toHaveText("Overview");
+});
 
 test("compact mobile navigation", async ({ page, request }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -105,6 +172,41 @@ test("compact mobile navigation", async ({ page, request }) => {
   await expect(page.locator("#mobile-nav-sheet")).toBeVisible();
   await page.locator("#mobile-nav-sheet").getByRole("link", { name: "Monitors" }).click();
   await expect(page.locator("#section-heading")).toHaveText("Monitors");
+});
+
+for (const theme of THEMES) {
+  test(
+    "tablet layout keeps section navigation in the " + theme + " theme",
+    async ({ page, request }) => {
+      await page.setViewportSize({ width: 768, height: 1024 });
+      await openSigned(page, request, { theme, hash: "overview" });
+      await expect(page.locator("#section-heading")).toHaveText("Overview");
+      await page.goto("/dashboard#incidents");
+      await expect(page.locator("#section-heading")).toHaveText("Incidents");
+      await page.goto("/dashboard#system");
+      await expect(page.locator("#section-heading")).toHaveText("System");
+    },
+  );
+
+  test("mobile layout keeps names in the " + theme + " theme", async ({ page, request }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await openSigned(page, request, { theme, hash: "overview" });
+    await expect(page.locator('[data-key="mobile-nav"]')).toBeVisible();
+    await page.locator('[data-key="mobile-nav"]').click();
+    await page.locator("#mobile-nav-sheet").getByRole("link", { name: "Security" }).click();
+    await expect(page.locator("#section-heading")).toHaveText("Security");
+  });
+}
+
+test("a large monitor inventory remains navigable", async ({ page, request }) => {
+  test.skip(test.info().project.name !== "chromium", "inventory timing is measured in Chromium");
+  const started = Date.now();
+  await openSigned(page, request, { fixture: "large-inventory", theme: "light", hash: "monitors" });
+  await expect(page.locator("#section-heading")).toHaveText("Monitors");
+  await expect(page.locator("[data-key^='row:']").first()).toBeVisible();
+  const elapsed = Date.now() - started;
+  test.info().annotations.push({ type: "inventory-ms", description: String(elapsed) });
+  expect(elapsed, "a large inventory still becomes usable").toBeLessThan(15_000);
 });
 
 test("an invalid token stays on the sign-in form", async ({ page, request }) => {

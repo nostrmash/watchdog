@@ -120,3 +120,16 @@ test("narrow mobile layout keeps names and contrast", async ({ page, request }) 
   await expect(page.locator('[data-key="mobile-nav"]')).toBeVisible();
   await scan(page, "dark 390 monitors");
 });
+
+test("tablet layout keeps names and contrast", async ({ page, request }) => {
+  await page.setViewportSize({ width: 768, height: 1024 });
+  await openSigned(page, request, {
+    fixture: "attention-matrix",
+    theme: "light",
+    hash: "overview",
+  });
+  await scan(page, "light 768 overview");
+  await page.goto("/dashboard#security");
+  await expect(page.locator("#section-heading")).toHaveText("Security");
+  await scan(page, "light 768 security");
+});
