@@ -207,7 +207,7 @@ pub fn encrypt_token(
     fill_random(&mut nonce)?;
     let cipher = ChaCha20Poly1305::new_from_slice(&key).map_err(|_| "push key setup failed".to_owned())?;
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce), Payload { msg: &plaintext, aad: &[] })
+        .encrypt(&Nonce::from(nonce), Payload { msg: &plaintext, aad: &[] })
         .map_err(|_| "push token encryption failed".to_owned())?;
     if ciphertext.len() != CIPHERTEXT_LEN {
         return Err("push ciphertext length mismatch".into());
@@ -231,11 +231,11 @@ pub fn decrypt_token(blob: &[u8], server_secret: &[u8; 32]) -> Result<(Platform,
     let mut shared_x = [0u8; 32];
     shared_x.copy_from_slice(&shared[..32]);
     let key = derive_key(&shared_x)?;
-    let nonce = &blob[32..44];
+    let nonce = Nonce::try_from(&blob[32..44]).map_err(|_| "push nonce is invalid".to_owned())?;
     let ciphertext = &blob[44..];
     let cipher = ChaCha20Poly1305::new_from_slice(&key).map_err(|_| "push key setup failed".to_owned())?;
     let plaintext = cipher
-        .decrypt(Nonce::from_slice(nonce), Payload { msg: ciphertext, aad: &[] })
+        .decrypt(&nonce, Payload { msg: ciphertext, aad: &[] })
         .map_err(|_| "push token decryption failed".to_owned())?;
     if plaintext.len() != PLAINTEXT_LEN {
         return Err("push plaintext length mismatch".into());

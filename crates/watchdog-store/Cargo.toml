@@ -13,7 +13,7 @@ seal = ["dep:chacha20poly1305", "dep:sha2", "dep:hex"]
 sqlite = ["dep:rusqlite", "seal"]
 
 [dependencies]
-chacha20poly1305 = { version = "0.10", optional = true }
+chacha20poly1305 = { version = "0.11", optional = true }
 hex = { workspace = true, optional = true }
 rusqlite = { version = "0.41", features = ["bundled"], optional = true }
 serde_json = { workspace = true }

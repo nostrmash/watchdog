@@ -66,7 +66,7 @@ pub fn seal(
     let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|_| PersistError::Corrupt)?;
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            &Nonce::from(nonce),
             Payload {
                 msg: &compressed,
                 aad: &aad,
@@ -119,9 +119,10 @@ pub fn open_sealed_with_size(
     let nonce = &bytes[6..18];
     let ciphertext = &bytes[18..];
     let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|_| PersistError::Corrupt)?;
+    let nonce = Nonce::try_from(nonce).map_err(|_| PersistError::Corrupt)?;
     let decoded = Zeroizing::new(cipher
         .decrypt(
-            Nonce::from_slice(nonce),
+            &nonce,
             Payload {
                 msg: ciphertext,
                 aad: &aad,
