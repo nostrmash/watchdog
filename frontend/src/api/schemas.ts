@@ -5,173 +5,256 @@ import { z } from "zod";
 z.config({ jitless: true });
 
 const id = z.string().min(1);
-const timestamp = z.number().finite();
+const timestamp = z.number().finite().nonnegative();
 const optionalTimestamp = timestamp.nullable().optional();
+const count = z.number().finite().int().nonnegative();
+const optionalCount = count.optional();
 
-export const projectSchema = z.object({
-  id,
-  name: z.string().optional(),
-  alerts: z.record(z.string(), z.unknown()).optional(),
-});
+function uniqueIds<T extends { id: string }>(rows: T[], ctx: z.RefinementCtx, label: string) {
+  const seen = new Set<string>();
+  for (const [index, row] of rows.entries()) {
+    if (seen.has(row.id)) {
+      ctx.addIssue({
+        code: "custom",
+        message: "duplicate " + label,
+        path: [index, "id"],
+      });
+    }
+    seen.add(row.id);
+  }
+}
 
-export const monitorSchema = z.object({
-  id,
-  name: z.string().optional(),
-  projectId: z.string().optional(),
-  kind: z.string().optional(),
-  severity: z.string().optional(),
-  intervalSeconds: z.number().finite().optional(),
-  enabled: z.boolean(),
-  public: z.boolean().optional(),
-  status: z.string().min(1),
-  maintenance: z.unknown().optional(),
-  stale: z.boolean().optional(),
-  lastCheckAt: optionalTimestamp,
-  lastSuccessAt: optionalTimestamp,
-  latencyMs: z.number().finite().nullable().optional(),
-  consecutiveFailures: z.number().finite().optional(),
-  errorClass: z.string().nullable().optional(),
-  security: z.unknown().nullable().optional(),
-  uptime: z.record(z.string(), z.number().finite().nullable()).optional(),
-  dailyUptime: z.array(z.number().finite().nullable()).optional(),
-  heartbeat: z
-    .object({
-      receivedAt: optionalTimestamp,
-      progressChangedAt: optionalTimestamp,
-    })
-    .nullable()
-    .optional(),
-});
+export const MONITOR_STATUSES = [
+  "healthy",
+  "degraded",
+  "down",
+  "misconfigured",
+  "unknown",
+  "disabled",
+] as const;
 
-export const overviewSchema = z.object({
-  generatedAt: timestamp,
-  operator: z.boolean(),
-  monitoringEnabled: z.boolean(),
-  alertsEnabled: z.boolean(),
-  recording: z.boolean(),
-  scheduler: z
-    .object({
-      state: z.string().optional(),
-      successAt: optionalTimestamp,
-      catalogRevision: z.number().finite().nullable().optional(),
-      headRevision: z.number().finite().nullable().optional(),
-      error: z.string().nullable().optional(),
-    })
-    .optional(),
-  projects: z.array(projectSchema),
-  monitors: z.array(monitorSchema),
-  maintenanceWindows: z.array(z.unknown()).optional(),
-  firstDay: timestamp.optional(),
-});
+export const DELIVERY_STATES = ["queued", "relay_accepted", "retrying", "failed"] as const;
 
-export const incidentSchema = z.object({
-  id,
-  monitorId: z.string().optional(),
-  projectId: z.string().optional(),
-  status: z.string().optional(),
-  kind: z.string().optional(),
-  severity: z.string().optional(),
-  openedAt: optionalTimestamp,
-  closedAt: optionalTimestamp,
-  durationMs: z.number().finite().nullable().optional(),
-  openReason: z.string().nullable().optional(),
-  closeReason: z.string().nullable().optional(),
-  reminderCount: z.number().finite().optional(),
-  ackedAt: optionalTimestamp,
-  silencedUntil: optionalTimestamp,
-  errorClass: z.string().nullable().optional(),
-});
+export const securitySchema = z
+  .object({
+    coverage: z.string().min(1).optional(),
+    errorCode: z.string().nullable().optional(),
+    vendor: z.string().optional(),
+    attemptedAt: optionalTimestamp,
+    succeededAt: optionalTimestamp,
+    advisoriesCheckedAt: optionalTimestamp,
+    releasesCheckedAt: optionalTimestamp,
+    advisoriesStale: z.boolean().optional(),
+    releasesStale: z.boolean().optional(),
+    advisoriesState: z.string().optional(),
+    releasesState: z.string().optional(),
+    consecutiveFailures: optionalCount,
+  })
+  .passthrough();
 
-export const incidentsSchema = z.object({
-  incidents: z.array(incidentSchema),
-  limit: z.number().finite().optional(),
-  truncated: z.boolean(),
-});
+export const projectSchema = z
+  .object({
+    id,
+    name: z.string().optional(),
+    alerts: z.record(z.string(), z.unknown()).optional(),
+  })
+  .passthrough();
 
-export const failedAlertSchema = z.object({
-  id,
-  monitorId: z.string().optional(),
-  destination: z.string().optional(),
-  updatedAt: optionalTimestamp,
-  attemptCount: z.number().finite().optional(),
-  incidentId: z.string().nullable().optional(),
-  dismissedAt: optionalTimestamp,
-  lastError: z.string().nullable().optional(),
-  transportFailure: z.unknown().optional(),
-});
+export const monitorSchema = z
+  .object({
+    id,
+    name: z.string().optional(),
+    projectId: z.string().optional(),
+    kind: z.string().optional(),
+    severity: z.string().optional(),
+    intervalSeconds: z.number().finite().positive().optional(),
+    enabled: z.boolean(),
+    public: z.boolean().optional(),
+    status: z.string().min(1),
+    maintenance: z.unknown().optional(),
+    stale: z.boolean().optional(),
+    lastCheckAt: optionalTimestamp,
+    lastSuccessAt: optionalTimestamp,
+    latencyMs: z.number().finite().nonnegative().nullable().optional(),
+    consecutiveFailures: optionalCount,
+    errorClass: z.string().nullable().optional(),
+    security: securitySchema.nullable().optional(),
+    uptime: z.record(z.string(), z.number().finite().nullable()).optional(),
+    dailyUptime: z.array(z.number().finite().nullable()).optional(),
+    heartbeat: z
+      .object({
+        receivedAt: optionalTimestamp,
+        progressChangedAt: optionalTimestamp,
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
+  })
+  .passthrough();
 
-export const failedAlertsSchema = z.object({
-  alerts: z.array(failedAlertSchema),
-  active: z.number().finite(),
-  dismissed: z.number().finite(),
-});
+export const overviewSchema = z
+  .object({
+    generatedAt: timestamp,
+    operator: z.boolean(),
+    monitoringEnabled: z.boolean(),
+    alertsEnabled: z.boolean(),
+    recording: z.boolean(),
+    scheduler: z
+      .object({
+        state: z.string().optional(),
+        successAt: optionalTimestamp,
+        catalogRevision: z.number().finite().int().nonnegative().nullable().optional(),
+        headRevision: z.number().finite().int().nonnegative().nullable().optional(),
+        error: z.string().nullable().optional(),
+      })
+      .passthrough()
+      .optional(),
+    projects: z.array(projectSchema).superRefine((rows, ctx) => uniqueIds(rows, ctx, "project id")),
+    monitors: z.array(monitorSchema).superRefine((rows, ctx) => uniqueIds(rows, ctx, "monitor id")),
+    maintenanceWindows: z.array(z.unknown()).optional(),
+    firstDay: timestamp.optional(),
+  })
+  .passthrough();
 
-export const deliverySchema = z.object({
-  id,
-  incidentId: z.string().nullable().optional(),
-  monitorId: z.string().optional(),
-  destination: z.string().optional(),
-  state: z.string().optional(),
-  messageState: z.string().nullable().optional(),
-  pushState: z.string().nullable().optional(),
-  updatedAt: optionalTimestamp,
-  dismissedAt: optionalTimestamp,
-  words: z.array(z.string()).optional(),
-});
+export const incidentSchema = z
+  .object({
+    id,
+    monitorId: z.string().optional(),
+    projectId: z.string().optional(),
+    status: z.string().optional(),
+    kind: z.string().optional(),
+    severity: z.string().optional(),
+    openedAt: optionalTimestamp,
+    closedAt: optionalTimestamp,
+    durationMs: z.number().finite().nonnegative().nullable().optional(),
+    openReason: z.string().nullable().optional(),
+    closeReason: z.string().nullable().optional(),
+    reminderCount: optionalCount,
+    ackedAt: optionalTimestamp,
+    silencedUntil: optionalTimestamp,
+    errorClass: z.string().nullable().optional(),
+  })
+  .passthrough();
 
-export const deliveriesSchema = z.object({
-  deliveries: z.array(deliverySchema),
-});
+export const incidentsSchema = z
+  .object({
+    incidents: z
+      .array(incidentSchema)
+      .superRefine((rows, ctx) => uniqueIds(rows, ctx, "incident id")),
+    limit: optionalCount,
+    truncated: z.boolean(),
+  })
+  .passthrough();
 
-export const historySchema = z.object({
-  monitorId: id,
-  recording: z.boolean().optional(),
-  checks: z.array(
-    z.object({
-      at: timestamp,
-      status: z.string().optional(),
-      latencyMs: z.number().finite().nullable().optional(),
-      errorClass: z.string().nullable().optional(),
+export const failedAlertSchema = z
+  .object({
+    id,
+    monitorId: z.string().optional(),
+    destination: z.string().optional(),
+    updatedAt: optionalTimestamp,
+    attemptCount: optionalCount,
+    incidentId: z.string().nullable().optional(),
+    dismissedAt: optionalTimestamp,
+    lastError: z.string().nullable().optional(),
+    transportFailure: z.unknown().optional(),
+  })
+  .passthrough();
+
+export const failedAlertsSchema = z
+  .object({
+    alerts: z.array(failedAlertSchema).superRefine((rows, ctx) => uniqueIds(rows, ctx, "alert id")),
+    active: count,
+    dismissed: count,
+  })
+  .passthrough();
+
+export const deliverySchema = z
+  .object({
+    id,
+    incidentId: z.string().nullable().optional(),
+    monitorId: z.string().optional(),
+    destination: z.string().optional(),
+    state: z.string().min(1),
+    messageState: z.string().nullable().optional(),
+    pushState: z.string().nullable().optional(),
+    updatedAt: optionalTimestamp,
+    dismissedAt: optionalTimestamp,
+    words: z.array(z.string()).optional(),
+  })
+  .passthrough();
+
+export const deliveriesSchema = z
+  .object({
+    deliveries: z
+      .array(deliverySchema)
+      .superRefine((rows, ctx) => uniqueIds(rows, ctx, "delivery id")),
+    limit: optionalCount,
+  })
+  .passthrough();
+
+export const historySchema = z
+  .object({
+    monitorId: id,
+    recording: z.boolean().optional(),
+    checks: z.array(
+      z
+        .object({
+          at: timestamp,
+          status: z.string().optional(),
+          latencyMs: z.number().finite().nonnegative().nullable().optional(),
+          errorClass: z.string().nullable().optional(),
+        })
+        .passthrough(),
+    ),
+    nextBefore: timestamp.nullable().optional(),
+  })
+  .passthrough();
+
+export const uptimeSchema = z
+  .object({
+    monitorId: id,
+    recording: z.boolean().optional(),
+    windows: z.record(z.string(), z.unknown()),
+    days: z.array(z.unknown()),
+  })
+  .passthrough();
+
+export const channelSchema = z
+  .object({
+    enabled: z.boolean(),
+    required: z.boolean(),
+    source: z.string().min(1),
+  })
+  .passthrough();
+
+export const effectiveRouteSchema = z
+  .object({
+    recipient: z
+      .object({
+        configured: z.boolean(),
+        source: z.string().min(1),
+        editable: z.boolean().optional(),
+        fingerprint: z.string().optional(),
+      })
+      .passthrough(),
+    sender: z
+      .object({
+        configured: z.boolean(),
+        source: z.string().min(1),
+      })
+      .passthrough(),
+    channels: z.object({
+      marmot: channelSchema,
+      nip17: channelSchema,
+      telegram: channelSchema,
+      webhook: channelSchema,
+      email: channelSchema,
     }),
-  ),
-  nextBefore: timestamp.nullable().optional(),
-});
-
-export const uptimeSchema = z.object({
-  monitorId: id,
-  recording: z.boolean().optional(),
-  windows: z.record(z.string(), z.unknown()),
-  days: z.array(z.unknown()),
-});
-
-export const channelSchema = z.object({
-  enabled: z.boolean(),
-  required: z.boolean(),
-  source: z.string().min(1),
-});
-
-export const effectiveRouteSchema = z.object({
-  recipient: z.object({
-    configured: z.boolean(),
-    source: z.string().min(1),
-    editable: z.boolean().optional(),
-    fingerprint: z.string().optional(),
-  }),
-  sender: z.object({
-    configured: z.boolean(),
-    source: z.string().min(1),
-  }),
-  channels: z.object({
-    marmot: channelSchema,
-    nip17: channelSchema,
-    telegram: channelSchema,
-    webhook: channelSchema,
-    email: channelSchema,
-  }),
-  alertsEnabled: z.boolean(),
-  nip17Enabled: z.boolean(),
-  marmotEnabled: z.boolean(),
-});
+    alertsEnabled: z.boolean(),
+    nip17Enabled: z.boolean(),
+    marmotEnabled: z.boolean(),
+  })
+  .passthrough();
 
 export const onboardingSchema = z
   .object({
@@ -187,15 +270,31 @@ export const onboardingSchema = z
   })
   .passthrough();
 
-export const catalogSchema = z.object({
-  revision: z.number().finite().nullable().optional(),
-  document: z.string().nullable().optional(),
-});
+export const catalogSchema = z
+  .object({
+    revision: z.number().finite().int().nonnegative().nullable(),
+    document: z.string().nullable(),
+  })
+  .passthrough()
+  .superRefine((value, ctx) => {
+    const absent = value.revision === null && (value.document === null || value.document === "");
+    const present = typeof value.revision === "number" && typeof value.document === "string";
+    if (!absent && !present) {
+      ctx.addIssue({
+        code: "custom",
+        message: "catalog envelope is incomplete",
+      });
+    }
+  });
 
 export const catalogDocumentSchema = z
   .object({
-    projects: z.array(z.object({ id }).passthrough()),
-    monitors: z.array(z.object({ id }).passthrough()),
+    projects: z
+      .array(z.object({ id }).passthrough())
+      .superRefine((rows, ctx) => uniqueIds(rows, ctx, "project id")),
+    monitors: z
+      .array(z.object({ id }).passthrough())
+      .superRefine((rows, ctx) => uniqueIds(rows, ctx, "monitor id")),
     routes: z.record(z.string(), z.unknown()).optional(),
     paused: z.array(z.string()).optional(),
     removedMonitors: z
@@ -204,88 +303,133 @@ export const catalogDocumentSchema = z
   })
   .passthrough();
 
-export const revisionsSchema = z.object({
-  active: z.number().finite().nullable().optional(),
-  revisions: z.array(
-    z.object({
-      id: z.number().finite(),
-      hash: z.string().optional(),
-      author: z.string().optional(),
-      at: timestamp.optional(),
-    }),
-  ),
-});
+export const revisionsSchema = z
+  .object({
+    active: z.number().finite().int().nonnegative().nullable().optional(),
+    revisions: z.array(
+      z
+        .object({
+          id: z.number().finite().int().nonnegative(),
+          hash: z.string().optional(),
+          author: z.string().optional(),
+          at: timestamp.optional(),
+        })
+        .passthrough(),
+    ),
+  })
+  .passthrough();
 
-export const credentialsSchema = z.object({
-  credentials: z.array(
-    z.object({
-      id,
-      usable: z.boolean().optional(),
-      kind: z.string().optional(),
-      fingerprint: z.string().optional(),
-      projectId: z.string().optional(),
-      purpose: z.string().optional(),
-      publicKey: z.string().optional(),
-    }),
-  ),
-});
+export const credentialsSchema = z
+  .object({
+    credentials: z
+      .array(
+        z
+          .object({
+            id,
+            usable: z.boolean().optional(),
+            kind: z.string().optional(),
+            fingerprint: z.string().optional(),
+            projectId: z.string().optional(),
+            purpose: z.string().optional(),
+            publicKey: z.string().optional(),
+          })
+          .passthrough(),
+      )
+      .superRefine((rows, ctx) => uniqueIds(rows, ctx, "credential id")),
+  })
+  .passthrough();
 
-export const installationSchema = z.object({
-  checks: z.object({
-    environment: z.boolean(),
-    page: z.boolean(),
-    effective: z.boolean(),
-  }),
-  alerts: z.object({
-    environment: z.boolean(),
-    page: z.boolean(),
-    effective: z.boolean(),
-  }),
-  hosted: z.boolean().optional(),
-  runtime: z.string().min(1),
-  version: z.string().optional(),
-  retention: z
-    .object({
-      failedAlertDays: z.number().finite().optional(),
-      closedIncidentDays: z.number().finite().optional(),
-    })
-    .optional(),
-  settings: z.array(
-    z.object({
-      name: z.string().min(1),
-      value: z.string(),
-      source: z.string().min(1),
+export const installationSchema = z
+  .object({
+    checks: z.object({
+      environment: z.boolean(),
+      page: z.boolean(),
+      effective: z.boolean(),
     }),
-  ),
-});
-
-export const transportsSchema = z.object({
-  contract: z.string().min(1),
-  projects: z.array(
-    z
+    alerts: z.object({
+      environment: z.boolean(),
+      page: z.boolean(),
+      effective: z.boolean(),
+    }),
+    hosted: z.boolean().optional(),
+    runtime: z.string().min(1),
+    version: z.string().optional(),
+    retention: z
       .object({
-        projectId: id,
-        sampleStatus: z.string().optional(),
-        latestDeliveries: z.array(z.unknown()).optional(),
-        transports: z.record(z.string(), z.unknown()).optional(),
+        failedAlertDays: optionalCount,
+        closedIncidentDays: optionalCount,
       })
-      .passthrough(),
-  ),
-});
+      .passthrough()
+      .optional(),
+    settings: z.array(
+      z
+        .object({
+          name: z.string().min(1),
+          value: z.string(),
+          source: z.string().min(1),
+        })
+        .passthrough(),
+    ),
+  })
+  .passthrough();
 
-export const diagnosticsSchema = z.object({
-  monitors: z.array(
-    z.object({
-      id,
-      projectId: z.string().optional(),
-      enabled: z.boolean(),
-      status: z.string().min(1),
-      lastCheckedAt: optionalTimestamp,
-      errorCode: z.string().nullable().optional(),
-      heartbeat: z.unknown().nullable().optional(),
-    }),
-  ),
-});
+const transportEvidenceSchema = z
+  .object({
+    health: z.string().optional(),
+    lastAcceptedMessageAt: optionalTimestamp,
+    lastAcceptedPushAt: optionalTimestamp,
+  })
+  .passthrough();
+
+export const transportsSchema = z
+  .object({
+    contract: z.string().min(1),
+    projects: z
+      .array(
+        z
+          .object({
+            projectId: id,
+            sampleStatus: z.string().optional(),
+            latestDeliveries: z.array(z.unknown()).optional(),
+            transports: z.record(z.string(), transportEvidenceSchema).optional(),
+          })
+          .passthrough(),
+      )
+      .superRefine((rows, ctx) => {
+        const seen = new Set<string>();
+        for (const [index, row] of rows.entries()) {
+          if (seen.has(row.projectId)) {
+            ctx.addIssue({
+              code: "custom",
+              message: "duplicate project id",
+              path: [index, "projectId"],
+            });
+          }
+          seen.add(row.projectId);
+        }
+      }),
+  })
+  .passthrough();
+
+export const diagnosticsSchema = z
+  .object({
+    monitors: z
+      .array(
+        z
+          .object({
+            id,
+            projectId: z.string().optional(),
+            enabled: z.boolean(),
+            status: z.string().min(1),
+            lastCheckedAt: optionalTimestamp,
+            errorCode: z.string().nullable().optional(),
+            heartbeat: z.unknown().nullable().optional(),
+          })
+          .passthrough(),
+      )
+      .superRefine((rows, ctx) => uniqueIds(rows, ctx, "monitor id")),
+  })
+  .passthrough();
 
 export type OverviewBody = z.infer<typeof overviewSchema>;
 export type IncidentsBody = z.infer<typeof incidentsSchema>;
@@ -309,4 +453,12 @@ export function parseBody<T>(schema: z.ZodType<T>, value: unknown): ParseResult<
   const parsed = schema.safeParse(value);
   if (parsed.success) return { ok: true, data: parsed.data };
   return { ok: false, error: "invalid_response" };
+}
+
+export function knownMonitorStatus(status: string): boolean {
+  return (MONITOR_STATUSES as readonly string[]).includes(status);
+}
+
+export function knownDeliveryState(state: string): boolean {
+  return (DELIVERY_STATES as readonly string[]).includes(state);
 }

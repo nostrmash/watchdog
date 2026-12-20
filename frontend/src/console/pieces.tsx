@@ -393,12 +393,12 @@ export function operatorHealth(overview: Overview, monitors: Monitor[]) {
   const running = runningOf(monitors);
   const down = running.filter((monitor) => monitor.status === "down").length;
   const stale = running.filter((monitor) => monitor.stale).length;
-  const unsettled = running.filter(
-    (monitor) =>
-      monitor.status === "unknown" ||
-      monitor.status === "misconfigured" ||
-      monitor.status === "degraded",
-  ).length;
+  const unsettled = running.filter((monitor) => {
+    const key = L.availabilityOf(monitor).key;
+    return (
+      key === "unknown" || key === "misconfigured" || key === "degraded" || key === "unrecognized"
+    );
+  }).length;
   const scheduler = overview.scheduler || {};
   const incidents = incidentModel();
   const delivery = deliveryModel();
@@ -472,12 +472,18 @@ export function operatorHealth(overview: Overview, monitors: Monitor[]) {
         ". Relay acceptance cannot be assumed.",
     };
   }
+  if (state.operator && delivery.label.indexOf("Unrecognized") === 0) {
+    return {
+      kind: "warn",
+      text: "A stored delivery uses an unrecognized state. That is not a successful delivery.",
+    };
+  }
   if (unsettled > 0) {
     return {
       kind: "warn",
       text:
         countPhrase(unsettled, "monitor is", "monitors are") +
-        " degraded, misconfigured, or unknown.",
+        " degraded, misconfigured, unknown, or unrecognized.",
     };
   }
   if (stale > 0) {

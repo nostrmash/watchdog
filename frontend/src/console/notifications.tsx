@@ -68,31 +68,48 @@ export function deliveryRows() {
       updatedAt: row.updatedAt || 0,
     });
   };
-  const dismissedIds: Record<string, boolean> = {};
-  if (state.evidence.dismissed.ok) {
-    for (const alert of state.dismissed) dismissedIds[alert.id] = true;
-  }
+  const reconciled = L.reconcileDeliveryEvidence({
+    attempts: state.evidence.deliveries,
+    failures: state.evidence.failed,
+    dismissed: state.evidence.dismissed,
+    rows: state.deliveries,
+    failed: state.failed,
+    dismissedRows: state.dismissed,
+  });
+  const decided: Record<string, string> = {};
+  for (const item of reconciled.rows) decided[item.id] = item.state;
   if (state.evidence.deliveries.ok) {
     for (const row of state.deliveries) {
       listed[row.id] = true;
-      const dismissed = Boolean(row.dismissedAt) || dismissedIds[row.id];
-      add(row, dismissed ? "dismissed" : row.state || "unknown");
+      const stateName = decided[row.id] || row.state || "unknown";
+      add(row, stateName === "uncertain" ? row.state || "unknown" : stateName);
     }
   }
   if (state.evidence.failed.ok) {
-    for (const alert of state.failed) if (!listed[alert.id]) add(alert, "failed");
+    for (const alert of state.failed) {
+      if (!listed[alert.id]) add(alert, "failed");
+    }
   }
-  const dismissed = state.evidence.dismissed.ok
-    ? state.dismissed.map((alert) => ({
-        row: alert,
-        id: alert.id,
-        state: "dismissed",
-        origin: L.deliveryOrigin(alert, overview?.monitors, overview?.projects),
-        failed: null,
-        reason: alert.lastError || "",
-        updatedAt: alert.updatedAt || 0,
-      }))
-    : [];
+  const dismissed =
+    L.evidenceState(state.evidence.dismissed) === "current" ||
+    L.evidenceState(state.evidence.dismissed) === "stale"
+      ? state.dismissed
+          .filter((alert) => {
+            if (L.evidenceState(state.evidence.failed) === "current" && failed[alert.id]) {
+              return false;
+            }
+            return true;
+          })
+          .map((alert) => ({
+            row: alert,
+            id: alert.id,
+            state: "dismissed",
+            origin: L.deliveryOrigin(alert, overview?.monitors, overview?.projects),
+            failed: null,
+            reason: alert.lastError || "",
+            updatedAt: alert.updatedAt || 0,
+          }))
+      : [];
   const newest = (
     left: { updatedAt: number; id: string },
     right: { updatedAt: number; id: string },
@@ -250,6 +267,17 @@ export function deliveryCard() {
   const old = state.failed.filter((alert) => (alert.updatedAt || 0) <= cutoff).length;
   const now = Date.now();
   const notes: string[] = [];
+  const reconciled = L.reconcileDeliveryEvidence({
+    attempts: state.evidence.deliveries,
+    failures: state.evidence.failed,
+    dismissed: state.evidence.dismissed,
+    rows: state.deliveries,
+    failed: state.failed,
+    dismissedRows: state.dismissed,
+  });
+  if (reconciled.uncertain) {
+    notes.push("Delivery sources disagree or are incomplete. The current state is not certain.");
+  }
   for (const [name, label] of [
     ["deliveries", "Attempt history"],
     ["failed", "Failure totals"],

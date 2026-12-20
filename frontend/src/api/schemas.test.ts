@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readCatalogDocument } from "./contracts";
 import {
+  catalogSchema,
   credentialsSchema,
   deliveriesSchema,
   diagnosticsSchema,
@@ -172,5 +173,90 @@ describe("catalog document", () => {
     expect(
       readCatalogDocument(JSON.stringify({ projects: [{ id: "orders" }], monitors: [{}] })),
     ).toBeNull();
+  });
+
+  it("rejects duplicate monitor identifiers", () => {
+    expect(
+      readCatalogDocument(
+        JSON.stringify({
+          projects: [{ id: "orders" }],
+          monitors: [{ id: "web" }, { id: "web" }],
+        }),
+      ),
+    ).toBeNull();
+  });
+});
+
+describe("strict operational contracts", () => {
+  it("rejects a delivery row without a state", () => {
+    expect(parseBody(deliveriesSchema, { deliveries: [{ id: "del-1" }] }).ok).toBe(false);
+  });
+
+  it("accepts an unrecognized delivery state as evidence rather than success", () => {
+    expect(
+      parseBody(deliveriesSchema, { deliveries: [{ id: "del-1", state: "teleported" }] }).ok,
+    ).toBe(true);
+  });
+
+  it("rejects negative or fractional failure counts", () => {
+    expect(parseBody(failedAlertsSchema, { alerts: [], active: -1, dismissed: 0 }).ok).toBe(false);
+    expect(parseBody(failedAlertsSchema, { alerts: [], active: 1.5, dismissed: 0 }).ok).toBe(false);
+  });
+
+  it("rejects a missing required overview boolean", () => {
+    const body = { ...overview };
+    delete (body as { recording?: unknown }).recording;
+    expect(parseBody(overviewSchema, body).ok).toBe(false);
+  });
+
+  it("rejects a negative timestamp", () => {
+    expect(parseBody(overviewSchema, { ...overview, generatedAt: -1 }).ok).toBe(false);
+  });
+
+  it("rejects duplicate monitor identifiers in the overview", () => {
+    expect(
+      parseBody(overviewSchema, {
+        ...overview,
+        monitors: [
+          { id: "orders-web", enabled: true, status: "healthy" },
+          { id: "orders-web", enabled: true, status: "down" },
+        ],
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("rejects invalid nested security evidence", () => {
+    expect(
+      parseBody(overviewSchema, {
+        ...overview,
+        monitors: [
+          {
+            id: "orders-web",
+            enabled: true,
+            status: "healthy",
+            security: { coverage: 12 },
+          },
+        ],
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("distinguishes an absent catalog from an incomplete envelope", () => {
+    expect(parseBody(catalogSchema, { revision: null, document: null }).ok).toBe(true);
+    expect(parseBody(catalogSchema, { revision: 4 }).ok).toBe(false);
+    expect(parseBody(catalogSchema, { document: "{}" }).ok).toBe(false);
+  });
+
+  it("accepts a valid empty delivery collection and extra compatible fields", () => {
+    expect(parseBody(deliveriesSchema, { deliveries: [], extra: true }).ok).toBe(true);
+  });
+
+  it("rejects invalid nested transport evidence", () => {
+    expect(
+      parseBody(transportsSchema, {
+        contract: "watchdog-transport-health-v1",
+        projects: [{ projectId: "orders", transports: { marmot: { lastAcceptedMessageAt: -4 } } }],
+      }).ok,
+    ).toBe(false);
   });
 });
