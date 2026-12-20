@@ -4,6 +4,7 @@ import { card, ev, status } from "./pieces";
 import { askConfirm, projectName, state } from "./store";
 import { manageChange } from "./settings-actions";
 import { catalogStale, manageNote } from "./settings-fields";
+import * as server from "../query/server";
 
 export function credentialAction(
   row: { id?: string },
@@ -30,7 +31,7 @@ export function credentialAction(
 }
 
 export function credentialsCard() {
-  const rows = state.manage.credentials || [];
+  const rows = server.credentials();
   const columns = [
     ["Credential", "name"],
     ["Project", "wrap"],

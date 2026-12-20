@@ -6,6 +6,7 @@ import { monitorDefaults, monitorFormSchema, type MonitorFormValues } from "../f
 import { card, ev } from "./pieces";
 import { projectName, state, update } from "./store";
 import type { Monitor } from "./types";
+import * as server from "../query/server";
 
 function Field({
   name,
@@ -72,7 +73,8 @@ export function MonitorForm({
 }) {
   const draft = state.manage.draft;
   const editing = Boolean(draft.monitorEditing);
-  const types = state.installation ? checkTypes(state.installation.runtime === "cloudflare") : [];
+  const installation = server.installation();
+  const types = installation ? checkTypes(installation.runtime === "cloudflare") : [];
   const ids = projects.slice();
   if (draft.monitorProject && ids.indexOf(draft.monitorProject) === -1) {
     ids.push(draft.monitorProject);

@@ -158,6 +158,21 @@ describe("onboarding and installation schemas", () => {
 });
 
 describe("catalog document", () => {
+  const catalog = {
+    version: 1,
+    layer: "operator",
+    projects: [{ id: "orders", name: "Orders" }],
+    monitors: [
+      {
+        id: "orders-web",
+        project: "orders",
+        name: "Orders web",
+        kind: "http",
+        url: "https://orders.example.test/healthz",
+      },
+    ],
+  };
+
   it("accepts a saved catalog with empty collections", () => {
     expect(
       readCatalogDocument(
@@ -166,13 +181,54 @@ describe("catalog document", () => {
     ).toEqual({ version: 1, layer: "operator", projects: [], monitors: [] });
   });
 
+  it("accepts a complete operator layer", () => {
+    expect(readCatalogDocument(JSON.stringify(catalog))).toEqual(catalog);
+  });
+
   it("rejects a saved catalog with a missing monitors collection", () => {
-    expect(readCatalogDocument(JSON.stringify({ projects: [{ id: "orders" }] }))).toBeNull();
+    expect(
+      readCatalogDocument(
+        JSON.stringify({
+          version: 1,
+          layer: "operator",
+          projects: [{ id: "orders", name: "Orders" }],
+        }),
+      ),
+    ).toBeNull();
   });
 
   it("rejects a saved catalog with a malformed monitor row", () => {
     expect(
-      readCatalogDocument(JSON.stringify({ projects: [{ id: "orders" }], monitors: [{}] })),
+      readCatalogDocument(
+        JSON.stringify({
+          version: 1,
+          layer: "operator",
+          projects: [{ id: "orders", name: "Orders" }],
+          monitors: [{}],
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("rejects a monitor that is missing a required field", () => {
+    expect(
+      readCatalogDocument(
+        JSON.stringify({
+          ...catalog,
+          monitors: [{ id: "orders-web", project: "orders", name: "Orders web", kind: "http" }],
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("rejects an extra monitor field", () => {
+    expect(
+      readCatalogDocument(
+        JSON.stringify({
+          ...catalog,
+          monitors: [{ ...catalog.monitors[0], extra: true }],
+        }),
+      ),
     ).toBeNull();
   });
 
@@ -180,8 +236,25 @@ describe("catalog document", () => {
     expect(
       readCatalogDocument(
         JSON.stringify({
-          projects: [{ id: "orders" }],
-          monitors: [{ id: "web" }, { id: "web" }],
+          version: 1,
+          layer: "operator",
+          projects: [{ id: "orders", name: "Orders" }],
+          monitors: [
+            {
+              id: "web",
+              project: "orders",
+              name: "Web",
+              kind: "http",
+              url: "https://orders.example.test/a",
+            },
+            {
+              id: "web",
+              project: "orders",
+              name: "Web again",
+              kind: "http",
+              url: "https://orders.example.test/b",
+            },
+          ],
         }),
       ),
     ).toBeNull();

@@ -7,6 +7,7 @@ import type { MonitorFormValues } from "../forms/schemas";
 import { api, askConfirm, refresh, signOut, state, update } from "./store";
 import { loadInstallation, loadManage } from "./settings-data";
 import { captureSessionOp, sessionOpCurrent, type SessionOp } from "./session-op";
+import * as server from "../query/server";
 
 export function manageProblem(key: string, raw: string) {
   const text = (raw || "").trim();
@@ -399,12 +400,12 @@ export function projectIds() {
     seen[id] = true;
     ids.push(id);
   };
-  const layer = state.manage.layer;
+  const layer = server.manageLayer();
   if (layer && Array.isArray(layer.projects)) {
     for (const project of layer.projects) add(project && project.id);
   }
-  if (state.overview && Array.isArray(state.overview.projects)) {
-    for (const project of state.overview.projects) add(project && project.id);
+  if (server.overview() && Array.isArray(server.overview()?.projects)) {
+    for (const project of server.overview()?.projects || []) add(project && project.id);
   }
   return ids;
 }
@@ -454,10 +455,10 @@ export async function showHistory(id: string) {
 }
 
 export function monitorPaused(id: string) {
-  const layer = state.manage.layer || {};
+  const layer = server.manageLayer() || {};
   const paused = Array.isArray(layer.paused) ? layer.paused : [];
   if (paused.indexOf(id) !== -1) return true;
-  const overview = (state.overview && state.overview.monitors) || [];
+  const overview = server.overview()?.monitors || [];
   const live = overview.find((monitor) => monitor.id === id);
   return live ? live.enabled === false : false;
 }

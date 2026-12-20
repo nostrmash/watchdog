@@ -11,11 +11,11 @@ import {
 } from "../query/fetchers";
 import { queryClient } from "../query/client";
 import { operatorKeys } from "../query/keys";
-import * as L from "../model/model";
 import { currentGeneration, currentSession, state, update } from "./operator";
 import { captureSessionOp, sessionOpCurrent } from "./session-op";
 import { mark } from "./evidence";
 import { signOut } from "./store";
+import * as server from "../query/server";
 
 function expireIfUnauthorized(op: ReturnType<typeof captureSessionOp>, error: unknown) {
   if (!sessionOpCurrent(op)) return false;
@@ -36,17 +36,15 @@ function stillCurrent(generation: number, session: string) {
 }
 
 export function alertProjects() {
-  const layer =
-    state.manage.layer && Array.isArray(state.manage.layer.projects)
-      ? state.manage.layer.projects
-      : [];
+  const held = server.manageLayer();
+  const layer = held && Array.isArray(held.projects) ? held.projects : [];
   const seen: Record<string, boolean> = {};
   const projects: Project[] = [];
   for (const project of layer) {
     seen[project.id] = true;
     projects.push(project);
   }
-  const overview = (state.overview && state.overview.projects) || [];
+  const overview = server.overview()?.projects || [];
   for (const project of overview) {
     if (!seen[project.id]) projects.push(project);
   }
@@ -159,11 +157,6 @@ export async function loadAlertReadiness() {
   const session = currentSession();
   update((draft) => {
     draft.readinessLoading = true;
-    for (const project of projects) {
-      if (!draft.readiness[project.id]) {
-        draft.readiness[project.id] = { evidence: L.emptyEvidence(), data: null };
-      }
-    }
   });
   const queue = projects.slice();
   const worker = async () => {
@@ -171,10 +164,8 @@ export async function loadAlertReadiness() {
       const project = queue.shift();
       if (!project) break;
       if (!stillCurrent(generation, session) || !sessionOpCurrent(op)) return;
-      const slot = state.readiness[project.id] || { evidence: L.emptyEvidence(), data: null };
-      let onboarding = null;
       try {
-        onboarding = await queryClient.fetchQuery({
+        await queryClient.fetchQuery({
           queryKey: operatorKeys.onboarding(session, project.id),
           queryFn: ({ signal }) => fetchOnboarding(op.token, project.id, signal),
           staleTime: 0,
@@ -184,14 +175,6 @@ export async function loadAlertReadiness() {
         if (expireIfUnauthorized(op, error)) return;
         /* A failed project read keeps the last known onboarding evidence. */
       }
-      if (!stillCurrent(generation, session) || !sessionOpCurrent(op)) return;
-      const ok = Boolean(onboarding);
-      update((draft) => {
-        draft.readiness[project.id] = {
-          evidence: L.applyEvidence(slot.evidence, { ok }, Date.now()),
-          data: ok ? onboarding : slot.data,
-        };
-      });
     }
   };
   try {
@@ -214,7 +197,7 @@ export async function loadInstallation() {
     draft.installationLoading = true;
   });
   try {
-    const installation = await queryClient.fetchQuery({
+    await queryClient.fetchQuery({
       queryKey: operatorKeys.installation(session),
       queryFn: ({ signal }) => fetchInstallation(op.token, signal),
       staleTime: 0,
@@ -222,7 +205,6 @@ export async function loadInstallation() {
     if (!stillCurrent(generation, session) || !sessionOpCurrent(op)) return;
     mark("installation", true);
     update((draft) => {
-      draft.installation = installation;
       draft.installationError = "";
     });
   } catch (error) {

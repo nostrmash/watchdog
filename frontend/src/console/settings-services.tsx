@@ -11,14 +11,15 @@ import {
   monitorPaused,
 } from "./settings-actions";
 import { catalogGate, catalogStale, manageNote, monitorForm } from "./settings-fields";
+import * as server from "../query/server";
 
 export function servicesCard() {
   const gate = catalogGate("Services");
   if (gate) return [manageNote(), gate];
-  const layer = state.manage.layer || {};
+  const layer = server.manageLayer() || {};
   const projects = Array.isArray(layer.projects) ? layer.projects : [];
   const monitors = Array.isArray(layer.monitors) ? layer.monitors : [];
-  const overview = (state.overview && state.overview.monitors) || [];
+  const overview = server.overview()?.monitors || [];
   const draft = state.manage.draft;
   const builtIn = overview.filter((monitor) => !monitors.some((row) => row.id === monitor.id));
   const columns = [

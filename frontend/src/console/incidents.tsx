@@ -16,6 +16,7 @@ import {
   status,
   textLink,
 } from "./pieces";
+import * as server from "../query/server";
 import {
   CLOSED_LIMIT,
   INCIDENT_COLUMNS,
@@ -52,9 +53,9 @@ export function incidentFilterChips(now: number) {
     "Filter incidents",
     "incident-chip:",
     INCIDENT_QUICK_FILTERS.map(([id, label]) => {
-      const count = state.openIncidents.filter((incident) =>
-        incidentMatches(incident, now, id),
-      ).length;
+      const count = server
+        .openIncidents()
+        .filter((incident) => incidentMatches(incident, now, id)).length;
       return [id, label, count];
     }),
     state.incidentFilter,
@@ -68,9 +69,9 @@ export function incidentFilterChips(now: number) {
 
 export function closedHistory() {
   return L.incidentHistory(
-    state.evidence.closed,
-    state.closedIncidents,
-    state.closedTruncated,
+    server.evidence().closed,
+    server.closedIncidents(),
+    server.closedTruncated(),
     CLOSED_LIMIT,
   );
 }
@@ -79,12 +80,14 @@ export function incidentsTabIntro(now: number) {
   const model = incidentModel();
   const clock_ = Date.now();
   const open = (count: number, tone?: { nonzero?: string; zero?: string }) =>
-    L.countCell(state.evidence.incidents, count, clock_, tone);
+    L.countCell(server.evidence().incidents, count, clock_, tone);
   const history = closedHistory();
   const week = now - 7 * L.DAY;
-  const resolved = state.closedIncidents.filter(
-    (incident) => typeof incident.closedAt === "number" && incident.closedAt >= week,
-  ).length;
+  const resolved = server
+    .closedIncidents()
+    .filter(
+      (incident) => typeof incident.closedAt === "number" && incident.closedAt >= week,
+    ).length;
   const cut =
     history.truncated && typeof history.completeSince === "number" && history.completeSince > week;
   return [
@@ -100,7 +103,7 @@ export function incidentsTabIntro(now: number) {
       {kpi("Silenced", open(model.counts.silenced, { nonzero: "", zero: "" }), "reminders paused")}
       {kpi(
         "Resolved, 7 days",
-        L.countCell(state.evidence.closed, resolved, clock_, { nonzero: "", zero: "" }),
+        L.countCell(server.evidence().closed, resolved, clock_, { nonzero: "", zero: "" }),
         cut ? "at least, older rows not loaded" : "closed in the last 7 days",
       )}
     </div>,
@@ -108,7 +111,7 @@ export function incidentsTabIntro(now: number) {
 }
 
 export function deliveryLines(incidentId: string) {
-  const rows = state.deliveries.filter((row) => row.incidentId === incidentId);
+  const rows = server.deliveries().filter((row) => row.incidentId === incidentId);
   if (rows.length === 0) return null;
   return (
     <div className="row small">
@@ -237,8 +240,10 @@ export function incidentView(incident: Incident, now: number) {
 export function openIncidentsCard(now: number) {
   const read = ev("incidents");
   const note =
-    read === "current" ? null : pill("warn", L.evidenceNote(state.evidence.incidents, Date.now()));
-  if (!state.evidence.incidents.ok) {
+    read === "current"
+      ? null
+      : pill("warn", L.evidenceNote(server.evidence().incidents, Date.now()));
+  if (!server.evidence().incidents.ok) {
     return card(
       "Open incidents",
       [<span className="grow" />, note],
@@ -249,7 +254,7 @@ export function openIncidentsCard(now: number) {
       </p>,
     );
   }
-  const total = state.openIncidents.length;
+  const total = server.openIncidents().length;
   if (total === 0) {
     return card(
       "Open incidents",
@@ -266,7 +271,8 @@ export function openIncidentsCard(now: number) {
   }
   const silent = (incident: Incident) =>
     typeof incident.silencedUntil === "number" && incident.silencedUntil > now;
-  const filtered = state.openIncidents
+  const filtered = server
+    .openIncidents()
     .filter((incident) => incidentMatches(incident, now))
     .slice()
     .sort((left, right) => {
@@ -310,12 +316,12 @@ export function openIncidentsCard(now: number) {
 }
 
 export function timelineCard(now: number) {
-  const incidents = (state.evidence.incidents.ok ? state.openIncidents : []).concat(
-    state.evidence.closed.ok ? state.closedIncidents : [],
+  const incidents = (server.evidence().incidents.ok ? server.openIncidents() : []).concat(
+    server.evidence().closed.ok ? server.closedIncidents() : [],
   );
   const range = state.timelineRange || L.preferredTimelineRange(incidents, now);
   const history = closedHistory();
-  const monitors = (state.overview && state.overview.monitors) || [];
+  const monitors = server.overview()?.monitors || [];
   const model = L.timelineModel({
     incidents,
     range,
@@ -503,15 +509,15 @@ export function timelineCard(now: number) {
     ["Lasted", "num right"],
   ];
   const partial = [];
-  if (!state.evidence.closed.ok)
+  if (!server.evidence().closed.ok)
     partial.push("Resolved incidents could not be read, so only open incidents are drawn.");
   else if (ev("closed") === "stale")
     partial.push(
       "Resolved incidents are " +
-        L.evidenceNote(state.evidence.closed, Date.now()).toLowerCase() +
+        L.evidenceNote(server.evidence().closed, Date.now()).toLowerCase() +
         ".",
     );
-  if (!state.evidence.incidents.ok)
+  if (!server.evidence().incidents.ok)
     partial.push("Open incidents could not be read and are not drawn.");
   if (model.unknownUntil > 0) {
     partial.push(
@@ -648,13 +654,13 @@ export function closedIncidentsCard() {
   const read = ev("closed");
   const history = closedHistory();
   const note =
-    read === "current" ? null : pill("warn", L.evidenceNote(state.evidence.closed, Date.now()));
-  if (state.closedIncidents.length === 0) {
+    read === "current" ? null : pill("warn", L.evidenceNote(server.evidence().closed, Date.now()));
+  if (server.closedIncidents().length === 0) {
     return card(
       "Resolved incidents",
       [<span className="grow" />, note],
       <p className="empty">
-        {!state.evidence.closed.ok
+        {!server.evidence().closed.ok
           ? read === "loading"
             ? "Reading resolved incidents\u2026"
             : "Resolved incidents could not be read. This is not an empty history."
@@ -664,7 +670,7 @@ export function closedIncidentsCard() {
       </p>,
     );
   }
-  const shown = state.closedIncidents.slice(0, state.closedShown);
+  const shown = server.closedIncidents().slice(0, state.closedShown);
   return card(
     "Resolved incidents",
     [
@@ -696,7 +702,7 @@ export function closedIncidentsCard() {
           " loaded." +
           (history.truncated ? " " + history.note : "")}
       </span>
-      {shown.length < state.closedIncidents.length
+      {shown.length < server.closedIncidents().length
         ? textLink(
             "Show 20 more",
             () => {

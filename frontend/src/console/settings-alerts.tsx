@@ -5,10 +5,11 @@ import { sendTest, state, update } from "./store";
 import { alertProjects } from "./settings-data";
 import { editRoute } from "./settings-actions";
 import { catalogStale, manageNote, routeForm } from "./settings-fields";
+import * as server from "../query/server";
 
 export function alertsCard() {
   const projects = alertProjects();
-  const layer = state.manage.layer || {};
+  const layer = server.manageLayer() || {};
   const routes = layer.routes || {};
   const routeState = ev("catalog");
   const now = Date.now();
@@ -22,16 +23,16 @@ export function alertsCard() {
   let loading = 0;
   for (const project of projects) {
     const route = routes[project.id] || {};
-    const slot = state.readiness[project.id] || { evidence: L.emptyEvidence(), data: null };
+    const slot = server.readiness(project.id);
     const grouped = (slot.data ? slot.data.conversation : route.conversation) === "group";
     const effective = slot.data?.effective;
     const base = {
       route,
       routeState,
       now,
-      credentials: state.manage.credentials,
-      credentialsKnown: state.manage.credentialsKnown,
-      alertsEnabled: state.overview?.alertsEnabled,
+      credentials: server.credentials(),
+      credentialsKnown: server.evidence().catalog.ok,
+      alertsEnabled: server.overview()?.alertsEnabled,
     };
     const nostrReady = (transport: string) =>
       L.channelReadiness(
@@ -91,9 +92,9 @@ export function alertsCard() {
               type="button"
               className="quiet"
               data-key={"route:" + project.id}
-              disabled={!state.evidence.catalog.ok}
+              disabled={!server.evidence().catalog.ok}
               title={
-                state.evidence.catalog.ok
+                server.evidence().catalog.ok
                   ? undefined
                   : "The saved route could not be read, so it cannot be edited safely"
               }

@@ -44,6 +44,7 @@ import {
 import { captureSessionOp, sessionOpCurrent } from "./session-op";
 import { useOperator } from "./operator";
 import { systemPanel } from "./system";
+import * as server from "../query/server";
 
 /* ---------------------------------------------------------------- */
 /* Shell                                                             */
@@ -232,11 +233,11 @@ export function pageNotices() {
     /* The Overview banner says the same when nothing else is wrong. */
     const said =
       state.tab === "overview" &&
-      state.overview !== null &&
+      server.overview() !== null &&
       /operator token/.test(
         operatorHealth(
-          state.overview,
-          state.overview.monitors.filter((monitor) => monitor.enabled),
+          server.overview()!,
+          server.overview()!.monitors.filter((monitor) => monitor.enabled),
         ).text,
       );
     if (!said) {
@@ -253,7 +254,7 @@ export function pageNotices() {
 
 export function DashboardView() {
   const { state } = useOperator();
-  const overview = state.overview;
+  const overview = server.overview();
   if (!overview) return <LoadingDashboard />;
   const home = (kind: string, ...marks: import("react").ReactNode[]) => (
     <a
@@ -305,7 +306,7 @@ export function DashboardView() {
               <span>{state.operator ? "Operator" : "Read-only"}</span>
               <span>
                 {ev("overview") === "current" ? "Updated " : "Last successful read "}
-                {since(state.evidence.overview.observedAt || overview.generatedAt, Date.now())}
+                {since(server.evidence().overview.observedAt || overview.generatedAt, Date.now())}
               </span>
               {installationPills(overview)}
             </div>

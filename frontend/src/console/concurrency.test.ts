@@ -10,6 +10,13 @@ import { conflictRows } from "./settings-fields";
 import { currentSession } from "./operator";
 import { loadManage } from "./settings-data";
 
+const catalogDocument = JSON.stringify({
+  version: 1,
+  layer: "operator",
+  projects: [{ id: "orders", name: "Orders" }],
+  monitors: [],
+});
+
 function jsonResponse(status: number, body: unknown) {
   return new Response(JSON.stringify(body), {
     status,
@@ -44,7 +51,7 @@ describe("configuration concurrency", () => {
         if (String(path) === "/v1/operator/catalog") {
           return jsonResponse(200, {
             revision: 5,
-            document: JSON.stringify({ projects: [{ id: "orders" }], monitors: [] }),
+            document: catalogDocument,
           });
         }
         if (String(path) === "/v1/operator/revisions") {
@@ -81,7 +88,7 @@ describe("configuration concurrency", () => {
         if (String(path) === "/v1/operator/catalog") {
           return jsonResponse(200, {
             revision: 6,
-            document: JSON.stringify({ projects: [{ id: "orders" }], monitors: [] }),
+            document: catalogDocument,
           });
         }
         if (String(path) === "/v1/operator/revisions") {
@@ -115,7 +122,7 @@ describe("configuration concurrency", () => {
         if (String(path) === "/v1/operator/catalog") {
           return jsonResponse(200, {
             revision: 5,
-            document: JSON.stringify({ projects: [{ id: "orders" }], monitors: [] }),
+            document: catalogDocument,
           });
         }
         if (String(path) === "/v1/operator/revisions") {
@@ -237,7 +244,7 @@ describe("configuration concurrency", () => {
         if (String(path) === "/v1/operator/catalog") {
           return jsonResponse(200, {
             revision: 6,
-            document: JSON.stringify({ projects: [{ id: "orders" }], monitors: [] }),
+            document: catalogDocument,
           });
         }
         if (String(path) === "/v1/operator/revisions") {

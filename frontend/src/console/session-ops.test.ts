@@ -36,15 +36,6 @@ describe("session-bound operations", () => {
     beginSession();
     update((draft) => {
       draft.token = "first-token";
-      draft.overview = {
-        generatedAt: 1,
-        operator: true,
-        monitoringEnabled: true,
-        alertsEnabled: true,
-        recording: true,
-        projects: [],
-        monitors: [],
-      };
     });
     let release: (() => void) | undefined;
     const pending = new Promise<void>((resolve) => {

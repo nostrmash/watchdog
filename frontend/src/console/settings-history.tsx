@@ -3,11 +3,12 @@ import { card, stamp, status } from "./pieces";
 import { askConfirm, state, update } from "./store";
 import { manageChange, showHistory } from "./settings-actions";
 import { catalogGate, catalogStale, manageField, manageNote } from "./settings-fields";
+import * as server from "../query/server";
 
 export function historyCard() {
   const gate = catalogGate("Catalog revisions");
   if (gate) return [manageNote(), gate];
-  const layer = state.manage.layer || {};
+  const layer = server.manageLayer() || {};
   const removed = Array.isArray(layer.removedMonitors) ? layer.removedMonitors : [];
   const draft = state.manage.draft;
   const columns = [
@@ -22,16 +23,16 @@ export function historyCard() {
     card(
       "Catalog revisions",
       [
-        <span className="count">{String(state.manage.revisions.length)}</span>,
+        <span className="count">{String(server.revisions().length)}</span>,
         <span className="grow" />,
         catalogStale(),
       ],
-      state.manage.revisions.length === 0 ? (
+      server.revisions().length === 0 ? (
         <p className="empty">No catalog revision is stored.</p>
       ) : (
         table(
           columns,
-          state.manage.revisions.map((row) => (
+          server.revisions().map((row) => (
             <tr key={"revision:" + String(row.id)} data-key={"revision:" + String(row.id)}>
               {tableCells(columns, [
                 String(row.id),
@@ -89,25 +90,22 @@ export function historyCard() {
         {removed.length ? (
           <div className="row">
             <span className="small muted">Removed:</span>
-            {removed.map((item) => {
-              const id = typeof item === "string" ? item : item.id || "";
-              return (
-                <button
-                  key={"archive:" + id}
-                  type="button"
-                  className="chip"
-                  data-key={"archive:" + id}
-                  onClick={() => {
-                    update((next) => {
-                      next.manage.draft.archiveId = id;
-                    });
-                    showHistory(id);
-                  }}
-                >
-                  {id}
-                </button>
-              );
-            })}
+            {removed.map((id) => (
+              <button
+                key={"archive:" + id}
+                type="button"
+                className="chip"
+                data-key={"archive:" + id}
+                onClick={() => {
+                  update((next) => {
+                    next.manage.draft.archiveId = id;
+                  });
+                  showHistory(id);
+                }}
+              >
+                {id}
+              </button>
+            ))}
           </div>
         ) : null}
         <div className="row">

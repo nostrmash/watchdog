@@ -6,6 +6,7 @@ import { RouteForm } from "./RouteForm";
 import type { RouteFormValues } from "../forms/schemas";
 import * as L from "../model/model";
 import { state, update } from "./store";
+import * as server from "../query/server";
 import {
   changeRoster,
   closeMonitorForm,
@@ -458,7 +459,7 @@ export function monitorForm(saved: Monitor[] | Monitor | null) {
      instead of an empty list. */
 export function catalogGate(title: string) {
   const read = ev("catalog");
-  if (state.evidence.catalog.ok) return null;
+  if (server.evidence().catalog.ok) return null;
   return card(
     title,
     null,
@@ -478,6 +479,6 @@ export function catalogGate(title: string) {
 
 export function catalogStale() {
   return ev("catalog") === "stale"
-    ? pill("warn", L.evidenceNote(state.evidence.catalog, Date.now()))
+    ? pill("warn", L.evidenceNote(server.evidence().catalog, Date.now()))
     : null;
 }

@@ -19,7 +19,7 @@ cargo build -p watchdog-native
 - `frontend/src/App.tsx` is the shell. It renders sign-in, loading, or the current section from the operator session.
 - `frontend/src/console/operator.tsx` owns the React session state. Views read a snapshot and write through `update()`.
 - `frontend/src/console/session.tsx` owns the theme preference.
-- `frontend/src/console/store.tsx` owns the refresh cycle and operator actions. Reads go through TanStack Query with session-scoped keys, then land in the session snapshot that the section views still consume.
+- `frontend/src/console/store.tsx` owns the refresh cycle and operator actions. Reads go through TanStack Query with session-scoped keys. Section views subscribe to that cache through the shell.
 - `frontend/src/console/session-op.ts` captures the session, generation and token that started a mutation or secondary read.
 - `frontend/src/console/settings-data.ts` owns the catalog, readiness and installation reads, so Settings views do not import the refresh cycle.
 - `frontend/src/console/` holds one module per operator section. Settings is split into services, alerts, credentials, installation and history, with the writes in `settings-actions.ts`.
@@ -34,7 +34,7 @@ cargo build -p watchdog-native
 
 A refresh notifies React. It does not rebuild the document underneath a field the operator is editing. The snapshot is read-only. Writes during render are rejected. Last-known nested evidence is stored as plain data, so a failed refresh cannot leave a proxy in the snapshot. `render()` remains only for a non-state redraw such as the incident timeline resize.
 
-TanStack Query is the read cache. Session-scoped keys keep one operator's answers out of the next session. The overview query is observed from the shell so a refresh and a view share one cache entry. Other section views still read the session snapshot, which is filled from those same query results. That snapshot is a render projection, not a second fetch owner. Authentication and theme stay in their own providers.
+TanStack Query owns authenticated server state. Session-scoped keys keep one operator's answers out of the next session. The shell observes the overview, incident, delivery, catalog and section queries, and the views read those same cache entries. The session snapshot keeps authentication, theme, form drafts, confirmations and other UI state. A dirty catalog form still holds the layer it started from, so polling cannot rewrite the draft. Authentication and theme stay in their own providers.
 
 Privileged requests capture the session, generation, token and abort signal that started them. A later session never supplies a token to an earlier operation. Sign-out aborts those requests and clears session-specific UI, including drafts, undo history and cached operator data. Theme preference is kept.
 
@@ -62,7 +62,7 @@ Radix Dialog 1.3.6 was evaluated under the same production policy. Opening it in
 
 TanStack Table and TanStack Virtual remain unused. The 90-day strip is the expensive part of a monitor row. Off-screen strips stay as a labelled placeholder and unmount again after they leave the viewport, which keeps table semantics and keyboard access without unbounded DOM growth. A 500-monitor inventory previously rendered about 57,000 DOM nodes; the deferred strips bring that figure down without virtualizing the table.
 
-Section views still read the session snapshot through a compatibility accessor. They no longer write that snapshot or call `render()` after an interaction. Settings reads live in `settings-data.ts`, and each settings section is its own view module. The remaining snapshot is the render projection for section views. Removing it requires migrating those views onto query observers one section at a time, starting with Overview.
+Section views read authenticated server state from the query cache. They no longer write the session snapshot or call `render()` after an interaction. Settings reads live in `settings-data.ts`, and each settings section is its own view module. The snapshot remains the owner of session and UI state.
 
 On a narrow viewport the sidebar is replaced by a compact section menu. The current section stays named, and incident and notification badges remain visible on the collapsed trigger.
 

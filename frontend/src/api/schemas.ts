@@ -336,21 +336,83 @@ export const catalogSchema = z
     }
   });
 
+const catalogProjectSchema = z
+  .object({
+    id,
+    name: z.string().min(1),
+    senderCredential: z.string().optional(),
+  })
+  .strict();
+
+const catalogMonitorSchema = z
+  .object({
+    id,
+    project: id,
+    name: z.string().min(1),
+    kind: z.string().min(1),
+    url: z.string(),
+    predicate: z.string().optional(),
+    predicateEquals: z.string().optional(),
+    intervalSeconds: z.number().finite().int().positive().optional(),
+    failureThreshold: z.number().finite().int().positive().optional(),
+    recoveryThreshold: z.number().finite().int().positive().optional(),
+    thresholdsSet: z.boolean().optional(),
+    address: z.string().optional(),
+    recordType: z.string().optional(),
+    expected: z.string().optional(),
+    warnDays: z.number().finite().int().nonnegative().optional(),
+    bodyContains: z.string().optional(),
+    maxLatencyMs: z.number().finite().int().nonnegative().optional(),
+    expectedStatus: z.number().finite().int().positive().optional(),
+    severity: z.string().optional(),
+    public: z.boolean().optional(),
+    probeCredential: z.string().optional(),
+    sha256: z.string().optional(),
+    routingProfile: z.string().optional(),
+    hubName: z.string().optional(),
+    hubRegion: z.string().optional(),
+  })
+  .strict();
+
+const catalogRouteSchema = z
+  .object({
+    recipient: z.string().optional(),
+    conversation: z.string().optional(),
+    groupName: z.string().optional(),
+    webhookUrl: z.string().optional(),
+    emailCredential: z.string().optional(),
+    emailRecipients: z.array(z.string()).optional(),
+    telegramCredential: z.string().optional(),
+    telegramChat: z.string().optional(),
+  })
+  .strict();
+
+const catalogTrialSchema = z
+  .object({
+    senderCredential: z.string().optional(),
+    recipient: z.string().optional(),
+    conversation: z.string().optional(),
+    alertId: z.string().optional(),
+  })
+  .strict();
+
 export const catalogDocumentSchema = z
   .object({
+    version: z.literal(1),
+    layer: z.literal("operator"),
     projects: z
-      .array(z.object({ id }).passthrough())
+      .array(catalogProjectSchema)
       .superRefine((rows, ctx) => uniqueIds(rows, ctx, "project id")),
     monitors: z
-      .array(z.object({ id }).passthrough())
+      .array(catalogMonitorSchema)
       .superRefine((rows, ctx) => uniqueIds(rows, ctx, "monitor id")),
-    routes: z.record(z.string(), z.unknown()).optional(),
     paused: z.array(z.string()).optional(),
-    removedMonitors: z
-      .array(z.union([z.string(), z.object({ id: z.string().optional() }).passthrough()]))
-      .optional(),
+    removedMonitors: z.array(z.string()).optional(),
+    bindings: z.record(z.string(), z.string()).optional(),
+    routes: z.record(z.string(), catalogRouteSchema).optional(),
+    trials: z.record(z.string(), catalogTrialSchema).optional(),
   })
-  .passthrough();
+  .strict();
 
 export const revisionsSchema = z
   .object({

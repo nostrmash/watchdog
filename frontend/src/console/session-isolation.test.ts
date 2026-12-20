@@ -12,6 +12,18 @@ import { dismissSelected } from "./notifications";
 import { loadAlertReadiness } from "./settings-data";
 import { act, refresh, signOut } from "./store";
 import { captureSessionOp, sessionOpCurrent } from "./session-op";
+import { resetOperatorQueries } from "../query/client";
+import { overview, openIncidents, seedOperatorCache } from "../query/server";
+
+const sampleOverview = {
+  generatedAt: 1,
+  operator: true,
+  monitoringEnabled: true,
+  alertsEnabled: true,
+  recording: true,
+  projects: [{ id: "orders", name: "Orders" }],
+  monitors: [],
+};
 
 function jsonResponse(status: number, body: unknown) {
   return new Response(JSON.stringify(body), {
@@ -22,6 +34,7 @@ function jsonResponse(status: number, body: unknown) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  resetOperatorQueries();
   endSession();
 });
 
@@ -82,17 +95,9 @@ describe("session isolation", () => {
     update((draft) => {
       draft.token = "token-a";
       draft.operator = true;
-      draft.overview = {
-        generatedAt: 1,
-        operator: true,
-        monitoringEnabled: true,
-        alertsEnabled: true,
-        recording: true,
-        projects: [{ id: "orders", name: "Orders" }],
-        monitors: [],
-      };
       draft.manage.layer = { projects: [{ id: "orders", name: "Orders" }], monitors: [] };
     });
+    seedOperatorCache({ overview: sampleOverview });
     let release: (() => void) | undefined;
     const pending = new Promise<void>((resolve) => {
       release = resolve;
@@ -121,15 +126,9 @@ describe("session isolation", () => {
     beginSession();
     update((draft) => {
       draft.token = "token-a";
-      draft.overview = {
-        generatedAt: 1,
-        operator: true,
-        monitoringEnabled: true,
-        alertsEnabled: true,
-        recording: true,
-        projects: [],
-        monitors: [],
-      };
+    });
+    seedOperatorCache({
+      overview: { ...sampleOverview, projects: [] },
     });
     let release: (() => void) | undefined;
     const pending = new Promise<void>((resolve) => {
@@ -161,16 +160,8 @@ describe("session isolation", () => {
     update((draft) => {
       draft.token = "token-a";
       draft.operator = true;
-      draft.overview = {
-        generatedAt: 1,
-        operator: true,
-        monitoringEnabled: true,
-        alertsEnabled: true,
-        recording: true,
-        projects: [],
-        monitors: [],
-      };
     });
+    seedOperatorCache({ overview: { ...sampleOverview, projects: [] } });
     let release: (() => void) | undefined;
     const pending = new Promise<void>((resolve) => {
       release = resolve;
@@ -198,23 +189,14 @@ describe("session isolation", () => {
     release?.();
     await running;
     expect(state.token).toBe("");
-    expect(state.overview).toBeNull();
-    expect(state.openIncidents).toEqual([]);
+    expect(overview()).toBeNull();
+    expect(openIncidents()).toEqual([]);
   });
 
   it("clears sensitive UI and cached operator data on sign-out", () => {
     beginSession();
     update((draft) => {
       draft.token = "token-a";
-      draft.overview = {
-        generatedAt: 1,
-        operator: true,
-        monitoringEnabled: true,
-        alertsEnabled: true,
-        recording: true,
-        projects: [],
-        monitors: [],
-      };
       draft.undoIds = ["out-1"];
       draft.dismissPick = { "out-1": true };
       draft.settingsFormOpen = true;
@@ -233,9 +215,10 @@ describe("session isolation", () => {
         stale: false,
       };
     });
+    seedOperatorCache({ overview: { ...sampleOverview, projects: [] } });
     signOut("Signed out.");
     expect(state.token).toBe("");
-    expect(state.overview).toBeNull();
+    expect(overview()).toBeNull();
     expect(state.undoIds).toEqual([]);
     expect(Object.keys(state.dismissPick)).toEqual([]);
     expect(state.settingsFormOpen).toBe(false);
@@ -253,10 +236,12 @@ describe("bulk dismiss isolation", () => {
     beginSession();
     update((draft) => {
       draft.token = "token-a";
-      draft.failed = [
+    });
+    seedOperatorCache({
+      failed: [
         { id: "out-1", state: "failed" },
         { id: "out-2", state: "failed" },
-      ];
+      ],
     });
     vi.stubGlobal(
       "fetch",
@@ -299,10 +284,12 @@ describe("bulk dismiss isolation", () => {
     update((draft) => {
       draft.token = "token-a";
       draft.operator = true;
-      draft.failed = [
+    });
+    seedOperatorCache({
+      failed: [
         { id: "out-1", state: "failed" },
         { id: "out-2", state: "failed" },
-      ];
+      ],
     });
     const seen: string[] = [];
     let release: (() => void) | undefined;

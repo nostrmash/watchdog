@@ -18,6 +18,7 @@ import {
   update,
 } from "./store";
 import { useOperator } from "./operator";
+import * as server from "../query/server";
 
 /* ---------------------------------------------------------------- */
 /* Shared pieces                                                     */
@@ -179,29 +180,29 @@ export function contentWidth() {
   return Math.max(280, Math.min(1680, full - side) - 2 * gutter);
 }
 
-export function ev(name: keyof typeof state.evidence) {
-  return L.evidenceState(state.evidence[name]);
+export function ev(name: keyof ReturnType<typeof server.evidence>) {
+  return L.evidenceState(server.evidence()[name]);
 }
 
 export function incidentModel() {
   return L.incidentSummary(
-    state.evidence.incidents,
-    state.openIncidents,
+    server.evidence().incidents,
+    server.openIncidents(),
     Date.now(),
-    state.openTruncated,
+    server.openTruncated(),
   );
 }
 
 export function deliveryModel() {
   return L.deliveryPosture(
     {
-      attempts: state.evidence.deliveries,
-      failures: state.evidence.failed,
-      dismissed: state.evidence.dismissed,
-      rows: state.deliveries,
-      failed: state.failed,
-      dismissedRows: state.dismissed,
-      failedCounts: state.failedCounts,
+      attempts: server.evidence().deliveries,
+      failures: server.evidence().failed,
+      dismissed: server.evidence().dismissed,
+      rows: server.deliveries(),
+      failed: server.failed(),
+      dismissedRows: server.dismissed(),
+      failedCounts: server.failedCounts(),
       limit: ATTEMPT_LIMIT,
     },
     Date.now(),
@@ -234,13 +235,13 @@ export function sealMissing() {
 
 /* Names every source whose latest read did not succeed. */
 export function evidenceNotice() {
-  if (!state.overview) return null;
+  if (!server.overview()) return null;
   const now = Date.now();
   if (ev("overview") !== "current") {
     return notice(
       "warn",
       "The latest refresh failed. The last successful observation, from " +
-        ago(state.evidence.overview.observedAt, now) +
+        ago(server.evidence().overview.observedAt, now) +
         ", is shown. It is not a current all-clear.",
     );
   }
@@ -251,7 +252,7 @@ export function evidenceNotice() {
     if (SOURCE_TAB[name] !== state.tab) continue;
     if (unsealed && SOURCE_TAB[name] === "settings") continue;
     const read = ev(name);
-    const held = state.evidence[name];
+    const held = server.evidence()[name];
     const source = SOURCES[name] || name;
     if (read === "stale") {
       lost.push(source + " (last known " + ago(held?.observedAt, now) + ")");
@@ -410,7 +411,7 @@ export function operatorHealth(overview: Overview, monitors: Monitor[]) {
       kind: "warn",
       text:
         "Monitor evidence is not current. The last successful observation, from " +
-        ago(state.evidence.overview.observedAt, now) +
+        ago(server.evidence().overview.observedAt, now) +
         ", is shown and is not a current all-clear.",
     };
   }

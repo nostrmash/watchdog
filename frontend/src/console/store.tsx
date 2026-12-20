@@ -1,8 +1,8 @@
 import type { JsonObject } from "../api/contracts";
 import { overviewSchema, parseBody } from "../api/schemas";
-import * as L from "../model/model";
 import { TOKEN_KEY, explain } from "../ui/core";
 import { queryClient, resetOperatorQueries } from "../query/client";
+import * as server from "../query/server";
 import {
   fetchDeliveries,
   fetchDiagnostics,
@@ -31,14 +31,7 @@ import { mark } from "./evidence";
 import { loadAlertReadiness, loadInstallation, loadManage } from "./settings-data";
 import { captureSessionOp, sessionOpCurrent, type SessionOp } from "./session-op";
 import { freshOperatorState } from "./operator-state";
-import type {
-  Delivery,
-  FailedAlert,
-  Incident,
-  MonitorDetail,
-  OperatorState,
-  Overview,
-} from "./types";
+import type { MonitorDetail, OperatorState, Overview } from "./types";
 
 export { currentGeneration, currentSession, restoreFocus, state, update };
 export { api } from "./api";
@@ -404,37 +397,24 @@ export async function read(
 /* Nothing was read in this cycle, so nothing that is held is current. */
 export function markAllFailed() {
   for (const name of Object.keys(SOURCES) as Array<keyof OperatorState["evidence"]>) {
-    if (state.evidence[name].tried || name === "overview") mark(name, false);
+    if (server.evidence()[name].tried || name === "overview") mark(name, false);
   }
-  update((draft) => {
-    for (const id of Object.keys(draft.readiness)) {
-      const slot = draft.readiness[id];
-      if (!slot) continue;
-      slot.evidence = L.applyEvidence(slot.evidence, { ok: false }, Date.now());
-    }
-  });
 }
 
 async function readQuery<T>(
   op: SessionOp,
-  name: keyof OperatorState["evidence"],
   key: readonly unknown[],
   load: (signal: AbortSignal) => Promise<T>,
-  keep: (data: T) => void,
 ) {
   try {
-    const data = await queryClient.fetchQuery({
+    await queryClient.fetchQuery({
       queryKey: key,
       queryFn: ({ signal }) => load(signal),
       staleTime: 0,
     });
-    if (!opCurrent(op)) return;
-    keep(data);
-    mark(name, true);
   } catch (error) {
     if (!opCurrent(op)) return;
     if (error instanceof OperatorAuthError) throw error;
-    mark(name, false);
   }
 }
 
@@ -447,13 +427,12 @@ export async function refresh(withDaily?: boolean) {
   const sessionId = op.session;
   const token = op.token;
   try {
-    const wantDaily = withDaily || state.refreshes % DAILY_EVERY === 0;
     let held: Overview | null = null;
     try {
       await queryClient.invalidateQueries({ queryKey: ["operator", sessionId] });
       held = (await queryClient.fetchQuery({
-        queryKey: operatorKeys.overview(sessionId, Boolean(wantDaily)),
-        queryFn: ({ signal }) => fetchOverview(token, Boolean(wantDaily), signal),
+        queryKey: operatorKeys.overview(sessionId, true),
+        queryFn: ({ signal }) => fetchOverview(token, true, signal),
         staleTime: 0,
       })) as Overview;
     } catch (error) {
@@ -466,23 +445,14 @@ export async function refresh(withDaily?: boolean) {
         signOut("No operator or read token is configured on this server.");
         return;
       }
-      if (!state.overview) bootFailed("The server answered with unreadable monitoring evidence.");
-      else markAllFailed();
+      if (!server.overview())
+        bootFailed("The server answered with unreadable monitoring evidence.");
       return;
     }
     if (!opCurrent(op)) return;
     update((draft) => {
       draft.bootError = "";
-      draft.evidence.overview = L.applyEvidence(draft.evidence.overview, { ok: true }, Date.now());
       draft.refreshes += 1;
-      draft.overview = held;
-      if (wantDaily && held) {
-        draft.firstDay = held.firstDay || 0;
-        draft.daily = {};
-        for (const monitor of held.monitors) {
-          draft.daily[monitor.id] = { uptime: monitor.uptime, days: monitor.dailyUptime };
-        }
-      }
       if (!draft.test.projectId && held && held.projects.length > 0) {
         const first = held.projects[0];
         if (first) draft.test.projectId = first.id;
@@ -492,69 +462,26 @@ export async function refresh(withDaily?: boolean) {
     });
     if (state.operator) {
       await Promise.all([
-        readQuery(
-          op,
-          "incidents",
-          operatorKeys.incidents(sessionId, "open"),
-          (signal) => fetchIncidents(token, "open", 100, signal),
-          (data) => {
-            update((draft) => {
-              draft.openIncidents = data.incidents as Incident[];
-              draft.openTruncated = data.truncated;
-            });
-          },
+        readQuery(op, operatorKeys.incidents(sessionId, "open"), (signal) =>
+          fetchIncidents(token, "open", 100, signal),
         ),
-        readQuery(
-          op,
-          "closed",
-          operatorKeys.incidents(sessionId, "closed"),
-          (signal) => fetchIncidents(token, "closed", CLOSED_LIMIT, signal),
-          (data) => {
-            update((draft) => {
-              draft.closedIncidents = data.incidents as Incident[];
-              draft.closedTruncated = data.truncated;
-            });
-          },
+        readQuery(op, operatorKeys.incidents(sessionId, "closed"), (signal) =>
+          fetchIncidents(token, "closed", CLOSED_LIMIT, signal),
         ),
-        readQuery(
-          op,
-          "failed",
-          operatorKeys.failed(sessionId, false),
-          (signal) => fetchFailed(token, false, signal),
-          (data) => {
-            update((draft) => {
-              draft.failed = data.alerts as FailedAlert[];
-              draft.failedCounts = { active: data.active, dismissed: data.dismissed };
-            });
-          },
+        readQuery(op, operatorKeys.failed(sessionId, false), (signal) =>
+          fetchFailed(token, false, signal),
         ),
-        readQuery(
-          op,
-          "dismissed",
-          operatorKeys.failed(sessionId, true),
-          (signal) => fetchFailed(token, true, signal),
-          (data) => {
-            update((draft) => {
-              draft.dismissed = data.alerts as FailedAlert[];
-            });
-          },
+        readQuery(op, operatorKeys.failed(sessionId, true), (signal) =>
+          fetchFailed(token, true, signal),
         ),
-        readQuery(
-          op,
-          "deliveries",
-          operatorKeys.deliveries(sessionId),
-          (signal) => fetchDeliveries(token, signal),
-          (data) => {
-            update((draft) => {
-              draft.deliveries = data.deliveries as Delivery[];
-            });
-          },
+        readQuery(op, operatorKeys.deliveries(sessionId), (signal) =>
+          fetchDeliveries(token, signal),
         ),
       ]);
       /* The catalog changes only when the operator changes it, so a poll
            reads it on Settings and otherwise only until it is held. */
       if (!opCurrent(op)) return;
-      if (state.tab === "settings" || state.manage.dirty || !state.evidence.catalog.ok) {
+      if (state.tab === "settings" || state.manage.dirty || !server.evidence().catalog.ok) {
         await loadManage();
       }
       /* A page opened on Settings asked for these before the token was
@@ -577,8 +504,7 @@ export async function refresh(withDaily?: boolean) {
       signOut("No operator or read token is configured on this server.");
       return;
     }
-    if (!state.overview) bootFailed("The server could not be reached.");
-    else markAllFailed();
+    if (!server.overview()) bootFailed("The server could not be reached.");
   } finally {
     if (opCurrent(op)) {
       update((draft) => {
@@ -657,29 +583,11 @@ export async function loadSystem(_quiet?: boolean) {
   });
   try {
     await Promise.all([
-      readQuery(
-        op,
-        "transports",
-        operatorKeys.transports(session),
-        (signal) => fetchTransports(op.token, signal),
-        (data) => {
-          if (!opCurrent(op)) return;
-          update((draft) => {
-            draft.system.transports = data;
-          });
-        },
+      readQuery(op, operatorKeys.transports(session), (signal) =>
+        fetchTransports(op.token, signal),
       ),
-      readQuery(
-        op,
-        "diagnostics",
-        operatorKeys.diagnostics(session),
-        (signal) => fetchDiagnostics(op.token, signal),
-        (data) => {
-          if (!opCurrent(op)) return;
-          update((draft) => {
-            draft.system.diagnostics = data;
-          });
-        },
+      readQuery(op, operatorKeys.diagnostics(session), (signal) =>
+        fetchDiagnostics(op.token, signal),
       ),
     ]);
   } catch (error) {
@@ -712,19 +620,19 @@ export function toggle(id: string) {
 }
 
 export function projectName(id?: string) {
-  const project = ((state.overview && state.overview.projects) || []).find(
+  const project = ((server.overview() && server.overview()?.projects) || []).find(
     (item) => item.id === id,
   );
   return project?.name || id || "";
 }
 
 export function monitorById(id?: string) {
-  return ((state.overview && state.overview.monitors) || []).find((item) => item.id === id);
+  return ((server.overview() && server.overview()?.monitors) || []).find((item) => item.id === id);
 }
 
 /* A test alert is stored under `test-` and its project id. */
 export function monitorName(id?: string) {
-  const overview = state.overview || { monitors: [], projects: [] };
+  const overview = server.overview() || { monitors: [], projects: [] };
   const monitor = monitorById(id);
   if (monitor) return monitor.name || monitor.id;
   const project = overview.projects.find((item) => "test-" + item.id === id);
@@ -929,7 +837,7 @@ export function startOperator() {
   };
   let lastWidth = document.documentElement.clientWidth;
   const onResize = () => {
-    if (state.tab !== "incidents" || !state.overview) return;
+    if (state.tab !== "incidents" || !server.overview()) return;
     const width = document.documentElement.clientWidth;
     if (width === lastWidth) return;
     lastWidth = width;

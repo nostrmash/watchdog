@@ -5,7 +5,7 @@ import type {
   ProjectRef,
   SecurityEvidence,
 } from "../model/types";
-import type { JsonObject, OnboardingBody } from "../api/contracts";
+import type { JsonObject } from "../api/contracts";
 
 export type ThemePreference = "light" | "dark" | "system";
 
@@ -160,17 +160,12 @@ export type MonitorDetail = {
   loadedAt?: number;
 };
 
-export type ReadinessSlot = {
-  evidence: Evidence;
-  data: OnboardingBody | null;
-};
-
 export type CatalogLayer = {
   projects?: Project[];
   monitors?: Monitor[];
   routes?: Record<string, AlertRoute>;
   paused?: string[];
-  removedMonitors?: Array<{ id?: string; name?: string }>;
+  removedMonitors?: string[];
 };
 
 export type CatalogConflict = {
@@ -247,17 +242,6 @@ export type OperatorState = {
   publicStatus: boolean;
   settingsSection: string;
   operator: boolean;
-  overview: Overview | null;
-  daily: Record<string, DailyHold>;
-  firstDay: number;
-  openIncidents: Incident[];
-  openTruncated?: boolean;
-  closedIncidents: Incident[];
-  closedTruncated: boolean;
-  failed: FailedAlert[];
-  dismissed: FailedAlert[];
-  failedCounts: { active: number; dismissed: number };
-  deliveries: Delivery[];
   expanded: Record<string, boolean>;
   detail: Record<string, MonitorDetail>;
   silence: Record<string, number>;
@@ -284,12 +268,9 @@ export type OperatorState = {
   focusReturn?: string;
   undoIds: string[];
   dismissPick: Record<string, boolean>;
-  readiness: Record<string, ReadinessSlot>;
   readinessLoading?: boolean;
   maintenanceNote: Record<string, string>;
-  system: { transports: JsonObject | null; diagnostics: JsonObject | null };
   systemLoading?: boolean;
-  installation: JsonObject | null;
   installationError: string;
   installationLoading?: boolean;
   deliveryFilter: string;
