@@ -1,6 +1,6 @@
-//! Representative operator responses keep the keys in
+//! Representative operator responses keep the keys, types and state words in
 //! `docs/operator-api-contract.json`. Extra keys are allowed. A missing
-//! required key is contract drift.
+//! required key, a wrong type, or an unknown state word is contract drift.
 
 use rusqlite::Connection;
 use serde_json::Value;
@@ -65,6 +65,27 @@ fn assert_keys(value: &Value, keys: &[Value], label: &str) {
     }
 }
 
+fn assert_enum(value: &Value, allowed: &[Value], label: &str) {
+    let word = value
+        .as_str()
+        .unwrap_or_else(|| panic!("{label} is not a string: {value}"));
+    assert!(
+        allowed.iter().any(|item| item.as_str() == Some(word)),
+        "{label} has unexpected state {word}"
+    );
+}
+
+fn assert_bool(value: &Value, label: &str) {
+    assert!(value.is_boolean(), "{label} is not a boolean: {value}");
+}
+
+fn assert_nullable_i64(value: &Value, label: &str) {
+    assert!(
+        value.is_null() || value.as_i64().is_some() || value.as_u64().is_some(),
+        "{label} is not a nullable integer: {value}"
+    );
+}
+
 fn insert(sql: &Connection) {
     sql.execute(
         "INSERT INTO scheduler_runs (job_name, last_started_at, last_finished_at, last_success_at, last_error)
@@ -117,6 +138,39 @@ async fn operator_responses_keep_the_documented_contract_keys() {
         }
     };
 
+    let health = request(ApiRequest::Healthz).await;
+    assert_eq!(health.status, 200);
+    assert_keys(
+        &health.body,
+        required(&spec, &["healthz", "engineRequired"]),
+        "healthz",
+    );
+    assert_eq!(health.body["status"], spec["healthz"]["status"]);
+    assert_eq!(health.body["service"], "nostr-watchdog");
+    assert_bool(&health.body["enabled"], "healthz.enabled");
+
+    let ready = request(ApiRequest::Ready {
+        marmot_supported: true,
+        startup_grace: false,
+    })
+    .await;
+    assert!(ready.status == 200 || ready.status == 503);
+    assert_keys(
+        &ready.body,
+        required(&spec, &["readyz", "required"]),
+        "readyz",
+    );
+    assert_bool(&ready.body["ready"], "readyz.ready");
+    assert_enum(
+        &ready.body["scheduler"],
+        required(&spec, &["readyz", "schedulerStates"]),
+        "readyz.scheduler",
+    );
+    if ready.body["ready"] == true {
+        assert_ne!(ready.body["scheduler"], "stale");
+        assert_ne!(ready.body["scheduler"], "uninitialized");
+    }
+
     let overview = request(ApiRequest::MonitorsOverview {
         authorization: Some(format!("Bearer {OPERATOR}")),
         query: String::new(),
@@ -127,6 +181,38 @@ async fn operator_responses_keep_the_documented_contract_keys() {
         &overview.body,
         required(&spec, &["overview", "required"]),
         "overview",
+    );
+    assert!(overview.body["generatedAt"].as_i64().is_some());
+    assert_bool(&overview.body["operator"], "overview.operator");
+    assert_bool(
+        &overview.body["monitoringEnabled"],
+        "overview.monitoringEnabled",
+    );
+    assert_enum(
+        &overview.body["scheduler"]["state"],
+        required(&spec, &["overview", "schedulerStates"]),
+        "overview.scheduler.state",
+    );
+    assert_nullable_i64(
+        &overview.body["scheduler"]["successAt"],
+        "overview.scheduler.successAt",
+    );
+    assert_enum(
+        &overview.body["monitors"][0]["status"],
+        required(&spec, &["overview", "monitorStatuses"]),
+        "overview.monitors[0].status",
+    );
+    assert_bool(
+        &overview.body["monitors"][0]["enabled"],
+        "overview.monitors[0].enabled",
+    );
+    assert_bool(
+        &overview.body["monitors"][0]["stale"],
+        "overview.monitors[0].stale",
+    );
+    assert_nullable_i64(
+        &overview.body["monitors"][0]["lastCheckAt"],
+        "overview.monitors[0].lastCheckAt",
     );
     assert_keys(
         &overview.body["scheduler"],
@@ -179,6 +265,12 @@ async fn operator_responses_keep_the_documented_contract_keys() {
         required(&spec, &["incidents", "rowRequired"]),
         "incidents[0]",
     );
+    assert_enum(
+        &incidents.body["incidents"][0]["status"],
+        required(&spec, &["incidents", "statuses"]),
+        "incidents[0].status",
+    );
+    assert_eq!(incidents.body["truncated"].as_bool(), Some(false));
 
     let failed = request(ApiRequest::FailedOutbox {
         authorization: Some(format!("Bearer {OPERATOR}")),
@@ -211,6 +303,11 @@ async fn operator_responses_keep_the_documented_contract_keys() {
         &deliveries.body["deliveries"][0],
         required(&spec, &["deliveries", "rowRequired"]),
         "deliveries[0]",
+    );
+    assert_enum(
+        &deliveries.body["deliveries"][0]["state"],
+        required(&spec, &["deliveries", "states"]),
+        "deliveries[0].state",
     );
 
     let diagnostics = monitor_diagnostics(&load_settings(get), &get, &[]);

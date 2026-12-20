@@ -1,5 +1,22 @@
 {
-  "note": "Required keys emitted by representative operator endpoints. Runtime Zod validation remains authoritative for the console. Extra keys are allowed.",
+  "note": "Required keys, types, nullability and state words emitted by representative operator endpoints. Runtime Zod validation remains authoritative for the console. Extra keys are allowed. A payload with the expected keys is not healthy unless the typed fields and state words also match.",
+  "healthz": {
+    "engineRequired": ["status", "service", "enabled"],
+    "cloudflareRequired": ["status", "service", "runtime", "live"],
+    "status": "ok"
+  },
+  "readyz": {
+    "required": [
+      "ready",
+      "database",
+      "schema",
+      "configuration",
+      "projects",
+      "scheduler",
+      "transports"
+    ],
+    "schedulerStates": ["fresh", "stale", "idle", "starting", "uninitialized"]
+  },
   "overview": {
     "required": [
       "generatedAt",
@@ -32,7 +49,25 @@
       "errorClass",
       "security"
     ],
-    "schedulerRequired": ["state", "successAt", "error", "catalogRevision", "headRevision"]
+    "schedulerRequired": ["state", "successAt", "error", "catalogRevision", "headRevision"],
+    "monitorStatuses": ["healthy", "degraded", "down", "misconfigured", "unknown", "disabled"],
+    "schedulerStates": ["fresh", "stale", "idle", "uninitialized"],
+    "coverageStates": ["complete", "partial", "unavailable", "incomplete", "policy_only"],
+    "feedStates": ["fresh", "cached", "stale", "unavailable"],
+    "securityRequired": [
+      "coverage",
+      "errorCode",
+      "vendor",
+      "attemptedAt",
+      "succeededAt",
+      "advisoriesCheckedAt",
+      "releasesCheckedAt",
+      "advisoriesStale",
+      "releasesStale",
+      "advisoriesState",
+      "releasesState",
+      "consecutiveFailures"
+    ]
   },
   "overviewDays": {
     "required": ["firstDay"],
@@ -56,7 +91,8 @@
       "ackedAt",
       "silencedUntil",
       "errorClass"
-    ]
+    ],
+    "statuses": ["open", "closed"]
   },
   "failedAlerts": {
     "required": ["alerts", "active", "dismissed"],
@@ -85,7 +121,8 @@
       "updatedAt",
       "dismissedAt",
       "words"
-    ]
+    ],
+    "states": ["queued", "relay_accepted", "retrying", "failed"]
   },
   "diagnostics": {
     "required": ["monitors"],

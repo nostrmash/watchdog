@@ -35,9 +35,23 @@ export const MONITOR_STATUSES = [
 
 export const DELIVERY_STATES = ["queued", "relay_accepted", "retrying", "failed"] as const;
 
+export const SCHEDULER_STATES = ["fresh", "stale", "idle", "uninitialized"] as const;
+
+export const COVERAGE_STATES = [
+  "complete",
+  "partial",
+  "unavailable",
+  "incomplete",
+  "policy_only",
+] as const;
+
+export const FEED_STATES = ["fresh", "cached", "stale", "unavailable"] as const;
+
+export const INCIDENT_STATUSES = ["open", "closed"] as const;
+
 export const securitySchema = z
   .object({
-    coverage: z.string().min(1).optional(),
+    coverage: z.enum(COVERAGE_STATES).optional(),
     errorCode: z.string().nullable().optional(),
     vendor: z.string().optional(),
     attemptedAt: optionalTimestamp,
@@ -46,11 +60,19 @@ export const securitySchema = z
     releasesCheckedAt: optionalTimestamp,
     advisoriesStale: z.boolean().optional(),
     releasesStale: z.boolean().optional(),
-    advisoriesState: z.string().optional(),
-    releasesState: z.string().optional(),
+    advisoriesState: z.enum(FEED_STATES).optional(),
+    releasesState: z.enum(FEED_STATES).optional(),
     consecutiveFailures: optionalCount,
   })
-  .passthrough();
+  .passthrough()
+  .superRefine((value, ctx) => {
+    if (value.coverage === "complete" && (value.advisoriesStale || value.releasesStale)) {
+      ctx.addIssue({
+        code: "custom",
+        message: "complete coverage cannot also be stale",
+      });
+    }
+  });
 
 export const projectSchema = z
   .object({
@@ -70,7 +92,7 @@ export const monitorSchema = z
     intervalSeconds: z.number().finite().positive().optional(),
     enabled: z.boolean(),
     public: z.boolean().optional(),
-    status: z.string().min(1),
+    status: z.enum(MONITOR_STATUSES),
     maintenance: z
       .object({
         id: z.string().optional(),
@@ -114,7 +136,7 @@ export const overviewSchema = z
     recording: z.boolean(),
     scheduler: z
       .object({
-        state: z.string().optional(),
+        state: z.enum(SCHEDULER_STATES).optional(),
         successAt: optionalTimestamp,
         catalogRevision: z.number().finite().int().nonnegative().nullable().optional(),
         headRevision: z.number().finite().int().nonnegative().nullable().optional(),
@@ -149,7 +171,7 @@ export const incidentSchema = z
     id,
     monitorId: z.string().optional(),
     projectId: z.string().optional(),
-    status: z.string().optional(),
+    status: z.enum(INCIDENT_STATUSES).optional(),
     kind: z.string().optional(),
     severity: z.string().optional(),
     openedAt: optionalTimestamp,
@@ -544,7 +566,7 @@ export const diagnosticsSchema = z
             id,
             projectId: z.string().optional(),
             enabled: z.boolean(),
-            status: z.string().min(1),
+            status: z.enum(MONITOR_STATUSES),
             lastCheckedAt: optionalTimestamp,
             errorCode: z.string().nullable().optional(),
             heartbeat: z

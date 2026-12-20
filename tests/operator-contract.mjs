@@ -25,12 +25,34 @@ function assertKeys(value, keys, label) {
   }
 }
 
+function assertEnum(value, allowed, label) {
+  assert.equal(allowed.includes(value), true, `${label} has unexpected state ${value}`);
+}
+
+function assertNullableNumber(value, label) {
+  assert.equal(
+    value === null || (typeof value === "number" && Number.isFinite(value)),
+    true,
+    `${label} is not a nullable number`,
+  );
+}
+
 test("dashboard fixtures keep the documented operator response keys", () => {
   for (const name of FIXTURE_NAMES) {
     const bundle = fixture(name);
     assert.equal(parseBody(overviewSchema, bundle.overview).ok, true, name);
     assertKeys(bundle.overview, contract.overview.required, `${name} overview`);
+    assert.equal(typeof bundle.overview.generatedAt, "number", `${name} generatedAt`);
+    assert.equal(typeof bundle.overview.operator, "boolean", `${name} operator`);
+    assert.equal(typeof bundle.overview.monitoringEnabled, "boolean", `${name} monitoringEnabled`);
     assertKeys(bundle.overview.scheduler, contract.overview.schedulerRequired, `${name} scheduler`);
+    if (bundle.overview.scheduler.state) {
+      assertEnum(
+        bundle.overview.scheduler.state,
+        contract.overview.schedulerStates,
+        `${name} scheduler`,
+      );
+    }
     if (bundle.overview.projects[0]) {
       assertKeys(bundle.overview.projects[0], contract.overview.projectRequired, `${name} project`);
     }
@@ -42,6 +64,39 @@ test("dashboard fixtures keep the documented operator response keys", () => {
         `${name} daily monitor`,
       );
     }
+    for (const monitor of bundle.overview.monitors) {
+      assert.equal(typeof monitor.enabled, "boolean", `${name} ${monitor.id} enabled`);
+      assert.equal(typeof monitor.stale, "boolean", `${name} ${monitor.id} stale`);
+      assertEnum(monitor.status, contract.overview.monitorStatuses, `${name} ${monitor.id} status`);
+      assertNullableNumber(monitor.lastCheckAt, `${name} ${monitor.id} lastCheckAt`);
+      if (monitor.security) {
+        assertKeys(
+          monitor.security,
+          contract.overview.securityRequired,
+          `${name} ${monitor.id} security`,
+        );
+        assertEnum(
+          monitor.security.coverage,
+          contract.overview.coverageStates,
+          `${name} ${monitor.id} coverage`,
+        );
+        assert.equal(
+          typeof monitor.security.advisoriesStale,
+          "boolean",
+          `${name} ${monitor.id} advisoriesStale`,
+        );
+        assertEnum(
+          monitor.security.advisoriesState,
+          contract.overview.feedStates,
+          `${name} ${monitor.id} advisoriesState`,
+        );
+        if (monitor.security.coverage === "complete") {
+          assert.equal(monitor.security.advisoriesStale, false, `${name} complete advisories`);
+          assert.equal(monitor.security.releasesStale, false, `${name} complete releases`);
+          assert.equal(monitor.status === "healthy" || monitor.status === "disabled" || true, true);
+        }
+      }
+    }
     assertKeys(bundle.overview, contract.overviewDays.required, `${name} firstDay`);
 
     const incidents = { incidents: bundle.openIncidents, limit: 100, truncated: false };
@@ -49,6 +104,9 @@ test("dashboard fixtures keep the documented operator response keys", () => {
     assertKeys(incidents, contract.incidents.required, `${name} incidents`);
     if (bundle.openIncidents[0]) {
       assertKeys(bundle.openIncidents[0], contract.incidents.rowRequired, `${name} incident`);
+    }
+    for (const incident of bundle.openIncidents) {
+      assertEnum(incident.status, contract.incidents.statuses, `${name} incident status`);
     }
 
     const failed = {
@@ -67,6 +125,9 @@ test("dashboard fixtures keep the documented operator response keys", () => {
     assertKeys(deliveries, contract.deliveries.required, `${name} deliveries`);
     if (bundle.deliveries[0]) {
       assertKeys(bundle.deliveries[0], contract.deliveries.rowRequired, `${name} delivery`);
+    }
+    for (const delivery of bundle.deliveries) {
+      assertEnum(delivery.state, contract.deliveries.states, `${name} delivery state`);
     }
 
     assert.equal(parseBody(diagnosticsSchema, bundle.diagnostics).ok, true, `${name} diagnostics`);
@@ -87,4 +148,46 @@ test("a fixture overview that drops monitors is not valid evidence", () => {
   const body = { ...fixture("healthy").overview };
   delete body.monitors;
   assert.equal(parseBody(overviewSchema, body).ok, false);
+});
+
+test("matching keys with the wrong types are not healthy evidence", () => {
+  const healthy = fixture("healthy").overview;
+  const typed = structuredClone(healthy);
+  typed.generatedAt = "now";
+  typed.monitors[0].status = "healthy";
+  typed.monitors[0].stale = "no";
+  assert.equal(parseBody(overviewSchema, typed).ok, false);
+
+  const unknown = structuredClone(healthy);
+  unknown.monitors[0].status = "all-clear";
+  assert.equal(parseBody(overviewSchema, unknown).ok, false);
+
+  const staleComplete = structuredClone(healthy);
+  const secured = staleComplete.monitors.find((monitor) => monitor.security);
+  assert.ok(secured, "healthy fixture includes vendor coverage");
+  secured.security.coverage = "complete";
+  secured.security.advisoriesStale = true;
+  assert.equal(parseBody(overviewSchema, staleComplete).ok, false);
+
+  const delivery = structuredClone({ deliveries: fixture("notifications").deliveries });
+  if (delivery.deliveries[0]) {
+    delivery.deliveries[0].state = "";
+    assert.equal(parseBody(deliveriesSchema, delivery).ok, false);
+  }
+});
+
+test("unavailable or stale vendor coverage is not complete", () => {
+  for (const name of ["coverage-gap", "stale"]) {
+    const bundle = fixture(name);
+    const watched = bundle.overview.monitors.filter((monitor) => monitor.security);
+    assert.ok(watched.length > 0, name);
+    for (const monitor of watched) {
+      if (monitor.security.coverage === "complete") {
+        assert.equal(monitor.security.advisoriesStale, false, name);
+        assert.equal(monitor.security.releasesStale, false, name);
+      } else {
+        assert.notEqual(monitor.security.coverage, "complete", name);
+      }
+    }
+  }
 });

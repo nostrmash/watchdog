@@ -315,6 +315,31 @@ describe("strict operational contracts", () => {
     ).toBe(false);
   });
 
+  it("rejects an unknown monitor status", () => {
+    expect(
+      parseBody(overviewSchema, {
+        ...overview,
+        monitors: [{ id: "orders-web", enabled: true, status: "all-clear" }],
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("rejects complete coverage that is also stale", () => {
+    expect(
+      parseBody(overviewSchema, {
+        ...overview,
+        monitors: [
+          {
+            id: "orders-web",
+            enabled: true,
+            status: "healthy",
+            security: { coverage: "complete", advisoriesStale: true, releasesStale: false },
+          },
+        ],
+      }).ok,
+    ).toBe(false);
+  });
+
   it("distinguishes an absent catalog from an incomplete envelope", () => {
     expect(parseBody(catalogSchema, { revision: null, document: null }).ok).toBe(true);
     expect(parseBody(catalogSchema, { revision: 4 }).ok).toBe(false);
