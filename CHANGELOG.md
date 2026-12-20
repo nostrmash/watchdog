@@ -24,7 +24,7 @@
 - Empty incident history still shows the timeline and recorded recoveries. Stale overview metrics are marked rather than left as a green all-clear, and tablet layouts keep the 90-day column inside a localized table scroll.
 - Failed or stale refreshes mark Checks, infrastructure, and security coverage as stale instead of leaving a green all-clear. The incident timeline uses readable labels and lists each span. Notification rows show project, a real outcome, and expandable details. Missing history is labeled as no history rather than a recorded-day count.
 - The 90-day uptime strip stays segmented and visible in a narrow table cell. Notification outcomes use the same relay-acceptance wording as the rest of the delivery table.
-- A configured GitHub token is retried once when a vendor read returns no document. That read is not repeated anonymously, and an anonymous rate limit is not stored on the feed, so the next cycle can use the token again.
+- A configured GitHub token is retried once when a vendor read returns no document. If that retry still returns no document, the public release or advisory list is read once unless the anonymous quota is blocked. A token rate limit is not retried anonymously, and an anonymous rate limit is not stored on the feed.
 
 ## 0.5.0 - 2026-12-17
 
