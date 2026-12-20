@@ -9,16 +9,61 @@ import { state, update } from "./store";
 import {
   changeRoster,
   closeMonitorForm,
+  confirmConflictOverwrite,
   manageChange,
   manageProblem,
   monitorCheckBody,
   projectIds,
+  reloadConflictCatalog,
   tryMonitor,
 } from "./settings-actions";
 
 export function manageNote() {
-  if (!state.manage.note) return null;
-  return notice(state.manage.noteKind || "warn", explainNode(state.manage.note));
+  if (!state.manage.note && !state.manage.conflict && !state.manage.catalogChanged) return null;
+  return (
+    <>
+      {state.manage.note
+        ? notice(state.manage.noteKind || "warn", explainNode(state.manage.note))
+        : null}
+      {state.manage.catalogChanged && !state.manage.conflict
+        ? notice(
+            "warn",
+            "The catalog changed after this form was opened. Saving still uses revision " +
+              String(state.manage.baseRevision ?? "none") +
+              ". The latest stored revision is " +
+              String(state.manage.observedRevision ?? "none") +
+              ".",
+          )
+        : null}
+      {state.manage.conflict ? (
+        <div className="notice bad" role="alert">
+          <p>
+            Configuration revision {String(state.manage.conflict.expectedRevision ?? "none")} is no
+            longer current. The latest stored revision is{" "}
+            {String(state.manage.conflict.observedRevision ?? "unknown")}. Your draft is kept and
+            was not resent.
+          </p>
+          <div className="row">
+            <button
+              type="button"
+              data-key="conflict-reload"
+              onClick={() => reloadConflictCatalog()}
+            >
+              Reload latest catalog
+            </button>
+            <button
+              type="button"
+              className="danger"
+              data-key="conflict-overwrite"
+              onClick={() => confirmConflictOverwrite()}
+            >
+              Overwrite newer revision
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
 }
 
 export function manageField(
@@ -206,6 +251,10 @@ export function routeForm(project: Project) {
             update((draft) => {
               draft.manage.editingRoute = "";
               draft.manage.dirty = false;
+              draft.manage.baseRevision = draft.manage.observedRevision ?? draft.manage.revision;
+              draft.manage.revision = draft.manage.baseRevision;
+              if (draft.manage.observedLayer) draft.manage.layer = draft.manage.observedLayer;
+              draft.manage.catalogChanged = false;
             });
           },
         );

@@ -16,5 +16,6 @@ export const queryClient = new QueryClient({
 });
 
 export function resetOperatorQueries(): void {
+  void queryClient.cancelQueries();
   queryClient.clear();
 }

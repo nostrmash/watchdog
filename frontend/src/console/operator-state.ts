@@ -20,7 +20,12 @@ export function freshEvidence(): OperatorState["evidence"] {
 export function freshManage(): ManageState {
   return {
     revision: null,
+    baseRevision: null,
+    observedRevision: null,
     layer: null,
+    observedLayer: null,
+    catalogChanged: false,
+    conflict: null,
     revisions: [],
     credentials: [],
     credentialsKnown: false,
@@ -117,6 +122,9 @@ export function cloneOperatorState(state: OperatorState): OperatorState {
       credentials: state.manage.credentials.slice(),
       draft: { ...state.manage.draft },
       fieldErrors: { ...state.manage.fieldErrors },
+      conflict: state.manage.conflict
+        ? { ...state.manage.conflict, body: { ...state.manage.conflict.body } }
+        : null,
     },
     undoIds: state.undoIds.slice(),
     dismissPick: { ...state.dismissPick },

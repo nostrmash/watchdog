@@ -4,8 +4,9 @@ import { queryClient } from "../query/client";
 import { operatorKeys } from "../query/keys";
 import { clock, explain } from "../ui/core";
 import type { MonitorFormValues } from "../forms/schemas";
-import { api, currentGeneration, currentSession, refresh, state, update } from "./store";
+import { api, askConfirm, refresh, signOut, state, update } from "./store";
 import { loadInstallation, loadManage } from "./settings-data";
+import { captureSessionOp, sessionOpCurrent, type SessionOp } from "./session-op";
 
 export function manageProblem(key: string, raw: string) {
   const text = (raw || "").trim();
@@ -31,39 +32,90 @@ export function manageProblem(key: string, raw: string) {
   return "";
 }
 
-function stillCurrent(generation: number, session: string) {
-  return generation === currentGeneration() && session === currentSession();
+function stillCurrent(op: SessionOp) {
+  return sessionOpCurrent(op);
 }
 
-export async function operatorWrite(path: string, body?: Record<string, unknown>) {
-  const send = () =>
-    api(path, {
-      method: "POST",
-      body: Object.assign({ expectedRevision: state.manage.revision }, body || {}),
-    });
+export function holdCatalogBase() {
+  update((draft) => {
+    if (draft.manage.baseRevision == null) {
+      draft.manage.baseRevision = draft.manage.revision;
+    }
+    if (draft.manage.revision == null) {
+      draft.manage.revision = draft.manage.observedRevision;
+    }
+  });
+}
+
+export function releaseCatalogBase() {
+  update((draft) => {
+    if (draft.manage.dirty || draft.settingsFormOpen || draft.manage.editingRoute) return;
+    draft.manage.baseRevision = draft.manage.observedRevision ?? draft.manage.revision;
+    draft.manage.revision = draft.manage.baseRevision;
+    if (draft.manage.observedLayer) draft.manage.layer = draft.manage.observedLayer;
+    draft.manage.catalogChanged = false;
+    draft.manage.conflict = null;
+  });
+}
+
+function writeRevision() {
+  if (state.manage.dirty || state.settingsFormOpen || state.manage.editingRoute) {
+    return state.manage.baseRevision ?? state.manage.revision;
+  }
+  return state.manage.observedRevision ?? state.manage.revision;
+}
+
+function authFailed(op: SessionOp, status: number, error: unknown) {
+  if (!stillCurrent(op)) return true;
+  if (status === 401) {
+    signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
+    return true;
+  }
+  if (status === 503 && error === "not_configured") {
+    signOut("No operator or read token is configured on this server.");
+    return true;
+  }
+  return false;
+}
+
+export async function operatorWrite(
+  path: string,
+  body?: Record<string, unknown>,
+  expectedRevision?: number | null,
+) {
+  const op = captureSessionOp();
+  const revision = expectedRevision === undefined ? writeRevision() : expectedRevision;
   update((draft) => {
     draft.manage.dirty = true;
+    if (draft.manage.baseRevision == null) draft.manage.baseRevision = revision;
   });
-  let result = await send();
+  const result = await api(path, {
+    method: "POST",
+    token: op.token,
+    body: Object.assign({ expectedRevision: revision }, body || {}),
+  });
+  if (!stillCurrent(op)) return result;
+  if (authFailed(op, result.status, result.data.error)) return result;
   if (result.status === 409) {
     await loadManage();
+    if (!stillCurrent(op)) return result;
     update((draft) => {
       draft.manage.dirty = true;
+      draft.manage.catalogChanged = true;
+      draft.manage.note =
+        "The catalog changed while this write was in progress. Your draft is kept. Reload the latest catalog, or confirm an overwrite of the newer revision.";
+      draft.manage.noteKind = "bad";
     });
-    result = await send();
-    if (!result.ok) {
-      update((draft) => {
-        draft.manage.note =
-          "The catalog changed. The current revision was loaded. " +
-          ((result.data && result.data.error) || "Try the change again.");
-        draft.manage.noteKind = "bad";
-      });
-    }
+    return result;
   }
   if (result.ok && result.data && typeof result.data.revision === "number") {
-    const revision = result.data.revision;
+    const next = result.data.revision;
     update((draft) => {
-      draft.manage.revision = revision;
+      draft.manage.revision = next;
+      draft.manage.baseRevision = next;
+      draft.manage.observedRevision = next;
+      draft.manage.catalogChanged = false;
+      draft.manage.conflict = null;
     });
   }
   return result;
@@ -76,23 +128,35 @@ export async function manageChange(
   after?: (data: Record<string, unknown>) => void,
 ) {
   if (state.acting) return;
+  const op = captureSessionOp();
+  const expected = writeRevision();
   update((draft) => {
     draft.acting = true;
     draft.manage.note = "";
+    draft.manage.conflict = null;
   });
   let ok = false;
   try {
-    const result = await operatorWrite(path, body);
+    const result = await operatorWrite(path, body, expected);
+    if (!stillCurrent(op)) return false;
     ok = result.ok;
     if (result.status === 401) {
+      return false;
+    } else if (result.status === 409) {
       update((draft) => {
-        draft.manage.note = "That action needs the operator token.";
-        draft.manage.noteKind = "bad";
+        draft.manage.conflict = {
+          path,
+          body: body || {},
+          done,
+          expectedRevision: expected,
+          observedRevision: draft.manage.observedRevision,
+        };
       });
     } else if (result.ok) {
       update((draft) => {
         draft.manage.note = done;
         draft.manage.noteKind = "ok";
+        draft.manage.dirty = Boolean(draft.settingsFormOpen || draft.manage.editingRoute);
       });
       if (after) after(result.data || {});
     } else if (!state.manage.note) {
@@ -103,20 +167,62 @@ export async function manageChange(
       });
     }
   } catch {
+    if (!stillCurrent(op)) return false;
     update((draft) => {
-      draft.manage.note = "The server could not be reached. Nothing was changed.";
+      draft.manage.note =
+        "The server could not be reached. The change may already have been saved. The catalog will be re-read.";
       draft.manage.noteKind = "bad";
     });
+    await loadManage();
   }
+  if (!stillCurrent(op)) return false;
   try {
     await refresh(false);
     if (path === "/v1/operator/settings") await loadInstallation();
   } finally {
-    update((draft) => {
-      draft.acting = false;
-    });
+    if (stillCurrent(op)) {
+      update((draft) => {
+        draft.acting = false;
+      });
+    }
   }
   return ok;
+}
+
+export function reloadConflictCatalog() {
+  update((draft) => {
+    if (draft.manage.observedLayer) draft.manage.layer = draft.manage.observedLayer;
+    draft.manage.revision = draft.manage.observedRevision;
+    draft.manage.baseRevision = draft.manage.observedRevision;
+    draft.manage.catalogChanged = false;
+    draft.manage.conflict = null;
+    draft.manage.dirty = false;
+    draft.manage.note =
+      "The latest catalog was loaded. Unsaved changes from the earlier revision were discarded.";
+    draft.manage.noteKind = "warn";
+    draft.settingsFormOpen = false;
+    draft.manage.editingRoute = "";
+  });
+}
+
+export function confirmConflictOverwrite() {
+  const pending = state.manage.conflict;
+  if (!pending) return;
+  askConfirm(
+    "Overwrite the newer catalog?",
+    "Another change is already stored as revision " +
+      String(pending.observedRevision ?? "unknown") +
+      ". Overwriting sends your earlier draft against that newer revision.",
+    "Overwrite",
+    () => {
+      update((draft) => {
+        draft.manage.revision = draft.manage.observedRevision;
+        draft.manage.baseRevision = draft.manage.observedRevision;
+        draft.manage.conflict = null;
+      });
+      void manageChange(pending.path, pending.body, pending.done);
+    },
+  );
 }
 
 export function rosterKeys() {
@@ -150,6 +256,7 @@ export function rosterNote(action: string, data: Record<string, unknown>) {
 
 export async function changeRoster(action: string) {
   if (state.acting) return;
+  const op = captureSessionOp();
   update((draft) => {
     draft.acting = true;
     draft.manage.note = "";
@@ -158,6 +265,7 @@ export async function changeRoster(action: string) {
   try {
     const result = await api("/v1/diagnostics/marmot/onboard", {
       method: "POST",
+      token: op.token,
       body: {
         projectId: (state.manage.draft.routeProject || "").trim(),
         operationId: (state.manage.draft.rosterOperation || "").trim(),
@@ -166,30 +274,29 @@ export async function changeRoster(action: string) {
         targetGroup: state.manage.rosterTarget || "",
       },
     });
+    if (!stillCurrent(op)) return;
     const data = result.data || {};
-    if (result.status === 401) {
-      update((draft) => {
-        draft.manage.note = "That action needs the operator token.";
-      });
-    } else {
-      update((draft) => {
-        if (result.ok) {
-          const target = data.targetGroup || data.groupIdHex || "";
-          if (typeof data.phase === "string") draft.manage.rosterPhase = data.phase;
-          if (typeof target === "string" && target) draft.manage.rosterTarget = target;
-          if (Array.isArray(data.targetRoster) && data.targetRoster.length > 0) {
-            draft.manage.draft.roster = data.targetRoster.join("\n");
-          }
-          draft.manage.noteKind = "ok";
-        }
-        draft.manage.note = rosterNote(action, data);
-      });
-    }
-  } catch {
+    if (authFailed(op, result.status, data.error)) return;
     update((draft) => {
-      draft.manage.note = "The server could not be reached. The conversation was not changed.";
+      if (result.ok) {
+        const target = data.targetGroup || data.groupIdHex || "";
+        if (typeof data.phase === "string") draft.manage.rosterPhase = data.phase;
+        if (typeof target === "string" && target) draft.manage.rosterTarget = target;
+        if (Array.isArray(data.targetRoster) && data.targetRoster.length > 0) {
+          draft.manage.draft.roster = data.targetRoster.join("\n");
+        }
+        draft.manage.noteKind = "ok";
+      }
+      draft.manage.note = rosterNote(action, data);
+    });
+  } catch {
+    if (!stillCurrent(op)) return;
+    update((draft) => {
+      draft.manage.note =
+        "The server could not be reached. The conversation change may already have been applied.";
     });
   }
+  if (!stillCurrent(op)) return;
   update((draft) => {
     draft.acting = false;
   });
@@ -216,15 +323,14 @@ export function projectIds() {
 export async function showHistory(id: string) {
   const name = (id || "").trim();
   if (!name || state.acting) return;
-  const generation = currentGeneration();
-  const session = currentSession();
+  const op = captureSessionOp();
   try {
     const history = await queryClient.fetchQuery({
-      queryKey: operatorKeys.history(session, name),
-      queryFn: ({ signal }) => fetchHistory(state.token, name, undefined, signal),
+      queryKey: operatorKeys.history(op.session, name),
+      queryFn: ({ signal }) => fetchHistory(op.token, name, undefined, signal),
       staleTime: 0,
     });
-    if (!stillCurrent(generation, session)) return;
+    if (!stillCurrent(op)) return;
     const checks = history.checks;
     update((draft) => {
       draft.manage.archiveText =
@@ -241,7 +347,11 @@ export async function showHistory(id: string) {
               .join(". ") + ".";
     });
   } catch (error) {
-    if (!stillCurrent(generation, session)) return;
+    if (!stillCurrent(op)) return;
+    if (error instanceof OperatorReadError && error.status === 401) {
+      authFailed(op, 401, "unauthorized");
+      return;
+    }
     update((draft) => {
       draft.manage.archiveText =
         error instanceof OperatorReadError && error.status === 404
@@ -337,11 +447,19 @@ export function closeMonitorForm() {
     draft.manage.fieldErrors = {};
     draft.manage.tried = null;
     draft.settingsFormOpen = false;
+    if (!draft.manage.editingRoute) {
+      draft.manage.dirty = false;
+      draft.manage.baseRevision = draft.manage.observedRevision ?? draft.manage.revision;
+      draft.manage.revision = draft.manage.baseRevision;
+      if (draft.manage.observedLayer) draft.manage.layer = draft.manage.observedLayer;
+      draft.manage.catalogChanged = false;
+    }
   });
 }
 
 export function fillMonitor(monitor: Monitor) {
   closeMonitorForm();
+  holdCatalogBase();
   update((draft) => {
     Object.assign(draft.manage.draft, {
       monitorEditing: monitor.id || "",
@@ -378,6 +496,7 @@ export function fillMonitor(monitor: Monitor) {
 
 export async function tryMonitor(values?: MonitorFormValues) {
   if (state.manage.trying) return;
+  const op = captureSessionOp();
   update((draft) => {
     draft.manage.trying = true;
     draft.manage.tried = null;
@@ -385,8 +504,11 @@ export async function tryMonitor(values?: MonitorFormValues) {
   try {
     const result = await api("/v1/operator/monitors/try", {
       method: "POST",
+      token: op.token,
       body: values ? monitorCheckBody(values) : monitorDraftBody(),
     });
+    if (!stillCurrent(op)) return;
+    if (authFailed(op, result.status, result.data.error)) return;
     update((draft) => {
       draft.manage.tried = result.ok
         ? [
@@ -398,10 +520,15 @@ export async function tryMonitor(values?: MonitorFormValues) {
         : ["bad", explain((result.data && result.data.error) || "The check was not tried.")];
     });
   } catch {
+    if (!stillCurrent(op)) return;
     update((draft) => {
-      draft.manage.tried = ["bad", "The server could not be reached. The check was not tried."];
+      draft.manage.tried = [
+        "bad",
+        "The server could not be reached. The check may still have run.",
+      ];
     });
   }
+  if (!stillCurrent(op)) return;
   update((draft) => {
     draft.manage.trying = false;
   });
@@ -446,6 +573,7 @@ export function saveMonitor(existing: boolean) {
 
 export function editRoute(project: Project, route: AlertRoute) {
   const recipients = Array.isArray(route.emailRecipients) ? route.emailRecipients : [];
+  holdCatalogBase();
   update((draft) => {
     Object.assign(draft.manage.draft, {
       routeProject: project.id,

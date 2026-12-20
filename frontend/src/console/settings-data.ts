@@ -6,13 +6,29 @@ import {
   fetchInstallation,
   fetchOnboarding,
   fetchRevisions,
+  OperatorAuthError,
   OperatorReadError,
 } from "../query/fetchers";
 import { queryClient } from "../query/client";
 import { operatorKeys } from "../query/keys";
 import * as L from "../model/model";
 import { currentGeneration, currentSession, state, update } from "./operator";
+import { captureSessionOp, sessionOpCurrent } from "./session-op";
 import { mark } from "./evidence";
+import { signOut } from "./store";
+
+function expireIfUnauthorized(error: unknown) {
+  if (!(error instanceof OperatorAuthError)) return false;
+  if (error.status === 401) {
+    signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
+    return true;
+  }
+  if (error.code === "not_configured") {
+    signOut("No operator or read token is configured on this server.");
+    return true;
+  }
+  return false;
+}
 
 function stillCurrent(generation: number, session: string) {
   return generation === currentGeneration() && session === currentSession();
@@ -40,27 +56,28 @@ export function alertProjects() {
      what is held and marks it, so a route is never shown as absent because
      a request failed. */
 export async function loadManage() {
+  const op = captureSessionOp();
   const generation = currentGeneration();
   const session = currentSession();
   try {
     const [catalog, revisions, credentials] = await Promise.all([
       queryClient.fetchQuery({
         queryKey: operatorKeys.catalog(session),
-        queryFn: ({ signal }) => fetchCatalog(state.token, signal),
+        queryFn: ({ signal }) => fetchCatalog(op.token, signal),
         staleTime: 0,
       }),
       queryClient.fetchQuery({
         queryKey: operatorKeys.revisions(session),
-        queryFn: ({ signal }) => fetchRevisions(state.token, signal),
+        queryFn: ({ signal }) => fetchRevisions(op.token, signal),
         staleTime: 0,
       }),
       queryClient.fetchQuery({
         queryKey: operatorKeys.credentials(session),
-        queryFn: ({ signal }) => fetchCredentials(state.token, signal),
+        queryFn: ({ signal }) => fetchCredentials(op.token, signal),
         staleTime: 0,
       }),
     ]);
-    if (!stillCurrent(generation, session)) return;
+    if (!stillCurrent(generation, session) || !sessionOpCurrent(op)) return;
     /* A server that has not saved a catalog yet answers with no revision.
          That is a read that succeeded. A saved document without its
          collections is not an empty catalog. */
@@ -78,15 +95,26 @@ export async function loadManage() {
       });
     } else {
       mark("catalog", true);
+      const latest = typeof catalog.revision === "number" ? catalog.revision : null;
       update((draft) => {
-        draft.manage.revision = typeof catalog.revision === "number" ? catalog.revision : null;
+        draft.manage.observedRevision = latest;
+        draft.manage.observedLayer = layer;
         draft.manage.error = "";
-        /* An open form keeps the operator's unsaved draft. The catalog
-           revision still updates so a later save can detect a conflict. */
-        if (!draft.manage.dirty && !draft.settingsFormOpen && !draft.manage.editingRoute) {
+        const holding =
+          draft.manage.dirty || draft.settingsFormOpen || Boolean(draft.manage.editingRoute);
+        /* An open or dirty form keeps its base revision. Polling may
+           observe a newer catalog, but it must not advance the revision
+           the pending write will send. */
+        if (!holding) {
+          draft.manage.revision = latest;
+          draft.manage.baseRevision = latest;
           draft.manage.layer = layer;
-        } else if (!draft.manage.layer) {
-          draft.manage.layer = layer;
+          draft.manage.catalogChanged = false;
+        } else {
+          if (draft.manage.baseRevision == null) draft.manage.baseRevision = draft.manage.revision;
+          if (!draft.manage.layer) draft.manage.layer = layer;
+          draft.manage.catalogChanged =
+            draft.manage.baseRevision !== latest || draft.manage.revision !== latest;
         }
         draft.manage.revisions = revisions.revisions;
         draft.manage.credentialsKnown = true;
@@ -101,7 +129,8 @@ export async function loadManage() {
       });
     }
   } catch (error) {
-    if (!stillCurrent(generation, session)) return;
+    if (!stillCurrent(generation, session) || !sessionOpCurrent(op)) return;
+    if (expireIfUnauthorized(error)) return;
     mark("catalog", false);
     update((draft) => {
       draft.manage.credentialsKnown = false;
@@ -116,6 +145,7 @@ export async function loadAlertReadiness() {
   if (!state.token || !state.operator || state.readinessLoading) return;
   const projects = alertProjects();
   if (projects.length === 0) return;
+  const op = captureSessionOp();
   const generation = currentGeneration();
   const session = currentSession();
   update((draft) => {
@@ -131,19 +161,20 @@ export async function loadAlertReadiness() {
     while (queue.length) {
       const project = queue.shift();
       if (!project) break;
-      if (!stillCurrent(generation, session)) return;
+      if (!stillCurrent(generation, session) || !sessionOpCurrent(op)) return;
       const slot = state.readiness[project.id] || { evidence: L.emptyEvidence(), data: null };
       let onboarding = null;
       try {
         onboarding = await queryClient.fetchQuery({
           queryKey: operatorKeys.onboarding(session, project.id),
-          queryFn: ({ signal }) => fetchOnboarding(state.token, project.id, signal),
+          queryFn: ({ signal }) => fetchOnboarding(op.token, project.id, signal),
           staleTime: 0,
         });
-      } catch {
+      } catch (error) {
+        if (expireIfUnauthorized(error)) return;
         /* A failed project read keeps the last known onboarding evidence. */
       }
-      if (!stillCurrent(generation, session)) return;
+      if (!stillCurrent(generation, session) || !sessionOpCurrent(op)) return;
       const ok = Boolean(onboarding);
       update((draft) => {
         draft.readiness[project.id] = {
@@ -156,7 +187,7 @@ export async function loadAlertReadiness() {
   try {
     await Promise.all([worker(), worker(), worker(), worker()]);
   } finally {
-    if (stillCurrent(generation, session)) {
+    if (stillCurrent(generation, session) && sessionOpCurrent(op)) {
       update((draft) => {
         draft.readinessLoading = false;
       });
@@ -166,6 +197,7 @@ export async function loadAlertReadiness() {
 
 export async function loadInstallation() {
   if (!state.token || !state.operator || state.installationLoading) return;
+  const op = captureSessionOp();
   const generation = currentGeneration();
   const session = currentSession();
   update((draft) => {
@@ -174,23 +206,27 @@ export async function loadInstallation() {
   try {
     const installation = await queryClient.fetchQuery({
       queryKey: operatorKeys.installation(session),
-      queryFn: ({ signal }) => fetchInstallation(state.token, signal),
+      queryFn: ({ signal }) => fetchInstallation(op.token, signal),
       staleTime: 0,
     });
-    if (!stillCurrent(generation, session)) return;
+    if (!stillCurrent(generation, session) || !sessionOpCurrent(op)) return;
     mark("installation", true);
     update((draft) => {
       draft.installation = installation;
       draft.installationError = "";
     });
   } catch (error) {
-    if (!stillCurrent(generation, session)) return;
+    if (!stillCurrent(generation, session) || !sessionOpCurrent(op)) return;
+    if (expireIfUnauthorized(error)) return;
     mark("installation", false);
     update((draft) => {
-      draft.installationError = error instanceof OperatorReadError ? error.code : "unavailable";
+      draft.installationError =
+        error instanceof OperatorReadError || error instanceof OperatorAuthError
+          ? error.code
+          : "unavailable";
     });
   }
-  if (!stillCurrent(generation, session)) return;
+  if (!stillCurrent(generation, session) || !sessionOpCurrent(op)) return;
   update((draft) => {
     draft.installationLoading = false;
   });

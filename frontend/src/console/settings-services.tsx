@@ -3,7 +3,13 @@ import * as L from "../model/model";
 import { duration, countPhrase, kindLabel, tableCells, table, fieldValue } from "../ui/core";
 import { card, status } from "./pieces";
 import { askConfirm, projectName, state, update } from "./store";
-import { closeMonitorForm, fillMonitor, manageChange, monitorPaused } from "./settings-actions";
+import {
+  closeMonitorForm,
+  fillMonitor,
+  holdCatalogBase,
+  manageChange,
+  monitorPaused,
+} from "./settings-actions";
 import { catalogGate, catalogStale, manageNote, monitorForm } from "./settings-fields";
 
 export function servicesCard() {
@@ -257,6 +263,7 @@ export function servicesCard() {
           disabled={state.settingsFormOpen}
           onClick={() => {
             closeMonitorForm();
+            holdCatalogBase();
             update((draft) => {
               draft.settingsFormOpen = true;
               draft.focusReturn = "manage:monitorName";

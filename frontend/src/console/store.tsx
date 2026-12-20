@@ -29,6 +29,7 @@ import {
 import { freshEvidence, freshManage } from "./operator-state";
 import { mark } from "./evidence";
 import { loadAlertReadiness, loadInstallation, loadManage } from "./settings-data";
+import { captureSessionOp, sessionOpCurrent, type SessionOp } from "./session-op";
 import type {
   Delivery,
   FailedAlert,
@@ -53,11 +54,37 @@ function clearMessageTimer() {
 function stillCurrent(generation: number, session: string) {
   return generation === currentGeneration() && session === currentSession();
 }
+
+function opCurrent(op: SessionOp) {
+  return sessionOpCurrent(op);
+}
+
+function expireSession(op: SessionOp, status: number, error: unknown) {
+  if (!opCurrent(op)) return true;
+  if (status === 401) {
+    signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
+    return true;
+  }
+  if (status === 503 && error === "not_configured") {
+    signOut("No operator or read token is configured on this server.");
+    return true;
+  }
+  return false;
+}
 export const view = "operator";
 
 export function beginSession() {
   openSession();
   resetOperatorQueries();
+  update((draft) => {
+    draft.busy = false;
+    draft.acting = false;
+    draft.installationLoading = false;
+    draft.readinessLoading = false;
+    draft.systemLoading = false;
+    draft.test.sending = false;
+    draft.manage.trying = false;
+  });
 }
 
 export function bootFailed(text: string) {
@@ -431,6 +458,7 @@ export async function refresh(withDaily?: boolean) {
   });
   const generation = currentGeneration();
   const sessionId = currentSession();
+  const token = state.token;
   try {
     const wantDaily = withDaily || state.refreshes % DAILY_EVERY === 0;
     let held: Overview | null = null;
@@ -438,7 +466,7 @@ export async function refresh(withDaily?: boolean) {
       await queryClient.invalidateQueries({ queryKey: ["operator", sessionId] });
       held = (await queryClient.fetchQuery({
         queryKey: operatorKeys.overview(sessionId, Boolean(wantDaily)),
-        queryFn: ({ signal }) => fetchOverview(state.token, Boolean(wantDaily), signal),
+        queryFn: ({ signal }) => fetchOverview(token, Boolean(wantDaily), signal),
         staleTime: 0,
       })) as Overview;
     } catch (error) {
@@ -480,7 +508,7 @@ export async function refresh(withDaily?: boolean) {
         readQuery(
           "incidents",
           operatorKeys.incidents(currentSession(), "open"),
-          (signal) => fetchIncidents(state.token, "open", 100, signal),
+          (signal) => fetchIncidents(token, "open", 100, signal),
           (data) => {
             update((draft) => {
               draft.openIncidents = data.incidents as Incident[];
@@ -491,7 +519,7 @@ export async function refresh(withDaily?: boolean) {
         readQuery(
           "closed",
           operatorKeys.incidents(currentSession(), "closed"),
-          (signal) => fetchIncidents(state.token, "closed", CLOSED_LIMIT, signal),
+          (signal) => fetchIncidents(token, "closed", CLOSED_LIMIT, signal),
           (data) => {
             update((draft) => {
               draft.closedIncidents = data.incidents as Incident[];
@@ -502,7 +530,7 @@ export async function refresh(withDaily?: boolean) {
         readQuery(
           "failed",
           operatorKeys.failed(currentSession(), false),
-          (signal) => fetchFailed(state.token, false, signal),
+          (signal) => fetchFailed(token, false, signal),
           (data) => {
             update((draft) => {
               draft.failed = data.alerts as FailedAlert[];
@@ -513,7 +541,7 @@ export async function refresh(withDaily?: boolean) {
         readQuery(
           "dismissed",
           operatorKeys.failed(currentSession(), true),
-          (signal) => fetchFailed(state.token, true, signal),
+          (signal) => fetchFailed(token, true, signal),
           (data) => {
             update((draft) => {
               draft.dismissed = data.alerts as FailedAlert[];
@@ -523,7 +551,7 @@ export async function refresh(withDaily?: boolean) {
         readQuery(
           "deliveries",
           operatorKeys.deliveries(currentSession()),
-          (signal) => fetchDeliveries(state.token, signal),
+          (signal) => fetchDeliveries(token, signal),
           (data) => {
             update((draft) => {
               draft.deliveries = data.deliveries as Delivery[];
@@ -546,7 +574,16 @@ export async function refresh(withDaily?: boolean) {
       if (state.tab === "system") await loadSystem(true);
     }
     if (withDaily) Object.keys(state.expanded).forEach((id) => loadDetail(id));
-  } catch {
+  } catch (error) {
+    if (generation !== currentGeneration()) return;
+    if (error instanceof OperatorAuthError && error.status === 401) {
+      signOut("That token was not accepted. Paste OPERATOR_TOKEN or STATUS_READ_TOKEN again.");
+      return;
+    }
+    if (error instanceof OperatorAuthError && error.code === "not_configured") {
+      signOut("No operator or read token is configured on this server.");
+      return;
+    }
     if (!state.overview) bootFailed("The server could not be reached.");
     else markAllFailed();
   } finally {
@@ -576,24 +613,23 @@ export async function loadDetail(id: string, before?: number) {
         : { error: "The history could not be loaded." };
     });
   };
+  const op = captureSessionOp();
   try {
-    const generation = currentGeneration();
-    const sessionId = currentSession();
     const [uptime, history] = await Promise.all([
       older
         ? null
         : queryClient.fetchQuery({
-            queryKey: operatorKeys.uptime(sessionId, id),
-            queryFn: ({ signal }) => fetchUptime(state.token, id, signal),
+            queryKey: operatorKeys.uptime(op.session, id),
+            queryFn: ({ signal }) => fetchUptime(op.token, id, signal),
             staleTime: 0,
           }),
       queryClient.fetchQuery({
-        queryKey: operatorKeys.history(sessionId, id, before),
-        queryFn: ({ signal }) => fetchHistory(state.token, id, before, signal),
+        queryKey: operatorKeys.history(op.session, id, before),
+        queryFn: ({ signal }) => fetchHistory(op.token, id, before, signal),
         staleTime: 0,
       }),
     ]);
-    if (generation !== currentGeneration()) return;
+    if (!opCurrent(op)) return;
     if (history && (older || uptime)) {
       update((draft) => {
         const previous = draft.detail[id] || {};
@@ -606,7 +642,12 @@ export async function loadDetail(id: string, before?: number) {
         };
       });
     } else failed();
-  } catch {
+  } catch (error) {
+    if (!opCurrent(op)) return;
+    if (error instanceof OperatorAuthError) {
+      expireSession(op, error.status, error.code);
+      return;
+    }
     failed();
   }
 }
@@ -615,36 +656,45 @@ export async function loadDetail(id: string, before?: number) {
      while the other is current. */
 export async function loadSystem(_quiet?: boolean) {
   if (!state.token || !state.operator || state.systemLoading) return;
+  const op = captureSessionOp();
   const generation = currentGeneration();
   const session = currentSession();
   update((draft) => {
     draft.systemLoading = true;
   });
-  await Promise.all([
-    readQuery(
-      "transports",
-      operatorKeys.transports(session),
-      (signal) => fetchTransports(state.token, signal),
-      (data) => {
-        if (!stillCurrent(generation, session)) return;
-        update((draft) => {
-          draft.system.transports = data;
-        });
-      },
-    ),
-    readQuery(
-      "diagnostics",
-      operatorKeys.diagnostics(session),
-      (signal) => fetchDiagnostics(state.token, signal),
-      (data) => {
-        if (!stillCurrent(generation, session)) return;
-        update((draft) => {
-          draft.system.diagnostics = data;
-        });
-      },
-    ),
-  ]);
-  if (!stillCurrent(generation, session)) return;
+  try {
+    await Promise.all([
+      readQuery(
+        "transports",
+        operatorKeys.transports(session),
+        (signal) => fetchTransports(op.token, signal),
+        (data) => {
+          if (!stillCurrent(generation, session)) return;
+          update((draft) => {
+            draft.system.transports = data;
+          });
+        },
+      ),
+      readQuery(
+        "diagnostics",
+        operatorKeys.diagnostics(session),
+        (signal) => fetchDiagnostics(op.token, signal),
+        (data) => {
+          if (!stillCurrent(generation, session)) return;
+          update((draft) => {
+            draft.system.diagnostics = data;
+          });
+        },
+      ),
+    ]);
+  } catch (error) {
+    if (!opCurrent(op)) return;
+    if (error instanceof OperatorAuthError) {
+      expireSession(op, error.status, error.code);
+      return;
+    }
+  }
+  if (!stillCurrent(generation, session) || !opCurrent(op)) return;
   update((draft) => {
     draft.systemLoading = false;
   });
@@ -688,19 +738,18 @@ export function monitorName(id?: string) {
 
 export async function act(label: string, done: string, path: string, body?: unknown) {
   if (state.acting) return false;
+  const op = captureSessionOp();
   update((draft) => {
     draft.acting = true;
     draft.message = null;
   });
   let ok = false;
   try {
-    const result = await api(path, { method: "POST", body });
+    const result = await api(path, { method: "POST", body, token: op.token });
+    if (!opCurrent(op)) return false;
     ok = result.ok;
-    if (result.status === 401) {
-      update((draft) => {
-        draft.message = ["bad", label + " needs the operator token."];
-      });
-    } else if (result.ok) {
+    if (expireSession(op, result.status, result.data.error)) return false;
+    if (result.ok) {
       update((draft) => {
         draft.message = ["ok", done];
         if (path.indexOf("/ack") !== -1) {
@@ -718,14 +767,21 @@ export async function act(label: string, done: string, path: string, body?: unkn
       });
     }
   } catch {
+    if (!opCurrent(op)) return false;
     update((draft) => {
-      draft.message = ["bad", label + " failed: the server could not be reached."];
+      draft.message = [
+        "bad",
+        label +
+          " failed: the server could not be reached. The action may already have been applied.",
+      ];
     });
   }
+  if (!opCurrent(op)) return false;
   const shown = state.message;
   clearMessageTimer();
   messageTimer = setTimeout(() => {
     messageTimer = null;
+    if (!opCurrent(op)) return;
     if (state.message === shown) {
       update((draft) => {
         draft.message = null;
@@ -735,9 +791,11 @@ export async function act(label: string, done: string, path: string, body?: unkn
   try {
     await refresh(false);
   } finally {
-    update((draft) => {
-      draft.acting = false;
-    });
+    if (opCurrent(op)) {
+      update((draft) => {
+        draft.acting = false;
+      });
+    }
   }
   return ok;
 }
@@ -767,6 +825,7 @@ export function testOutcome(id: unknown, delivery: unknown): [string, string] {
 
 export async function sendTest() {
   if (state.test.sending) return;
+  const op = captureSessionOp();
   update((draft) => {
     draft.test.result = null;
     draft.test.sending = true;
@@ -774,8 +833,11 @@ export async function sendTest() {
   try {
     const result = await api("/v1/diagnostics/test-alert", {
       method: "POST",
+      token: op.token,
       body: { projectId: state.test.projectId, transport: state.test.transport },
     });
+    if (!opCurrent(op)) return;
+    if (expireSession(op, result.status, result.data.error)) return;
     if (result.status === 202) {
       update((draft) => {
         draft.test.result = testOutcome(result.data.alertId, result.data.deliveryState);
@@ -799,10 +861,15 @@ export async function sendTest() {
       });
     }
   } catch {
+    if (!opCurrent(op)) return;
     update((draft) => {
-      draft.test.result = ["bad", "The server could not be reached. No test alert was sent."];
+      draft.test.result = [
+        "bad",
+        "The server could not be reached. The test alert may already have been stored.",
+      ];
     });
   }
+  if (!opCurrent(op)) return;
   update((draft) => {
     draft.test.sending = false;
   });

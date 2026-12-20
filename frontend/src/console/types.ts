@@ -173,9 +173,22 @@ export type CatalogLayer = {
   removedMonitors?: Array<{ id?: string; name?: string }>;
 };
 
+export type CatalogConflict = {
+  path: string;
+  body: Record<string, unknown>;
+  done: string;
+  expectedRevision: number | null;
+  observedRevision: number | null;
+};
+
 export type ManageState = {
   revision: number | null;
+  baseRevision: number | null;
+  observedRevision: number | null;
   layer: CatalogLayer | null;
+  observedLayer: CatalogLayer | null;
+  catalogChanged: boolean;
+  conflict: CatalogConflict | null;
   revisions: JsonObject[];
   credentials: Array<{
     id?: string;

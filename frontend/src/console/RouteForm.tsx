@@ -45,6 +45,10 @@ export function RouteForm({
     update((draft) => {
       draft.manage.editingRoute = "";
       draft.manage.dirty = false;
+      draft.manage.baseRevision = draft.manage.observedRevision ?? draft.manage.revision;
+      draft.manage.revision = draft.manage.baseRevision;
+      if (draft.manage.observedLayer) draft.manage.layer = draft.manage.observedLayer;
+      draft.manage.catalogChanged = false;
       draft.focusReturn = "route:" + project.id;
     });
   };

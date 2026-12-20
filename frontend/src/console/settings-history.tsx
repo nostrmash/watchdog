@@ -42,7 +42,7 @@ export function historyCard() {
                 ) : (
                   "\u2014"
                 ),
-                row.id === state.manage.revision ? (
+                row.id === (state.manage.observedRevision ?? state.manage.revision) ? (
                   status("ok", "Current")
                 ) : (
                   <button
