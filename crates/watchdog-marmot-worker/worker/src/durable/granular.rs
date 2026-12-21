@@ -1574,6 +1574,9 @@ pub(super) fn activation_marker(row: &Row) -> Result<&'static str> {
 }
 
 fn staged_plan(store: &mut Store<'_>, row: &Row, next: u64) -> Result<StagePlan> {
+    if !table_exists(store.sql)? {
+        return Err("staging generation is incomplete".into());
+    }
     let (revision, bytes) = store
         .raw("stage", ACCOUNT, HEAD_LIMIT + 542)?
         .ok_or("staging generation is incomplete")?;

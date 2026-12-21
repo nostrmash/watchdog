@@ -46,3 +46,4 @@ export default {
     }
   },
 };
+/* global Response -- Provided by the isolated Cloudflare Worker runtime. */
