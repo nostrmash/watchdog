@@ -241,7 +241,9 @@ impl AccountSql {
         let mut callback = || action().map_err(|error| JsValue::from_str(&error));
         let closure = ScopedClosure::<dyn FnMut() -> std::result::Result<(), JsValue>>::borrow_mut_assert_unwind_safe(&mut callback);
         method.call1(&self.raw_storage, closure.as_ref())
-            .map_err(|error| error.as_string().unwrap_or_else(|| "SQLite transaction failed".into()))?;
+            .map_err(|error| error.as_string().or_else(|| {
+                js_sys::Reflect::get(&error, &JsValue::from_str("message")).ok()?.as_string()
+            }).unwrap_or_else(|| "SQLite transaction failed".into()))?;
         Ok(())
     }
 }
@@ -280,6 +282,15 @@ impl DurableObject for MarmotSender {
             None,
         )
         .expect("create marmot_history_bucket");
+        // An unavailable telemetry sidecar must not prevent account reads.
+        let _ = sql.exec(
+            "CREATE TABLE IF NOT EXISTS marmot_write_observation (
+                id TEXT PRIMARY KEY,
+                revision INTEGER NOT NULL,
+                committed_at_ms INTEGER NOT NULL
+            )",
+            None,
+        );
         let storage_key = env
             .secret("MARMOT_STORAGE_KEY")
             .ok()
@@ -590,6 +601,14 @@ async fn execute(
     })
 }
 
+fn observed_write_ms(sql: &AccountSql, revision: i64) -> Option<i64> {
+    let row = sql.exec(
+        "SELECT committed_at_ms FROM marmot_write_observation WHERE id = ? AND revision = ?",
+        vec![ACCOUNT.into(), revision.into()],
+    ).ok()?.raw().next()?.ok()?;
+    sql_i64(row.first()?).ok()
+}
+
 fn storage_capacity(sql: &AccountSql, session: &Session, row: Option<&Row>) -> std::result::Result<Value, String> {
     // A single query visits at most 256 compact buckets in operator diagnostics.
     // Counts are advisory. Operation lookups still authenticate the bucket and record.
@@ -617,6 +636,15 @@ fn storage_capacity(sql: &AccountSql, session: &Session, row: Option<&Row>) -> s
     }
     output.insert("warnings".into(), json!(warnings));
     output.insert("retiredOperations".into(), json!(count_operations(sql)?));
+    let sampled_at_ms = marmot_worker_runtime::clock::unix_ms();
+    output.insert("sampledAtMs".into(), json!(sampled_at_ms));
+    output.insert("sqliteDatabaseBytes".into(), json!(sql.database_size()));
+    output.insert("lastAuthoritativeWriteAtMs".into(), json!(match row {
+        Some(row) => observed_write_ms(sql, row.revision),
+        None => None,
+    }));
+    output.insert("publicationDebt".into(), json!(session.storage().publication_debt(sampled_at_ms)
+        .map_err(|error| error.to_string())?));
     Ok(Value::Object(output))
 }
 
@@ -1348,7 +1376,8 @@ fn commit_account(
         .map(|stone| stamp_tombstone(stone, &storage_key, project, &account, next, &writer))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
-    sql.transaction(|| {
+    let mut sealed_candidate_bytes = None;
+    let result = sql.transaction(|| {
         // The snapshot and index advance in one transaction. An exception from
         // this callback rolls back both, including writes made before a lost CAS.
         if fault == Some("before_index_insert") {
@@ -1363,13 +1392,46 @@ fn commit_account(
         manifest.writer = writer.clone();
         session.storage().set_history_manifest(manifest).map_err(|error| error.to_string())?;
         let sealed = session.seal(&storage_key, project).map_err(|error| error.to_string())?;
+        sealed_candidate_bytes = Some(sealed.len());
         let expected = if fault == Some("lose_history_cas") { expected.map(|value| value + 1) } else { expected };
         store(sql, expected, next, &writer, &account, &floors, &sealed)
-    })?;
+    });
+    if let Err(error) = &result {
+        if let Some(kind) = capacity_failure_kind(error) {
+            console_warn!("{}", json!({
+                "event": "marmot_capacity_write_failure",
+                "kind": kind,
+                "project": project,
+                "expectedCommittedRevision": expected,
+                "sealedCandidateBytes": sealed_candidate_bytes,
+            }));
+        }
+    }
+    result?;
+    // Best-effort sidecar after successful commit. A missing stamp at the
+    // committed revision is reported as unknown, including after process loss.
+    let _ = sql.exec(
+        "INSERT INTO marmot_write_observation (id, revision, committed_at_ms) VALUES (?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, committed_at_ms = excluded.committed_at_ms
+         WHERE excluded.revision > marmot_write_observation.revision",
+        vec![ACCOUNT.into(), (next as i64).into(), (marmot_worker_runtime::clock::unix_ms() as i64).into()],
+    );
     for hook in session.take_commit_hooks() {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook));
     }
     Ok(())
+}
+
+// Keep existing operator responses and admission semantics. This is diagnostic
+// classification after the transaction callback has rolled back.
+fn capacity_failure_kind(error: &str) -> Option<&'static str> {
+    if error.contains("SQLITE_FULL") || error.contains("database or disk is full") {
+        Some("sqlite_full")
+    } else if error.contains("capacity exhausted") {
+        Some("application_capacity")
+    } else {
+        None
+    }
 }
 
 struct PushWork {

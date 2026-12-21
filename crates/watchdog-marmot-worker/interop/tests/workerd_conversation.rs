@@ -818,6 +818,13 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
     assert_eq!(full_journal["targetJournal"]["used"], 64);
     assert!(full_journal["warnings"].as_array().unwrap().iter().any(|item| item == "targetJournal"));
 
+    assert_eq!(full_journal["publicationDebt"]["unresolvedBytes"], 0);
+    assert!(full_journal["publicationDebt"]["oldestUnresolvedAgeMs"].is_null());
+    let last_write = full_journal["lastAuthoritativeWriteAtMs"].as_u64().unwrap();
+    assert!(last_write <= full_journal["sampledAtMs"].as_u64().unwrap());
+    assert!(full_journal["sqliteDatabaseBytes"].as_u64().unwrap() >=
+        full_journal["sealedSnapshotBytes"]["used"].as_u64().unwrap());
+
     let accepted_id = delivered["messageEventId"].clone();
     for fault in [
         "before_index_insert",
@@ -847,6 +854,9 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
             "absent",
         );
     }
+    let after_failed_writes = capacity_sample(sender, "failed-writes-keep-committed-reading");
+    assert_eq!(after_failed_writes["lastAuthoritativeWriteAtMs"], last_write);
+    assert_eq!(after_failed_writes["sealedSnapshotBytes"], full_journal["sealedSnapshotBytes"]);
     let revision = post_to(sender, json!({"op": "status"}))["revision"]
         .as_u64()
         .unwrap();
