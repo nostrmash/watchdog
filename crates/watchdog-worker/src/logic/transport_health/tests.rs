@@ -1180,7 +1180,8 @@ fn capacity_trends_wait_for_recent_comparable_days() {
     assert!(stale["forecast"].is_null());
     let now = 31 * DAY_MS + 1;
     current["storageFormat"] = serde_json::json!("granular_publications_v2_history");
-    current["storageCapacity"]["granularProtocolSealedBytes"] = serde_json::json!({"used": 1200, "limit": 3000});
+    current["storageCapacity"]["granularProtocolSealedBytes"] =
+        serde_json::json!({"used": 1200, "limit": 3000});
     current["storageCapacity"]["activeGeneration"] = serde_json::json!(1);
     let (same_day, switched) = capacity_trend(&current, &daily, now);
     assert_eq!(same_day.len(), 31);

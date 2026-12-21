@@ -314,7 +314,9 @@ const CAPACITY_FORECAST_DAYS: usize = 28;
 /// projection. A new format, generation, or metric envelope starts a series.
 fn capacity_trend(authority: &Value, previous: &Value, now: i64) -> (Vec<Value>, Value) {
     let metric = &authority["storageCapacity"];
-    let format = authority["storageFormat"].as_str().unwrap_or("legacy_monolithic");
+    let format = authority["storageFormat"]
+        .as_str()
+        .unwrap_or("legacy_monolithic");
     let primary = if format.starts_with("granular_publications") {
         "granularProtocolSealedBytes"
     } else {
@@ -322,13 +324,27 @@ fn capacity_trend(authority: &Value, previous: &Value, now: i64) -> (Vec<Value>,
     };
     let envelope = &metric[primary];
     let day = now.div_euclid(DAY_MS);
-    let mut days: Vec<_> = previous.as_array().into_iter().flatten()
-        .filter(|value| value["day"].as_i64().is_some_and(|date| (day - CAPACITY_RETENTION_DAYS + 1..=day).contains(&date)))
-        .rev().take(CAPACITY_RETENTION_DAYS as usize).cloned().collect();
+    let mut days: Vec<_> = previous
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|value| {
+            value["day"]
+                .as_i64()
+                .is_some_and(|date| (day - CAPACITY_RETENTION_DAYS + 1..=day).contains(&date))
+        })
+        .rev()
+        .take(CAPACITY_RETENTION_DAYS as usize)
+        .cloned()
+        .collect();
     days.reverse();
-    let fresh = authority["binding"] == "authenticated" && authority["storageIntegrity"] == true
-        && metric["sampledAtMs"].as_i64().is_some_and(|sample| sample.abs_diff(now) <= 180_000)
-        && metric["committedRevision"].is_u64() && envelope["used"].is_u64()
+    let fresh = authority["binding"] == "authenticated"
+        && authority["storageIntegrity"] == true
+        && metric["sampledAtMs"]
+            .as_i64()
+            .is_some_and(|sample| sample.abs_diff(now) <= 180_000)
+        && metric["committedRevision"].is_u64()
+        && envelope["used"].is_u64()
         && envelope["limit"].as_u64().is_some_and(|limit| limit > 0);
     if fresh {
         let reading = json!({
@@ -347,7 +363,8 @@ fn capacity_trend(authority: &Value, previous: &Value, now: i64) -> (Vec<Value>,
         });
         if days.last().is_some_and(|last| last["day"] == day) {
             let last = days.last_mut().expect("daily sample");
-            if last["format"] != reading["format"] || last["generation"] != reading["generation"]
+            if last["format"] != reading["format"]
+                || last["generation"] != reading["generation"]
                 || last["protocolOrAccount"]["limit"] != reading["protocolOrAccount"]["limit"]
             {
                 *last = reading;
@@ -359,7 +376,8 @@ fn capacity_trend(authority: &Value, previous: &Value, now: i64) -> (Vec<Value>,
     let mut comparable = Vec::new();
     if let Some(newest) = days.last().filter(|last| fresh && last["day"] == day) {
         for (offset, point) in days.iter().rev().enumerate() {
-            if point["day"] != day - offset as i64 || point["format"] != newest["format"]
+            if point["day"] != day - offset as i64
+                || point["format"] != newest["format"]
                 || point["generation"] != newest["generation"]
                 || point["protocolOrAccount"]["limit"] != newest["protocolOrAccount"]["limit"]
             {
@@ -372,24 +390,25 @@ fn capacity_trend(authority: &Value, previous: &Value, now: i64) -> (Vec<Value>,
             }
         }
     }
-    let forecast = if comparable.len() >= CAPACITY_FORECAST_DAYS {
-        let median = |slice: &[u64]| {
-            let mut values = slice.to_vec();
-            values.sort_unstable();
-            values[3]
-        };
-        let latest = median(&comparable[..7]);
-        let earliest = median(&comparable[comparable.len() - 7..]);
-        let bytes_per_day = (latest as f64 - earliest as f64) / (comparable.len() - 7) as f64;
-        (bytes_per_day > 0.0).then(|| json!({
+    let forecast =
+        if comparable.len() >= CAPACITY_FORECAST_DAYS {
+            let median = |slice: &[u64]| {
+                let mut values = slice.to_vec();
+                values.sort_unstable();
+                values[3]
+            };
+            let latest = median(&comparable[..7]);
+            let earliest = median(&comparable[comparable.len() - 7..]);
+            let bytes_per_day = (latest as f64 - earliest as f64) / (comparable.len() - 7) as f64;
+            (bytes_per_day > 0.0).then(|| json!({
             "metric": primary, "bytesPerDay": bytes_per_day,
             "estimatedDaysToLimit": envelope["limit"].as_u64().unwrap_or(0)
                 .saturating_sub(envelope["used"].as_u64().unwrap_or(0)) as f64 / bytes_per_day,
             "method": "seven_day_endpoint_medians",
         }))
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     let summary = json!({
         "observationDays": days.len(), "consecutiveComparableDays": comparable.len(),
         "fresh": fresh, "latestDay": days.last().map(|last| &last["day"]), "forecast": forecast,
