@@ -36,7 +36,7 @@ impl MarmotSender {
             }
             let events = self.fetch_all(&pull).await;
             if pull.purpose == "establish" {
-                return self.establish_pulled(storage_key, &project, pull, events).await;
+                return self.establish_pulled(storage_key, &project, pull, events, legacy_fixture).await;
             }
             return Response::error("pull purpose is not recognized", 400);
         }
@@ -127,7 +127,7 @@ impl MarmotSender {
 
     /// Creates the conversation from the pulled key packages, then publishes
     /// its welcomes.
-    async fn establish_pulled(&self, storage_key: [u8; 32], project: &str, pull: Pull, events: Vec<Value>) -> Result<Response> {
+    async fn establish_pulled(&self, storage_key: [u8; 32], project: &str, pull: Pull, events: Vec<Value>, legacy_fixture: bool) -> Result<Response> {
         let relays = pull.relays.clone();
         let operation_id = pull.operation_id.clone();
         let sql = self.sql.clone();
@@ -150,7 +150,17 @@ impl MarmotSender {
                 .await)
             })
             .await?;
-        let mut response = created.map_err(|error| Error::RustError(sanitize(&error)))?;
+        let mut response = match created {
+            Ok(response) => response,
+            Err(error) if error == granular::ELECTIVE_CAPACITY => {
+                if legacy_fixture {
+                    return Response::error(&error, 400);
+                }
+                let failure = GateFailure::at(Stage::PersistAdmission)(error).classified();
+                return failure_response(project, Some(&pull.operation_id), 400, failure);
+            }
+            Err(error) => return Err(Error::RustError(sanitize(&error))),
+        };
         if pull.fault.as_deref() == Some("before_welcome_publish") {
             return self.respond(storage_key, project, response).await;
         }

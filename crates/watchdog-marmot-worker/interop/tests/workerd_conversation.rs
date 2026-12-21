@@ -3195,10 +3195,11 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
         qualify_granular_multi_welcome(&worker_dir, &persist.0, &relay.url).await;
     }
     let rollback_reader = std::env::var_os("MARMOT_HISTORY_READER_WORKER").map(PathBuf::from);
+    let segmented_rollback = std::env::var_os("MARMOT_INTEROP_SEGMENTED_ROLLBACK").is_some();
     let mut received = event;
     let mut latest_operation = "phase2a-after";
     if rollback_reader.is_some() {
-        promote_adaptive_history(SENDER, None);
+        promote_adaptive_history_with_attempts(SENDER, None, segmented_rollback);
         let epoch = peer.epoch(&group_id).unwrap();
         let update = post(json!({"op":"self_update", "operationId":"history-floor-update", "groupIdHex":group}));
         let change = post(receipt("history-floor-update", &update["messageEventId"], "relay_accepted", ""));
@@ -3244,12 +3245,15 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     assert_eq!(phase2a_https(migration("stage")).0, 403);
     if rollback_reader.is_some() {
         assert_eq!(phase2a_https(json!({"op":"phase2a_history","text":"stage"})).0, 403);
+        if segmented_rollback {
+            assert_eq!(phase2a_https(json!({"op":"readiness"})).1["storageFormat"], "granular_publications_v3_attempts");
+        }
         let message = peer.send_chat(&group_id, "the rollback reader continues the current epoch").await.unwrap();
         let (code, following) = phase2a_https(json!({"op":"ingest","message":message}));
         assert_eq!(code, 200, "{following}");
         assert_eq!(following["chats"][0], "the rollback reader continues the current epoch");
         assert!(phase2a_https(json!({"op":"status"})).1["revision"].as_u64().unwrap() > revision.as_u64().unwrap());
-        println!("phase2b-distinct-reader-continued-current-state revision={revision}");
+        println!("phase2b-distinct-reader-continued-current-state revision={revision} segmented={segmented_rollback}");
     } else {
         println!("phase2a-compatible-reader-current-state revision={revision} activation=403");
     }
@@ -3289,11 +3293,41 @@ async fn long_lived_attempts_settle_without_a_single_receipt_blob() {
     let prepared = post_to(project, json!({"op":"send","operationId":"long-lived","groupIdHex":group,"text":"exact original"}));
     let event_id = prepared["messageEventId"].as_str().unwrap();
     let migrate = |step: &str| post_to(project, json!({"op":"phase2a_migration","text":step}));
+    let request = |first, amount| json!({"op":"phase2a_attempt_batch","operationId":"long-lived",
+        "message":{"eventId":event_id,"first":first,"amount":amount}});
+    if std::env::var_os("MARMOT_INTEROP_OVERSIZED_LEGACY_RECEIPT").is_some() {
+        assert!(!hosted, "the migration rejection check needs a cold local reopen");
+        let mut evidence = Value::Null;
+        for index in 0..18 {
+            evidence = post_to(project, request(index * 64, 64))["evidence"].clone();
+        }
+        assert!(evidence["plainEvidenceBytes"].as_u64().unwrap() > 512 * 1024);
+        let status = || post_to(project, json!({"op":"status"}));
+        let committed = status()["revision"].clone();
+        let stage = serde_json::to_vec(&json!({"op":"phase2a_migration","text":"stage"})).unwrap();
+        let rejection = post_raw(standalone_port(), project, &stage, true);
+        assert_eq!(rejection.0, 400, "{rejection:?}");
+        assert!(rejection.1.contains("receipt exceeds the supported granular envelope"), "{rejection:?}");
+        let worker = server.as_mut().unwrap();
+        stop_child(worker);
+        *worker = start_phase2a(&worker_dir, &persist.0, false);
+        guard.as_mut().unwrap().0 = worker.id();
+        assert_eq!(status()["revision"], committed);
+        let read = post_to(project, json!({"op":"publication","operationId":"long-lived"}));
+        assert_eq!(read["message"], prepared["message"]);
+        let settled = post_to(project, json!({"op":"phase2a_receipt","operationId":"long-lived","message":{
+            "eventId":event_id,"outcome":"relay_accepted","relay":relay,"attemptId":"attempt-000000000000000000000000","role":"message"}}));
+        assert_eq!(settled["phase"], "relay_accepted");
+        assert_eq!(settled["trace"]["protocolWrites"], 1, "legacy remains authoritative");
+        assert_eq!(peer.ingest(serde_json::from_value(read["message"].clone()).unwrap()).await.unwrap(), ["exact original"]);
+        println!("phase2b-oversized-legacy-migration-preflight {evidence}");
+        stop_child(worker);
+        std::mem::forget(guard);
+        return;
+    }
     assert_eq!(migrate("stage")["staged"], true);
     assert_eq!(migrate("promote")["format"], "granular");
     promote_adaptive_history_with_attempts(project, None, true);
-    let request = |first, amount| json!({"op":"phase2a_attempt_batch","operationId":"long-lived",
-        "message":{"eventId":event_id,"first":first,"amount":amount}});
     let mut report = Value::Null;
     let mut latencies = Vec::new();
     let start = Instant::now();
@@ -3584,7 +3618,7 @@ async fn adaptive_history_scales_and_fails_closed_in_workerd() {
         // Inspect only the stopped synthetic fixture. dbstat measures SQLite
         // pages and unused bytes, independently of the hosted size metric.
         let output = Command::new("python3").args(["-c", r#"
-import json, pathlib, sqlite3, sys
+import json, pathlib, sqlite3, sys, tempfile
 
 for path in pathlib.Path(sys.argv[1], 'v3', 'do').rglob('*.sqlite'):
     with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True) as db:
@@ -3596,6 +3630,23 @@ for path in pathlib.Path(sys.argv[1], 'v3', 'do').rglob('*.sqlite'):
             FROM marmot_granular GROUP BY family ORDER BY family''').fetchall()
         result['dbstat'] = db.execute('''SELECT name, pagetype, count(*), sum(payload),
             sum(unused), sum(pgsize) FROM dbstat GROUP BY name,pagetype ORDER BY name,pagetype''').fetchall()
+        # Compare a densely populated, separate synthetic copy. The row bytes
+        # are identical; its insertion order and table format are experimental.
+        with tempfile.TemporaryDirectory() as scratch:
+            with sqlite3.connect(pathlib.Path(scratch, 'rowid.sqlite')) as alternative:
+                alternative.execute('''CREATE TABLE granular (
+                    generation INTEGER NOT NULL, family TEXT NOT NULL, name TEXT NOT NULL,
+                    revision INTEGER NOT NULL, sealed BLOB NOT NULL,
+                    PRIMARY KEY (generation, family, name))''')
+                alternative.execute('ATTACH DATABASE ? AS fixture', (path.resolve().as_uri() + '?mode=ro',))
+                alternative.execute('''INSERT INTO granular SELECT generation, family, name, revision, sealed
+                    FROM fixture.marmot_granular ORDER BY generation, family, name''')
+                result['synthetic_rowid_copy'] = {
+                    key: alternative.execute(f'PRAGMA main.{key}').fetchone()[0]
+                    for key in ('page_size', 'page_count', 'freelist_count')}
+                result['synthetic_rowid_copy']['dbstat'] = alternative.execute('''SELECT name, pagetype,
+                    count(*), sum(payload), sum(unused), sum(pgsize) FROM dbstat
+                    GROUP BY name,pagetype ORDER BY name,pagetype''').fetchall()
         print(json.dumps(result, sort_keys=True))
         break
 else:

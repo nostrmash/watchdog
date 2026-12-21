@@ -739,6 +739,7 @@ jobs:
           qualify adaptive_history_scales_and_fails_closed_in_workerd
           qualify bounded_legacy_history_conversion_resumes_in_workerd
           qualify long_lived_attempts_settle_without_a_single_receipt_blob
+          MARMOT_INTEROP_OVERSIZED_LEGACY_RECEIPT=1 qualify long_lived_attempts_settle_without_a_single_receipt_blob
           qualify persistence_activation_is_fenced_and_default_disabled
           qualify alternate_admission_routes_cannot_bypass_settlement_reserve
           qualify autonomous_delivery_discovers_tokens_and_publishes_the_trigger

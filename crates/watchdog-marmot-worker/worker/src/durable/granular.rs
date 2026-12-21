@@ -1116,6 +1116,7 @@ pub(super) fn history_status(
 
 // Conservative local candidate bytes, anchored to the actual SQL size at
 // the transaction boundary. These reservations are not a physical quota.
+pub(super) const ELECTIVE_CAPACITY: &str = "granular elective admission capacity exhausted";
 const SHARED_PROGRESS_BYTES: u64 = 2 * (PROTOCOL_LIMIT as u64 + HEAD_LIMIT as u64);
 const SETTLEMENT_BYTES_PER_DEBT: u64 =
     RECORD_LIMIT as u64 + PAGE_LIMIT as u64 + HEAD_LIMIT as u64 + history::MUTATION_ENVELOPE;
@@ -1192,7 +1193,7 @@ pub(super) fn commit_adaptive(
     if let Some(budget) = head.admission_budget.filter(|_| new_elective) {
         let (used, reserve) = resources(sql, &head)?;
         if used.saturating_add(reserve) > budget {
-            return Err("granular elective admission capacity exhausted".into());
+            return Err(ELECTIVE_CAPACITY.into());
         }
     }
     Ok(store.trace)

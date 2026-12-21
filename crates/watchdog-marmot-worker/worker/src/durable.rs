@@ -87,7 +87,7 @@ impl GateFailure {
                 | "sealed account capacity exhausted"
                 | "storage: backend failure: publication journal exceeded its bound" =>
                     (Code::StorageCapacityExhausted, false, Admission::Unknown),
-            "granular elective admission capacity exhausted" =>
+            granular::ELECTIVE_CAPACITY =>
                 (Code::StorageCapacityExhausted, true, Admission::NotAttempted),
             "group epoch is unsettled" => (Code::EpochUnsettled, true, Admission::NotAttempted),
             "group epoch changed before encryption" => (Code::EpochChanged, true, Admission::NotAttempted),
@@ -549,7 +549,7 @@ async fn execute(
         let event = payload["eventId"].as_str().ok_or("event ID is required")?;
         let row = load(sql)?.ok_or("account is not initialized")?;
         let destination = format!("wss://qualification-relay.example/{}", "a".repeat(180));
-        let result = granular::mutate(sql, storage_key, project, &row, operation, |record| {
+        let append = |record: &mut marmot_worker_runtime::PreparedPublication| -> std::result::Result<Value, String> {
             use marmot_worker_runtime::{apply_message_receipt, apply_network_attempt, AttemptStart};
             if record.operation_kind != "chat" || !marmot_worker_runtime::event_matches_publication(record, event) {
                 return Err("qualification requires a prepared chat".into());
@@ -563,7 +563,22 @@ async fn execute(
                     .map_err(|error| error.to_string())?;
             }
             let bytes = serde_json::to_vec(&record.publications).map_err(|error| error.to_string())?.len();
-            Ok(granular::Mutation::Receipt(json!({"attempts": record.publications.len(), "plainEvidenceBytes": bytes})))
+            Ok(json!({"attempts": record.publications.len(), "plainEvidenceBytes": bytes}))
+        };
+        if !granular::format(&row)? {
+            if command.fault.is_some() {
+                return Err("qualification rollback requires granular receipt mutation".into());
+            }
+            let session = open_committed(sql, storage_key, project, &row)?;
+            let mut record = session.storage().publication(operation).map_err(|error| error.to_string())?
+                .ok_or("qualification requires a prepared chat")?;
+            let evidence = append(&mut record)?;
+            session.storage().put_publication(record).map_err(|error| error.to_string())?;
+            persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+            return Ok(response_gate(json!({"evidence":evidence})));
+        }
+        let result = granular::mutate(sql, storage_key, project, &row, operation, |record| {
+            append(record).map(granular::Mutation::Receipt)
         }, command.fault.as_deref())?.ok_or("qualification requires granular receipt mutation")?;
         return Ok(response_gate(json!({"evidence":result.0,"trace":result.1})));
     }

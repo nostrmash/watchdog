@@ -5,16 +5,22 @@ probe=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$probe" rev-parse --show-toplevel)
 candidate=$(git -C "$repo" rev-parse HEAD)
 floor=853e094a074b9aff292900e2726ef879caf311c8
+segmented_floor=e80af21bd98bb7fa8a53f1340c144dbfde91dd63
 phase2a=9f746e1e162d3851a711b3b64612fd8afa2c45f5
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/watchdog-phase2b.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 unset CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_KEY CLOUDFLARE_EMAIL CF_API_KEY CF_API_TOKEN MARMOT_STORAGE_KEY MARMOT_OPERATOR_TOKEN OPERATOR_TOKEN MARMOT_PHASE2A_LEGACY_WORKER MARMOT_PHASE2A_READER_WORKER MARMOT_HISTORY_READER_WORKER
 unset MARMOT_INTEROP_HISTORY_FACTS MARMOT_INTEROP_MAX_LEGACY_HISTORY MARMOT_INTEROP_PRESSURE MARMOT_INTEROP_GRANULAR MARMOT_INTEROP_ADAPTIVE MARMOT_PHASE2A_ACTIVE MARMOT_PHASE2A_FIXTURE_BYTES
 unset MARMOT_INTEROP_COMBINED_LEGACY MARMOT_INTEROP_LAYOUT MARMOT_INTEROP_ROW_ENVELOPE MARMOT_ISOLATED_QUALIFICATION_URL MARMOT_ISOLATED_QUALIFICATION_TOKEN
+unset MARMOT_INTEROP_OVERSIZED_LEGACY_RECEIPT MARMOT_INTEROP_SEGMENTED_ROLLBACK
 export WRANGLER_SEND_METRICS=false CLOUDFLARE_CF_FETCH_ENABLED=false CARGO_INCREMENTAL=0 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 workspace=crates/watchdog-marmot-worker
 mode=${1:-quick}
-case "$mode" in quick|scale|layout|rollback|max-legacy|combined|row-envelope) ;; *) echo 'usage: run.sh [quick|scale|layout|rollback|max-legacy|combined|row-envelope]' >&2; exit 2 ;; esac
+case "$mode" in quick|scale|layout|rollback|rollback-segmented|max-legacy|combined|row-envelope) ;; *) echo 'usage: run.sh [quick|scale|layout|rollback|rollback-segmented|max-legacy|combined|row-envelope]' >&2; exit 2 ;; esac
+if [ "$mode" = rollback-segmented ]; then
+  phase2a=$floor
+  floor=$segmented_floor
+fi
 bundle() {
   destination=$1
   revision=$2
@@ -48,6 +54,7 @@ case "$mode" in
     qualify bounded_legacy_history_conversion_resumes_in_workerd
     MARMOT_INTEROP_PRESSURE=1 qualify granular_publications_migrate_and_commit_canonical_receipts
     qualify long_lived_attempts_settle_without_a_single_receipt_blob
+    MARMOT_INTEROP_OVERSIZED_LEGACY_RECEIPT=1 qualify long_lived_attempts_settle_without_a_single_receipt_blob
     qualify persistence_activation_is_fenced_and_default_disabled
     qualify alternate_admission_routes_cannot_bypass_settlement_reserve
     MARMOT_INTEROP_GRANULAR=1 MARMOT_INTEROP_ADAPTIVE=1 qualify autonomous_delivery_discovers_tokens_and_publishes_the_trigger
@@ -75,5 +82,12 @@ case "$mode" in
     export MARMOT_PHASE2A_READER_WORKER="$scratch/phase2a/$workspace/worker"
     qualify granular_publications_migrate_and_commit_canonical_receipts
     MARMOT_INTEROP_GRANULAR=1 MARMOT_INTEROP_ADAPTIVE=1 qualify autonomous_delivery_discovers_tokens_and_publishes_the_trigger
+    ;;
+  rollback-segmented)
+    bundle "$scratch/reader" "$floor"
+    bundle "$scratch/older" "$phase2a"
+    MARMOT_INTEROP_SEGMENTED_ROLLBACK=1 MARMOT_HISTORY_READER_WORKER="$scratch/reader/$workspace/worker" \
+      MARMOT_PHASE2A_READER_WORKER="$scratch/older/$workspace/worker" \
+      qualify granular_publications_migrate_and_commit_canonical_receipts
     ;;
 esac
