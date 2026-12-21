@@ -22,6 +22,7 @@ use crate::relay;
 
 mod commands;
 mod respond;
+mod granular;
 
 use commands::dispatch;
 
@@ -70,7 +71,7 @@ impl GateFailure {
             "groupIdHex is required" | "engine: unknown group" | "group id is missing" =>
                 (Code::ConversationUnavailable, false, Admission::NotAttempted),
             "storage: storage document is corrupt" | "epoch floor metadata is corrupt"
-                | "account row is malformed" | "account snapshot is missing from existing history" =>
+                | "account row is malformed" | "account snapshot is missing from existing history" | "granular account integrity check failed" =>
                     (Code::SnapshotIntegrityFailed, false, Admission::Unknown),
             "account history integrity check failed" | "legacy operation history requires recovery"
                 | "history bucket commitment mismatch" | "malformed history bucket"
@@ -338,6 +339,7 @@ impl DurableObject for MarmotSender {
         }
         let operation = operation.map(str::to_owned);
         let legacy_fixture = self.allow_loopback && is_loopback_host(&url);
+        if command.op.starts_with("phase2a_") && !legacy_fixture { return invalid(403); }
         let result = self.process_command(&project, storage_key, command, legacy_fixture).await;
         match result {
             Ok(response) => Ok(response),
@@ -384,7 +386,9 @@ fn project_stored(
     project: &str,
     operation_id: &str,
 ) -> std::result::Result<Value, String> {
-    let (session, _row) = open_account(sql, storage_key, project)?;
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    if let Some(view) = granular::project(sql, storage_key, project, &row, operation_id)? { return Ok(view); }
+    let session = open_committed(sql, storage_key, project, &row)?;
     consult_operation(sql, &session, project, &storage_key, operation_id)?;
     session
         .project_operation(operation_id)
@@ -453,6 +457,22 @@ async fn execute(
     {
         return Err(GateFailure::at(Stage::Request)("project identity mismatch".into()));
     }
+    if matches!(command.op.as_str(), "phase2a_migration" | "phase2a_receipt" | "phase2a_integrity") {
+        if !allow_loopback { return Err("diagnostic commands are test-only".into()); }
+        if command.op == "phase2a_migration" {
+            return Ok(response_gate(granular::migrate(sql, storage_key, project, command.text.as_deref().unwrap_or(""))?));
+        }
+        let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
+        if command.op == "phase2a_integrity" {
+            return Ok(response_gate(granular::qualify_corruption(sql, storage_key, project, operation)?));
+        }
+        let receipt = command.message.as_ref().ok_or("receipt is required")?;
+        let value = |key| receipt.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let result = relay::RelayPublication { event_id: value("eventId"), attempt_id: value("attemptId"),
+            outcome: value("outcome"), relay: value("relay"), reason: value("reason"), retryable: true, started_ms: 0, finished_ms: 0 };
+        let (phase, trace) = acknowledge_inner(sql, storage_key, project, operation, &value("role"), result, command.fault.as_deref()).await?;
+        return Ok(response_gate(json!({"phase": phase, "trace": trace})));
+    }
     if command.op == "status" {
         return Ok(Gate {
             response: status(sql, storage_key, project)?,
@@ -500,6 +520,14 @@ async fn execute(
     if fault.is_some() && !allow_loopback {
         return Err("fault injection is test-only".into());
     }
+    if command.op == "readiness" && command.sender_secret_hex.is_none() {
+        if let Some(row) = &loaded {
+            if let Some(body) = granular::readiness(sql, storage_key, project, row, &command)
+                .map_err(GateFailure::at(Stage::OpenAccount))? {
+                return Ok(response_gate(body));
+            }
+        }
+    }
     let session = open_session(sql, &loaded, storage_key, project, allow_loopback, &command)
         .map_err(GateFailure::at(Stage::OpenAccount))?;
     verify_configured_identity(&session, &command)
@@ -546,7 +574,8 @@ async fn execute(
     if command.op == "readiness" {
         body["storageCapacity"] = storage_capacity(sql, &session, loaded.as_ref())?;
     }
-    if command.op == "readiness" || body["admission"] == "absent" {
+    if command.op == "readiness" || body["admission"] == "absent"
+        || (command.op == "publication" && loaded.as_ref().is_some_and(|row| row.sealed.starts_with(granular::MAGIC))) {
         return Ok(Gate { response: body, publish: None, pull: None, hide: false, follow_push: false });
     }
     if fault.as_deref() == Some("before_store") {
@@ -1006,7 +1035,7 @@ fn open_session(
     if command.op != "onboard" && command.op != "init" {
         return Err("account is not initialized".into());
     }
-    if count_operations(sql)? != 0 || sql.exec("SELECT bucket FROM marmot_history_bucket LIMIT 1", None)
+    if granular::has_staging(sql)? || count_operations(sql)? != 0 || sql.exec("SELECT bucket FROM marmot_history_bucket LIMIT 1", None)
         .map_err(|error| error.to_string())?.raw().next().is_some()
     {
         return Err("account snapshot is missing from existing history".into());
@@ -1167,7 +1196,22 @@ async fn begin_attempt(
     event_id: &str,
     destination: &str,
 ) -> std::result::Result<bool, String> {
-    let (session, row) = open_account(sql, storage_key, project)?;
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    if kind != "push" {
+        if let Some((started, _)) = granular::mutate(sql, storage_key, project, &row, operation_id, |record| {
+            use marmot_worker_runtime::{apply_network_attempt, AttemptStart};
+            use granular::Mutation;
+            if !marmot_worker_runtime::event_matches_publication(record, event_id) {
+                return Err("attempt does not match the prepared event".into());
+            }
+            Ok(match apply_network_attempt(record, "message", attempt_id, event_id, destination) {
+                AttemptStart::Accepted => Mutation::Unchanged(false),
+                AttemptStart::AlreadyRecorded => Mutation::Unchanged(true),
+                AttemptStart::Recorded => Mutation::Receipt(true),
+            })
+        }, None)? { return Ok(started); }
+    }
+    let session = open_committed(sql, storage_key, project, &row)?;
     if kind == "push" {
         let publication = session.storage().publication(operation_id).map_err(|error| error.to_string())?
             .ok_or("push publication is missing")?;
@@ -1207,72 +1251,61 @@ async fn acknowledge(
     kind: &str,
     publication: relay::RelayPublication,
 ) -> std::result::Result<String, String> {
-    let (session, row) = open_account(sql, storage_key, project)?;
-    let phase = if kind == "push" {
-        let phase = match publication.outcome.as_str() {
-            "relay_accepted" => "relay_accepted",
-            "rejected" => "rejected",
-            _ => "unobservable",
-        };
-        let reason = if phase == "unobservable" && !publication.retryable {
-            "push_unobservable"
+    acknowledge_inner(sql, storage_key, project, operation_id, kind, publication, None).await.map(|(phase, _)| phase)
+}
+
+async fn acknowledge_inner(
+    sql: &AccountSql, storage_key: [u8; 32], project: &str, operation_id: &str,
+    kind: &str, publication: relay::RelayPublication, fault: Option<&str>,
+) -> std::result::Result<(String, Option<granular::Trace>), String> {
+    use granular::Mutation;
+    use marmot_worker_runtime::{apply_message_receipt, apply_trigger_receipt};
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    let outcome = match publication.outcome.as_str() {
+        "relay_accepted" => "relay_accepted",
+        "rejected" => "rejected",
+        _ if kind == "push" => "unobservable",
+        _ => "completion_unknown",
+    };
+    let reason = if kind == "push" && outcome == "unobservable" && !publication.retryable { "push_unobservable" } else { &publication.reason };
+    if let Some((phase, trace)) = granular::mutate(sql, storage_key, project, &row, operation_id, |record| {
+        if kind == "push" {
+            let server = trigger_ack_server(record, &publication.event_id, outcome)?;
+            let phase = apply_trigger_receipt(record, outcome, &publication.event_id, &publication.relay, &publication.attempt_id, reason, &server);
+            Ok(Mutation::Receipt(phase))
         } else {
-            publication.reason.as_str()
-        };
-        let mut server = String::new();
-        if let Some(stored) = session
-            .storage()
-            .publication(operation_id)
-            .map_err(|error| error.to_string())?
-        {
-            if let Some(bytes) = stored.push_trigger.as_deref() {
-                let prepared = push_event_ids(bytes);
-                if phase == "relay_accepted"
-                    && !prepared.is_empty()
-                    && !prepared.iter().any(|item| item == &publication.event_id)
-                {
-                    return Err("push acknowledgement does not match the prepared trigger".into());
-                }
-                server = server_for_event(bytes, &publication.event_id);
-            }
+            let applied = apply_message_receipt(record, outcome, &publication.event_id, &publication.relay, &publication.attempt_id, reason)
+                .map_err(|error| error.to_string())?;
+            let phase = record.message_phase.clone();
+            Ok(match applied { None => Mutation::Unchanged(phase), Some(false) => Mutation::Receipt(phase), Some(true) => Mutation::Combined })
         }
-        session
-            .note_trigger(
-                operation_id,
-                phase,
-                &publication.event_id,
-                &publication.relay,
-                &publication.attempt_id,
-                reason,
-                &server,
-            )
+    }, fault)? { return Ok((phase, Some(trace))); }
+    let session = open_committed(sql, storage_key, project, &row)?;
+    let phase = if kind == "push" {
+        let stored = session.storage().publication(operation_id).map_err(|error| error.to_string())?.ok_or("push publication is missing")?;
+        let server = trigger_ack_server(&stored, &publication.event_id, outcome)?;
+        session.note_trigger(operation_id, outcome, &publication.event_id, &publication.relay, &publication.attempt_id, reason, &server)
             .map_err(|error| error.to_string())?
     } else {
-        let message_outcome = match publication.outcome.as_str() {
-            "relay_accepted" => "relay_accepted",
-            "rejected" => "rejected",
-            _ => "completion_unknown",
-        };
-        session
-            .note_message_outcome(
-                operation_id,
-                message_outcome,
-                &publication.event_id,
-                &publication.relay,
-                &publication.attempt_id,
-                &publication.reason,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        session
-            .storage()
-            .publication(operation_id)
-            .map_err(|error| error.to_string())?
-            .map(|stored| stored.message_phase)
-            .unwrap_or_else(|| message_outcome.to_owned())
+        session.note_message_outcome(operation_id, outcome, &publication.event_id, &publication.relay, &publication.attempt_id, reason)
+            .await.map_err(|error| error.to_string())?;
+        session.storage().publication(operation_id).map_err(|error| error.to_string())?
+            .map(|stored| stored.message_phase).unwrap_or_else(|| outcome.to_owned())
     };
-    persist_session(sql, storage_key, project, &session, row.revision as u64)?;
-    Ok(phase)
+    let mut trace = commit_account_traced(sql, storage_key, project, &session, Some(row.revision as u64), fault)?;
+    trace.snapshot_open(row.sealed.len());
+    Ok((phase, Some(trace)))
+}
+
+fn trigger_ack_server(record: &marmot_worker_runtime::PreparedPublication, event_id: &str, phase: &str) -> std::result::Result<String, String> {
+    if let Some(bytes) = record.push_trigger.as_deref() {
+        let prepared = push_event_ids(bytes);
+        if phase == "relay_accepted" && !prepared.is_empty() && !prepared.iter().any(|id| id == event_id) {
+            return Err("push acknowledgement does not match the prepared trigger".into());
+        }
+        return Ok(server_for_event(bytes, event_id));
+    }
+    Ok(String::new())
 }
 
 fn push_event_ids(bytes: &[u8]) -> Vec<String> {
@@ -1333,6 +1366,13 @@ fn commit_account(
     expected: Option<u64>,
     fault: Option<&str>,
 ) -> std::result::Result<(), String> {
+    commit_account_traced(sql, storage_key, project, session, expected, fault).map(|_| ())
+}
+
+fn commit_account_traced(
+    sql: &AccountSql, storage_key: [u8; 32], project: &str, session: &Session,
+    expected: Option<u64>, fault: Option<&str>,
+) -> std::result::Result<granular::Trace, String> {
     remember_consistent(session)?;
     let pending = session
         .storage()
@@ -1348,6 +1388,7 @@ fn commit_account(
         .map(|stone| stamp_tombstone(stone, &storage_key, project, &account, next, &writer))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
+    let mut trace = granular::Trace::default();
     sql.transaction(|| {
         // The snapshot and index advance in one transaction. An exception from
         // this callback rolls back both, including writes made before a lost CAS.
@@ -1361,15 +1402,24 @@ fn commit_account(
         }
         manifest.revision = next;
         manifest.writer = writer.clone();
-        session.storage().set_history_manifest(manifest).map_err(|error| error.to_string())?;
+        session.storage().set_history_manifest(manifest.clone()).map_err(|error| error.to_string())?;
+        if granular::active(sql)? {
+            let previous = load(sql)?.ok_or("account is not initialized")?;
+            if expected != Some(previous.revision as u64) || fault == Some("lose_history_cas") { return Err("revision_conflict".into()); }
+            trace = granular::commit(sql, storage_key, project, &previous, session, next, &writer, &floors, &manifest)?;
+            if fault == Some("before_head") { return Err("crash_injected:before_head".into()); }
+            if fault == Some("sqlite_full") { return Err("SQLITE_FULL: injected quota failure".into()); }
+            return Ok(());
+        }
         let sealed = session.seal(&storage_key, project).map_err(|error| error.to_string())?;
         let expected = if fault == Some("lose_history_cas") { expected.map(|value| value + 1) } else { expected };
+        trace = granular::Trace::legacy_write(sealed.len());
         store(sql, expected, next, &writer, &account, &floors, &sealed)
     })?;
     for hook in session.take_commit_hooks() {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook));
     }
-    Ok(())
+    Ok(trace)
 }
 
 struct PushWork {
@@ -1814,6 +1864,8 @@ fn open_committed(
     project: &str,
     row: &Row,
 ) -> std::result::Result<Session, String> {
+    if granular::format(row)? { return granular::open(sql, storage_key, project, row); }
+    granular::legacy_guard(sql)?;
     let session = Session::open(&storage_key, project, &row.account_hex, &row.sealed)
         .map_err(|error| error.to_string())?;
     let manifest = session.storage().history_manifest().map_err(|error| error.to_string())?
@@ -1847,7 +1899,7 @@ fn consult_operation(
 ) -> std::result::Result<(), String> {
     let manifest = session.storage().history_manifest().map_err(|error| error.to_string())?
         .unwrap_or_default();
-    let found = verified_operation(sql, session, project, storage_key, operation_id, &manifest);
+    let found = verified_operation(sql, &session.public_key_hex(), project, storage_key, operation_id, &manifest);
     if found.is_err() {
         sql.exec("INSERT OR IGNORE INTO marmot_history_bucket VALUES (-1, 'integrity_failure')", None)
             .map_err(|error| error.to_string())?;
@@ -1857,7 +1909,7 @@ fn consult_operation(
 
 fn verified_operation(
     sql: &AccountSql,
-    session: &Session,
+    account: &str,
     project: &str,
     storage_key: &[u8; 32],
     operation_id: &str,
@@ -1873,7 +1925,7 @@ fn verified_operation(
             if stone.alert_id != operation_id {
                 return Err("historical record is bound to another operation".into());
             }
-            verify_tombstone(&stone, storage_key, project, &session.public_key_hex(), manifest)
+            verify_tombstone(&stone, storage_key, project, account, manifest)
                 .map_err(|error| error.to_string())?;
             Ok(Some(stone))
         }
@@ -1890,7 +1942,7 @@ fn inspect_operation(
 ) -> std::result::Result<Value, String> {
     let manifest = session.storage().history_manifest().map_err(|error| error.to_string())?
         .ok_or("account history integrity check failed")?;
-    let retired = verified_operation(sql, session, project, storage_key, operation, &manifest)?;
+    let retired = verified_operation(sql, &session.public_key_hex(), project, storage_key, operation, &manifest)?;
     let active = session.storage().publication(operation).map_err(|error| error.to_string())?;
     let group = active.as_ref().map(|row| row.group_id.clone())
         .or_else(|| retired.as_ref().map(|row| row.group_id.clone()));
@@ -2241,15 +2293,7 @@ fn stale_write(sql: &AccountSql) -> std::result::Result<Value, String> {
 }
 
 fn advance(session: &Session, loaded: Option<u64>) -> std::result::Result<u64, String> {
-    let floor = loaded.unwrap_or(0);
-    let mut revision = session.revision().map_err(|error| error.to_string())?;
-    while revision <= floor {
-        revision = session
-            .storage()
-            .bump_revision()
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(revision)
+    session.storage().revision_after(loaded.unwrap_or(0)).map_err(|error| error.to_string())
 }
 
 fn remember_consistent(session: &Session) -> std::result::Result<(), String> {

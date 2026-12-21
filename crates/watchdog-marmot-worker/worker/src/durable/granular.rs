@@ -1,0 +1,1452 @@
+//! Phase 2A. `marmot_account` remains the only write authority.
+use super::*;
+use marmot_worker_runtime::{
+    split_sealed, verify_split_protocol, PreparedPublication, RecordCipher, RecordScope,
+    SealBinding,
+};
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::Map;
+
+pub(super) const MAGIC: &[u8] = b"MWGP";
+const GENERATION: u64 = 1;
+const ACTIVE: usize = 128;
+const TARGET: usize = 64;
+const WIDTH: usize = 8;
+const PAGES: usize = ACTIVE / WIDTH;
+const HEAD_LIMIT: usize = 4096;
+const PAGE_LIMIT: usize = 4096;
+const DIRECTORY_LIMIT: usize = 16 * 1024;
+const HISTORY_LIMIT: usize = 32 * 1024;
+const RECORD_LIMIT: usize = 512 * 1024;
+const PROTOCOL_LIMIT: usize = 1_900_000;
+const INTEGRITY: &str = "granular account integrity check failed";
+const RECEIPT_FIELDS: &[&str] = &[
+    "confirmed",
+    "message_phase",
+    "pending_ref",
+    "push_published",
+    "push_phase",
+    "push_event_id",
+    "updated_at_ms",
+    "message_attempts",
+    "message_publication_attempts",
+    "message_reconcile_attempts",
+    "unknown_attempts",
+    "token_wait_attempts",
+    "push_publication_attempts",
+    "unobservable_attempts",
+    "push_attempts",
+    "publications",
+];
+
+type Result<T> = std::result::Result<T, String>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Pointer {
+    revision: u64,
+    digest: String,
+    sealed_bytes: usize,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Head {
+    generation: u64,
+    writer: String,
+    protocol: Pointer,
+    history: Pointer,
+    readiness: Pointer,
+    directory: Pointer,
+    pages: [Option<Pointer>; PAGES],
+    active: usize,
+    retirable: usize,
+    unresolved: usize,
+    committed_at_ms: u64,
+    activation: Option<Pointer>,
+    // Bound the protocol floor metadata without putting a per-group table in the head.
+    floors_digest: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Readiness {
+    body: Value,
+    profile: Option<ConversationConfig>,
+    capacity: Map<String, Value>,
+}
+
+#[derive(Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Directory {
+    order: Vec<String>,
+    slots: BTreeMap<String, u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Entry {
+    key: String,
+    prepared: Pointer,
+    receipt: Pointer,
+    unresolved_since: Option<u64>,
+    welcome_records: usize,
+    logical_bytes: usize,
+}
+
+impl Entry {
+    fn set_summary(&mut self, publication: &PreparedPublication) -> Result<()> {
+        self.unresolved_since = (!publication.settled()).then_some(publication.started_at_ms);
+        self.welcome_records = if publication.operation_kind == "welcome" {
+            publication.welcomes.len().max(1)
+        } else {
+            0
+        };
+        self.logical_bytes = serde_json::to_vec(publication)
+            .map_err(|_| corrupt())?
+            .len();
+        Ok(())
+    }
+}
+
+type Page = [Option<Entry>; WIDTH];
+
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+    fields: Map<String, Value>,
+    // The positions refer to the unchanged prepared envelope array.
+    push_phases: Option<Vec<Option<String>>>,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Trace {
+    record_reads: usize,
+    payload_read: usize,
+    payload_written: usize,
+    records_written: usize,
+    prepared_writes: usize,
+    protocol_hydrations: usize,
+    protocol_serializations: usize,
+    protocol_writes: usize,
+    authority_bytes: usize,
+}
+
+struct Store<'a> {
+    sql: &'a AccountSql,
+    cipher: RecordCipher,
+    trace: Trace,
+}
+
+impl Trace {
+    pub(super) fn legacy_write(bytes: usize) -> Self {
+        Self {
+            payload_written: bytes,
+            records_written: 1,
+            protocol_serializations: 1,
+            protocol_writes: 1,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn snapshot_open(&mut self, sealed_bytes: usize) {
+        self.protocol_hydrations += 1;
+        self.payload_read += sealed_bytes;
+    }
+}
+
+fn corrupt() -> String {
+    INTEGRITY.into()
+}
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+fn empty_page() -> Page {
+    std::array::from_fn(|_| None)
+}
+fn retirable(row: &PreparedPublication) -> bool {
+    row.operation_kind != "welcome" && row.settled()
+}
+
+pub(super) fn format(row: &Row) -> Result<bool> {
+    if row.sealed.starts_with(MAGIC) {
+        Ok(true)
+    } else if row.sealed.starts_with(b"MWDO") {
+        Ok(false)
+    } else {
+        Err(corrupt())
+    }
+}
+
+fn create(sql: &AccountSql) -> Result<()> {
+    sql.exec(
+        "CREATE TABLE IF NOT EXISTS marmot_granular (
+            generation INTEGER NOT NULL, family TEXT NOT NULL, name TEXT NOT NULL,
+            revision INTEGER NOT NULL, sealed BLOB NOT NULL,
+            PRIMARY KEY (generation, family, name)
+        ) WITHOUT ROWID",
+        None,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn table_exists(sql: &AccountSql) -> Result<bool> {
+    let schema = sql
+        .exec(
+            "SELECT 1 FROM sqlite_schema WHERE name='marmot_granular' AND type='table'",
+            None,
+        )
+        .map_err(|error| error.to_string())?
+        .raw()
+        .next()
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    Ok(schema.is_some())
+}
+
+pub(super) fn has_staging(sql: &AccountSql) -> Result<bool> {
+    if !table_exists(sql)? {
+        return Ok(false);
+    }
+    Ok(sql
+        .exec("SELECT 1 FROM marmot_granular LIMIT 1", None)
+        .map_err(|error| error.to_string())?
+        .raw()
+        .next()
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .is_some())
+}
+
+pub(super) fn legacy_guard(sql: &AccountSql) -> Result<()> {
+    if table_exists(sql)? && sql.exec("SELECT 1 FROM marmot_granular WHERE generation=? AND family='activation' AND name=?",
+        vec![(GENERATION as i64).into(), ACCOUNT.into()]).map_err(|error| error.to_string())?
+        .raw().next().transpose().map_err(|error| error.to_string())?.is_some() {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+impl<'a> Store<'a> {
+    fn new(sql: &'a AccountSql, key: &[u8; 32], project: &str, row: &Row) -> Result<Self> {
+        let cipher = RecordCipher::new(
+            key,
+            SealBinding {
+                project_id: project,
+                account_hex: &row.account_hex,
+            },
+        )
+        .map_err(|_| corrupt())?;
+        Ok(Self {
+            sql,
+            cipher,
+            trace: Trace::default(),
+        })
+    }
+
+    fn scope<'b>(family: &'b str, name: &'b str, revision: u64) -> RecordScope<'b> {
+        RecordScope {
+            generation: GENERATION,
+            family,
+            identity: name,
+            revision,
+        }
+    }
+
+    fn raw(&mut self, family: &str, name: &str, limit: usize) -> Result<Option<(u64, Vec<u8>)>> {
+        let row = self
+            .sql
+            .exec(
+                "SELECT revision, CASE WHEN length(sealed) <= ? THEN sealed END
+             FROM marmot_granular WHERE generation = ? AND family = ? AND name = ?",
+                vec![
+                    (limit as i64).into(),
+                    (GENERATION as i64).into(),
+                    family.into(),
+                    name.into(),
+                ],
+            )
+            .map_err(|error| error.to_string())?
+            .raw()
+            .next()
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        row.map(|values| {
+            let revision = u64::try_from(sql_i64(&values[0])?).map_err(|_| corrupt())?;
+            let bytes = sql_blob(&values[1]).map_err(|_| corrupt())?;
+            self.trace.record_reads += 1;
+            self.trace.payload_read += bytes.len();
+            Ok((revision, bytes))
+        })
+        .transpose()
+    }
+
+    fn bytes(
+        &mut self,
+        family: &str,
+        name: &str,
+        point: &Pointer,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        let (revision, bytes) = self.raw(family, name, limit)?.ok_or_else(corrupt)?;
+        if point.revision != revision
+            || point.digest != digest(&bytes)
+            || point.sealed_bytes != bytes.len()
+        {
+            return Err(corrupt());
+        }
+        Ok(bytes)
+    }
+
+    fn read<T: DeserializeOwned>(
+        &mut self,
+        family: &str,
+        name: &str,
+        point: &Pointer,
+        limit: usize,
+    ) -> Result<T> {
+        let bytes = self.bytes(family, name, point, limit + 30)?;
+        self.cipher
+            .open(Self::scope(family, name, point.revision), &bytes, limit)
+            .map_err(|_| corrupt())
+    }
+
+    fn write_raw(
+        &mut self,
+        family: &str,
+        name: &str,
+        revision: u64,
+        bytes: Vec<u8>,
+    ) -> Result<Pointer> {
+        let point = Pointer {
+            revision,
+            digest: digest(&bytes),
+            sealed_bytes: bytes.len(),
+        };
+        self.trace.payload_written += bytes.len();
+        self.trace.records_written += 1;
+        self.trace.prepared_writes += usize::from(family == "prepared");
+        self.trace.protocol_writes += usize::from(family == "protocol");
+        self.sql.exec(
+            "INSERT INTO marmot_granular VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(generation, family, name) DO UPDATE SET revision=excluded.revision,sealed=excluded.sealed",
+            vec![(GENERATION as i64).into(), family.into(), name.into(), (revision as i64).into(), bytes.into()],
+        ).map_err(|error| error.to_string())?;
+        Ok(point)
+    }
+
+    fn write<T: Serialize>(
+        &mut self,
+        family: &str,
+        name: &str,
+        revision: u64,
+        value: &T,
+        limit: usize,
+    ) -> Result<Pointer> {
+        let bytes = self
+            .cipher
+            .seal(Self::scope(family, name, revision), value, limit)
+            .map_err(|error| error.to_string())?;
+        self.write_raw(family, name, revision, bytes)
+    }
+
+    fn head(&mut self, row: &Row) -> Result<Head> {
+        let sealed = row.sealed.strip_prefix(MAGIC).ok_or_else(corrupt)?;
+        self.trace.record_reads += 1;
+        self.trace.payload_read += row.sealed.len();
+        self.trace.authority_bytes = row.sealed.len();
+        let head: Head = self
+            .cipher
+            .open(
+                Self::scope("head", ACCOUNT, row.revision as u64),
+                sealed,
+                HEAD_LIMIT,
+            )
+            .map_err(|_| corrupt())?;
+        if head.generation != GENERATION
+            || head.writer != row.writer
+            || head.active > ACTIVE
+            || head.retirable > head.active
+            || head.unresolved > head.active
+            || head.floors_digest != digest(row.floors.as_bytes())
+        {
+            return Err(corrupt());
+        }
+        let activation: u64 = self.read(
+            "activation",
+            ACCOUNT,
+            head.activation.as_ref().ok_or_else(corrupt)?,
+            64,
+        )?;
+        if activation == 0 || activation > row.revision as u64 {
+            return Err(corrupt());
+        }
+        verify_history_hold(self.sql)?;
+        Ok(head)
+    }
+
+    fn directory(&mut self, head: &Head) -> Result<Directory> {
+        let directory: Directory =
+            self.read("directory", ACCOUNT, &head.directory, DIRECTORY_LIMIT)?;
+        if directory.order.len() != head.active || directory.slots.len() != head.active {
+            return Err(corrupt());
+        }
+        Ok(directory)
+    }
+
+    fn page(&mut self, head: &Head, index: usize) -> Result<Page> {
+        match &head.pages[index] {
+            Some(point) => self.read("page", &index.to_string(), point, PAGE_LIMIT),
+            None => {
+                if self
+                    .raw("page", &index.to_string(), PAGE_LIMIT + 30)?
+                    .is_some()
+                {
+                    return Err(corrupt());
+                }
+                Ok(empty_page())
+            }
+        }
+    }
+
+    fn history(&mut self, head: &Head) -> Result<HistoryManifest> {
+        self.read("history", ACCOUNT, &head.history, HISTORY_LIMIT)
+    }
+
+    fn journal_row(
+        &mut self,
+        entry: &Entry,
+    ) -> Result<(Map<String, Value>, Receipt, PreparedPublication)> {
+        let material = self.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+        let receipt = self.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+        let publication = join(&material, &receipt)?;
+        if self
+            .cipher
+            .operation_key(&publication.alert_id)
+            .map_err(|_| corrupt())?
+            != entry.key
+        {
+            return Err(corrupt());
+        }
+        Ok((material, receipt, publication))
+    }
+
+    fn set_head(&mut self, previous: &Row, next: u64, floors: &str, head: &Head) -> Result<()> {
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend(
+            self.cipher
+                .seal(Self::scope("head", ACCOUNT, next), head, HEAD_LIMIT)
+                .map_err(|error| error.to_string())?,
+        );
+        self.trace.authority_bytes = bytes.len();
+        self.trace.payload_written += bytes.len();
+        self.trace.records_written += 1;
+        let rows = self
+            .sql
+            .exec(
+                "UPDATE marmot_account SET revision=?, writer=?, floors=?, sealed=?
+             WHERE id=? AND revision=? AND writer=?",
+                vec![
+                    (next as i64).into(),
+                    head.writer.as_str().into(),
+                    floors.into(),
+                    bytes.into(),
+                    ACCOUNT.into(),
+                    previous.revision.into(),
+                    previous.writer.as_str().into(),
+                ],
+            )
+            .map_err(|error| error.to_string())?
+            .rows_written();
+        if rows != 1 {
+            return Err("revision_conflict".into());
+        }
+        Ok(())
+    }
+}
+
+fn verify_history_hold(sql: &AccountSql) -> Result<()> {
+    if sql
+        .exec("SELECT 1 FROM marmot_history_bucket WHERE bucket=-1", None)
+        .map_err(|error| error.to_string())?
+        .raw()
+        .next()
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Err("account history integrity check failed".into());
+    }
+    Ok(())
+}
+
+fn split(publication: &PreparedPublication) -> Result<(Map<String, Value>, Receipt)> {
+    let Value::Object(mut material) = serde_json::to_value(publication).map_err(|_| corrupt())?
+    else {
+        return Err(corrupt());
+    };
+    let fields = RECEIPT_FIELDS
+        .iter()
+        .map(|field| {
+            Ok((
+                (*field).into(),
+                material.remove(*field).ok_or_else(corrupt)?,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    Ok((
+        material,
+        Receipt {
+            fields,
+            push_phases: None,
+        },
+    ))
+}
+
+fn join(material: &Map<String, Value>, receipt: &Receipt) -> Result<PreparedPublication> {
+    let mut row = material.clone();
+    if receipt.fields.len() != RECEIPT_FIELDS.len()
+        || receipt
+            .fields
+            .keys()
+            .any(|key| !RECEIPT_FIELDS.contains(&key.as_str()))
+    {
+        return Err(corrupt());
+    }
+    for (field, value) in &receipt.fields {
+        if row.insert(field.clone(), value.clone()).is_some() {
+            return Err(corrupt());
+        }
+    }
+    if let Some(phases) = &receipt.push_phases {
+        let mut envelope = envelope(row.get("push_trigger").ok_or_else(corrupt)?)?;
+        if phases.len() != envelope.len() {
+            return Err(corrupt());
+        }
+        for (item, phase) in envelope.iter_mut().zip(phases) {
+            if let Some(phase) = phase {
+                item.insert("phase".into(), json!(phase));
+            } else {
+                item.remove("phase");
+            }
+        }
+        row.insert(
+            "push_trigger".into(),
+            json!(serde_json::to_vec(&envelope).map_err(|_| corrupt())?),
+        );
+    }
+    serde_json::from_value(Value::Object(row)).map_err(|_| corrupt())
+}
+
+fn envelope(bytes: &Value) -> Result<Vec<Map<String, Value>>> {
+    let bytes: Vec<u8> = serde_json::from_value(bytes.clone()).map_err(|_| corrupt())?;
+    serde_json::from_slice(&bytes).map_err(|_| corrupt())
+}
+
+fn unchanged_preparation(
+    previous: &Map<String, Value>,
+    candidate: &Map<String, Value>,
+    receipt: &mut Receipt,
+) -> bool {
+    if previous == candidate {
+        return true;
+    }
+    if previous
+        .iter()
+        .any(|(key, value)| key != "push_trigger" && candidate.get(key) != Some(value))
+    {
+        return false;
+    }
+    let Some((before, after)) = previous
+        .get("push_trigger")
+        .zip(candidate.get("push_trigger"))
+    else {
+        return false;
+    };
+    let (Ok(mut before), Ok(mut after)) = (envelope(before), envelope(after)) else {
+        return false;
+    };
+    let mut phases = Vec::with_capacity(after.len());
+    for item in &mut after {
+        let phase = match item.remove("phase") {
+            Some(Value::String(phase)) => Some(phase),
+            None => None,
+            _ => return false,
+        };
+        phases.push(phase);
+    }
+    for item in &mut before {
+        item.remove("phase");
+    }
+    if before != after {
+        return false;
+    }
+    receipt.push_phases = Some(phases);
+    true
+}
+
+impl Store<'_> {
+    fn slot(
+        &mut self,
+        head: &Head,
+        directory: &Directory,
+        key: &str,
+    ) -> Result<Option<(usize, Page)>> {
+        let Some(slot) = directory.slots.get(key).copied() else {
+            for family in ["prepared", "receipt"] {
+                if self.raw(family, key, RECORD_LIMIT + 30)?.is_some() {
+                    return Err(corrupt());
+                }
+            }
+            return Ok(None);
+        };
+        let slot = usize::from(slot);
+        if slot >= ACTIVE {
+            return Err(corrupt());
+        }
+        let page = self.page(head, slot / WIDTH)?;
+        if page[slot % WIDTH]
+            .as_ref()
+            .is_none_or(|entry| entry.key != key)
+        {
+            return Err(corrupt());
+        }
+        Ok(Some((slot, page)))
+    }
+
+    fn write_page(
+        &mut self,
+        head: &mut Head,
+        index: usize,
+        revision: u64,
+        page: &Page,
+    ) -> Result<()> {
+        // Keep authenticated empty pages after retirement. They are bounded by PAGES.
+        head.pages[index] =
+            Some(self.write("page", &index.to_string(), revision, page, PAGE_LIMIT)?);
+        Ok(())
+    }
+
+    fn open_snapshot(
+        &mut self,
+        row: &Row,
+        head: &Head,
+        key: &[u8; 32],
+        project: &str,
+    ) -> Result<Session> {
+        let directory = self.directory(head)?;
+        let history = self.history(head)?;
+        let mut pages = Vec::with_capacity(PAGES);
+        for index in 0..PAGES {
+            pages.push(self.page(head, index)?);
+        }
+        if pages.iter().flatten().filter(|cell| cell.is_some()).count() != head.active {
+            return Err(corrupt());
+        }
+        let mut journal = Vec::with_capacity(head.active);
+        let mut seen = std::collections::BTreeSet::new();
+        for key in directory.order {
+            if !seen.insert(key.clone()) {
+                return Err(corrupt());
+            }
+            let slot = usize::from(*directory.slots.get(&key).ok_or_else(corrupt)?);
+            let entry = pages
+                .get(slot / WIDTH)
+                .and_then(|page| page[slot % WIDTH].as_ref())
+                .ok_or_else(corrupt)?;
+            if entry.key != key {
+                return Err(corrupt());
+            }
+            journal.push(self.journal_row(entry)?.2);
+        }
+        if journal.iter().filter(|row| retirable(row)).count() != head.retirable {
+            return Err(corrupt());
+        }
+        let protocol = self.bytes("protocol", ACCOUNT, &head.protocol, PROTOCOL_LIMIT)?;
+        self.trace.protocol_hydrations += 1;
+        let session =
+            Session::open_publications(key, project, &row.account_hex, &protocol, journal)
+                .map_err(|error| error.to_string())?;
+        let embedded = session
+            .storage()
+            .history_manifest()
+            .map_err(|error| error.to_string())?
+            .ok_or_else(corrupt)?;
+        if embedded.revision != history.revision
+            || embedded.writer != history.writer
+            || embedded.buckets != history.buckets
+            || parse_floors(&row.floors)? != floor_map(&session)?
+        {
+            return Err(corrupt());
+        }
+        hydrate(&session)?;
+        Ok(session)
+    }
+
+    fn write_journal(
+        &mut self,
+        head: &mut Head,
+        revision: u64,
+        rows: Vec<PreparedPublication>,
+        previous: Option<Directory>,
+    ) -> Result<()> {
+        if rows.len() > ACTIVE {
+            return Err("publication journal exceeded its bound".into());
+        }
+        let mut pages = Vec::with_capacity(PAGES);
+        for index in 0..PAGES {
+            pages.push(self.page(head, index)?);
+        }
+        let before = pages.clone();
+        let mut directory = Directory::default();
+        let mut assigned = Vec::with_capacity(rows.len());
+        for row in rows {
+            let key = self
+                .cipher
+                .operation_key(&row.alert_id)
+                .map_err(|_| corrupt())?;
+            directory.order.push(key.clone());
+            assigned.push((key, row));
+        }
+        let mut occupied = [false; ACTIVE];
+        if let Some(previous) = &previous {
+            for (key, slot) in &previous.slots {
+                let slot = usize::from(*slot);
+                let entry = pages
+                    .get(slot / WIDTH)
+                    .and_then(|page| page[slot % WIDTH].as_ref())
+                    .ok_or_else(corrupt)?;
+                if entry.key != *key {
+                    return Err(corrupt());
+                }
+                if directory.order.contains(key) {
+                    directory.slots.insert(key.clone(), slot as u8);
+                    occupied[slot] = true;
+                } else {
+                    self.sql.exec("DELETE FROM marmot_granular WHERE generation=? AND name=? AND family IN ('prepared','receipt')",
+                        vec![(GENERATION as i64).into(), key.as_str().into()]).map_err(|error| error.to_string())?;
+                    pages[slot / WIDTH][slot % WIDTH] = None;
+                }
+            }
+        }
+        head.active = assigned.len();
+        head.retirable = assigned.iter().filter(|(_, row)| retirable(row)).count();
+        head.unresolved = assigned.iter().filter(|(_, row)| !row.settled()).count();
+        for (key, publication) in assigned {
+            let existing_slot = directory.slots.get(&key).copied().map(usize::from);
+            let slot = existing_slot
+                .or_else(|| occupied.iter().position(|used| !used))
+                .ok_or_else(corrupt)?;
+            occupied[slot] = true;
+            directory.slots.insert(key.clone(), slot as u8);
+            let cell = &mut pages[slot / WIDTH][slot % WIDTH];
+            let (material, mut receipt) = split(&publication)?;
+            let prepared = if let Some(old) = cell.as_ref() {
+                let (prior, _, prior_row) = self.journal_row(old)?;
+                if serde_json::to_value(&prior_row).map_err(|_| corrupt())?
+                    == serde_json::to_value(&publication).map_err(|_| corrupt())?
+                {
+                    continue;
+                }
+                if unchanged_preparation(&prior, &material, &mut receipt)
+                    && serde_json::to_value(join(&prior, &receipt)?).map_err(|_| corrupt())?
+                        == serde_json::to_value(&publication).map_err(|_| corrupt())?
+                {
+                    old.prepared.clone()
+                } else {
+                    let (_, exact) = split(&publication)?;
+                    receipt = exact;
+                    self.write("prepared", &key, revision, &material, RECORD_LIMIT)?
+                }
+            } else {
+                if self.raw("prepared", &key, RECORD_LIMIT + 30)?.is_some()
+                    || self.raw("receipt", &key, RECORD_LIMIT + 30)?.is_some()
+                {
+                    return Err(corrupt());
+                }
+                self.write("prepared", &key, revision, &material, RECORD_LIMIT)?
+            };
+            let receipt = self.write("receipt", &key, revision, &receipt, RECORD_LIMIT)?;
+            let mut entry = Entry {
+                key,
+                prepared,
+                receipt,
+                unresolved_since: None,
+                welcome_records: 0,
+                logical_bytes: 0,
+            };
+            entry.set_summary(&publication)?;
+            *cell = Some(entry);
+        }
+        if directory.slots.len() != directory.order.len() {
+            return Err(corrupt());
+        }
+        for (index, page) in pages.iter().enumerate() {
+            if page != &before[index] {
+                self.write_page(head, index, revision, page)?;
+            }
+        }
+        if previous.as_ref() != Some(&directory) {
+            head.directory =
+                self.write("directory", ACCOUNT, revision, &directory, DIRECTORY_LIMIT)?;
+        }
+        Ok(())
+    }
+
+    fn write_readiness(
+        &mut self,
+        session: &Session,
+        project: &str,
+        revision: u64,
+    ) -> Result<Pointer> {
+        let (body, profile) =
+            commands::readiness_snapshot(session, project, &ConversationConfig::default())?;
+        let mut capacity: Map<String, Value> = session
+            .storage()
+            .capacity_usage()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|(name, reading)| (name.to_owned(), json!(reading)))
+            .collect();
+        let retired = session
+            .storage()
+            .retained_operation_high_water()
+            .map_err(|error| error.to_string())?;
+        capacity.insert("retiredOperations".into(), json!(retired));
+        self.write(
+            "readiness",
+            ACCOUNT,
+            revision,
+            &Readiness {
+                body,
+                profile,
+                capacity,
+            },
+            RECORD_LIMIT,
+        )
+    }
+
+    fn save_snapshot(
+        &mut self,
+        head: &mut Head,
+        session: &Session,
+        key: &[u8; 32],
+        project: &str,
+        rev: u64,
+        history: &HistoryManifest,
+        previous: Option<Directory>,
+    ) -> Result<()> {
+        let (protocol, journal) = session
+            .seal_protocol(key, project)
+            .map_err(|error| error.to_string())?;
+        self.trace.protocol_serializations += 1;
+        if protocol.len() > PROTOCOL_LIMIT {
+            return Err("granular protocol capacity exhausted".into());
+        }
+        head.protocol = self.write_raw("protocol", ACCOUNT, rev, protocol)?;
+        head.history = self.write("history", ACCOUNT, rev, history, HISTORY_LIMIT)?;
+        head.readiness = self.write_readiness(session, project, rev)?;
+        self.write_journal(head, rev, journal, previous)
+    }
+}
+
+pub(super) fn open(sql: &AccountSql, key: [u8; 32], project: &str, row: &Row) -> Result<Session> {
+    let mut store = Store::new(sql, &key, project, row)?;
+    let head = store.head(row)?;
+    store.open_snapshot(row, &head, &key, project)
+}
+
+pub(super) fn commit(
+    sql: &AccountSql,
+    key: [u8; 32],
+    project: &str,
+    previous: &Row,
+    session: &Session,
+    next: u64,
+    writer: &str,
+    floors: &HashMap<String, u64>,
+    history: &HistoryManifest,
+) -> Result<Trace> {
+    let mut store = Store::new(sql, &key, project, previous)?;
+    let mut head = store.head(previous)?;
+    let directory = store.directory(&head)?;
+    let floors = serde_json::to_string(floors).map_err(|error| error.to_string())?;
+    head.writer = writer.into();
+    head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
+    head.floors_digest = digest(floors.as_bytes());
+    store.save_snapshot(
+        &mut head,
+        session,
+        &key,
+        project,
+        next,
+        history,
+        Some(directory),
+    )?;
+    store.set_head(previous, next, &floors, &head)?;
+    Ok(store.trace)
+}
+
+fn find_operation(
+    store: &mut Store<'_>,
+    account: &Row,
+    head: &Head,
+    project: &str,
+    key: &[u8; 32],
+    operation: &str,
+) -> Result<(Option<(usize, Page)>, Option<OperationTombstone>)> {
+    let directory = store.directory(head)?;
+    let identity = store
+        .cipher
+        .operation_key(operation)
+        .map_err(|_| corrupt())?;
+    let selected = store.slot(head, &directory, &identity)?;
+    let history = store.history(head)?;
+    let retired = verified_operation(
+        store.sql,
+        &account.account_hex,
+        project,
+        key,
+        operation,
+        &history,
+    )?;
+    if retired.is_some() && selected.is_some() {
+        return Err(corrupt());
+    }
+    Ok((selected, retired))
+}
+
+pub(super) fn project(
+    sql: &AccountSql,
+    key: [u8; 32],
+    project: &str,
+    account: &Row,
+    operation: &str,
+) -> Result<Option<Value>> {
+    if !format(account)? {
+        return Ok(None);
+    }
+    let mut store = Store::new(sql, &key, project, account)?;
+    let head = store.head(account)?;
+    let (selected, retired) = find_operation(&mut store, account, &head, project, &key, operation)?;
+    if let Some((slot, page)) = selected {
+        let (_, _, row) = store.journal_row(page[slot % WIDTH].as_ref().ok_or_else(corrupt)?)?;
+        return Ok(Some(marmot_worker_runtime::project_live_publication(
+            &row, project, operation,
+        )));
+    }
+    if retired.is_none() {
+        return Err("publication is missing".into());
+    }
+    // Use the canonical retired projection on the full path.
+    Ok(None)
+}
+
+pub(super) enum Mutation<T> {
+    /// A protocol or retirement transaction must apply the canonical transition.
+    Combined,
+    Unchanged(T),
+    Receipt(T),
+}
+
+/// One bounded receipt transition. The final transaction writes a single receipt,
+/// its fixed-width page, and the head. No snapshot is loaded by this function.
+pub(super) fn mutate<T>(
+    sql: &AccountSql,
+    key: [u8; 32],
+    project: &str,
+    account: &Row,
+    operation: &str,
+    mutate: impl FnOnce(&mut PreparedPublication) -> Result<Mutation<T>>,
+    fault: Option<&str>,
+) -> Result<Option<(T, Trace)>> {
+    if !format(account)? {
+        return Ok(None);
+    }
+    let mut store = Store::new(sql, &key, project, account)?;
+    let mut head = store.head(account)?;
+    let (selected, retired) = find_operation(&mut store, account, &head, project, &key, operation)?;
+    let (slot, mut page) = selected.ok_or(if retired.is_some() {
+        "publication is retired"
+    } else {
+        "publication is missing"
+    })?;
+    let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
+    let mut entry = entry.clone();
+    let (previous, _, mut publication) = store.journal_row(&entry)?;
+    let was_retirable = usize::from(retirable(&publication));
+    let was_unresolved = usize::from(!publication.settled());
+    let readiness_dependency = matches!(
+        publication.operation_kind.as_str(),
+        "key_package" | "welcome"
+    );
+    let result = match mutate(&mut publication)? {
+        Mutation::Combined => return Ok(None),
+        Mutation::Unchanged(value) => return Ok(Some((value, store.trace))),
+        Mutation::Receipt(value) => value,
+    };
+    if readiness_dependency || (head.active > TARGET && head.retirable > was_retirable) {
+        return Ok(None);
+    }
+    head.retirable = head
+        .retirable
+        .checked_sub(was_retirable)
+        .ok_or_else(corrupt)?
+        + usize::from(retirable(&publication));
+    head.unresolved = head
+        .unresolved
+        .checked_sub(was_unresolved)
+        .ok_or_else(corrupt)?
+        + usize::from(!publication.settled());
+    let (material, mut receipt) = split(&publication)?;
+    if !unchanged_preparation(&previous, &material, &mut receipt) {
+        return Err(corrupt());
+    }
+    // Compare the reconstruction before committing, including exact transport and trigger bytes.
+    if serde_json::to_value(join(&previous, &receipt)?).map_err(|_| corrupt())?
+        != serde_json::to_value(&publication).map_err(|_| corrupt())?
+    {
+        return Err(corrupt());
+    }
+    let next = next_revision(account)?;
+    head.writer = writer_id()?;
+    head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
+    entry.set_summary(&publication)?;
+    sql.transaction(|| {
+        entry.receipt = store.write("receipt", &entry.key, next, &receipt, RECORD_LIMIT)?;
+        page[slot % WIDTH] = Some(entry.clone());
+        store.write_page(&mut head, slot / WIDTH, next, &page)?;
+        if fault == Some("before_head") {
+            return Err("crash_injected:before_head".into());
+        }
+        if fault == Some("sqlite_full") {
+            return Err("SQLITE_FULL: injected quota failure".into());
+        }
+        store.set_head(account, next, &account.floors, &head)
+    })?;
+    Ok(Some((result, store.trace)))
+}
+
+fn next_revision(row: &Row) -> Result<u64> {
+    let next = row
+        .revision
+        .checked_add(1)
+        .ok_or("account revision exhausted")?;
+    // Cloudflare exposes SQL numbers through JavaScript's safe integer range.
+    if !(1..(1i64 << 53)).contains(&next) {
+        return Err("account revision exhausted".into());
+    }
+    Ok(next as u64)
+}
+
+#[derive(Serialize, Deserialize)]
+struct StagePlan {
+    source_digest: String,
+    source_writer: String,
+    head: Head,
+}
+
+/// Called only by the authenticated loopback qualification command. A staged
+/// generation is invisible until the existing legacy head is replaced by CAS.
+pub(super) fn migrate(
+    sql: &AccountSql,
+    key: [u8; 32],
+    project: &str,
+    action: &str,
+) -> Result<Value> {
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    if format(&row)? {
+        let _ = open(sql, key, project, &row)?;
+        return Ok(json!({"format": "granular", "revision": row.revision}));
+    }
+    let session = open_committed(sql, key, project, &row)?;
+    let history = session
+        .storage()
+        .history_manifest()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(corrupt)?;
+    let mut store = Store::new(sql, &key, project, &row)?;
+    let next = next_revision(&row)?;
+    if matches!(action, "stage" | "partial") {
+        create(sql)?;
+        let placeholder = Pointer {
+            revision: 0,
+            digest: String::new(),
+            sealed_bytes: 0,
+        };
+        let mut head = Head {
+            generation: GENERATION,
+            writer: row.writer.clone(),
+            protocol: placeholder.clone(),
+            history: placeholder.clone(),
+            readiness: placeholder.clone(),
+            directory: placeholder,
+            pages: std::array::from_fn(|_| None),
+            active: 0,
+            retirable: 0,
+            unresolved: 0,
+            committed_at_ms: 0,
+            activation: None,
+            floors_digest: digest(row.floors.as_bytes()),
+        };
+        sql.transaction(|| {
+            let current = load(sql)?.ok_or_else(corrupt)?;
+            if current.revision != row.revision
+                || current.writer != row.writer
+                || current.sealed != row.sealed
+            {
+                return Err("revision_conflict".into());
+            }
+            sql.exec(
+                "DELETE FROM marmot_granular WHERE generation=?",
+                vec![(GENERATION as i64).into()],
+            )
+            .map_err(|error| error.to_string())?;
+            let binding = SealBinding {
+                project_id: project,
+                account_hex: &row.account_hex,
+            };
+            let (protocol, journal) =
+                split_sealed(&key, binding, &row.sealed).map_err(|error| error.to_string())?;
+            if protocol.len() > PROTOCOL_LIMIT {
+                return Err("granular protocol capacity exhausted".into());
+            }
+            head.protocol = store.write_raw("protocol", ACCOUNT, next, protocol)?;
+            if action == "partial" {
+                return Ok(());
+            }
+            head.history = store.write("history", ACCOUNT, next, &history, HISTORY_LIMIT)?;
+            head.readiness = store.write_readiness(&session, project, next)?;
+            store.write_journal(&mut head, next, journal, None)?;
+            let plan = StagePlan {
+                source_digest: digest(&row.sealed),
+                source_writer: row.writer.clone(),
+                head: head.clone(),
+            };
+            store.write("stage", ACCOUNT, next, &plan, HEAD_LIMIT + 512)?;
+            Ok(())
+        })?;
+        return Ok(
+            json!({"format": "legacy", "sourceRevision": row.revision, "staged": action == "stage", "trace": store.trace}),
+        );
+    }
+    if !matches!(action, "promote" | "abort_promotion") {
+        return Err("unknown publication migration action".into());
+    }
+    let (revision, bytes) = store
+        .raw("stage", ACCOUNT, HEAD_LIMIT + 542)?
+        .ok_or("staging generation is incomplete")?;
+    if revision != next {
+        return Err("revision_conflict".into());
+    }
+    let mut plan: StagePlan = store
+        .cipher
+        .open(
+            Store::scope("stage", ACCOUNT, next),
+            &bytes,
+            HEAD_LIMIT + 512,
+        )
+        .map_err(|_| corrupt())?;
+    if plan.source_digest != digest(&row.sealed)
+        || plan.source_writer != row.writer
+        || plan.head.generation != GENERATION
+    {
+        return Err(corrupt());
+    }
+    validate_staging_inventory(sql, &plan.head)?;
+    let promoted = store.open_snapshot(&row, &plan.head, &key, project)?;
+    store.read::<Readiness>("readiness", ACCOUNT, &plan.head.readiness, RECORD_LIMIT)?;
+    let protocol = store.bytes("protocol", ACCOUNT, &plan.head.protocol, PROTOCOL_LIMIT)?;
+    let original = verify_split_protocol(
+        &key,
+        SealBinding {
+            project_id: project,
+            account_hex: &row.account_hex,
+        },
+        &row.sealed,
+        &protocol,
+    )
+    .map_err(|_| corrupt())?;
+    let copied = promoted
+        .storage()
+        .publications()
+        .map_err(|error| error.to_string())?;
+    if serde_json::to_vec(&original).map_err(|_| corrupt())?
+        != serde_json::to_vec(&copied).map_err(|_| corrupt())?
+    {
+        return Err(corrupt());
+    }
+    verify_all_history(sql, &row.account_hex, project, &key, &history)?;
+    plan.head.writer = writer_id()?;
+    plan.head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
+    sql.transaction(|| {
+        plan.head.activation = Some(store.write("activation", ACCOUNT, next, &next, 64)?);
+        store.set_head(&row, next, &row.floors, &plan.head)?;
+        if action == "abort_promotion" {
+            return Err("crash_injected:promotion".into());
+        }
+        sql.exec(
+            "DELETE FROM marmot_granular WHERE generation=? AND family='stage'",
+            vec![(GENERATION as i64).into()],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    })?;
+    Ok(json!({"format": "granular", "revision": next, "trace": store.trace}))
+}
+
+fn validate_staging_inventory(sql: &AccountSql, head: &Head) -> Result<()> {
+    let mut expected = BTreeMap::from([
+        ("directory".to_owned(), 1),
+        ("history".to_owned(), 1),
+        ("protocol".to_owned(), 1),
+        ("readiness".to_owned(), 1),
+        ("stage".to_owned(), 1),
+    ]);
+    if head.active != 0 {
+        expected.insert("prepared".into(), head.active as i64);
+        expected.insert("receipt".into(), head.active as i64);
+        expected.insert("page".into(), head.pages.iter().flatten().count() as i64);
+    }
+    let cursor = sql.exec("SELECT family,COUNT(*) FROM marmot_granular WHERE generation=? GROUP BY family LIMIT 9",
+        vec![(GENERATION as i64).into()]).map_err(|error| error.to_string())?;
+    for row in cursor.raw() {
+        let row = row.map_err(|error| error.to_string())?;
+        if expected.remove(&sql_string(&row[0])?) != Some(sql_i64(&row[1])?) {
+            return Err(corrupt());
+        }
+    }
+    if !expected.is_empty() {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+fn verify_all_history(
+    sql: &AccountSql,
+    account: &str,
+    project: &str,
+    key: &[u8; 32],
+    manifest: &HistoryManifest,
+) -> Result<()> {
+    let mut expected = 0;
+    for bucket_id in 0..=u8::MAX {
+        let bucket = history_bucket(sql, manifest, bucket_id)?;
+        expected += bucket.len() as i64;
+        for (id, hash) in bucket {
+            let raw = read_operation(sql, &id)?.ok_or_else(corrupt)?;
+            let stone: OperationTombstone = serde_json::from_str(&raw).map_err(|_| corrupt())?;
+            if stone.alert_id != id || bucket_for(&id) != bucket_id || history_digest(&raw) != hash
+            {
+                return Err(corrupt());
+            }
+            verify_tombstone(&stone, key, project, account, manifest).map_err(|_| corrupt())?;
+        }
+    }
+    if count_operations(sql)? != expected {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+pub(super) fn active(sql: &AccountSql) -> Result<bool> {
+    let row = sql
+        .exec(
+            "SELECT substr(sealed,1,4) FROM marmot_account WHERE id=?",
+            vec![ACCOUNT.into()],
+        )
+        .map_err(|error| error.to_string())?
+        .raw()
+        .next()
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    match sql_blob(&row[0])?.as_slice() {
+        MAGIC => Ok(true),
+        b"MWDO" => Ok(false),
+        _ => Err(corrupt()),
+    }
+}
+
+pub(super) fn qualify_corruption(
+    sql: &AccountSql,
+    key: [u8; 32],
+    project_id: &str,
+    operation: &str,
+) -> Result<Value> {
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    let mut store = Store::new(sql, &key, project_id, &row)?;
+    let head = store.head(&row)?;
+    let (selected, _) = find_operation(&mut store, &row, &head, project_id, &key, operation)?;
+    let (slot, page) = selected.ok_or_else(corrupt)?;
+    let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
+    let mut results = Map::new();
+    for test in [
+        "missing",
+        "wrong_revision",
+        "substitution",
+        "oversized",
+        "orphan",
+    ] {
+        let mut rejected = false;
+        let result = sql.transaction(|| {
+            let query = match test {
+                "missing" => "DELETE FROM marmot_granular WHERE generation=1 AND family='receipt' AND name=?",
+                "wrong_revision" => "UPDATE marmot_granular SET revision=revision-1 WHERE generation=1 AND family='receipt' AND name=?",
+                "substitution" => "UPDATE marmot_granular AS r SET sealed=(SELECT sealed FROM marmot_granular WHERE generation=1 AND family='prepared' AND name=r.name) WHERE generation=1 AND family='receipt' AND name=?",
+                "oversized" => "UPDATE marmot_granular SET sealed=zeroblob(524319) WHERE generation=1 AND family='receipt' AND name=?",
+                _ => "INSERT INTO marmot_granular VALUES (1,'receipt',?,1,x'01')",
+            };
+            let orphan = "phase2a-absent";
+            let orphan_key = store.cipher.operation_key(orphan).map_err(|_| corrupt())?;
+            sql.exec(query, vec![(if test == "orphan" { &orphan_key } else { &entry.key }).as_str().into()])
+                .map_err(|error| error.to_string())?;
+            rejected = project(sql, key, project_id, &row, if test == "orphan" { orphan } else { operation }).is_err();
+            Err("rollback integrity qualification".into())
+        });
+        if result.err().as_deref() != Some("rollback integrity qualification") {
+            return Err("qualification failed before reading record".into());
+        }
+        results.insert(test.into(), json!(rejected));
+    }
+    let incompatible = Session::open(&key, project_id, &row.account_hex, &row.sealed).is_err();
+    results.insert("legacyReaderRejected".into(), json!(incompatible));
+    let mut older = Row {
+        revision: row.revision - 1,
+        writer: row.writer.clone(),
+        account_hex: row.account_hex.clone(),
+        floors: row.floors.clone(),
+        sealed: row.sealed.clone(),
+    };
+    // Re-seal the current head under a different revision to exercise SQL CAS,
+    // independent of the ciphertext revision check.
+    older.writer = writer_id()?;
+    let stale =
+        sql.transaction(|| store.set_head(&older, row.revision as u64 + 1, &row.floors, &head));
+    results.insert(
+        "staleWriterRejected".into(),
+        json!(stale.err().as_deref() == Some("revision_conflict")),
+    );
+    Ok(Value::Object(results))
+}
+
+/// Answer readiness from the committed protocol projection and the exact
+/// receipt counters in the current head. SQL checks the expected protocol
+/// revision and length without fetching the protocol BLOB.
+pub(super) fn readiness(
+    sql: &AccountSql,
+    key: [u8; 32],
+    project_id: &str,
+    row: &Row,
+    command: &Command,
+) -> Result<Option<Value>> {
+    if !format(row)? {
+        return Ok(None);
+    }
+    let mut store = Store::new(sql, &key, project_id, row)?;
+    let head = store.head(row)?;
+    let protocol = sql.exec("SELECT revision,length(sealed) FROM marmot_granular WHERE generation=? AND family='protocol' AND name=?",
+        vec![(GENERATION as i64).into(), ACCOUNT.into()]).map_err(|error| error.to_string())?
+        .raw().next().transpose().map_err(|error| error.to_string())?.ok_or_else(corrupt)?;
+    if sql_i64(&protocol[0])? != head.protocol.revision as i64
+        || sql_i64(&protocol[1])? != head.protocol.sealed_bytes as i64
+    {
+        return Err(corrupt());
+    }
+    let Readiness {
+        mut body,
+        profile,
+        mut capacity,
+    } = store.read("readiness", ACCOUNT, &head.readiness, RECORD_LIMIT)?;
+    if command
+        .sender_pubkey
+        .as_ref()
+        .is_some_and(|sender| sender != &row.account_hex)
+        || command
+            .recipient
+            .as_ref()
+            .is_some_and(|recipient| body["recipient"].as_str() != Some(recipient))
+    {
+        return Err("conversation identity mismatch".into());
+    }
+    body["configuredConversationMode"] = json!(command.conversation.mode);
+    body["migrationRequired"] = json!(profile
+        .as_ref()
+        .is_some_and(|current| current != &command.conversation));
+    capacity.insert(
+        "activeJournal".into(),
+        json!(CapacityReading::new(head.active, ACTIVE)),
+    );
+    capacity.insert(
+        "unresolvedJournal".into(),
+        json!(CapacityReading::new(head.unresolved, ACTIVE)),
+    );
+    capacity.insert(
+        "targetJournal".into(),
+        json!(CapacityReading::new(head.active, TARGET)),
+    );
+    capacity.insert(
+        "granularProtocolSealedBytes".into(),
+        json!(head.protocol.sealed_bytes),
+    );
+    capacity.insert("granularAuthorityBytes".into(), json!(row.sealed.len()));
+    capacity.insert("sqliteDatabaseBytes".into(), json!(sql.database_size()));
+    capacity.insert("committedRevision".into(), json!(row.revision));
+    capacity.insert(
+        "sampledAtMs".into(),
+        json!(marmot_worker_runtime::clock::unix_ms()),
+    );
+    capacity.insert(
+        "lastAuthoritativeWriteAtMs".into(),
+        json!(head.committed_at_ms),
+    );
+    let mut unresolved = 0;
+    let mut unresolved_bytes = 0;
+    let mut oldest = None;
+    let mut welcome_records = 0;
+    let mut welcome_operations = 0;
+    let mut welcome_bytes = 0;
+    let mut journal_sealed_bytes = 0;
+    for index in 0..PAGES {
+        for entry in store.page(&head, index)?.into_iter().flatten() {
+            journal_sealed_bytes += entry.prepared.sealed_bytes + entry.receipt.sealed_bytes;
+            if let Some(started) = entry.unresolved_since {
+                unresolved += 1;
+                unresolved_bytes += entry.logical_bytes;
+                if started != 0 {
+                    oldest = oldest.max(Some(
+                        marmot_worker_runtime::clock::unix_ms().saturating_sub(started),
+                    ));
+                }
+            }
+            if entry.welcome_records > 0 {
+                welcome_operations += 1;
+                welcome_records += entry.welcome_records;
+                welcome_bytes += entry.logical_bytes;
+            }
+        }
+    }
+    if head.unresolved != unresolved {
+        return Err(corrupt());
+    }
+    capacity.insert(
+        "granularJournalSealedBytes".into(),
+        json!(journal_sealed_bytes),
+    );
+    capacity.insert("publicationDebt".into(), json!({
+        "unresolvedBytes": unresolved_bytes, "oldestUnresolvedAgeMs": oldest,
+        "welcomeRecords": welcome_records, "welcomeOperations": welcome_operations, "welcomeOperationBytes": welcome_bytes,
+    }));
+    capacity.insert(
+        "warnings".into(),
+        json!(capacity
+            .iter()
+            .filter_map(|(name, value)| {
+                let used = value["used"].as_u64()?;
+                let limit = value["limit"].as_u64()?;
+                (used.saturating_mul(5) >= limit.saturating_mul(4)).then_some(name)
+            })
+            .collect::<Vec<_>>()),
+    );
+    body["storageFormat"] = json!("granular_publications_v1");
+    body["storageCapacity"] = Value::Object(capacity);
+    Ok(Some(body))
+}

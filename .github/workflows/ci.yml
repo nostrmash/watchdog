@@ -690,6 +690,14 @@ jobs:
             -p marmot-worker-interop --test workerd_conversation -- --ignored --test-threads=1 \
             --skip public --skip browser_setup_sends_one_test_alert_through_the_operator_page --show-output
 
+      - name: Resume a migrated Marmot account with live and retired operations
+        env:
+          MARMOT_INTEROP_GRANULAR: "1"
+        run: |
+          cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
+            -p marmot-worker-interop --test workerd_conversation \
+            autonomous_delivery_discovers_tokens_and_publishes_the_trigger -- --ignored --exact --test-threads=1
+
       - name: Install Chrome
         id: chrome
         uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0

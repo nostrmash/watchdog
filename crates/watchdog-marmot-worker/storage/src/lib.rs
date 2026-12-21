@@ -46,7 +46,7 @@ use openmls_traits::storage::CURRENT_VERSION;
 use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
 use zeroize::Zeroizing;
 
-pub use persist::{Document, MAX_DOCUMENT_BYTES, PersistError, SealBinding, open_sealed, open_sealed_with_size, seal};
+pub use persist::{Document, RecordCipher, RecordScope, MAX_DOCUMENT_BYTES, PersistError, SealBinding, open_sealed, open_sealed_with_size, seal, split_sealed, verify_split_protocol};
 
 use state::{
     Forgotten, GroupImage, SnapKey, State, export_mls, import_mls, is_key_package_storage_key,
@@ -201,11 +201,25 @@ impl MemoryMdkStorage {
         Ok(self.lock()?.state.revision)
     }
 
+    pub fn revision_after(&self, floor: u64) -> StorageResult<u64> {
+        self.mutate(|state| {
+            if state.revision <= floor {
+                state.revision = floor.checked_add(1)
+                    .ok_or_else(|| StorageError::Backend("account revision exhausted".into()))?;
+            }
+            Ok(state.revision)
+        })
+    }
+
     pub fn bump_revision(&self) -> StorageResult<u64> {
         self.mutate(|state| {
             state.revision = state.revision.saturating_add(1);
             Ok(state.revision)
         })
+    }
+
+    pub fn publications(&self) -> StorageResult<Vec<PreparedPublication>> {
+        Ok(self.lock()?.state.journal.clone())
     }
 
     pub fn journal_len(&self) -> StorageResult<usize> {
@@ -443,6 +457,10 @@ impl MemoryMdkStorage {
 
     pub fn take_pending_tombstones(&self) -> StorageResult<Vec<OperationTombstone>> {
         self.mutate(|state| Ok(std::mem::take(&mut state.pending_tombstones)))
+    }
+
+    pub fn retained_operation_high_water(&self) -> StorageResult<u64> {
+        Ok(self.lock()?.state.tombstone_high_water)
     }
 
     pub fn tombstone_status(&self) -> StorageResult<(u64, Option<u64>)> {

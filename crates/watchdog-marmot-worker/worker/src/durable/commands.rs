@@ -465,6 +465,10 @@ fn op_reconcile(session: &Session, project: &str, operation_id: Option<String>) 
 
 /// Reports account, conversation, migration and push readiness.
 fn op_readiness(session: &Session, project: &str, command: &Command) -> std::result::Result<Value, String> {
+    readiness_snapshot(session, project, &command.conversation).map(|(body, _)| body)
+}
+
+pub(super) fn readiness_snapshot(session: &Session, project: &str, conversation: &ConversationConfig) -> std::result::Result<(Value, Option<ConversationConfig>), String> {
     let binding = session.binding().map_err(|error| error.to_string())?;
     let tokens = if let Some(group) = binding.group_id_hex.clone() {
         session
@@ -495,7 +499,7 @@ fn op_readiness(session: &Session, project: &str, command: &Command) -> std::res
     });
     let key_package_ready = session.storage().publication("key-package")
         .map_err(|error| error.to_string())?.is_some_and(|row| row.message_phase == "relay_accepted");
-    Ok(json!({
+    Ok((json!({
         "ok": true,
         "projectId": project,
         "account": true,
@@ -511,16 +515,16 @@ fn op_readiness(session: &Session, project: &str, command: &Command) -> std::res
         "recipientTokenCount": tokens,
         "onboarding": onboarding,
         "canonicalMembership": devices.is_some(),
-        "configuredConversationMode": command.conversation.mode,
+        "configuredConversationMode": conversation.mode,
         "activeConversationMode": profile.as_ref().map(|config| config.mode),
-        "migrationRequired": profile.as_ref().is_some_and(|active| active != &command.conversation),
+        "migrationRequired": profile.as_ref().is_some_and(|active| active != conversation),
         "pendingMigration": pending,
         "recipientAccounts": u8::from(devices.is_some()),
         "recipientDevices": devices,
         "keyPackagePublished": key_package_ready,
         "storageIntegrity": "checked",
         "phoneDelivery": false
-    }))
+    }), profile))
 }
 
 /// Stages a push trigger for an injected token. Loopback tests only.

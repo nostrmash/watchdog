@@ -877,6 +877,10 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
     }
     let after_retirement = capacity_sample(sender, "eight-operations-retired");
     assert_eq!(after_retirement["retiredOperations"], 8);
+    if std::env::var_os("MARMOT_INTEROP_GRANULAR").is_some() {
+        assert_eq!(post_to(sender, json!({"op":"phase2a_migration","text":"stage"}))["staged"], true);
+        assert_eq!(post_to(sender, json!({"op":"phase2a_migration","text":"promote"}))["format"], "granular");
+    }
 
     let removal = {
         let mut tombstone = record.clone();
@@ -1243,8 +1247,13 @@ fn capacity_sample(sender: &str, stage: &str) -> Value {
     let started = Instant::now();
     let result = post_to(sender, json!({"op": "readiness"}));
     let capacity = result["storageCapacity"].clone();
-    assert!(capacity["plainSnapshotBytes"]["used"].as_u64().unwrap() > 0);
-    assert!(capacity["sealedSnapshotBytes"]["used"].as_u64().unwrap() > 0);
+    if result["storageFormat"] == "granular_publications_v1" {
+        assert!(capacity["granularProtocolSealedBytes"].as_u64().unwrap() > 0);
+        assert!(capacity["granularAuthorityBytes"].as_u64().unwrap() > 0);
+    } else {
+        assert!(capacity["plainSnapshotBytes"]["used"].as_u64().unwrap() > 0);
+        assert!(capacity["sealedSnapshotBytes"]["used"].as_u64().unwrap() > 0);
+    }
     eprintln!("capacity sample: {stage} ({} ms) {capacity}", started.elapsed().as_millis());
     capacity
 }
@@ -2700,4 +2709,184 @@ new_sqlite_classes = ["MarmotSender"]
         "no check history after monitoring was enabled"
     );
     stop_child(&mut worker.0);
+}
+
+#[tokio::test]
+#[ignore = "requires the candidate worker bundle and local Wrangler"]
+async fn granular_publications_migrate_and_commit_canonical_receipts() {
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    write_dev_vars(&worker_dir);
+    let persist = TestDirectory::new();
+    let mut server = start_workerd(&worker_dir, &persist.0);
+    let mut guard = KillProcess(server.id());
+    let mut relay = start_relay(&worker_dir);
+    let _relay_guard = KillProcess(relay.child.id());
+    let peer = OfficialRecipient::generate().unwrap();
+    let package = peer.fresh_key_package().await.unwrap();
+    let onboard = post(json!({"op":"onboard", "generateTestIdentity":true, "operationId":"phase2a-onboard",
+        "recipient":peer.public_key_hex(), "relays":[relay.url]}));
+    assert_eq!(onboard["ok"], true);
+    let created = post(json!({"op":"create_group", "operationId":"phase2a-welcome", "relays":[relay.url],
+        "members":[{"bytesHex":hex::encode(package.bytes), "protocolProfile":"current", "eventIdHex":"37".repeat(32)}]}));
+    let group = created["groupIdHex"].as_str().unwrap();
+    let group_id = group_from_hex(group);
+    let welcome: TransportMessage = serde_json::from_value(created["welcomes"][0].clone()).unwrap();
+    assert_eq!(peer.join_welcome(welcome).await.unwrap(), group_id);
+    let target = std::env::var("MARMOT_PHASE2A_FIXTURE_BYTES").ok().map(|value| value.parse::<u64>().unwrap()).unwrap_or(0);
+    assert!(target <= 1_300_000);
+    if target > 0 {
+        let mut size = 0;
+        let mut count = 0u32;
+        while size < target && count < 320 {
+            for _ in 0..4 {
+                count += 1;
+                let text = (0..24u32).map(|part| {
+                    hex::encode(sha2::Sha256::digest([count.to_le_bytes(), part.to_le_bytes()].concat()))
+                }).collect::<String>();
+                let message = peer.send_chat(&group_id, &text).await.unwrap();
+                let result = post(json!({"op":"ingest", "message":message}));
+                assert_eq!(result["chats"][0], text);
+            }
+            let sample = post(json!({"op":"readiness"}));
+            size = sample["storageCapacity"]["sealedSnapshotBytes"]["used"].as_u64().unwrap();
+        }
+        assert!(size >= target, "only reached {size} bytes");
+        println!("phase2a-synthetic-backlog target={target} bytes={size} incoming={count}");
+    }
+    publish_key_package(&worker_dir, &relay.url, &persist.0, &peer).await;
+    let next_group = post(json!({"op":"migrate_prepare", "operationId":"phase2a-second-group", "relays":[relay.url],
+        "conversation":{"mode":"group", "name":"Second Phase 2A conversation"}}));
+    let next_welcome: TransportMessage = serde_json::from_value(next_group["welcomes"][0].clone()).unwrap();
+    let other_group = peer.join_welcome(next_welcome).await.unwrap();
+    assert_ne!(other_group, group_id);
+    let send = |id: &str, text: &str| json!({"op":"send", "operationId":id, "groupIdHex":group,"text":text});
+    let pending = post(send("phase2a-chat", "original event before migration"));
+    let pending_protocol_update = post(json!({"op":"self_update", "operationId":"phase2a-update", "groupIdHex":group}));
+    let receipt = |id: &str, event: &Value, outcome: &str, fault: &str| {
+        let mut body = json!({"op":"phase2a_receipt", "operationId":id, "message":{
+            "eventId":event, "outcome":outcome, "relay":relay.url, "attemptId":"phase2a-attempt", "role":"message"}});
+        if !fault.is_empty() { body["fault"] = json!(fault); }
+        body
+    };
+    let status = || post(json!({"op":"status"}));
+    let migration = |action| json!({"op":"phase2a_migration", "text":action});
+    let legacy_revision = status()["revision"].clone();
+    let legacy_bytes = capacity_sample(SENDER, "phase2a-legacy")["sealedSnapshotBytes"]["used"].as_u64().unwrap();
+    let legacy_copy = TestDirectory::new();
+    stop_child(&mut server);
+    copy_fixture(&persist.0, &legacy_copy.0);
+    server = start_workerd(&worker_dir, &legacy_copy.0);
+    guard.0 = server.id();
+    let started = Instant::now();
+    let legacy_ack = post(receipt("phase2a-chat", &pending["messageEventId"], "relay_accepted", ""));
+    println!("phase2a-legacy-ack {} {}", started.elapsed().as_millis(), legacy_ack["trace"]);
+    assert_eq!(legacy_ack["phase"], "relay_accepted");
+    assert_eq!(legacy_ack["trace"]["protocolWrites"], 1);
+    stop_child(&mut server);
+    server = start_workerd(&worker_dir, &persist.0);
+    guard.0 = server.id();
+    assert_eq!(post(migration("partial"))["staged"], false);
+    stop_child(&mut server);
+    server = start_workerd(&worker_dir, &persist.0);
+    guard.0 = server.id();
+    assert_eq!(post_status(migration("promote")).0, 400);
+    assert_eq!(status()["revision"], legacy_revision);
+    assert_eq!(post(migration("stage"))["staged"], true);
+    assert_eq!(post_status(migration("abort_promotion")).0, 400);
+    assert_eq!(status()["revision"], legacy_revision);
+    assert_eq!(post(migration("promote"))["format"], "granular");
+    let promoted_revision = status()["revision"].as_u64().unwrap();
+    assert!(promoted_revision > legacy_revision.as_u64().unwrap());
+    stop_child(&mut server);
+    if let Some(old) = std::env::var_os("MARMOT_PHASE2A_LEGACY_WORKER") {
+        let old_worker = PathBuf::from(old);
+        write_dev_vars(&old_worker);
+        let old_state = TestDirectory::new();
+        copy_fixture(&persist.0, &old_state.0);
+        let mut old = start_workerd(&old_worker, &old_state.0);
+        let old_guard = KillProcess(old.id());
+        let old_status = post_status(json!({"op":"status"}));
+        let old_write = post_status(send("stale-binary", "must remain absent"));
+        assert_eq!(old_status.0, 400, "{old_status:?}");
+        assert_eq!(old_write.0, 400, "{old_write:?}");
+        assert!(old_write.1.contains("corrupt"), "{old_write:?}");
+        println!("phase2a-pre-compatible-binary-rejected read={} write={}", old_status.0, old_write.0);
+        stop_child(&mut old);
+        std::mem::forget(old_guard);
+    }
+    server = start_workerd(&worker_dir, &persist.0);
+    guard.0 = server.id();
+    let stored = |id| post(json!({"op":"publication", "operationId":id}));
+    assert_eq!(stored("phase2a-chat")["message"], pending["message"]);
+    assert_eq!(stored("phase2a-update")["message"], pending_protocol_update["message"]);
+    let integrity = post(json!({"op":"phase2a_integrity", "operationId":"phase2a-chat"}));
+    assert!(integrity.as_object().unwrap().values().all(|value| *value == true), "{integrity}");
+    assert_eq!(post_status(receipt("phase2a-chat", &json!("00".repeat(32)), "relay_accepted", "")).0, 400);
+    for fault in ["before_head", "sqlite_full"] {
+        assert_eq!(post_status(receipt("phase2a-chat", &pending["messageEventId"], "relay_accepted", fault)).0, 400);
+        assert_eq!(status()["revision"], promoted_revision);
+        assert_ne!(stored("phase2a-chat")["messagePhase"], "relay_accepted");
+    }
+    let started = Instant::now();
+    let ack = post(receipt("phase2a-chat", &pending["messageEventId"], "relay_accepted", ""));
+    let trace = &ack["trace"];
+    assert_eq!(ack["phase"], "relay_accepted");
+    for field in ["protocolHydrations", "protocolSerializations", "protocolWrites", "preparedWrites"] {
+        assert_eq!(trace[field], 0, "{ack}");
+    }
+    assert_eq!(trace["recordsWritten"], 3, "{ack}");
+    assert!(trace["authorityBytes"].as_u64().unwrap() < 4134);
+    println!("phase2a-ack {legacy_bytes} {} {trace}", started.elapsed().as_millis());
+    if target > 0 {
+        assert!(legacy_ack["trace"]["payloadWritten"].as_u64().unwrap() >= 100 * trace["payloadWritten"].as_u64().unwrap());
+    }
+    let prior = status()["revision"].clone();
+    let duplicate = post(receipt("phase2a-chat", &pending["messageEventId"], "relay_accepted", ""));
+    assert_eq!(duplicate["trace"]["recordsWritten"], 0);
+    assert_eq!(status()["revision"], prior);
+    assert_eq!(stored("phase2a-chat")["message"], pending["message"]);
+    assert_eq!(peer.ingest(serde_json::from_value(pending["message"].clone()).unwrap()).await.unwrap(), ["original event before migration"]);
+    assert_eq!(post_status(receipt("phase2a-update", &pending_protocol_update["messageEventId"], "relay_accepted", "before_head")).0, 400);
+    assert_eq!(status()["revision"], prior);
+    assert_ne!(stored("phase2a-update")["messagePhase"], "relay_accepted");
+    let confirmed = post(receipt("phase2a-update", &pending_protocol_update["messageEventId"], "relay_accepted", ""));
+    assert_eq!(confirmed["trace"]["protocolWrites"], 1, "requires combined commit");
+    assert_eq!(confirmed["phase"], "relay_accepted");
+    assert_eq!(stored("phase2a-update")["message"], pending_protocol_update["message"]);
+    stop_child(&mut server);
+    server = start_workerd(&worker_dir, &persist.0);
+    guard.0 = server.id();
+    let epoch = peer.epoch(&group_id).unwrap();
+    peer.ingest(serde_json::from_value(pending_protocol_update["message"].clone()).unwrap()).await.unwrap();
+    peer.settle(&group_id).await.unwrap();
+    assert!(peer.epoch(&group_id).unwrap() > epoch);
+    let mut following = send("phase2a-after", "new epoch after compatible reopen");
+    following["publish"] = json!(true);
+    let following = post(following);
+    assert_eq!(following["messagePhase"], "relay_accepted", "{following}");
+    let event = stored("phase2a-after");
+    assert_eq!(peer.ingest(serde_json::from_value(event["message"].clone()).unwrap()).await.unwrap(), ["new epoch after compatible reopen"]);
+    assert_eq!(stored("phase2a-chat")["message"], pending["message"]);
+    assert_eq!(status()["groups"], 2);
+    let second_group_message = peer.send_chat(&other_group, "separate migrated group").await.unwrap();
+    let inbound = post(json!({"op":"ingest", "message":second_group_message}));
+    assert_eq!(inbound["chats"][0], "separate migrated group");
+    assert_eq!(stored("phase2a-chat")["message"], pending["message"]);
+    stop_child(&mut relay.child);
+    stop_child(&mut server);
+    std::mem::forget(guard);
+}
+
+fn copy_fixture(source: &Path, target: &Path) {
+    for entry in source.read_dir().unwrap() {
+        let entry = entry.unwrap();
+        let destination = target.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            fs::create_dir(&destination).unwrap();
+            copy_fixture(&entry.path(), &destination);
+        } else {
+            fs::copy(entry.path(), destination).unwrap();
+        }
+    }
 }
