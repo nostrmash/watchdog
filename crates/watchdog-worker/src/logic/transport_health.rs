@@ -411,14 +411,17 @@ fn authority_contract(authority: &Value, last_sync: Option<i64>) -> Value {
         "conversationReady",
         "recipientTokenReady",
         "storageIntegrity",
-        "storageIntegrityScope",
-        "storageFormat",
         "failure",
     ] {
         stored.insert(
             key.to_owned(),
             authority.get(key).cloned().unwrap_or(Value::Null),
         );
+    }
+    for key in ["storageIntegrityScope", "storageFormat"] {
+        if let Some(value) = authority.get(key).filter(|value| !value.is_null()) {
+            stored.insert(key.to_owned(), value.clone());
+        }
     }
     stored.insert(
         "lastSuccessfulSynchronizationAt".to_owned(),
