@@ -684,4 +684,52 @@ mod tests {
         assert!(decrypt_token(&tampered, server_secret.as_ref()).is_err());
         assert!(decrypt_token(&encrypted[..encrypted.len() - 1], server_secret.as_ref()).is_err());
     }
+
+    #[test]
+    fn a_pre_upgrade_push_hkdf_and_aead_fixture_remains_readable() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../testdata/crypto-pre-upgrade/fixtures.json"
+        ))
+        .unwrap();
+        let record = &fixture["pushHkdf"];
+        let shared = hex::decode(record["sharedXHex"].as_str().unwrap()).unwrap();
+        let shared: [u8; 32] = shared.try_into().unwrap();
+        let key = derive_key(&shared).unwrap();
+        let nonce = hex::decode(record["nonceHex"].as_str().unwrap()).unwrap();
+        let nonce = Nonce::try_from(nonce.as_slice()).unwrap();
+        let ciphertext = hex::decode(record["ciphertextHex"].as_str().unwrap()).unwrap();
+        let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap();
+        let plain = cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &ciphertext,
+                    aad: &[],
+                },
+            )
+            .unwrap();
+        assert_eq!(plain.len(), PLAINTEXT_LEN);
+        assert_eq!(&plain[3..7], b"test");
+        let mut tampered = ciphertext.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &tampered,
+                    aad: &[],
+                },
+            )
+            .is_err());
+        assert!(cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &ciphertext[..ciphertext.len() - 1],
+                    aad: &[],
+                },
+            )
+            .is_err());
+    }
 }
