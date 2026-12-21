@@ -36,6 +36,8 @@ jobs:
       - run: pnpm lint
       - name: Check Marmot persistence qualification tools
         run: |
+          python3 probes/marmot-persistence/maintenance.py
+          python3 probes/marmot-persistence/history_exceptions.py
           python3 probes/marmot-persistence/model.py --history 1024 --large-messages 1024 --layouts records granular
           sh probes/marmot-persistence/qualify.sh space
       - run: pnpm typecheck

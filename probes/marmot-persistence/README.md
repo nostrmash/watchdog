@@ -19,3 +19,14 @@ The Rust modes use the repository toolchain. The local Worker modes also require
 [Lifecycle inventory](../../docs/marmot-persistence-lifecycle.md) · [Programme and benchmarks](../../docs/marmot-persistence-programme.md) · [2 MB results](../../docs/marmot-capacity-qualification.md)
 
 Pass an output directory as the second argument to preserve aggregate logs outside the source archive, for example `sh probes/marmot-persistence/qualify.sh protocol /tmp/marmot-qualification-report`. A shallow clone fetches the exact baseline from the canonical Watchdog repository if needed. The `client-and-tools` CI job runs a small SQLite model and the real local workerd space probe. The sustained protocol, 100,000-fact default model, cap and codec runs remain independent qualification commands.
+
+## Small qualification checks
+
+```sh
+python3 probes/marmot-persistence/maintenance.py
+python3 probes/marmot-persistence/history_exceptions.py
+python3 probes/marmot-persistence/model.py --history 1024 --large-messages 1024 --layouts records granular
+sh probes/marmot-persistence/qualify.sh space /tmp/marmot-report
+```
+
+The expensive model defaults to 8,192 messages and 100,000 operation identities. The Rust `protocol` and `ceiling` modes run separately. Graduate storage changes by matching exact protocol outcomes against native MDK, retaining aggregate logs, completing a real local workerd restart and fault run, and then qualifying hosted CPU, memory, latency and quota separately. Validate both the current-data rollback path and the expected retained evidence before enabling a new format or retention class.

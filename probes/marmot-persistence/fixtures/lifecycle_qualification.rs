@@ -250,3 +250,103 @@ async fn delayed_native_transport_stops_at_the_pinned_past_epoch_boundary() {
         vec!["current epoch remains live"]
     );
 }
+
+#[tokio::test]
+async fn arrival_listing_matches_native_across_rollback_update_restart_and_release() {
+    use cgka_traits::storage::StorageProvider;
+    use cgka_traits::{EpochId, MessageRecord, MessageState, StorageError, StorageResult};
+
+    fn exercise<S: StorageProvider>(store: &S, group: &GroupId) -> Vec<MessageId> {
+        let row = |id, epoch| MessageRecord {
+            id: MessageId::new(vec![id; 32]),
+            group_id: group.clone(),
+            epoch: EpochId(epoch),
+            state: MessageState::Retryable,
+            payload: vec![id],
+            deferred_peel: None,
+        };
+        let (first, second, aborted, redelivery) = (row(92, 3), row(91, 1), row(93, 2), row(90, 1));
+        let states = [MessageState::Retryable, MessageState::Processed];
+        let ids = |store: &S| {
+            let mut ids = Vec::new();
+            store
+                .visit_messages_in_states(group, &states, EpochId(0), &mut |row| {
+                    ids.push(row.id);
+                    true
+                })
+                .unwrap();
+            ids.into_iter()
+                .filter(|id| {
+                    id.as_slice()[0] >= 90
+                        && id.as_slice()[0] <= 93
+                        && id.as_slice().iter().all(|byte| *byte == id.as_slice()[0])
+                })
+                .collect::<Vec<_>>()
+        };
+        store
+            .with_transaction(|store| -> StorageResult<()> {
+                store.put_message(&first)?;
+                let discard: StorageResult<()> =
+                    store.with_group_savepoint(group, "arrival", |store| {
+                        store.put_message(&aborted)?;
+                        Err(StorageError::Backend("fixture rollback".into()))
+                    });
+                assert!(discard.is_err());
+                store.put_message(&second)?;
+                store.update_message_state(&first.id, MessageState::Processed)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ids(store), [first.id.clone(), second.id.clone()]);
+        store.put_message(&redelivery).unwrap();
+        store
+            .release_message_for_replay_without_stall_evidence(&second)
+            .unwrap();
+        assert!(store.get_message(&second.id).is_err());
+        assert_eq!(ids(store), [first.id.clone(), redelivery.id.clone()]);
+        store.put_message(&second).unwrap();
+        let expected = vec![first.id, redelivery.id, second.id];
+        assert_eq!(ids(store), expected);
+        assert_eq!(
+            store
+                .list_messages_in_states(group, &states, EpochId(0))
+                .unwrap()
+                .into_iter()
+                .map(|row| row.id)
+                .filter(|id| expected.contains(id))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        expected
+    }
+
+    let sender = Session::generate().unwrap();
+    let peer = OfficialRecipient::generate().unwrap();
+    sender
+        .configure(PROJECT, &peer.public_key_hex(), &[RELAY.into()], false)
+        .unwrap();
+    let (group, welcome) = sender
+        .create_group(
+            "arrival-welcome",
+            "arrival ordering",
+            vec![package(&peer, 25).await],
+            vec![RELAY.into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(peer.join_welcome(welcome[0].clone()).await.unwrap(), group);
+    let reference = exercise(peer.storage(), &group);
+    assert_eq!(exercise(sender.storage(), &group), reference);
+    let sender = reopen(sender);
+    assert_eq!(
+        sender
+            .storage()
+            .list_messages(&group, EpochId(0))
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .filter(|id| reference.contains(id))
+            .collect::<Vec<_>>(),
+        reference
+    );
+}
