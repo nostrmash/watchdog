@@ -1,0 +1,667 @@
+{
+  "currentExecutableTests": {
+    "adaptive_history_scales_and_fails_closed_in_workerd (100000 facts)": "passed",
+    "alternate_admission_routes_cannot_bypass_settlement_reserve": "passed",
+    "granular_publications_migrate_and_commit_canonical_receipts (pressure and distinct-build rollback)": "passed",
+    "long_lived_attempts_settle_without_a_single_receipt_blob": "passed",
+    "persistence_activation_is_fenced_and_default_disabled": "passed"
+  },
+  "hosted": {
+    "deployment": {
+      "deleted": true,
+      "workerVersion": "2670355a-a508-4c08-9379-4b6844c58bfa"
+    },
+    "earlierUnqualifiedRoutingOutcomes": [
+      {
+        "deleted": true,
+        "error": "1104",
+        "workerVersion": "d5da00db-be4b-40bb-a9f2-427787653547"
+      },
+      {
+        "deleted": true,
+        "error": "1042",
+        "workerVersion": "4e3764a6-2f07-4bcb-8928-faf6b71f2219"
+      }
+    ],
+    "rowEnvelope": {
+      "deleted": true,
+      "outcome": "Inconclusive. Provider internal error during the rollback-only SQL BLOB envelope probe.",
+      "workerVersion": "d5e09354-c662-46af-8589-fe9b6d8ba2af"
+    },
+    "workload": {
+      "appendTrace": {
+        "authorityBytes": 1187,
+        "payloadRead": 937194,
+        "payloadWritten": 4392,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 127,
+        "recordsWritten": 7
+      },
+      "attempts": 1793,
+      "batchP50Ms": 220,
+      "batchP95Ms": 282,
+      "elapsedMs": 7788,
+      "execution": "isolated_hosted",
+      "logicalEvidenceBytes": 912638,
+      "rowEnvelope": [],
+      "settlementTrace": {
+        "authorityBytes": 1187,
+        "payloadRead": 20881,
+        "payloadWritten": 13363,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 12,
+        "recordsWritten": 6
+      }
+    }
+  },
+  "local": {
+    "admission": {
+      "afterMlsConfirmation": {
+        "activeGeneration": 1,
+        "activeJournal": {
+          "limit": 128,
+          "used": 4
+        },
+        "authenticatedHistory": {
+          "factSealedBytes": 0,
+          "facts": 0,
+          "maxFactSealedBytes": 65566,
+          "maxPageSealedBytes": 12318,
+          "pageSealedBytes": 0,
+          "pages": 0,
+          "rootSealedBytes": 0,
+          "splits": 0
+        },
+        "checkpointsPerGroup": {
+          "limit": 32,
+          "used": 1
+        },
+        "committedRevision": 12,
+        "granularAdmissionBytes": {
+          "limit": 15000000,
+          "used": 13523764
+        },
+        "granularAuthorityBytes": {
+          "limit": 4130,
+          "used": 1201
+        },
+        "granularDirectoryBytes": {
+          "limit": 24606,
+          "used": 595
+        },
+        "granularJournalSealedBytes": 85530,
+        "granularPreparedRecordBytes": {
+          "limit": 524318,
+          "used": 36732
+        },
+        "granularPreparedSealedBytes": 82873,
+        "granularProtocolSealedBytes": {
+          "limit": 1900000,
+          "used": 47366
+        },
+        "granularPublicationLogicalBytes": 85166,
+        "granularReceiptRecordBytes": {
+          "limit": 524318,
+          "used": 744
+        },
+        "granularReceiptsSealedBytes": 2657,
+        "groups": {
+          "limit": 64,
+          "used": 2
+        },
+        "lastAuthoritativeWriteAtMs": 1797894251404,
+        "messagesPerGroup": {
+          "limit": 4096,
+          "used": 5
+        },
+        "mlsEntries": {
+          "limit": 20000,
+          "used": 25
+        },
+        "publicationDebt": {
+          "oldestUnresolvedAgeMs": 7042,
+          "unresolvedBytes": 41906,
+          "welcomeOperationBytes": 74441,
+          "welcomeOperations": 2,
+          "welcomeRecords": 2
+        },
+        "retiredOperations": 0,
+        "sampledAtMs": 1797894253522,
+        "settlementReserveBytes": 13331252,
+        "snapshotsPerGroup": {
+          "limit": 32,
+          "used": 2
+        },
+        "sqliteDatabaseBytes": 192512,
+        "targetJournal": {
+          "limit": 64,
+          "used": 4
+        },
+        "unresolvedJournal": {
+          "limit": 128,
+          "used": 2
+        },
+        "warnings": ["granularAdmissionBytes"]
+      },
+      "before": {
+        "activeGeneration": 1,
+        "activeJournal": {
+          "limit": 128,
+          "used": 4
+        },
+        "authenticatedHistory": {
+          "factSealedBytes": 0,
+          "facts": 0,
+          "maxFactSealedBytes": 65566,
+          "maxPageSealedBytes": 12318,
+          "pageSealedBytes": 0,
+          "pages": 0,
+          "rootSealedBytes": 0,
+          "splits": 0
+        },
+        "checkpointsPerGroup": {
+          "limit": 32,
+          "used": 0
+        },
+        "committedRevision": 10,
+        "granularAdmissionBytes": {
+          "limit": 15000000,
+          "used": 18268910
+        },
+        "granularAuthorityBytes": {
+          "limit": 4130,
+          "used": 1198
+        },
+        "granularDirectoryBytes": {
+          "limit": 24606,
+          "used": 595
+        },
+        "granularJournalSealedBytes": 84986,
+        "granularPreparedRecordBytes": {
+          "limit": 524318,
+          "used": 36732
+        },
+        "granularPreparedSealedBytes": 82873,
+        "granularProtocolSealedBytes": {
+          "limit": 1900000,
+          "used": 36980
+        },
+        "granularPublicationLogicalBytes": 84622,
+        "granularReceiptRecordBytes": {
+          "limit": 524318,
+          "used": 744
+        },
+        "granularReceiptsSealedBytes": 2113,
+        "groups": {
+          "limit": 64,
+          "used": 2
+        },
+        "lastAuthoritativeWriteAtMs": 1797894250863,
+        "messagesPerGroup": {
+          "limit": 4096,
+          "used": 5
+        },
+        "mlsEntries": {
+          "limit": 20000,
+          "used": 25
+        },
+        "publicationDebt": {
+          "oldestUnresolvedAgeMs": 4430,
+          "unresolvedBytes": 47237,
+          "welcomeOperationBytes": 74441,
+          "welcomeOperations": 2,
+          "welcomeRecords": 2
+        },
+        "retiredOperations": 0,
+        "sampledAtMs": 1797894250910,
+        "settlementReserveBytes": 18092782,
+        "snapshotsPerGroup": {
+          "limit": 32,
+          "used": 1
+        },
+        "sqliteDatabaseBytes": 176128,
+        "targetJournal": {
+          "limit": 64,
+          "used": 4
+        },
+        "unresolvedJournal": {
+          "limit": 128,
+          "used": 3
+        },
+        "warnings": ["granularAdmissionBytes"]
+      },
+      "budgetsTestedBytes": [8000000, 9000000, 15000000]
+    },
+    "combinedMwg3": {
+      "adaptive": {
+        "importSteps": 2049,
+        "importWallMs": 46761,
+        "maxStepMs": 80,
+        "validateSteps": 2049,
+        "validateWallMs": 31933
+      },
+      "adaptivePromotion": {
+        "history": {
+          "factSealedBytes": 69550668,
+          "facts": 65536,
+          "maxFactSealedBytes": 65566,
+          "maxPageSealedBytes": 12318,
+          "pageSealedBytes": 13639341,
+          "pages": 25060,
+          "rootSealedBytes": 1958,
+          "splits": 2082
+        },
+        "wallMs": 27
+      },
+      "combinedMlsTrace": {
+        "authorityBytes": 1561,
+        "payloadRead": 212674,
+        "payloadWritten": 1376308,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "recordReads": 56,
+        "recordsWritten": 7
+      },
+      "currentRevision": 756,
+      "granularTrace": {
+        "authorityBytes": 1561,
+        "payloadRead": 20190,
+        "payloadWritten": 5675,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 10,
+        "recordsWritten": 5
+      },
+      "legacyReadiness": {
+        "activeJournal": {
+          "limit": 128,
+          "used": 24
+        },
+        "checkpointsPerGroup": {
+          "limit": 32,
+          "used": 0
+        },
+        "committedRevision": 747,
+        "groups": {
+          "limit": 64,
+          "used": 2
+        },
+        "historyRecordsPerBucket": {
+          "limit": 256,
+          "used": 256
+        },
+        "lastAuthoritativeWriteAtMs": null,
+        "messagesPerGroup": {
+          "limit": 4096,
+          "used": 509
+        },
+        "mlsEntries": {
+          "limit": 20000,
+          "used": 25
+        },
+        "plainSnapshotBytes": {
+          "limit": 8388608,
+          "used": 3997425
+        },
+        "publicationDebt": {
+          "oldestUnresolvedAgeMs": 87101,
+          "unresolvedBytes": 137983,
+          "welcomeOperationBytes": 74414,
+          "welcomeOperations": 2,
+          "welcomeRecords": 2
+        },
+        "retiredOperations": 65536,
+        "sampledAtMs": 1797894396534,
+        "sealedSnapshotBytes": {
+          "limit": 1500000,
+          "used": 1403941
+        },
+        "snapshotsPerGroup": {
+          "limit": 32,
+          "used": 1
+        },
+        "sqliteDatabaseBytes": 101449728,
+        "targetJournal": {
+          "limit": 64,
+          "used": 24
+        },
+        "unresolvedJournal": {
+          "limit": 128,
+          "used": 23
+        },
+        "warnings": ["sealedSnapshotBytes", "historyRecordsPerBucket"]
+      },
+      "legacySealedBytes": 1403941,
+      "legacyTrace": {
+        "authorityBytes": 0,
+        "payloadRead": 1403941,
+        "payloadWritten": 1404174,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "recordReads": 0,
+        "recordsWritten": 1
+      },
+      "legacyValidation": {
+        "maxStepMs": 41,
+        "protocolBytesRead": 0,
+        "protocolHydrations": 0,
+        "steps": 2049,
+        "wallMs": 24425
+      },
+      "postPromotionReadiness": {
+        "activeGeneration": 1,
+        "activeJournal": {
+          "limit": 128,
+          "used": 24
+        },
+        "authenticatedHistory": {
+          "factSealedBytes": 69550668,
+          "facts": 65536,
+          "maxFactSealedBytes": 65566,
+          "maxPageSealedBytes": 12318,
+          "pageSealedBytes": 13639341,
+          "pages": 25060,
+          "rootSealedBytes": 1958,
+          "splits": 2082
+        },
+        "checkpointsPerGroup": {
+          "limit": 32,
+          "used": 0
+        },
+        "committedRevision": 751,
+        "granularAuthorityBytes": {
+          "limit": 4130,
+          "used": 1561
+        },
+        "granularDirectoryBytes": {
+          "limit": 24606,
+          "used": 3329
+        },
+        "granularJournalSealedBytes": 177639,
+        "granularPreparedRecordBytes": {
+          "limit": 524318,
+          "used": 36707
+        },
+        "granularPreparedSealedBytes": 166235,
+        "granularProtocolSealedBytes": {
+          "limit": 1900000,
+          "used": 1357047
+        },
+        "granularPublicationLogicalBytes": 175593,
+        "granularReceiptRecordBytes": {
+          "limit": 524318,
+          "used": 744
+        },
+        "granularReceiptsSealedBytes": 11404,
+        "groups": {
+          "limit": 64,
+          "used": 2
+        },
+        "lastAuthoritativeWriteAtMs": 1797894508001,
+        "messagesPerGroup": {
+          "limit": 4096,
+          "used": 509
+        },
+        "mlsEntries": {
+          "limit": 20000,
+          "used": 25
+        },
+        "publicationDebt": {
+          "oldestUnresolvedAgeMs": 198581,
+          "unresolvedBytes": 138252,
+          "welcomeOperationBytes": 74414,
+          "welcomeOperations": 2,
+          "welcomeRecords": 2
+        },
+        "retiredOperations": 65536,
+        "sampledAtMs": 1797894508014,
+        "settlementReserveBytes": 113323382,
+        "snapshotsPerGroup": {
+          "limit": 32,
+          "used": 1
+        },
+        "sqliteDatabaseBytes": 218968064,
+        "targetJournal": {
+          "limit": 64,
+          "used": 24
+        },
+        "unresolvedJournal": {
+          "limit": 128,
+          "used": 23
+        },
+        "warnings": []
+      },
+      "publicationPromotion": {
+        "trace": {
+          "authorityBytes": 1325,
+          "payloadRead": 2926625,
+          "payloadWritten": 1358,
+          "preparedWrites": 0,
+          "protocolHydrations": 1,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "recordReads": 57,
+          "recordsWritten": 2
+        },
+        "wallMs": 219
+      },
+      "publicationStage": {
+        "trace": {
+          "authorityBytes": 0,
+          "payloadRead": 1346,
+          "payloadWritten": 1569504,
+          "preparedWrites": 24,
+          "protocolHydrations": 0,
+          "protocolSerializations": 0,
+          "protocolWrites": 1,
+          "recordReads": 1,
+          "recordsWritten": 56
+        },
+        "wallMs": 211
+      },
+      "seedWallMs": 44302,
+      "testWallSeconds": 204.42
+    },
+    "historyScale": {
+      "batchMaxMs": 210,
+      "batchP50Ms": 93,
+      "batchP95Ms": 131,
+      "batches": 391,
+      "databaseBytes": 183017472,
+      "history": {
+        "factSealedBytes": 107000902,
+        "facts": 100000,
+        "maxFactSealedBytes": 65566,
+        "maxPageSealedBytes": 12318,
+        "pageSealedBytes": 23176749,
+        "pages": 53905,
+        "rootSealedBytes": 1958,
+        "splits": 4191
+      },
+      "lastBatchTrace": {
+        "authorityBytes": 1201,
+        "payloadRead": 2446414,
+        "payloadWritten": 1429525,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 1516,
+        "recordsWritten": 988
+      },
+      "maximumSampledProofRecordReads": 8,
+      "wallMs": 39709
+    },
+    "legacyMigrationPreflight": {
+      "attempts": 1152,
+      "plainEvidenceBytes": 586369
+    },
+    "longLivedAttempts": {
+      "appendTrace": {
+        "authorityBytes": 1187,
+        "payloadRead": 937187,
+        "payloadWritten": 4392,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 127,
+        "recordsWritten": 7
+      },
+      "attempts": 1793,
+      "batchP50Ms": 27,
+      "batchP95Ms": 38,
+      "elapsedMs": 1781,
+      "execution": "local_workerd",
+      "logicalEvidenceBytes": 912638,
+      "rowEnvelope": [],
+      "settlementTrace": {
+        "authorityBytes": 1187,
+        "payloadRead": 20874,
+        "payloadWritten": 13363,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 12,
+        "recordsWritten": 6
+      }
+    },
+    "mwG3Rollback": {
+      "negativeReader": "853e094a074b9aff292900e2726ef879caf311c8",
+      "reader": "e80af21bd98bb7fa8a53f1340c144dbfde91dd63",
+      "result": "Native peer received writer message in the advanced epoch and compatible reader ingested a peer message in the current epoch",
+      "revisionAtReopen": 21
+    },
+    "sqliteLayout": {
+      "dbstat": [
+        ["__miniflare_do_name", "leaf", 1, 24, 4060, 4096],
+        ["marmot_account", "leaf", 1, 1314, 2769, 4096],
+        ["marmot_granular", "internal", 102, 0, 39215, 417792],
+        ["marmot_granular", "leaf", 42769, 136590988, 37187825, 175181824],
+        ["marmot_history_bucket", "leaf", 1, 0, 4088, 4096],
+        ["marmot_operation", "leaf", 1, 0, 4088, 4096],
+        ["marmot_write_observation", "leaf", 1, 14, 4070, 4096],
+        ["sqlite_autoindex_marmot_account_1", "leaf", 1, 7, 4078, 4096],
+        ["sqlite_autoindex_marmot_granular_1", "internal", 26, 78095, 15664, 106496],
+        ["sqlite_autoindex_marmot_granular_1", "leaf", 1776, 6178175, 625708, 7274496],
+        ["sqlite_autoindex_marmot_operation_1", "leaf", 1, 0, 4088, 4096],
+        ["sqlite_autoindex_marmot_write_observation_1", "leaf", 1, 7, 4078, 4096],
+        ["sqlite_schema", "leaf", 1, 1579, 2364, 4096]
+      ],
+      "freelist_count": 0,
+      "page_count": 44682,
+      "page_size": 4096,
+      "sql_families": [
+        ["activation", 1, 31],
+        ["directory", 1, 53],
+        ["history", 1, 101],
+        ["history_fact", 100000, 107000902],
+        ["history_node", 53905, 23176749],
+        ["protocol", 1, 653],
+        ["readiness", 1, 1270]
+      ],
+      "synthetic_rowid_copy": {
+        "dbstat": [
+          ["granular", "internal", 100, 0, 53100, 409600],
+          ["granular", "leaf", 40090, 136590988, 26236075, 164208640],
+          ["sqlite_autoindex_granular_1", "internal", 27, 81245, 16115, 110592],
+          ["sqlite_autoindex_granular_1", "leaf", 1845, 6175023, 911139, 7557120],
+          ["sqlite_schema", "leaf", 1, 319, 3660, 4096]
+        ],
+        "freelist_count": 0,
+        "page_count": 42063,
+        "page_size": 4096
+      }
+    }
+  },
+  "marmotNativeTests": [33, 13],
+  "productionReadOnly": {
+    "accounts": {
+      "nostrmash": {
+        "active": 64,
+        "auth": "authenticated",
+        "capacityHealth": "degraded",
+        "fallbackHealthy": true,
+        "fallbackIndependent": "NIP-17",
+        "format": "legacy inferred from authenticated sealedSnapshotBytes",
+        "groups": 2,
+        "guardrailBytes": 1500000,
+        "headroomBytes": 281696,
+        "lastSuccessfulSynchronizationAt": "2026-12-21T23:07:31.045000+00:00",
+        "marmotHealth": "healthy",
+        "membership": true,
+        "plainBytes": 4062601,
+        "readinessSample": "current",
+        "ready": true,
+        "recentUnsuccessful": 0,
+        "recipientTokenReady": true,
+        "retired": 67,
+        "revision": 65186,
+        "sameIdentitiesAndGroupAsBefore": true,
+        "sealedBytes": 1218304,
+        "unresolved": 0,
+        "warnings": [
+          {
+            "level": "warning",
+            "limit": 1500000,
+            "percentage": 81.22026666666666,
+            "type": "sealedSnapshotBytes",
+            "used": 1218304
+          }
+        ]
+      },
+      "smartflowsocial": {
+        "active": 53,
+        "auth": "authenticated",
+        "capacityHealth": "healthy",
+        "fallbackHealthy": true,
+        "fallbackIndependent": "NIP-17",
+        "format": "legacy inferred from authenticated sealedSnapshotBytes",
+        "groups": 2,
+        "guardrailBytes": 1500000,
+        "headroomBytes": 623961,
+        "lastSuccessfulSynchronizationAt": "2026-12-21T23:07:29.995000+00:00",
+        "marmotHealth": "healthy",
+        "membership": true,
+        "plainBytes": 2809174,
+        "readinessSample": "current",
+        "ready": true,
+        "recentUnsuccessful": 0,
+        "recipientTokenReady": true,
+        "retired": 0,
+        "revision": 64581,
+        "sameIdentitiesAndGroupAsBefore": true,
+        "sealedBytes": 876039,
+        "unresolved": 0,
+        "warnings": []
+      }
+    },
+    "healthHttp": 200,
+    "readinessHttp": 200,
+    "ready": true,
+    "scheduler": "fresh",
+    "transports": {
+      "marmot": "ready",
+      "nip17": "ready",
+      "telegram": "intentionally_disabled"
+    },
+    "transportsHttp": 200,
+    "utc": "2026-12-21T23:08:46.333414+00:00"
+  },
+  "runtimeCandidate": "50f84860ba186d48f76119035315e2e71685a4b7",
+  "transportHealthNativeTests": 34,
+  "units": "Bytes as reported at the specified layer, milliseconds for local or hosted HTTP timing"
+}

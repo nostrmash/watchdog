@@ -66,14 +66,21 @@ rm -f "$scratch/secrets.json"
 MARMOT_ISOLATED_QUALIFICATION_URL=$(sed -n "s|.*\(https://$name\.[a-zA-Z0-9.-]*\.workers.dev\).*|\1|p" "$out/deploy.log" | head -1)
 test -n "$MARMOT_ISOLATED_QUALIFICATION_URL"
 export MARMOT_ISOLATED_QUALIFICATION_URL
-# A new workers.dev route can return 1042 while it propagates. This check is
-# unauthorized, so it cannot initialize the synthetic Durable Object.
+# A cold route can resolve before its Durable Object responds consistently.
+# Require consecutive authenticated read-only outcomes before testing writes.
 attempt=0
+ready=0
 while :; do
-  code=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "$MARMOT_ISOLATED_QUALIFICATION_URL" || true)
-  [ "$code" = 403 ] && break
+  result=$(printf 'header = "Authorization: Bearer %s"\n' "$MARMOT_ISOLATED_QUALIFICATION_TOKEN" |
+    curl -sS --max-time 10 --config - -H 'content-type: application/json' \
+      --data-binary '{"op":"readiness"}' "$MARMOT_ISOLATED_QUALIFICATION_URL" || true)
+  case "$result" in
+    *'account is not initialized'*) ready=$((ready + 1)) ;;
+    *) ready=0 ;;
+  esac
+  [ "$ready" -ge 3 ] && break
   attempt=$((attempt + 1))
-  [ "$attempt" -lt 24 ] || { echo "Disposable route did not become ready ($code)" >&2; exit 1; }
+  [ "$attempt" -lt 24 ] || { echo 'Disposable route did not confirm an empty synthetic Durable Object' >&2; exit 1; }
   sleep 5
 done
 cargo test --manifest-path "$repo/crates/watchdog-marmot-worker/Cargo.toml" --locked --release \

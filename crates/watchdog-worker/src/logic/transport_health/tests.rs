@@ -1205,6 +1205,9 @@ fn capacity_trends_wait_for_recent_comparable_days() {
     assert_eq!(switched["consecutiveComparableDays"], 1);
     assert!(switched["forecast"].is_null());
     let series = &switched["latestDailySummary"]["series"];
-    assert_eq!(series["publicationLogicalBytes"], json!([901000, 901000, 901000, 901000]));
+    assert_eq!(
+        series["publicationLogicalBytes"],
+        json!([901000, 901000, 901000, 901000])
+    );
     assert_eq!(series["receiptBytes"], json!([12000, 12000, 12000, 12000]));
 }

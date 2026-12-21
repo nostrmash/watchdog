@@ -1,3 +1,4 @@
+/* global Response -- Provided by the isolated Cloudflare Worker runtime. */
 import { MarmotSender } from "./worker/index.js";
 
 export { MarmotSender };
@@ -7,6 +8,7 @@ const operations = new Set([
   "create_group",
   "send",
   "publication",
+  "readiness",
   "phase2a_migration",
   "phase2a_history",
   "phase2a_attempt_batch",
@@ -46,4 +48,3 @@ export default {
     }
   },
 };
-/* global Response -- Provided by the isolated Cloudflare Worker runtime. */
