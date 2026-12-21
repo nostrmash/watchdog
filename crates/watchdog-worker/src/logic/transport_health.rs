@@ -280,12 +280,13 @@ fn capacity_view(authority: &Value, enabled: bool, warning: u64, critical: u64) 
             }))
         })
         .collect();
+    let granular = authority["storageFormat"]
+        .as_str()
+        .is_some_and(|format| format.starts_with("granular_publications"));
+    let protocol_limit = readings["granularProtocolSealedBytes"]["limit"].as_u64();
     let status = if !enabled {
         Health::Disabled
-    } else if readings.is_null()
-        || (authority["storageFormat"].as_str().is_some_and(|format| format.starts_with("granular_publications"))
-            && !readings["granularProtocolSealedBytes"]["limit"].as_u64().is_some_and(|limit| limit > 0))
-    {
+    } else if readings.is_null() || (granular && protocol_limit.unwrap_or(0) == 0) {
         Health::Unverified
     } else if warnings.is_empty() {
         Health::Healthy

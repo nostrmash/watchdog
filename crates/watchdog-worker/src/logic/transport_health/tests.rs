@@ -1148,8 +1148,12 @@ fn a_route_that_seals_is_not_followed_by_another_channel() {
 fn granular_capacity_requires_current_protocol_envelope() {
     let mut authority = json!({"storageFormat":"granular_publications_v1", "storageIntegrityScope":"projection",
         "storageCapacity":{"activeJournal":{"used":4,"limit":128}}});
-    assert_eq!(capacity_view(&authority, true, 80, 95)["health"], "unverified");
-    authority["storageCapacity"]["granularProtocolSealedBytes"] = json!({"used":1_805_000,"limit":1_900_000});
+    assert_eq!(
+        capacity_view(&authority, true, 80, 95)["health"],
+        "unverified"
+    );
+    authority["storageCapacity"]["granularProtocolSealedBytes"] =
+        json!({"used":1_805_000,"limit":1_900_000});
     let view = capacity_view(&authority, true, 80, 95);
     assert_eq!(view["health"], "degraded");
     assert_eq!(view["warnings"][0]["type"], "granularProtocolSealedBytes");
