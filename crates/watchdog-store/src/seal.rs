@@ -1,10 +1,13 @@
 //! Seals a credential before it is written. The same function is used by the
 //! native database and the Worker. The key is supplied by the caller and is
 //! not derived from a storage or operator secret.
+//!
+//! Each seal draws a fresh 96-bit nonce from the platform CSPRNG. The nonce is
+//! stored beside the ciphertext. Opening uses that stored nonce, so records
+//! written by the previous deterministic construction remain readable.
 
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
-use sha2::{Digest, Sha256};
 
 use crate::model::StoreError;
 
@@ -13,13 +16,8 @@ pub fn seal_secret(
     id: &str,
     secret: &str,
 ) -> Result<([u8; 12], Vec<u8>), StoreError> {
-    let mut digest = Sha256::new();
-    digest.update(b"watchdog-catalog-credential-v1");
-    digest.update(id.as_bytes());
-    digest.update(secret.as_bytes());
-    let hashed = digest.finalize();
     let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&hashed[..12]);
+    getrandom::getrandom(&mut nonce).map_err(|_| StoreError::Invalid)?;
     let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|_| StoreError::Invalid)?;
     let ciphertext = cipher
         .encrypt(
@@ -60,6 +58,17 @@ pub fn open_secret(
 mod tests {
     use super::*;
 
+    fn fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../../testdata/crypto-pre-upgrade/fixtures.json"
+        ))
+        .expect("pre-upgrade fixtures")
+    }
+
+    fn hex32(value: &str) -> [u8; 32] {
+        hex::decode(value).unwrap().try_into().unwrap()
+    }
+
     #[test]
     fn a_sealed_credential_round_trips_and_rejects_the_wrong_binding() {
         let key = [3u8; 32];
@@ -75,13 +84,39 @@ mod tests {
         tampered[last] ^= 1;
         assert!(open_secret(&key, "cred-1", &nonce, &tampered).is_err());
         assert!(open_secret(&key, "cred-1", &nonce[..11], &ciphertext).is_err());
+        assert!(open_secret(&key, "cred-1", &nonce, &ciphertext[..ciphertext.len() - 1]).is_err());
     }
 
     #[test]
-    fn credential_sealing_is_deterministic_for_the_same_inputs() {
+    fn resealing_the_same_credential_draws_a_fresh_nonce() {
         let key = [3u8; 32];
         let first = seal_secret(&key, "cred-1", "fixture-secret").unwrap();
         let second = seal_secret(&key, "cred-1", "fixture-secret").unwrap();
-        assert_eq!(first, second);
+        assert_ne!(first.0, second.0);
+        assert_ne!(first.1, second.1);
+        assert_eq!(
+            open_secret(&key, "cred-1", &first.0, &first.1).unwrap(),
+            "fixture-secret"
+        );
+        assert_eq!(
+            open_secret(&key, "cred-1", &second.0, &second.1).unwrap(),
+            "fixture-secret"
+        );
+    }
+
+    #[test]
+    fn a_pre_upgrade_catalog_credential_remains_readable() {
+        let record = &fixture()["catalogCredential"];
+        let key = hex32(record["keyHex"].as_str().unwrap());
+        let nonce = hex::decode(record["nonceHex"].as_str().unwrap()).unwrap();
+        let ciphertext = hex::decode(record["ciphertextHex"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            open_secret(&key, record["id"].as_str().unwrap(), &nonce, &ciphertext).unwrap(),
+            record["secret"].as_str().unwrap()
+        );
+        assert!(open_secret(&key, "cred-2", &nonce, &ciphertext).is_err());
+        let mut truncated = ciphertext.clone();
+        truncated.pop();
+        assert!(open_secret(&key, "cred-1", &nonce, &truncated).is_err());
     }
 }
