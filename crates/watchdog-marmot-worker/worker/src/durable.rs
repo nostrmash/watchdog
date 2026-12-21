@@ -637,6 +637,7 @@ fn storage_capacity(sql: &AccountSql, session: &Session, row: Option<&Row>) -> s
     output.insert("warnings".into(), json!(warnings));
     output.insert("retiredOperations".into(), json!(count_operations(sql)?));
     let sampled_at_ms = marmot_worker_runtime::clock::unix_ms();
+    output.insert("committedRevision".into(), json!(row.map(|row| row.revision)));
     output.insert("sampledAtMs".into(), json!(sampled_at_ms));
     output.insert("sqliteDatabaseBytes".into(), json!(sql.database_size()));
     output.insert("lastAuthoritativeWriteAtMs".into(), json!(match row {
@@ -1391,16 +1392,24 @@ fn commit_account(
         manifest.revision = next;
         manifest.writer = writer.clone();
         session.storage().set_history_manifest(manifest).map_err(|error| error.to_string())?;
-        let sealed = session.seal(&storage_key, project).map_err(|error| error.to_string())?;
+        let sealed = if fault == Some("capacity_candidate") {
+            vec![0; MAX_SEALED_ACCOUNT_BYTES + 1]
+        } else {
+            session.seal(&storage_key, project).map_err(|error| error.to_string())?
+        };
+        if fault == Some("sqlite_full") {
+            return Err("SQLITE_FULL: injected database or disk is full".into());
+        }
         sealed_candidate_bytes = Some(sealed.len());
         let expected = if fault == Some("lose_history_cas") { expected.map(|value| value + 1) } else { expected };
         store(sql, expected, next, &writer, &account, &floors, &sealed)
     });
     if let Err(error) = &result {
-        if let Some(kind) = capacity_failure_kind(error) {
+        if let Some((kind, classification)) = capacity_failure_kind(error, sealed_candidate_bytes) {
             console_warn!("{}", json!({
                 "event": "marmot_capacity_write_failure",
                 "kind": kind,
+                "classification": classification,
                 "project": project,
                 "expectedCommittedRevision": expected,
                 "sealedCandidateBytes": sealed_candidate_bytes,
@@ -1424,11 +1433,13 @@ fn commit_account(
 
 // Keep existing operator responses and admission semantics. This is diagnostic
 // classification after the transaction callback has rolled back.
-fn capacity_failure_kind(error: &str) -> Option<&'static str> {
-    if error.contains("SQLITE_FULL") || error.contains("database or disk is full") {
-        Some("sqlite_full")
+fn capacity_failure_kind(error: &str, candidate: Option<usize>) -> Option<(&'static str, &'static str)> {
+    if candidate.is_some_and(|bytes| bytes > MAX_SEALED_ACCOUNT_BYTES) {
+        Some(("application_capacity", "verified_candidate_limit"))
+    } else if error.contains("SQLITE_FULL") || error.contains("database or disk is full") {
+        Some(("sqlite_full", "provider_error_text"))
     } else if error.contains("capacity exhausted") {
-        Some("application_capacity")
+        Some(("application_capacity", "application_error_text"))
     } else {
         None
     }

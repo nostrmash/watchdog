@@ -821,6 +821,9 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
     assert_eq!(full_journal["publicationDebt"]["unresolvedBytes"], 0);
     assert!(full_journal["publicationDebt"]["oldestUnresolvedAgeMs"].is_null());
     let last_write = full_journal["lastAuthoritativeWriteAtMs"].as_u64().unwrap();
+    assert_eq!(full_journal["committedRevision"], post_to(sender, json!({"op": "status"}))["revision"]);
+    assert!(full_journal["publicationDebt"]["welcomeRecords"].as_u64().unwrap() > 0);
+    assert!(full_journal["publicationDebt"]["welcomeOperationBytes"].as_u64().unwrap() > 0);
     assert!(last_write <= full_journal["sampledAtMs"].as_u64().unwrap());
     assert!(full_journal["sqliteDatabaseBytes"].as_u64().unwrap() >=
         full_journal["sealedSnapshotBytes"]["used"].as_u64().unwrap());
@@ -830,6 +833,8 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
         "before_index_insert",
         "after_index_insert",
         "lose_history_cas",
+        "capacity_candidate",
+        "sqlite_full",
     ] {
         let command = json!({
             "op": "deliver", "operationId": format!("fail-{fault}"),
@@ -856,6 +861,10 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
     }
     let after_failed_writes = capacity_sample(sender, "failed-writes-keep-committed-reading");
     assert_eq!(after_failed_writes["lastAuthoritativeWriteAtMs"], last_write);
+    assert_eq!(after_failed_writes["committedRevision"], full_journal["committedRevision"]);
+    let log = fs::read_to_string(persist.join("wrangler.log")).expect("workerd log");
+    assert!(log.contains("verified_candidate_limit"), "application capacity classification missing");
+    assert!(log.contains("provider_error_text"), "SQLite error classification missing");
     assert_eq!(after_failed_writes["sealedSnapshotBytes"], full_journal["sealedSnapshotBytes"]);
     let revision = post_to(sender, json!({"op": "status"}))["revision"]
         .as_u64()
@@ -1021,6 +1030,9 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
     assert_ne!(fresh["messageEventId"], failed_event);
     let restored = capacity_sample(sender, "retired-after-token-changes-and-restart");
     assert!(restored["retiredOperations"].as_u64().unwrap() >= 8);
+    assert!(restored["unresolvedJournal"]["used"].as_u64().unwrap() > 0);
+    assert!(restored["publicationDebt"]["unresolvedBytes"].as_u64().unwrap() > 0);
+    assert!(restored["publicationDebt"]["oldestUnresolvedAgeMs"].as_u64().unwrap() > 0);
     assert!(restored["historyRecordsPerBucket"]["used"].as_u64().unwrap() > 0);
 
     stop_child(&mut workerd);
