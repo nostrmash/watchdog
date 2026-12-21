@@ -99,6 +99,30 @@ impl CapacityReading {
     }
 }
 
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicationDebt {
+    pub unresolved_bytes: usize,
+    pub oldest_unresolved_age_ms: Option<u64>,
+    pub welcome_operations: usize,
+    pub welcome_records: usize,
+    pub welcome_operation_bytes: usize,
+}
+
+#[derive(Default)]
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn peak_per_group<'a>(groups: impl Iterator<Item = &'a GroupId>) -> usize {
     let mut counts = HashMap::new();
     for group in groups {
@@ -172,6 +196,37 @@ impl MemoryMdkStorage {
             )),
             ("targetJournal", reading(state.journal.len(), state::MAX_JOURNAL)),
         ])
+    }
+
+    /// Sample only the bounded active journal. Count the uncompressed JSON
+    /// row encoding without retaining or returning any serialized material.
+    pub fn publication_debt(&self, now_ms: u64) -> StorageResult<PublicationDebt> {
+        let bag = self.lock()?;
+        let mut result = PublicationDebt::default();
+        for row in &bag.state.journal {
+            let unresolved = !row.settled();
+            let welcome = row.operation_kind == "welcome";
+            if !unresolved && !welcome {
+                continue;
+            }
+            let mut size = ByteCount::default();
+            serde_json::to_writer(&mut size, row)
+                .map_err(|_| StorageError::Backend("publication size sampling failed".into()))?;
+            if unresolved {
+                result.unresolved_bytes += size.0;
+                if row.started_at_ms != 0 {
+                    result.oldest_unresolved_age_ms = result.oldest_unresolved_age_ms.max(
+                        Some(now_ms.saturating_sub(row.started_at_ms)),
+                    );
+                }
+            }
+            if welcome {
+                result.welcome_operations += 1;
+                result.welcome_records += row.welcomes.len().max(1);
+                result.welcome_operation_bytes += size.0;
+            }
+        }
+        Ok(result)
     }
 
     pub fn account_secret(&self) -> Option<[u8; 32]> {
