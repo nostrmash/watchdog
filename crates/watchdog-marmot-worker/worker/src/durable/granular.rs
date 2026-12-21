@@ -1247,6 +1247,110 @@ pub(super) fn project(
     Ok(None)
 }
 
+// A known ordinary message attempt needs just its authenticated page. The
+// runtime's canonical transition acts on that exact attempt. Welcome, push and
+// reconciliation cases have additional evidence dependencies and use mutate.
+pub(super) fn settle_indexed_message(
+    sql: &AccountSql,
+    key: [u8; 32],
+    project: &str,
+    account: &Row,
+    operation: &str,
+    event_id: &str,
+    destination: &str,
+    attempt_id: &str,
+    reason: &str,
+) -> Result<Option<(String, Trace)>> {
+    if !account.sealed.starts_with(SEGMENTED_MAGIC) {
+        return Ok(None);
+    }
+    let mut store = Store::new(sql, &key, project, account)?;
+    let mut head = store.head(account)?;
+    let (selected, _) = find_operation(&mut store, account, &head, project, &key, operation)?;
+    let Some((slot, mut page)) = selected else {
+        return Ok(None);
+    };
+    let mut entry = page[slot % WIDTH].clone().ok_or_else(corrupt)?;
+    let material: Map<String, Value> =
+        store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+    let mut receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+    if material.get("operation_kind").and_then(Value::as_str) != Some("chat")
+        || receipt.fields.get("message_phase").and_then(Value::as_str) == Some("relay_accepted")
+        || receipt.fields.get("push_phase").and_then(Value::as_str) != Some("not_attempted")
+        || !material.get("push_trigger").is_some_and(Value::is_null)
+        || entry.unresolved_since.is_none()
+        || head.retirable != 0 && head.active > TARGET
+    {
+        return Ok(None);
+    }
+    let Some(mut attempts) = receipt.attempts.take() else {
+        return Ok(None);
+    };
+    if receipt.fields.contains_key("publications") {
+        return Err(corrupt());
+    }
+    let Some((index, records)) = attempts.indexed_page(&mut store, &entry.key, attempt_id)? else {
+        return Ok(None);
+    };
+    let selected = records[index as usize % attempts::WIDTH].clone();
+    receipt
+        .fields
+        .insert("publications".into(), Value::Array(vec![selected]));
+    let mut publication = join(&material, &receipt)?;
+    if publication.alert_id != operation || publication.settled() || publication.needs_mdk_confirm {
+        return Err(corrupt());
+    }
+    let previous_bytes = serde_json::to_vec(&publication)
+        .map_err(|_| corrupt())?
+        .len();
+    let applied = marmot_worker_runtime::apply_message_receipt(
+        &mut publication,
+        "relay_accepted",
+        event_id,
+        destination,
+        attempt_id,
+        reason,
+    )
+    .map_err(|error| error.to_string())?;
+    if applied != Some(false) || publication.settled() {
+        return Ok(None);
+    }
+    let (changed_preparation, mut updated) = split(&publication)?;
+    if !unchanged_preparation(&material, &changed_preparation, &mut updated) {
+        return Err(corrupt());
+    }
+    let changed = updated
+        .fields
+        .remove("publications")
+        .and_then(|value| {
+            let mut value = value;
+            value
+                .as_array_mut()
+                .filter(|items| items.len() == 1)
+                .and_then(Vec::pop)
+        })
+        .ok_or_else(corrupt)?;
+    entry.logical_bytes = entry
+        .logical_bytes
+        .checked_sub(previous_bytes)
+        .ok_or_else(corrupt)?
+        + serde_json::to_vec(&publication)
+            .map_err(|_| corrupt())?
+            .len();
+    let next = next_revision(account)?;
+    head.writer = writer_id()?;
+    head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
+    sql.transaction(|| {
+        attempts.replace_indexed(&mut store, &entry.key, next, index, records, changed)?;
+        updated.attempts = Some(attempts);
+        entry.receipt = store.write("receipt", &entry.key, next, &updated, RECORD_LIMIT)?;
+        page[slot % WIDTH] = Some(entry);
+        store.write_page(&mut head, slot / WIDTH, next, &page)?;
+        store.set_head(account, next, &account.floors, &head)
+    })?;
+    Ok(Some((publication.message_phase, store.trace)))
+}
+
 pub(super) enum Mutation<T> {
     /// A protocol or retirement transaction must apply the canonical transition.
     Combined,

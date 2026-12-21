@@ -699,7 +699,8 @@ jobs:
             --skip adaptive_history_scales_and_fails_closed_in_workerd \
             --skip bounded_legacy_history_conversion_resumes_in_workerd \
             --skip long_lived_attempts_settle_without_a_single_receipt_blob \
-            --skip persistence_activation_is_fenced_and_default_disabled --show-output
+            --skip persistence_activation_is_fenced_and_default_disabled \
+            --skip alternate_admission_routes_cannot_bypass_settlement_reserve --show-output
 
       - name: Execute the focused granular publication qualification
         run: |
@@ -739,6 +740,7 @@ jobs:
           qualify bounded_legacy_history_conversion_resumes_in_workerd
           qualify long_lived_attempts_settle_without_a_single_receipt_blob
           qualify persistence_activation_is_fenced_and_default_disabled
+          qualify alternate_admission_routes_cannot_bypass_settlement_reserve
           qualify autonomous_delivery_discovers_tokens_and_publishes_the_trigger
           MARMOT_INTEROP_PRESSURE=1 qualify granular_publications_migrate_and_commit_canonical_receipts
 

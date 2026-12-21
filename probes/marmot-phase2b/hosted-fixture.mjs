@@ -11,6 +11,7 @@ const operations = new Set([
   "phase2a_history",
   "phase2a_attempt_batch",
   "phase2a_receipt",
+  "phase2a_storage_envelope",
 ]);
 
 export default {

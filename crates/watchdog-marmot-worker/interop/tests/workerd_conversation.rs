@@ -2904,6 +2904,7 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     let next_group = post(json!({"op":"migrate_prepare", "operationId":"phase2a-second-group", "relays":[relay.url],
         "conversation":{"mode":"group", "name":"Second Phase 2A conversation"}}));
     let next_welcome: TransportMessage = serde_json::from_value(next_group["welcomes"][0].clone()).unwrap();
+    let next_welcome_event = marmot_worker_runtime::Session::message_id_hex(&next_welcome);
     let other_group = peer.join_welcome(next_welcome).await.unwrap();
     assert_ne!(other_group, group_id);
     let send = |id: &str, text: &str| json!({"op":"send", "operationId":id, "groupIdHex":group,"text":text});
@@ -3143,6 +3144,38 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
         let incoming = peer.send_chat(&other_group, "required inbound under pressure").await.unwrap();
         assert_eq!(post(json!({"op":"ingest","message":incoming}))["chats"][0], "required inbound under pressure");
         assert_eq!(stored("phase2a-chat")["message"], pending["message"]);
+
+        assert_eq!(post(receipt("migration-welcome:phase2a-second-group", &json!(next_welcome_event),
+            "relay_accepted", ""))["phase"], "relay_accepted");
+        let target_hex = hex::encode(other_group.as_slice());
+        let push_server = Keys::new(SecretKey::from_slice(&[9; 32]).unwrap());
+        let push_server_hex = hex::encode(push_server.public_key().to_bytes());
+        let encrypted = push::encrypt_token(Platform::Fcm, b"synthetic-migration-device", &push_server_hex).unwrap();
+        let mut token = token_record(&target_hex, &peer.public_key_hex(), peer.own_leaf(&other_group).unwrap(),
+            &push_server_hex, &relay.url, b"synthetic-migration-device", &encrypted);
+        token.owner_sig = push::sign_owner_proof(peer.keys(), &token, false).unwrap();
+        publish_gossip(&worker_dir, &relay.url, &persist.0, &peer, &other_group, 447, &json!({
+            "v":"marmot-push-v1","tokens":[gossip_entry(&token)]
+        }).to_string()).await;
+        post(json!({"op":"sync","relays":[relay.url]}));
+
+        let admitted = post(send("pressure-allowed", "one obligation available after settlement"));
+        assert!(admitted["messageEventId"].is_string(), "{admitted}");
+        let before = status();
+        let relay_before = query_relay(&worker_dir, &relay.url, &json!({"kinds":[445],"limit":100}));
+        let denied_derived = post_status(json!({
+            "op":"migrate_test","operationId":"phase2a-second-group",
+            "conversation":{"mode":"group","name":"Second Phase 2A conversation"},"publish":true
+        }));
+        assert_eq!(denied_derived.0, 400, "{denied_derived:?}");
+        assert!(denied_derived.1.contains("elective admission capacity"), "{denied_derived:?}");
+        assert_eq!(status()["revision"], before["revision"]);
+        assert_eq!(post(json!({"op":"inspect_operation",
+            "operationId":"migration-test:phase2a-second-group"}))["admission"], "absent");
+        let exact = post(send("pressure-allowed", "one obligation available after settlement"));
+        assert_eq!(exact["messageEventId"], admitted["messageEventId"]);
+        let relay_events = query_relay(&worker_dir, &relay.url, &json!({"kinds":[445],"limit":100}));
+        assert_eq!(relay_events.len(), relay_before.len(), "a denied migration test was externalized");
         stop_child(&mut relay.child);
         stop_child(&mut server);
         std::mem::forget(guard);
@@ -3295,12 +3328,24 @@ async fn long_lived_attempts_settle_without_a_single_receipt_blob() {
     assert_eq!(settled["phase"], "relay_accepted");
     assert_eq!(settled["trace"]["protocolWrites"], 0);
     assert!(settled["trace"]["payloadWritten"].as_u64().unwrap() < 64 * 1024);
+    assert!(settled["trace"]["payloadRead"].as_u64().unwrap() < 128 * 1024, "{settled}");
+    assert!(settled["trace"]["recordReads"].as_u64().unwrap() <= 20, "{settled}");
     assert_eq!(post_to(project, accept)["trace"]["recordsWritten"], 0);
     assert_eq!(read()["message"], prepared["message"]);
     assert_eq!(peer.ingest(serde_json::from_value(prepared["message"].clone()).unwrap()).await.unwrap(),
         ["exact original"]);
     latencies.sort_unstable();
+    let envelope: Vec<_> = [1_900_000, 7_900_000, 8_500_000].into_iter().map(|bytes| {
+        let result = post_to(project, json!({"op":"phase2a_storage_envelope","message":{"bytes":bytes}}));
+        assert_eq!(result["authorityPreserved"], true, "{result}");
+        assert_eq!(result["accepted"], bytes < 8_000_000, "{result}");
+        if bytes > 8_000_000 {
+            assert_eq!(result["providerLimit"], true, "{result}");
+        }
+        result
+    }).collect();
     println!("phase2b-segmented-attempts {}", json!({
+        "rowEnvelope":envelope,
         "execution": if hosted { "isolated_hosted" } else { "local_workerd" },
         "batchP50Ms":latencies[latencies.len()/2], "batchP95Ms":latencies[(latencies.len()-1)*95/100],
         "attempts": 1793, "elapsedMs": start.elapsed().as_millis(),
@@ -3394,6 +3439,63 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
     stop_child(&mut server);
     write_dev_vars(&worker_dir);
     std::mem::forget(guard);
+}
+
+#[tokio::test]
+#[ignore = "qualifies effect-based admission at conversation and roster entry points"]
+async fn alternate_admission_routes_cannot_bypass_settlement_reserve() {
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    let persist = TestDirectory::new();
+    write_dev_vars(&worker_dir);
+    let mut server = start_phase2a(&worker_dir, &persist.0, false);
+    let server_guard = KillProcess(server.id());
+    let mut relay = start_relay(&worker_dir);
+    let relay_guard = KillProcess(relay.child.id());
+    let peer = OfficialRecipient::generate().unwrap();
+    let replacement = OfficialRecipient::generate().unwrap();
+    publish_key_package(&worker_dir, &relay.url, &persist.0, &peer).await;
+    let boot = |project| post_to(project, json!({"op":"onboard","generateTestIdentity":true,"operationId":"reserve-onboard",
+        "recipient":peer.public_key_hex(),"relays":[relay.url]}));
+    let promote = |project| {
+        assert_eq!(post_to(project, json!({"op":"phase2a_migration","text":"stage"}))["staged"], true);
+        assert_eq!(post_to(project, json!({"op":"phase2a_migration","text":"promote"}))["format"], "granular");
+        promote_adaptive_history(project, Some(8_000_000));
+    };
+    let rejected = |project, command: Value| {
+        let before = post_to(project, json!({"op":"status"}));
+        let result = post_raw(standalone_port(), project, &serde_json::to_vec(&command).unwrap(), true);
+        assert_eq!(result.0, 400, "{result:?}");
+        assert!(result.1.contains("elective admission capacity"), "{result:?}");
+        let after = post_to(project, json!({"op":"status"}));
+        assert_eq!(after["revision"], before["revision"]);
+        assert_eq!(after["groups"], before["groups"]);
+        assert_eq!(after["historicalOperations"], before["historicalOperations"]);
+    };
+    let empty = "phase2b-no-existing-group";
+    assert_eq!(boot(empty)["ok"], true);
+    promote(empty);
+    rejected(empty, json!({"op":"establish","operationId":"under-pressure-establish"}));
+    let bound = "phase2b-existing-group";
+    assert_eq!(boot(bound)["ok"], true);
+    let package = peer.fresh_key_package().await.unwrap();
+    let group = post_to(bound,json!({"op":"create_group","operationId":"under-pressure-source", "relays":[relay.url],
+        "name":"existing explicit group","members":[{"bytesHex":hex::encode(package.bytes),
+        "protocolProfile":"current","eventIdHex":"30".repeat(32)}]}));
+    assert!(group["groupIdHex"].is_string());
+    promote(bound);
+    rejected(bound, json!({"op":"migrate_prepare","operationId":"under-pressure-migrate",
+        "conversation":{"mode":"group","name":"new voluntary group"}}));
+    let package = replacement.fresh_key_package().await.unwrap();
+    rejected(bound, json!({"op":"roster_prepare","operationId":"under-pressure-roster",
+        "name":"replacement roster","relays":[relay.url],"roster":[replacement.public_key_hex()],
+        "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"31".repeat(32)}]}));
+    let events = query_relay(&worker_dir, &relay.url, &json!({"kinds":[444,445],"limit":64}));
+    assert!(events.is_empty(), "a denied obligation was externalized");
+    stop_child(&mut server);
+    stop_child(&mut relay.child);
+    std::mem::forget(server_guard);
+    std::mem::forget(relay_guard);
 }
 
 fn promote_adaptive_history(project: &str, budget: Option<u64>) -> Value {

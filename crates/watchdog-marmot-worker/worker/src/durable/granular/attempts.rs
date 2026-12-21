@@ -3,7 +3,8 @@
 use super::*;
 
 const FAMILY: &str = "attempt_page";
-const WIDTH: usize = 16;
+const INDEX: &str = "attempt_index";
+pub(super) const WIDTH: usize = 16;
 const LEAF_LIMIT: usize = 256 * 1024;
 const BRANCH_LIMIT: usize = 4096;
 const MAX_HEIGHT: u8 = 7;
@@ -24,6 +25,14 @@ fn slots(height: u8) -> u64 {
 
 fn path(key: &str, height: u8, position: u64) -> String {
     format!("{key}:{height}:{position}")
+}
+
+fn attempt_name(store: &Store<'_>, owner: &str, attempt: &str) -> Result<String> {
+    let tag = store
+        .cipher
+        .operation_key(&format!("receipt-attempt\0{attempt}"))
+        .map_err(|_| corrupt())?;
+    Ok(format!("{owner}:{tag}"))
 }
 
 impl Attempts {
@@ -109,6 +118,15 @@ impl Attempts {
             }
         }
         let mut result = old.cloned();
+        let indexed = old.map_or(0, |tree| tree.len as usize);
+        for (index, record) in current.iter().enumerate().skip(indexed) {
+            let id = record["attempt_id"].as_str().ok_or_else(corrupt)?;
+            let name = attempt_name(store, key, id)?;
+            if store.raw(INDEX, &name, 62)?.is_some() {
+                return Err("attempt identity is already indexed".into());
+            }
+            store.write(INDEX, &name, revision, &(index as u32), 32)?;
+        }
         for (index, records) in current.chunks(WIDTH).enumerate() {
             if old.is_some() && previous.chunks(WIDTH).nth(index) == Some(records) {
                 continue;
@@ -140,6 +158,75 @@ impl Attempts {
             tree.len = len;
         }
         Ok(result)
+    }
+
+    pub(super) fn indexed_page(
+        &self,
+        store: &mut Store<'_>,
+        key: &str,
+        id: &str,
+    ) -> Result<Option<(u32, Vec<Value>)>> {
+        let name = attempt_name(store, key, id)?;
+        let Some((revision, bytes)) = store.raw(INDEX, &name, 62)? else {
+            // The SQL hint cannot authenticate absence. Older rows and
+            // unknown outcomes use the canonical full-evidence path.
+            return Ok(None);
+        };
+        let index: u32 = store
+            .cipher
+            .open(Store::scope(INDEX, &name, revision), &bytes, 32)
+            .map_err(|_| corrupt())?;
+        if index >= self.len || self.height > MAX_HEIGHT {
+            return Err(corrupt());
+        }
+        let page = u64::from(index) / WIDTH as u64;
+        let mut point = self.root.clone();
+        for height in (1..=self.height).rev() {
+            let node: Branch = store.read(
+                FAMILY,
+                &path(key, height, page / slots(height)),
+                &point,
+                BRANCH_LIMIT,
+            )?;
+            let digit = (page / slots(height - 1) % WIDTH as u64) as usize;
+            point = node[digit].clone().ok_or_else(corrupt)?;
+        }
+        let records: Vec<Value> = store.read(FAMILY, &path(key, 0, page), &point, LEAF_LIMIT)?;
+        if records
+            .get(index as usize % WIDTH)
+            .and_then(|record| record["attempt_id"].as_str())
+            != Some(id)
+            || records.len() != ((self.len as usize - page as usize * WIDTH).min(WIDTH))
+        {
+            return Err(corrupt());
+        }
+        Ok(Some((index, records)))
+    }
+
+    pub(super) fn replace_indexed(
+        &mut self,
+        store: &mut Store<'_>,
+        key: &str,
+        revision: u64,
+        index: u32,
+        mut records: Vec<Value>,
+        updated: Value,
+    ) -> Result<()> {
+        let position = index as usize % WIDTH;
+        if records[position]["attempt_id"] != updated["attempt_id"] {
+            return Err(corrupt());
+        }
+        records[position] = updated;
+        self.root = Self::write_path(
+            store,
+            key,
+            revision,
+            self.height,
+            u64::from(index) / WIDTH as u64,
+            Some(&self.root),
+            &records,
+        )?;
+        Ok(())
     }
 
     fn write_path(

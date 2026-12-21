@@ -506,6 +506,35 @@ async fn execute(
     {
         return Err(GateFailure::at(Stage::Request)("project identity mismatch".into()));
     }
+    if command.op == "phase2a_storage_envelope" {
+        if !allow_loopback || project != "phase2b-attempts" {
+            return Err("diagnostic commands are test-only".into());
+        }
+        let bytes = command.message.as_ref().and_then(|value| value["bytes"].as_u64())
+            .ok_or("row size is required")?;
+        if !matches!(bytes, 1_900_000 | 7_900_000 | 8_500_000) {
+            return Err("qualification row size is not allowed".into());
+        }
+        let revision = load_account_row(sql, false)?.ok_or("account is not initialized")?.revision;
+        let result: std::result::Result<(), String> = sql.transaction(|| {
+            sql.exec("CREATE TABLE probe_row_envelope (value BLOB)", None)
+                .map_err(|error| error.to_string())?;
+            sql.exec("INSERT INTO probe_row_envelope VALUES (zeroblob(?))", vec![(bytes as i64).into()])
+                .map_err(|error| error.to_string())?;
+            Err("probe rollback".into())
+        });
+        let preserved = !sql.exec("SELECT 1 FROM sqlite_schema WHERE name='probe_row_envelope'", None)
+            .map_err(|error| error.to_string())?.raw().next().is_some()
+            && load_account_row(sql, false)?.is_some_and(|row| row.revision == revision);
+        let provider_limit = result.as_ref().err().is_some_and(|error| {
+            error.contains("SQLITE_TOOBIG") || error.contains("string or blob too big")
+                || error.contains("maximum length")
+        });
+        return Ok(response_gate(json!({
+            "bytes":bytes, "accepted":result.err().as_deref() == Some("probe rollback"),
+            "providerLimit":provider_limit, "authorityPreserved":preserved
+        })));
+    }
     if command.op == "phase2a_attempt_batch" {
         if !allow_loopback || project != "phase2b-attempts" {
             return Err("diagnostic commands are test-only".into());
@@ -1372,6 +1401,15 @@ async fn acknowledge_inner(
         _ => "completion_unknown",
     };
     let reason = if kind == "push" && outcome == "unobservable" && !publication.retryable { "push_unobservable" } else { &publication.reason };
+    if kind != "push" && outcome == "relay_accepted" && fault.is_none() {
+        if let Some((phase, trace)) = granular::settle_indexed_message(
+            sql, storage_key, project, &row, operation_id, &publication.event_id,
+            &publication.relay, &publication.attempt_id, reason,
+        )? {
+            return Ok((phase, Some(trace)));
+        }
+    }
+
     if let Some((phase, trace)) = granular::mutate(sql, storage_key, project, &row, operation_id, |record| {
         if kind == "push" {
             let server = trigger_ack_server(record, &publication.event_id, &publication.attempt_id, outcome, true)?;
@@ -2737,7 +2775,7 @@ fn sanitize(error: &str) -> String {
 #[event(fetch)]
 async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let url = req.url()?;
-    if url.path() != "/marmot" {
+    if !matches!(url.path(), "/marmot" | "/marmot/persistence-activation") {
         return Response::error("not found", 404);
     }
     let sender = query_value(&url, "sender").unwrap_or_default();
