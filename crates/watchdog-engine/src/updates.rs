@@ -873,6 +873,15 @@ impl GithubGate {
         }
     }
 
+    fn hold_for(&self, auth: &str) -> RateHold {
+        let until = if auth == "anon" {
+            self.anon_until
+        } else {
+            self.token_until
+        };
+        RateHold::Absolute(until)
+    }
+
     #[cfg(test)]
     fn closed_for(&self, auth: &str) -> bool {
         if auth == "anon" {
@@ -1153,7 +1162,10 @@ where
                 return Ok(kept_cache(&cache, "permission_denied"));
             }
             if fetched.auth == "anon" && !token.is_empty() {
-                return Ok(kept_cache(&cache, "unavailable"));
+                // Keep the cache and retry the token next cycle. The anonymous
+                // hold is already stored on github-limit:anon. Report the
+                // public quota miss as a rate limit, not as a missing feed.
+                return Ok(rate_limited_feed(&cache));
             }
             let retry_at = later_hold(
                 hold_deadline(hold, now),
@@ -1393,6 +1405,16 @@ async fn request_github<H: HttpClient, C: Clock>(
     if matches!(result, Github::Unavailable) && !token.is_empty() && auth != "anon" {
         auth = "anon";
         if gate.blocked("anon", now) || deadline_ms.saturating_sub(clock.unix_ms()) < timeout_ms {
+            if gate.blocked("anon", now) {
+                return GithubFetch {
+                    result: Github::RateLimited(gate.hold_for("anon")),
+                    credential_rejected: false,
+                    truncated: false,
+                    auth,
+                    page: page_size(&path),
+                    limit: None,
+                };
+            }
             return GithubFetch {
                 result,
                 credential_rejected: false,
@@ -3728,6 +3750,99 @@ mod tests {
             outcome.error_code.unwrap_or("")
         );
         assert!(!stored.contains("fixture-github-token"));
+    }
+
+    struct TokenUnavailableThenAnonLimited {
+        calls: std::cell::Cell<u32>,
+    }
+
+    impl HttpClient for TokenUnavailableThenAnonLimited {
+        async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
+            self.calls.set(self.calls.get() + 1);
+            if request.headers.contains_key("authorization") {
+                return Err("probe_failed".to_string());
+            }
+            Ok(ProbeResponse {
+                status: 403,
+                headers: HashMap::from([
+                    ("x-ratelimit-remaining".into(), "0".into()),
+                    ("x-ratelimit-reset".into(), "2000000000".into()),
+                ]),
+                body: b"{}".to_vec(),
+                too_large: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_public_rate_limit_after_a_token_miss_is_reported_as_rate_limited() {
+        let store = SqliteStore::memory().unwrap();
+        let monitor = watchdog_core::catalog::monitor_by_id("sfs-alby-hub").unwrap();
+        install_alby(&store, &monitor);
+        store
+            .write_upstream(
+                "releases:getAlby/hub",
+                &UpstreamRow {
+                    etag: Some("b1\ttoken\t20\t\"old\"".into()),
+                    payload_json: Some(CACHED_RELEASE.into()),
+                    fetched_at: 1_000,
+                    rate_limited_until: None,
+                },
+            )
+            .unwrap();
+        store
+            .write_upstream(
+                "advisories:getAlby/hub",
+                &UpstreamRow {
+                    etag: Some("b1\ttoken\t30\t\"old\"".into()),
+                    payload_json: Some("[]".into()),
+                    fetched_at: 1_000,
+                    rate_limited_until: None,
+                },
+            )
+            .unwrap();
+        let http = TokenUnavailableThenAnonLimited {
+            calls: std::cell::Cell::new(0),
+        };
+        let get = |key: &str| match key {
+            "GITHUB_TOKEN" => "fixture-github-token".into(),
+            _ => String::new(),
+        };
+        let settings = load_settings(get);
+        let now = 1_700_000_000_000;
+        let mut gate = GithubGate::default();
+        let outcome = check_vendor(
+            &store,
+            &settings,
+            &get,
+            &http,
+            &monitor,
+            VendorId::AlbyHub,
+            now,
+            &mut gate,
+            &watchdog_core::clock::ManualClock::new(now),
+            i64::MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.error_code, Some("rate_limited"));
+        assert_eq!(outcome.releases_state, "stale");
+        assert_eq!(outcome.advisories_state, "stale");
+        assert_ne!(outcome.coverage, "complete");
+        let release = store
+            .read_upstream("releases:getAlby/hub")
+            .unwrap()
+            .unwrap();
+        assert_eq!(release.fetched_at, 1_000);
+        assert_eq!(release.rate_limited_until, None);
+        assert_eq!(release.payload_json.as_deref(), Some(CACHED_RELEASE));
+        let anon = store.read_upstream("github-limit:anon").unwrap().unwrap();
+        assert_eq!(anon.rate_limited_until, Some(2_000_000_000_000));
+        assert!(!release
+            .payload_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("fixture-github-token"));
     }
 
     struct TokenFailsThenSucceeds {
