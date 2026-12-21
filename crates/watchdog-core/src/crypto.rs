@@ -114,4 +114,31 @@ mod tests {
             "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
         );
     }
+
+    #[test]
+    fn pre_upgrade_hash_and_mac_fixtures_still_match() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../testdata/crypto-pre-upgrade/fixtures.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            sha256_hex(b""),
+            fixture["sha256"]["empty"].as_str().unwrap()
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            fixture["sha256"]["abc"].as_str().unwrap()
+        );
+        assert_eq!(
+            hmac_sha256_hex("key", "The quick brown fox jumps over the lazy dog"),
+            fixture["hmacSha256"]["watchdog"].as_str().unwrap()
+        );
+        let key = [0x0b; 20];
+        let mut mac = HmacSha256::new_from_slice(&key).expect("hmac key");
+        mac.update(b"Hi There");
+        assert_eq!(
+            hex::encode(mac.finalize().into_bytes()),
+            fixture["hmacSha256"]["rfc4231Case1"].as_str().unwrap()
+        );
+    }
 }
