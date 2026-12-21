@@ -1,0 +1,238 @@
+{
+  "candidate": "537995ed32a0a8d0a5504d4d0c0995a13fc16c17",
+  "baseline": "4fd398aacddc124ace21fbe46b2efd8f1baabfd0",
+  "platform": "Darwin arm64",
+  "rust": "1.100.0",
+  "node": "24.9.0",
+  "workerBuild": "0.9.0",
+  "wrangler": "4.176.0",
+  "workerd": "1.20261216.1",
+  "mdk": "ca52a04718628f08ed76b777df9c444594074182",
+  "openmls": "6100df3fb1d8c3eeab53e349fcbd621f98c44fe2",
+  "command": "sh probes/marmot-phase2a/run.sh extended",
+  "sampling": "One local HTTP sample per case with warmed Worker and a stopped copy of the exact source database for legacy. Payload writes count every sealed data record affecting the receipt. Scalar bindings, SQLite internals, and historical SQL query costs are distinct. Combined read counters cover the recorded data writes and their read set, with the original protocol open counted as an operation. No hosted timings, quota or billing are inferred.",
+  "cases": [
+    {
+      "incomingMessages": 0,
+      "activePublications": 128,
+      "groups": 2,
+      "legacySnapshotSealedBytes": 389069,
+      "legacySnapshotPlainBytes": 1800177,
+      "legacyAck": {
+        "wallMs": 126,
+        "authorityBytes": 0,
+        "payloadRead": 389069,
+        "payloadWritten": 389216,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "recordReads": 0,
+        "recordsWritten": 1
+      },
+      "stage": {
+        "wallMs": 129,
+        "authorityBytes": 0,
+        "payloadRead": 0,
+        "payloadWritten": 972417,
+        "preparedWrites": 128,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 1,
+        "recordReads": 0,
+        "recordsWritten": 277
+      },
+      "promote": {
+        "wallMs": 75,
+        "authorityBytes": 2723,
+        "payloadRead": 1212156,
+        "payloadWritten": 2756,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 278,
+        "recordsWritten": 2
+      },
+      "preCompatibleRejected": true,
+      "granularAck": {
+        "wallMs": 11,
+        "authorityBytes": 2723,
+        "payloadRead": 28334,
+        "payloadWritten": 6641,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 7,
+        "recordsWritten": 3
+      },
+      "readiness": {
+        "wallMs": 12,
+        "protocolSealedBytes": 239468,
+        "journalSealedBytes": 659956,
+        "sqliteDatabaseBytes": 1150976
+      },
+      "combinedConfirm": {
+        "authorityBytes": 2723,
+        "payloadRead": 734091,
+        "payloadWritten": 258376,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "recordReads": 275,
+        "recordsWritten": 6
+      },
+      "compatibleReaderActivationDisabled": true
+    },
+    {
+      "incomingMessages": 312,
+      "activePublications": 4,
+      "groups": 2,
+      "legacySnapshotSealedBytes": 921333,
+      "legacySnapshotPlainBytes": 2597590,
+      "legacyAck": {
+        "wallMs": 176,
+        "authorityBytes": 0,
+        "payloadRead": 921333,
+        "payloadWritten": 921413,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "recordReads": 0,
+        "recordsWritten": 1
+      },
+      "stage": {
+        "wallMs": 217,
+        "authorityBytes": 0,
+        "payloadRead": 0,
+        "payloadWritten": 985470,
+        "preparedWrites": 4,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 1,
+        "recordReads": 0,
+        "recordsWritten": 14
+      },
+      "promote": {
+        "wallMs": 116,
+        "authorityBytes": 1097,
+        "payloadRead": 1880487,
+        "payloadWritten": 1130,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 15,
+        "recordsWritten": 2
+      },
+      "preCompatibleRejected": true,
+      "granularAck": {
+        "wallMs": 12,
+        "authorityBytes": 1097,
+        "payloadRead": 8124,
+        "payloadWritten": 3450,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 7,
+        "recordsWritten": 3
+      },
+      "readiness": {
+        "wallMs": 12,
+        "protocolSealedBytes": 895117,
+        "journalSealedBytes": 85057,
+        "sqliteDatabaseBytes": 1032192
+      },
+      "combinedConfirm": {
+        "authorityBytes": 1097,
+        "payloadRead": 89505,
+        "payloadWritten": 911438,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "recordReads": 12,
+        "recordsWritten": 6
+      },
+      "compatibleReaderActivationDisabled": true
+    },
+    {
+      "incomingMessages": 436,
+      "activePublications": 4,
+      "groups": 2,
+      "legacySnapshotSealedBytes": 1261050,
+      "legacySnapshotPlainBytes": 3523461,
+      "legacyAck": {
+        "wallMs": 229,
+        "authorityBytes": 0,
+        "payloadRead": 1261050,
+        "payloadWritten": 1261178,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "recordReads": 0,
+        "recordsWritten": 1
+      },
+      "stage": {
+        "wallMs": 280,
+        "authorityBytes": 0,
+        "payloadRead": 0,
+        "payloadWritten": 1325598,
+        "preparedWrites": 4,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 1,
+        "recordReads": 0,
+        "recordsWritten": 14
+      },
+      "promote": {
+        "wallMs": 153,
+        "authorityBytes": 1098,
+        "payloadRead": 2561542,
+        "payloadWritten": 1131,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 15,
+        "recordsWritten": 2
+      },
+      "preCompatibleRejected": true,
+      "granularAck": {
+        "wallMs": 11,
+        "authorityBytes": 1098,
+        "payloadRead": 8164,
+        "payloadWritten": 3451,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 7,
+        "recordsWritten": 3
+      },
+      "readiness": {
+        "wallMs": 13,
+        "protocolSealedBytes": 1235606,
+        "journalSealedBytes": 85133,
+        "sqliteDatabaseBytes": 1372160
+      },
+      "combinedConfirm": {
+        "authorityBytes": 1098,
+        "payloadRead": 89583,
+        "payloadWritten": 1251865,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "recordReads": 12,
+        "recordsWritten": 6
+      },
+      "compatibleReaderActivationDisabled": true
+    }
+  ]
+}
