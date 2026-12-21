@@ -20,6 +20,7 @@ use worker::*;
 use crate::cas::commit_won;
 use crate::relay;
 
+mod activation;
 mod commands;
 mod respond;
 mod granular;
@@ -40,6 +41,7 @@ pub struct MarmotSender {
     storage_key: Option<[u8; 32]>,
     operator_token: String,
     allow_loopback: bool,
+    activation: Option<activation::Activation>,
 }
 
 struct Gate {
@@ -325,12 +327,9 @@ impl DurableObject for MarmotSender {
             .var("MARMOT_ALLOW_LOOPBACK")
             .map(|value| value.to_string() == "1")
             .unwrap_or(false);
+        let activation = activation::Activation::load(&env);
         Self {
-            state,
-            sql,
-            storage_key,
-            operator_token,
-            allow_loopback,
+            state, sql, storage_key, operator_token, allow_loopback, activation,
         }
     }
 
@@ -362,6 +361,24 @@ impl DurableObject for MarmotSender {
             }
             Err(_) => return invalid(400),
         };
+        if url.path() == "/marmot/persistence-activation" {
+            let Some(activation) = &self.activation else {
+                return invalid(404);
+            };
+            if req.method() != Method::Post || url.scheme() != "https"
+                || !authorized(req.headers().get("x-watchdog-persistence-authorization")?, &activation.token)
+            {
+                return invalid(403);
+            }
+            let activation = activation.clone();
+            let sql = self.sql.clone();
+            return self.state.block_concurrency_while(async move {
+                match activation.run(&sql, storage_key, &project, &bytes) {
+                    Ok(result) => Response::from_json(&result),
+                    Err(code) => Ok(Response::from_json(&json!({"ok":false,"error":code}))?.with_status(409)),
+                }
+            }).await;
+        }
         let Ok(command) = serde_json::from_slice::<Command>(&bytes) else {
             return invalid(400);
         };
@@ -488,6 +505,38 @@ async fn execute(
         .is_some_and(|identity| identity != project)
     {
         return Err(GateFailure::at(Stage::Request)("project identity mismatch".into()));
+    }
+    if command.op == "phase2a_attempt_batch" {
+        if !allow_loopback || project != "phase2b-attempts" {
+            return Err("diagnostic commands are test-only".into());
+        }
+        let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
+        let payload = command.message.as_ref().ok_or("receipt is required")?;
+        let first = payload["first"].as_u64().ok_or("invalid attempt range")?;
+        let amount = payload["amount"].as_u64().ok_or("invalid attempt range")?;
+        if !(1..=64).contains(&amount) || first > 10_000 {
+            return Err("invalid attempt range".into());
+        }
+        let event = payload["eventId"].as_str().ok_or("event ID is required")?;
+        let row = load(sql)?.ok_or("account is not initialized")?;
+        let destination = format!("wss://qualification-relay.example/{}", "a".repeat(180));
+        let result = granular::mutate(sql, storage_key, project, &row, operation, |record| {
+            use marmot_worker_runtime::{apply_message_receipt, apply_network_attempt, AttemptStart};
+            if record.operation_kind != "chat" || !marmot_worker_runtime::event_matches_publication(record, event) {
+                return Err("qualification requires a prepared chat".into());
+            }
+            for index in first..first + amount {
+                let id = format!("attempt-{index:024}");
+                if apply_network_attempt(record, "message", &id, event, &destination) != AttemptStart::Recorded {
+                    return Err("fixture attempt was already recorded".into());
+                }
+                apply_message_receipt(record, "completion_unknown", event, &destination, &id, "publication_timeout")
+                    .map_err(|error| error.to_string())?;
+            }
+            let bytes = serde_json::to_vec(&record.publications).map_err(|error| error.to_string())?.len();
+            Ok(granular::Mutation::Receipt(json!({"attempts": record.publications.len(), "plainEvidenceBytes": bytes})))
+        }, command.fault.as_deref())?.ok_or("qualification requires granular receipt mutation")?;
+        return Ok(response_gate(json!({"evidence":result.0,"trace":result.1})));
     }
     if matches!(command.op.as_str(), "phase2a_migration" | "phase2a_receipt" | "phase2a_integrity" | "phase2a_history") {
         if !allow_loopback { return Err("diagnostic commands are test-only".into()); }
@@ -617,14 +666,10 @@ async fn execute(
         return Err("crash_injected:before_store".into());
     }
     remember_consistent(&session).map_err(GateFailure::at(Stage::PersistAdmission))?;
-    let elective = matches!(command.op.as_str(),
-        "send" | "deliver" | "self_update" | "create_group" | "roster_prepare" | "migrate_test")
-        .then(|| command.operation_id.as_deref().or(command.operation_id_camel.as_deref()))
-        .flatten();
-    commit_account_with_admission(
+    commit_account(
         sql, storage_key, project, &session,
         loaded.as_ref().map(|row| row.revision as u64),
-        fault.as_deref(), elective,
+        fault.as_deref(),
     ).map_err(GateFailure::at(Stage::PersistAdmission))?;
     if fault.as_deref() == Some("after_store") {
         return Ok(Gate {
@@ -1449,13 +1494,6 @@ fn commit_account_traced(
     sql: &AccountSql, storage_key: [u8; 32], project: &str, session: &Session,
     expected: Option<u64>, fault: Option<&str>,
 ) -> std::result::Result<granular::Trace, String> {
-    commit_account_with_admission(sql, storage_key, project, session, expected, fault, None)
-}
-
-fn commit_account_with_admission(
-    sql: &AccountSql, storage_key: [u8; 32], project: &str, session: &Session,
-    expected: Option<u64>, fault: Option<&str>, elective: Option<&str>,
-) -> std::result::Result<granular::Trace, String> {
     remember_consistent(session)?;
     let pending = session
         .storage()
@@ -1484,7 +1522,7 @@ fn commit_account_with_admission(
             if expected != Some(previous.revision as u64) || fault == Some("lose_history_cas") {
                 return Err("revision_conflict".into());
             }
-            trace = granular::commit_adaptive(sql, storage_key, project, &previous, session, next, &writer, &floors, &stamped, fault, elective)?;
+            trace = granular::commit_adaptive(sql, storage_key, project, &previous, session, next, &writer, &floors, &stamped, fault)?;
             if fault == Some("before_head") { return Err("crash_injected:before_head".into()); }
             if fault == Some("sqlite_full") { return Err("SQLITE_FULL: injected quota failure".into()); }
             return Ok(());
@@ -2488,9 +2526,18 @@ fn parse_floors(value: &str) -> std::result::Result<HashMap<String, u64>, String
 }
 
 fn load(sql: &AccountSql) -> std::result::Result<Option<Row>, String> {
+    load_account_row(sql, true)
+}
+
+fn load_account_row(sql: &AccountSql, full: bool) -> std::result::Result<Option<Row>, String> {
+    let query = if full {
+        "SELECT revision, writer, account_hex, floors, sealed FROM marmot_account WHERE id = ?"
+    } else {
+        "SELECT revision, writer, account_hex, floors, substr(sealed,1,4) FROM marmot_account WHERE id = ?"
+    };
     let cursor = sql
         .exec(
-            "SELECT revision, writer, account_hex, floors, sealed FROM marmot_account WHERE id = ?",
+            query,
             vec![ACCOUNT.into()],
         )
         .map_err(|error| error.to_string())?;

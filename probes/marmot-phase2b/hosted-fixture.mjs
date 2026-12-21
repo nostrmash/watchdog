@@ -1,0 +1,47 @@
+import { MarmotSender } from "./worker/index.js";
+
+export { MarmotSender };
+
+const operations = new Set([
+  "onboard",
+  "create_group",
+  "send",
+  "publication",
+  "phase2a_migration",
+  "phase2a_history",
+  "phase2a_attempt_batch",
+  "phase2a_receipt",
+]);
+
+export default {
+  async fetch(request, env) {
+    if (request.method !== "POST" ||
+        request.headers.get("authorization") !== `Bearer ${env.MARMOT_OPERATOR_TOKEN}`) {
+      return new Response("denied", { status: 403 });
+    }
+    const raw = await request.text();
+    if (raw.length > 128 * 1024) return new Response("body limit", { status: 413 });
+    const body = JSON.parse(raw);
+    if (!operations.has(body.op) || body.publish ||
+        (body.relays ?? []).some((relay) => relay !== "ws://127.0.0.1:8556")) {
+      return new Response("outside the synthetic workload", { status: 403 });
+    }
+    const sender = env.QUALIFICATION.idFromName("phase2b-attempts");
+    try {
+      return await env.QUALIFICATION.get(sender).fetch(
+        "http://localhost/marmot?sender=phase2b-attempts",
+        {
+          method: "POST",
+          headers: {
+            authorization: request.headers.get("authorization"),
+            "content-type": "application/json",
+          },
+          body: raw,
+        },
+      );
+    } catch (error) {
+      // Only the authenticated isolated qualification client sees synthetic errors.
+      return new Response(String(error), { status: 400 });
+    }
+  },
+};

@@ -7,10 +7,12 @@ use marmot_worker_runtime::{
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Map;
 
+mod attempts;
 mod history;
 
 const MAGIC: &[u8] = b"MWGP";
 const ADAPTIVE_MAGIC: &[u8] = b"MWG2";
+const SEGMENTED_MAGIC: &[u8] = b"MWG3";
 const GENERATION: u64 = 1;
 const ACTIVE: usize = 128;
 const TARGET: usize = 64;
@@ -90,6 +92,8 @@ struct Head {
     adaptive: Option<history::History>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     admission_budget: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    segmented: bool,
     readiness: Pointer,
     directory: Pointer,
     pages: [Option<Pointer>; PAGES],
@@ -102,6 +106,10 @@ struct Head {
     activation: Option<Pointer>,
     // Bound the protocol floor metadata without putting a per-group table in the head.
     floors_digest: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Serialize, Deserialize)]
@@ -149,6 +157,8 @@ struct Receipt {
     fields: Map<String, Value>,
     // The positions refer to the unchanged prepared envelope array.
     push_phases: Option<Vec<Option<String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempts: Option<attempts::Attempts>,
 }
 
 #[derive(Default, Serialize)]
@@ -202,7 +212,9 @@ fn retirable(row: &PreparedPublication) -> bool {
 }
 
 pub(super) fn is_granular(row: &Row) -> bool {
-    row.sealed.starts_with(MAGIC) || row.sealed.starts_with(ADAPTIVE_MAGIC)
+    row.sealed.starts_with(MAGIC)
+        || row.sealed.starts_with(ADAPTIVE_MAGIC)
+        || row.sealed.starts_with(SEGMENTED_MAGIC)
 }
 
 pub(super) fn format(row: &Row) -> Result<bool> {
@@ -389,8 +401,15 @@ impl<'a> Store<'a> {
     }
 
     fn head(&mut self, row: &Row) -> Result<Head> {
-        let adaptive = row.sealed.starts_with(ADAPTIVE_MAGIC);
-        let marker = if adaptive { ADAPTIVE_MAGIC } else { MAGIC };
+        let segmented = row.sealed.starts_with(SEGMENTED_MAGIC);
+        let adaptive = segmented || row.sealed.starts_with(ADAPTIVE_MAGIC);
+        let marker = if segmented {
+            SEGMENTED_MAGIC
+        } else if adaptive {
+            ADAPTIVE_MAGIC
+        } else {
+            MAGIC
+        };
         let sealed = row.sealed.strip_prefix(marker).ok_or_else(corrupt)?;
         self.trace.record_reads += 1;
         self.trace.payload_read += row.sealed.len();
@@ -403,7 +422,8 @@ impl<'a> Store<'a> {
                 HEAD_LIMIT,
             )
             .map_err(|_| corrupt())?;
-        if adaptive != head.adaptive.is_some()
+        if segmented != head.segmented
+            || adaptive != head.adaptive.is_some()
             || head
                 .adaptive
                 .as_ref()
@@ -459,12 +479,58 @@ impl<'a> Store<'a> {
         self.read("history", ACCOUNT, &head.history, HISTORY_LIMIT)
     }
 
+    fn write_receipt(
+        &mut self,
+        name: &str,
+        revision: u64,
+        mut receipt: Receipt,
+        previous: Option<&Receipt>,
+        segmented: bool,
+        limit: usize,
+    ) -> Result<Pointer> {
+        if segmented {
+            let records = receipt.fields.remove("publications").ok_or_else(corrupt)?;
+            let records = records.as_array().ok_or_else(corrupt)?;
+            let old = previous.and_then(|receipt| receipt.attempts.as_ref());
+            let previous_records = previous
+                .and_then(|receipt| receipt.fields.get("publications"))
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            receipt.attempts =
+                attempts::Attempts::write(self, name, revision, old, previous_records, records)?;
+            if receipt.attempts.is_none() {
+                receipt
+                    .fields
+                    .insert("publications".into(), Value::Array(Vec::new()));
+            }
+        }
+        self.write("receipt", name, revision, &receipt, limit)
+            .map_err(|error| {
+                if limit == RECORD_LIMIT && error == "storage capacity exhausted" {
+                    "receipt exceeds the supported granular envelope".into()
+                } else {
+                    error
+                }
+            })
+    }
+
     fn journal_row(
         &mut self,
         entry: &Entry,
     ) -> Result<(Map<String, Value>, Receipt, PreparedPublication)> {
         let material = self.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
-        let receipt = self.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+        let mut receipt: Receipt =
+            self.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+        if let Some(attempts) = &receipt.attempts {
+            if receipt.fields.contains_key("publications") {
+                return Err(corrupt());
+            }
+            let records = attempts.restore(self, &entry.key)?;
+            receipt
+                .fields
+                .insert("publications".into(), Value::Array(records));
+        }
         let publication = join(&material, &receipt)?;
         if self
             .cipher
@@ -478,7 +544,9 @@ impl<'a> Store<'a> {
     }
 
     fn set_head(&mut self, previous: &Row, next: u64, floors: &str, head: &Head) -> Result<()> {
-        let mut bytes = if head.adaptive.is_some() {
+        let mut bytes = if head.segmented {
+            SEGMENTED_MAGIC
+        } else if head.adaptive.is_some() {
             ADAPTIVE_MAGIC
         } else {
             MAGIC
@@ -513,6 +581,14 @@ impl<'a> Store<'a> {
             return Err("revision_conflict".into());
         }
         Ok(())
+    }
+}
+
+fn publication_envelope_error(error: String) -> String {
+    if error == "storage capacity exhausted" {
+        "prepared publication exceeds the supported granular envelope".into()
+    } else {
+        error
     }
 }
 
@@ -551,6 +627,7 @@ fn split(publication: &PreparedPublication) -> Result<(Map<String, Value>, Recei
         Receipt {
             fields,
             push_phases: None,
+            attempts: None,
         },
     ))
 }
@@ -742,7 +819,7 @@ impl Store<'_> {
         revision: u64,
         rows: Vec<PreparedPublication>,
         previous: Option<Directory>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if rows.len() > ACTIVE {
             return Err("publication journal exceeded its bound".into());
         }
@@ -776,12 +853,29 @@ impl Store<'_> {
                     directory.slots.insert(key.clone(), slot as u8);
                     occupied[slot] = true;
                 } else {
+                    if head.segmented {
+                        let receipt: Receipt =
+                            self.read("receipt", key, &entry.receipt, RECORD_LIMIT)?;
+                        if let Some(attempts) = receipt.attempts {
+                            self.write("retired_receipt", key, revision, &attempts, 1024)?;
+                        }
+                    }
                     self.sql.exec("DELETE FROM marmot_granular WHERE generation=? AND name=? AND family IN ('prepared','receipt')",
                         vec![(GENERATION as i64).into(), key.as_str().into()]).map_err(|error| error.to_string())?;
                     pages[slot / WIDTH][slot % WIDTH] = None;
                 }
             }
         }
+        // The authenticated prior directory is the admission boundary. All
+        // new operation identities are elective except the required repair of
+        // the one canonical key-package publication. Existing operations
+        // already own their settlement allowance.
+        let new_elective = previous.as_ref().is_some_and(|prior| {
+            assigned.iter().any(|(key, row)| {
+                !prior.slots.contains_key(key)
+                    && !(row.alert_id == "key-package" && row.operation_kind == "key_package")
+            })
+        });
         head.active = assigned.len();
         head.retirable = assigned.iter().filter(|(_, row)| retirable(row)).count();
         head.unresolved = assigned.iter().filter(|(_, row)| !row.settled()).count();
@@ -794,8 +888,10 @@ impl Store<'_> {
             directory.slots.insert(key.clone(), slot as u8);
             let cell = &mut pages[slot / WIDTH][slot % WIDTH];
             let (material, mut receipt) = split(&publication)?;
+            let mut prior_receipt = None;
             let prepared = if let Some(old) = cell.as_ref() {
-                let (prior, _, prior_row) = self.journal_row(old)?;
+                let (prior, old_receipt, prior_row) = self.journal_row(old)?;
+                prior_receipt = Some(old_receipt);
                 if serde_json::to_value(&prior_row).map_err(|_| corrupt())?
                     == serde_json::to_value(&publication).map_err(|_| corrupt())?
                 {
@@ -814,7 +910,8 @@ impl Store<'_> {
                 } else {
                     let (_, exact) = split(&publication)?;
                     receipt = exact;
-                    self.write("prepared", &key, revision, &material, RECORD_LIMIT)?
+                    self.write("prepared", &key, revision, &material, RECORD_LIMIT)
+                        .map_err(publication_envelope_error)?
                 }
             } else {
                 if self.raw("prepared", &key, RECORD_LIMIT + 30)?.is_some()
@@ -822,9 +919,17 @@ impl Store<'_> {
                 {
                     return Err(corrupt());
                 }
-                self.write("prepared", &key, revision, &material, RECORD_LIMIT)?
+                self.write("prepared", &key, revision, &material, RECORD_LIMIT)
+                    .map_err(publication_envelope_error)?
             };
-            let receipt = self.write("receipt", &key, revision, &receipt, RECORD_LIMIT)?;
+            let receipt = self.write_receipt(
+                &key,
+                revision,
+                receipt,
+                prior_receipt.as_ref(),
+                head.segmented,
+                RECORD_LIMIT,
+            )?;
             let mut entry = Entry {
                 key,
                 prepared,
@@ -848,7 +953,7 @@ impl Store<'_> {
             head.directory =
                 self.write("directory", ACCOUNT, revision, &directory, DIRECTORY_LIMIT)?;
         }
-        Ok(())
+        Ok(new_elective)
     }
 
     fn write_readiness(
@@ -888,7 +993,7 @@ impl Store<'_> {
         rev: u64,
         history: &HistoryManifest,
         previous: Option<Directory>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (protocol, journal) = session
             .seal_protocol(key, project)
             .map_err(|error| error.to_string())?;
@@ -1002,7 +1107,7 @@ pub(super) fn history_status(
     project: &str,
     row: &Row,
 ) -> Result<Option<Value>> {
-    if !row.sealed.starts_with(ADAPTIVE_MAGIC) {
+    if !row.sealed.starts_with(ADAPTIVE_MAGIC) && !row.sealed.starts_with(SEGMENTED_MAGIC) {
         return Ok(None);
     }
     let head = Store::new(sql, key, project, row)?.head(row)?;
@@ -1033,7 +1138,12 @@ pub(super) fn adaptive_active(sql: &AccountSql) -> Result<bool> {
         .transpose()
         .map_err(|error| error.to_string())?;
     result
-        .map(|row| Ok(sql_blob(&row[0])?.as_slice() == ADAPTIVE_MAGIC))
+        .map(|row| {
+            Ok(matches!(
+                sql_blob(&row[0])?.as_slice(),
+                ADAPTIVE_MAGIC | SEGMENTED_MAGIC
+            ))
+        })
         .transpose()
         .map(Option::unwrap_or_default)
 }
@@ -1051,17 +1161,11 @@ pub(super) fn commit_adaptive(
     floors: &HashMap<String, u64>,
     stamped: &[OperationTombstone],
     fault: Option<&str>,
-    elective: Option<&str>,
 ) -> Result<Trace> {
     let mut store = Store::new(sql, &key, project, previous)?;
     let mut head = store.head(previous)?;
     let frozen_legacy_history = store.history(&head)?;
     let directory = store.directory(&head)?;
-    let check_admission = elective
-        .filter(|_| head.admission_budget.is_some())
-        .map(|operation| store.cipher.operation_key(operation).map_err(|_| corrupt()))
-        .transpose()?
-        .filter(|tag| !directory.slots.contains_key(tag));
     let mut tree = head.adaptive.take().ok_or_else(corrupt)?;
     for fact in stamped {
         tree.insert(&mut store, next, fact)?;
@@ -1075,7 +1179,7 @@ pub(super) fn commit_adaptive(
     head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
     let floors = serde_json::to_string(floors).map_err(|error| error.to_string())?;
     head.floors_digest = digest(floors.as_bytes());
-    store.save_snapshot(
+    let new_elective = store.save_snapshot(
         &mut head,
         session,
         &key,
@@ -1085,10 +1189,9 @@ pub(super) fn commit_adaptive(
         Some(directory),
     )?;
     store.set_head(previous, next, &floors, &head)?;
-    if let Some((tag, budget)) = check_admission.zip(head.admission_budget) {
+    if let Some(budget) = head.admission_budget.filter(|_| new_elective) {
         let (used, reserve) = resources(sql, &head)?;
-        if store.directory(&head)?.slots.contains_key(&tag) && used.saturating_add(reserve) > budget
-        {
+        if used.saturating_add(reserve) > budget {
             return Err("granular elective admission capacity exhausted".into());
         }
     }
@@ -1175,7 +1278,7 @@ pub(super) fn mutate<T>(
     })?;
     let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
     let mut entry = entry.clone();
-    let (previous, _, mut publication) = store.journal_row(&entry)?;
+    let (previous, prior_receipt, mut publication) = store.journal_row(&entry)?;
     let was_retirable = usize::from(retirable(&publication));
     let was_unresolved = usize::from(!publication.settled());
     let readiness_dependency = matches!(
@@ -1220,7 +1323,17 @@ pub(super) fn mutate<T>(
         } else {
             RECORD_LIMIT
         };
-        entry.receipt = store.write("receipt", &entry.key, next, &receipt, limit)?;
+        entry.receipt = store.write_receipt(
+            &entry.key,
+            next,
+            receipt,
+            Some(&prior_receipt),
+            head.segmented,
+            limit,
+        )?;
+        if fault == Some("after_receipt") {
+            return Err("crash_injected:after_receipt".into());
+        }
         page[slot % WIDTH] = Some(entry.clone());
         store.write_page(&mut head, slot / WIDTH, next, &page)?;
         if fault == Some("before_head") {
@@ -1274,12 +1387,151 @@ struct StagePlan {
 
 /// Called only by the authenticated loopback qualification command. A staged
 /// generation is invisible until the existing legacy head is replaced by CAS.
+pub(super) fn abort_legacy_staging(sql: &AccountSql, original: &Row) -> Result<Value> {
+    if format(original)? {
+        return Err("cannot abort the active publication authority".into());
+    }
+    legacy_guard(sql)?;
+    if !table_exists(sql)? {
+        return Ok(json!({"abortPending":false}));
+    }
+    sql.transaction(|| {
+        let row = load_account_row(sql, false)?.ok_or("account is not initialized")?;
+        if format(&row)? || row.revision != original.revision || row.writer != original.writer {
+            return Err("revision_conflict".into());
+        }
+        sql.exec(
+            "DELETE FROM marmot_granular WHERE generation=? AND (family,name) IN (
+                SELECT family,name FROM marmot_granular WHERE generation=? ORDER BY family,name LIMIT 128)",
+            vec![(GENERATION as i64).into(), (GENERATION as i64).into()],
+        ).map_err(|error| error.to_string())?;
+        let left = has_staging(sql)?;
+        Ok(json!({"abortPending": left}))
+    })
+}
+
+pub(super) fn activation_preflight(
+    sql: &AccountSql,
+    key: [u8; 32],
+    project: &str,
+    row: &Row,
+    budget: u64,
+    action: &str,
+) -> Result<Value> {
+    let sqlite_size = sql.database_bytes()?;
+    let (generation, debt, staging_estimate) = if format(row)? {
+        let mut store = Store::new(sql, &key, project, row)?;
+        let head = store.head(row)?;
+        (
+            head.generation,
+            head.unresolved,
+            if action == "stage" {
+                head.retired as u64 * 8_192
+            } else {
+                0
+            },
+        )
+    } else {
+        let session = open_committed(sql, key, project, row)?;
+        let debt = session
+            .storage()
+            .publications()
+            .map_err(|error| error.to_string())?
+            .iter()
+            .filter(|row| !row.settled())
+            .count();
+        let limit = if action == "stage" {
+            (2 * MAX_DOCUMENT_BYTES) as u64
+        } else {
+            0
+        };
+        (0, debt, limit)
+    };
+    let reserve = SHARED_PROGRESS_BYTES + debt as u64 * SETTLEMENT_BYTES_PER_DEBT;
+    let fits = sqlite_size
+        .saturating_add(reserve)
+        .saturating_add(staging_estimate)
+        <= budget;
+    Ok(json!({
+        "generation":generation, "sqliteDatabaseBytes":sqlite_size, "unresolved":debt,
+        "estimatedSettlementBytes":reserve, "estimatedStagingBytes":staging_estimate,
+        "approvedBudgetBytes":budget, "withinBudget":fits,
+    }))
+}
+
+pub(super) fn activation_marker(row: &Row) -> Result<&'static str> {
+    match row.sealed.get(..4) {
+        Some(b"MWDO") => Ok("MWDO"),
+        Some(MAGIC) => Ok("MWGP"),
+        Some(ADAPTIVE_MAGIC) => Ok("MWG2"),
+        Some(SEGMENTED_MAGIC) => Ok("MWG3"),
+        _ => Err(corrupt()),
+    }
+}
+
+fn staged_plan(store: &mut Store<'_>, row: &Row, next: u64) -> Result<StagePlan> {
+    let (revision, bytes) = store
+        .raw("stage", ACCOUNT, HEAD_LIMIT + 542)?
+        .ok_or("staging generation is incomplete")?;
+    if revision != next {
+        return Err("revision_conflict".into());
+    }
+    let plan: StagePlan = store
+        .cipher
+        .open(
+            Store::scope("stage", ACCOUNT, next),
+            &bytes,
+            HEAD_LIMIT + 512,
+        )
+        .map_err(|_| corrupt())?;
+    if plan.source_writer != row.writer
+        || plan.head.floors_digest != digest(row.floors.as_bytes())
+        || plan.head.generation != GENERATION
+    {
+        return Err("revision_conflict".into());
+    }
+    Ok(plan)
+}
+
+fn validate_legacy_history_step(sql: &AccountSql, key: [u8; 32], project: &str) -> Result<Value> {
+    // The full source snapshot was authenticated when staging wrote its
+    // history commitment. A validation step reads only the source fence and
+    // that authenticated commitment. Promotion independently reopens the full
+    // source and verifies its sealed digest and equivalence before CAS.
+    sql.transaction(|| {
+        let row = load_account_row(sql, false)?.ok_or("account is not initialized")?;
+        if format(&row)? {
+            return Err("revision_conflict".into());
+        }
+        verify_history_hold(sql)?;
+        let mut store = Store::new(sql, &key, project, &row)?;
+        let next = next_revision(&row)?;
+        let mut plan = staged_plan(&mut store, &row, next)?;
+        let history = store.history(&plan.head)?;
+        if history.revision != row.revision as u64 || history.writer != row.writer {
+            return Err(corrupt());
+        }
+        let progress = plan.history_validation.get_or_insert_with(Default::default);
+        progress.advance(sql, &row, project, &key, &history, |_| Ok(()))?;
+        let validated = progress.facts;
+        let done = progress.done();
+        store.write("stage", ACCOUNT, next, &plan, HEAD_LIMIT + 512)?;
+        Ok(json!({
+            "validatedFacts": validated, "historyReady": done, "protocolBytesRead": 0,
+            "trace": store.trace
+        }))
+    })
+}
+
 pub(super) fn migrate(
     sql: &AccountSql,
     key: [u8; 32],
     project: &str,
     action: &str,
 ) -> Result<Value> {
+    if action == "validate_history" {
+        return validate_legacy_history_step(sql, key, project);
+    }
     let row = load(sql)?.ok_or("account is not initialized")?;
     if format(&row)? {
         let _ = open(sql, key, project, &row)?;
@@ -1295,6 +1547,16 @@ pub(super) fn migrate(
     let next = next_revision(&row)?;
     if matches!(action, "stage" | "partial") {
         create(sql)?;
+        if action == "stage" {
+            if let Ok(plan) = staged_plan(&mut store, &row, next) {
+                if plan.source_digest == digest(&row.sealed) {
+                    return Ok(json!({
+                        "format":"legacy", "sourceRevision":row.revision,
+                        "staged":true, "resumed":true, "trace":store.trace
+                    }));
+                }
+            }
+        }
         let placeholder = Pointer {
             revision: 0,
             digest: String::new(),
@@ -1307,6 +1569,7 @@ pub(super) fn migrate(
             history: placeholder.clone(),
             adaptive: None,
             admission_budget: None,
+            segmented: false,
             readiness: placeholder.clone(),
             directory: placeholder,
             pages: std::array::from_fn(|_| None),
@@ -1361,37 +1624,12 @@ pub(super) fn migrate(
             json!({"format": "legacy", "sourceRevision": row.revision, "staged": action == "stage", "trace": store.trace}),
         );
     }
-    if !matches!(action, "promote" | "abort_promotion" | "validate_history") {
+    if !matches!(action, "promote" | "abort_promotion") {
         return Err("unknown publication migration action".into());
     }
-    let (revision, bytes) = store
-        .raw("stage", ACCOUNT, HEAD_LIMIT + 542)?
-        .ok_or("staging generation is incomplete")?;
-    if revision != next {
-        return Err("revision_conflict".into());
-    }
-    let mut plan: StagePlan = store
-        .cipher
-        .open(
-            Store::scope("stage", ACCOUNT, next),
-            &bytes,
-            HEAD_LIMIT + 512,
-        )
-        .map_err(|_| corrupt())?;
-    if plan.source_digest != digest(&row.sealed)
-        || plan.source_writer != row.writer
-        || plan.head.generation != GENERATION
-    {
+    let mut plan = staged_plan(&mut store, &row, next)?;
+    if plan.source_digest != digest(&row.sealed) {
         return Err(corrupt());
-    }
-    if action == "validate_history" {
-        return sql.transaction(|| {
-            let progress = plan.history_validation.get_or_insert_with(Default::default);
-            progress.advance(sql, &row, project, &key, &history, |_| Ok(()))?;
-            let result = json!({"validatedFacts": progress.facts, "historyReady": progress.done()});
-            store.write("stage", ACCOUNT, next, &plan, HEAD_LIMIT + 512)?;
-            Ok(result)
-        });
     }
     validate_staging_inventory(sql, &plan.head)?;
     let promoted = store.open_snapshot(&row, &plan.head, &key, project)?;
@@ -1521,7 +1759,7 @@ pub(super) fn active(sql: &AccountSql) -> Result<bool> {
         return Ok(false);
     };
     match sql_blob(&row[0])?.as_slice() {
-        MAGIC | ADAPTIVE_MAGIC => Ok(true),
+        MAGIC | ADAPTIVE_MAGIC | SEGMENTED_MAGIC => Ok(true),
         b"MWDO" => Ok(false),
         _ => Err(corrupt()),
     }
@@ -1797,7 +2035,9 @@ pub(super) fn readiness(
             })
             .collect::<Vec<_>>()),
     );
-    body["storageFormat"] = json!(if head.adaptive.is_some() {
+    body["storageFormat"] = json!(if head.segmented {
+        "granular_publications_v3_attempts"
+    } else if head.adaptive.is_some() {
         "granular_publications_v2_history"
     } else {
         "granular_publications_v1"

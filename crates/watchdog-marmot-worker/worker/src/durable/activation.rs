@@ -1,0 +1,150 @@
+//! Purpose-bound operator surface. Synthetic fault injection remains on the
+//! independent loopback routes.
+use super::*;
+
+#[derive(Clone)]
+pub(super) struct Activation {
+    pub(super) token: String,
+    project: String,
+    budget: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RequestBody {
+    project: String,
+    account_hex: String,
+    expected_generation: u64,
+    expected_revision: u64,
+    source: String,
+    target: String,
+    action: String,
+    approval_id: String,
+}
+
+impl Activation {
+    pub(super) fn load(env: &Env) -> Option<Self> {
+        let token = env
+            .secret("MARMOT_PERSISTENCE_ACTIVATION_TOKEN")
+            .ok()?
+            .to_string();
+        let project = env
+            .var("MARMOT_PERSISTENCE_ACTIVATION_PROJECT")
+            .ok()?
+            .to_string();
+        let budget = env
+            .var("MARMOT_PERSISTENCE_ACTIVATION_BUDGET_BYTES")
+            .ok()?
+            .to_string()
+            .parse::<u64>()
+            .ok()?;
+        (token.len() >= 32 && valid_name(&project) && (1..=2_000_000_000).contains(&budget))
+            .then_some(Self {
+                token,
+                project,
+                budget,
+            })
+    }
+
+    pub(super) fn run(
+        &self,
+        sql: &AccountSql,
+        key: [u8; 32],
+        project: &str,
+        bytes: &[u8],
+    ) -> std::result::Result<Value, &'static str> {
+        let evidence = serde_json::from_slice::<RequestBody>(bytes).map_err(|_| "invalid_plan")?;
+        if self.project != project
+            || evidence.project != project
+            || !valid_name(&evidence.approval_id)
+            || evidence.expected_revision == 0
+        {
+            return Err("invalid_plan");
+        }
+        let row = load_account_row(sql, false)
+            .map_err(|_| "source_unavailable")?
+            .ok_or("source_unavailable")?;
+        if row.account_hex != evidence.account_hex
+            || row.revision as u64 != evidence.expected_revision
+            || granular::activation_marker(&row).map_err(|_| "integrity_rejected")?
+                != evidence.source
+        {
+            return Err("source_drift");
+        }
+        let legacy = match (
+            evidence.source.as_str(),
+            evidence.target.as_str(),
+            evidence.expected_generation,
+        ) {
+            ("MWDO", "MWGP", 0) => true,
+            ("MWGP", "MWG3", 1) => false,
+            _ => return Err("unsupported_transition"),
+        };
+        let action = evidence.action.as_str();
+        if !matches!(
+            action,
+            "stage" | "validate" | "promote" | "abort" | "preflight"
+        ) || (!legacy && action == "validate")
+        {
+            return Err("unsupported_action");
+        }
+        if action != "abort" {
+            // Bounded validation reads the staged history commitment, and
+            // staging/promotion have independent capacity checks. Avoid opening
+            // the entire legacy protocol on each validation call.
+            if action != "validate" {
+                let row = load(sql)
+                    .map_err(|_| "source_unavailable")?
+                    .ok_or("source_unavailable")?;
+                let preflight =
+                    granular::activation_preflight(sql, key, project, &row, self.budget, action)
+                        .map_err(|_| "integrity_rejected")?;
+                if action == "preflight" {
+                    return Ok(preflight);
+                }
+                if preflight["withinBudget"] != true {
+                    return Err("migration_reserve_deficit");
+                }
+            }
+        }
+        let result = if legacy {
+            if action == "abort" {
+                granular::abort_legacy_staging(sql, &row)
+            } else {
+                let step = if action == "validate" {
+                    "validate_history"
+                } else {
+                    action
+                };
+                granular::migrate(sql, key, project, step)
+            }
+        } else {
+            granular::convert_history(
+                sql,
+                key,
+                project,
+                action,
+                None,
+                Some(&json!({"admissionBudgetBytes": self.budget, "segmentedAttempts": true})),
+            )
+        };
+        let code = match &result {
+            Ok(_) => "applied",
+            Err(error) if error.contains("revision_conflict") => "source_drift",
+            Err(error) if error.contains("incomplete") => "incomplete_stage",
+            Err(error) if error.contains("envelope") || error.contains("capacity") => {
+                "unsupported_envelope"
+            }
+            Err(_) => "integrity_or_storage_rejected",
+        };
+        console_log!(
+            "{}",
+            json!({
+                "event": "marmot_persistence_activation", "approvalId": evidence.approval_id,
+                "projectId": project, "source": evidence.source, "target": evidence.target,
+                "revision": evidence.expected_revision, "action": action, "outcome": code
+            })
+        );
+        result.map_err(|_| code)
+    }
+}

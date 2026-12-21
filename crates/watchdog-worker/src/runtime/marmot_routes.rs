@@ -8,10 +8,61 @@ use worker::{Response, Result};
 
 use crate::d1_store::D1Store;
 
-use super::marmot_client::{post_marmot, MarmotCall};
+use super::marmot_client::{post_marmot, post_marmot_activation, MarmotCall};
 use super::notifier::WorkerNotifier;
 use super::now_ms;
 use crate::logic::marmot::onboard_note;
+
+pub(super) async fn persistence_activation(
+    req: &mut worker::Request,
+    notifier: &WorkerNotifier,
+) -> Result<Response> {
+    use futures_util::StreamExt;
+
+    let Some(approval) = req.headers().get("x-watchdog-persistence-authorization")? else {
+        return Response::error("activation_authorization_required", 403);
+    };
+    if approval.len() > 256 {
+        return Response::error("invalid_activation_authorization", 403);
+    }
+    let stream = req.stream()?;
+    futures_util::pin_mut!(stream);
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if body.len().saturating_add(chunk.len()) > 4_096 {
+            return Response::error("activation_request_too_large", 413);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return Response::error("invalid_activation_request", 400);
+    };
+    let project = payload["project"].as_str().unwrap_or_default();
+    if notifier.marmot_identity(project).is_err() {
+        return Response::error("invalid_project", 400);
+    }
+    let Some(url) = watchdog_core::delivery::marmot_sender_url(project) else {
+        return Response::error("invalid_project", 400);
+    };
+    let (Some(namespace), Some(token)) = (&notifier.marmot, notifier.marmot_token()) else {
+        return Response::error("marmot_engine_unavailable", 503);
+    };
+    let url = url.replacen("/marmot?", "/marmot/persistence-activation?", 1);
+    match post_marmot_activation(
+        namespace,
+        token,
+        &url,
+        payload.to_string(),
+        notifier.timeout_ms,
+        &approval,
+    )
+    .await
+    {
+        MarmotCall::Response(status, value) => Ok(Response::from_json(&value)?.with_status(status)),
+        _ => Response::error("activation_result_unavailable_recheck_authority", 503),
+    }
+}
 
 pub(super) async fn inspect_marmot_operation(
     store: &D1Store<'_>,

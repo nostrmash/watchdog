@@ -310,6 +310,21 @@ impl History {
     }
 }
 
+fn has_rows(store: &Store<'_>, family: &str) -> Result<bool> {
+    Ok(store
+        .sql
+        .exec(
+            "SELECT 1 FROM marmot_granular WHERE generation=? AND family=? LIMIT 1",
+            vec![(GENERATION as i64).into(), family.into()],
+        )
+        .map_err(|error| error.to_string())?
+        .raw()
+        .next()
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .is_some())
+}
+
 fn count(store: &Store<'_>, family: &str) -> Result<usize> {
     let count = store
         .sql
@@ -462,7 +477,7 @@ pub(in crate::durable) fn convert(
 ) -> Result<Value> {
     let row = load(sql)?.ok_or_else(corrupt)?;
     if action == "qualify_legacy" {
-        if project != "phase2b-history-legacy" || format(&row)? {
+        if !matches!(project, "phase2b-history-legacy" | "workerdtest") || format(&row)? {
             return Err("isolated legacy history qualification project required".into());
         }
         let bucket = qualification
@@ -506,7 +521,7 @@ pub(in crate::durable) fn convert(
                     vec![(GENERATION as i64).into(), family.into(), (GENERATION as i64).into(), family.into()],
                 ).map_err(|error| error.to_string())?;
             }
-            let more = count(&store, NODE)? != 0 || count(&store, FACT)? != 0;
+            let more = has_rows(&store, NODE)? || has_rows(&store, FACT)?;
             if !more {
                 sql.exec("DELETE FROM marmot_granular WHERE generation=? AND family=? AND name=?",
                     vec![(GENERATION as i64).into(), STAGE.into(), ACCOUNT.into()])
@@ -527,7 +542,7 @@ pub(in crate::durable) fn convert(
             .open(Store::scope(STAGE, ACCOUNT, revision), &bytes, 2048)
             .map_err(|_| corrupt())?
     } else {
-        if action != "stage" || count(&store, NODE)? != 0 || count(&store, FACT)? != 0 {
+        if action != "stage" || has_rows(&store, NODE)? || has_rows(&store, FACT)? {
             return Err("history stage is missing or has orphaned records".into());
         }
         Stage {
@@ -565,6 +580,8 @@ pub(in crate::durable) fn convert(
             }
             let stats = stage.tree.stats();
             head.adaptive = Some(stage.tree);
+            head.segmented =
+                qualification.is_some_and(|config| config["segmentedAttempts"] == true);
             head.admission_budget =
                 qualification.and_then(|config| config["admissionBudgetBytes"].as_u64());
             if head

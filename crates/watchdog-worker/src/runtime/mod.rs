@@ -180,6 +180,13 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
         deadline_ms: Cell::new(i64::MAX),
         marmot,
     };
+    if req.method() == Method::Post && path == "/v1/marmot/persistence-activation" {
+        let authorization = req.headers().get("authorization").ok().flatten();
+        if !operator_authorized(&authorization, &get("OPERATOR_TOKEN")) {
+            return Response::error("unauthorized", 401);
+        }
+        return marmot_routes::persistence_activation(&mut req, &notifier).await;
+    }
     if req.method() == Method::Get && path == "/v1/diagnostics/monitors" {
         let authorization = req.headers().get("authorization").ok().flatten();
         if !operator_authorized(&authorization, &get("OPERATOR_TOKEN")) {

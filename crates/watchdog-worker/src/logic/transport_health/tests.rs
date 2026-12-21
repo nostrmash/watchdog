@@ -1175,10 +1175,25 @@ fn capacity_trends_wait_for_recent_comparable_days() {
         assert_eq!(trend["forecast"].is_object(), day >= 28);
         daily = serde_json::json!(points);
     }
+    current["storageCapacity"]["sampledAtMs"] = json!(31 * DAY_MS + 300);
+    current["storageCapacity"]["committedRevision"] = json!(32);
+    current["storageCapacity"]["sealedSnapshotBytes"]["used"] = json!(1400);
+    current["storageCapacity"]["unresolvedJournal"]["used"] = json!(4);
+    let (observed, intraday) = capacity_trend(&current, &daily, 31 * DAY_MS + 300);
+    assert_eq!(
+        intraday["latestDailySummary"]["series"]["protocolOrAccount"],
+        json!([1310, 1400, 1310, 1400])
+    );
+    assert_eq!(intraday["latestDailySummary"]["observations"], 2);
+    assert_eq!(intraday["latestDailySummary"]["firstRevision"], 31);
+    assert_eq!(intraday["latestDailySummary"]["revision"], 32);
+    assert_eq!(intraday["latestDailySummary"]["series"]["unresolved"][3], 4);
+    daily = json!(observed);
     let (_, stale) = capacity_trend(&current, &daily, 32 * DAY_MS);
     assert_eq!(stale["fresh"], false);
     assert!(stale["forecast"].is_null());
-    let now = 31 * DAY_MS + 1;
+    let now = 31 * DAY_MS + 600;
+    current["storageCapacity"]["sampledAtMs"] = json!(now);
     current["storageFormat"] = serde_json::json!("granular_publications_v2_history");
     current["storageCapacity"]["granularProtocolSealedBytes"] =
         serde_json::json!({"used": 1200, "limit": 3000});
