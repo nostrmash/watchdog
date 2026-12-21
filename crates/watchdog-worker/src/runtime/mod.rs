@@ -29,7 +29,7 @@ mod relay;
 
 use api::{api_request, exact_response, operator_authorized, runtime_fence, schema_error};
 use cycle::{drive_marmot_lifecycle, observe_transport_health, run_operational_cycle};
-use http::{encode_body, WorkerHttp};
+use http::{bounded_http, encode_body, WorkerHttp};
 use locations::HintedLocations;
 use marmot_routes::{
     cloudflare_migrate, cloudflare_onboard, cloudflare_roster, inspect_marmot_operation,
@@ -212,6 +212,16 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
             return Response::error("unauthorized", 401);
         }
         return inspect_marmot_operation(&store, &notifier, id).await;
+    }
+    if req.method() == Method::Post && path == "/v1/diagnostics/runtime-conditional" {
+        if get("ENVIRONMENT") != "test" {
+            return Response::error("not_found", 404);
+        }
+        let authorization = req.headers().get("authorization").ok().flatten();
+        if !operator_authorized(&authorization, &get("OPERATOR_TOKEN")) {
+            return Response::error("unauthorized", 401);
+        }
+        return runtime_conditional(&get).await;
     }
     if req.method() == Method::Post && path == "/v1/diagnostics/runtime-fence" {
         if get("ENVIRONMENT") != "test" {
@@ -624,6 +634,45 @@ async fn read_config(env: &Env) -> Result<RuntimeConfig> {
         vars,
         catalog: published.fence,
     })
+}
+
+async fn runtime_conditional(get: &impl Fn(&str) -> String) -> Result<Response> {
+    let ready = get("SFS_WEB_READY_URL");
+    let Some(base) = ready.strip_suffix("/healthcheck") else {
+        return Response::error("fixture_url_invalid", 400);
+    };
+    let url = format!("{base}/conditional");
+    let first = bounded_http(
+        "GET",
+        &url,
+        &HashMap::new(),
+        None,
+        std::time::Duration::from_millis(2_000),
+        1_048_576,
+    )
+    .await
+    .map_err(worker::Error::RustError)?;
+    let etag = first.headers.get("etag").cloned().unwrap_or_default();
+    let mut headers = HashMap::new();
+    if !etag.is_empty() {
+        headers.insert("if-none-match".to_string(), etag);
+    }
+    let second = bounded_http(
+        "GET",
+        &url,
+        &headers,
+        None,
+        std::time::Duration::from_millis(2_000),
+        1_048_576,
+    )
+    .await
+    .map_err(worker::Error::RustError)?;
+    Response::from_json(&serde_json::json!({
+        "firstStatus": first.status,
+        "firstBytes": first.body.len(),
+        "secondStatus": second.status,
+        "secondBytes": second.body.len(),
+    }))
 }
 
 fn now_ms() -> i64 {

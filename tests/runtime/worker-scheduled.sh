@@ -94,6 +94,20 @@ race = port_path.with_name("reminder-race")
 hits = {"n": 0}
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path.split("?", 1)[0] == "/conditional":
+            if self.headers.get("If-None-Match") == '"fixture-tag"':
+                self.send_response(304)
+                self.send_header("etag", '"fixture-tag"')
+                self.end_headers()
+                return
+            body = b"[]"
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("etag", '"fixture-tag"')
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path.split("?", 1)[0] != "/healthcheck":
             self.send_response(404)
             self.end_headers()
@@ -234,6 +248,26 @@ start_worker() {
   curl -fsS "http://127.0.0.1:${worker_port}/healthz" | grep -F '"live":true'
 }
 start_worker
+
+echo "conditional 304 keeps an empty body"
+python3 - "$worker_port" "$persist/conditional.json" <<'PY'
+import json, sys, urllib.request
+port, out = sys.argv[1], sys.argv[2]
+request = urllib.request.Request(
+    f"http://127.0.0.1:{port}/v1/diagnostics/runtime-conditional",
+    method="POST",
+    headers={"authorization": "Bearer runtime-operator-token"},
+)
+with urllib.request.urlopen(request, timeout=10) as response:
+    body = json.load(response)
+json.dump(body, open(out, "w"))
+assert body["firstStatus"] == 200, body
+assert body["firstBytes"] == 2, body
+assert body["secondStatus"] == 304, body
+assert body["secondBytes"] == 0, body
+PY
+unauth=$(curl -sS -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:${worker_port}/v1/diagnostics/runtime-conditional")
+test "$unauth" = "401"
 
 ready=$(curl -sS -o "$persist/ready-before.json" -w "%{http_code}" "http://127.0.0.1:${worker_port}/readyz")
 test "$ready" = "503"

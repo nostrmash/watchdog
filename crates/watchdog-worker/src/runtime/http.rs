@@ -195,6 +195,18 @@ pub(super) async fn bounded_http(
             });
         }
     }
+    // workers-rs maps a Fetch null body to ResponseBody::Empty, and
+    // Response::stream() then fails. GitHub conditional reads answer 304
+    // with body === null. That is a successful empty representation, not a
+    // transport failure.
+    if matches!(status, 101 | 204 | 205 | 304) {
+        return Ok(ProbeResponse {
+            status,
+            headers: kept,
+            body: Vec::new(),
+            too_large: false,
+        });
+    }
     let mut body = Vec::new();
     let mut stream = response.stream().map_err(|_| "probe_failed".to_string())?;
     loop {
