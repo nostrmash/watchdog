@@ -1144,7 +1144,8 @@ impl Session {
         };
         let message = existing.message.clone();
         let message_phase = existing.message_phase.clone();
-        let phase = apply_trigger_receipt(&mut existing, outcome, event_id, destination, attempt_id, reason, server);
+        let (phase, changed) = apply_trigger_receipt(&mut existing, outcome, event_id, destination, attempt_id, reason, server);
+        if !changed { return Ok(phase); }
         self.storage.put_publication(existing).map_err(map_storage)?;
         let stored = self.storage.publication(operation_id).map_err(map_storage)?.unwrap();
         if stored.message != message || stored.message_phase != message_phase {
@@ -1668,11 +1669,11 @@ pub fn apply_trigger_receipt(
     attempt_id: &str,
     reason: &str,
     server: &str,
-) -> String {
+) -> (String, bool) {
     if existing.publications.iter().any(|record| {
         record.role == "push" && record.event_id == event_id && record.phase == "relay_accepted"
     }) {
-        return aggregate_push(&existing.publications);
+        return (aggregate_push(&existing.publications), false);
     }
     let now = clock::unix_ms();
     let mut count_outcome = true;
@@ -1737,7 +1738,7 @@ pub fn apply_trigger_receipt(
         record.role == "push" && record.phase == "relay_accepted"
     ).map(|record| record.event_id.clone());
     existing.updated_at_ms = now;
-    phase
+    (phase, true)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

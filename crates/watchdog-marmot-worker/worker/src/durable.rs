@@ -1278,9 +1278,9 @@ async fn acknowledge_inner(
     let reason = if kind == "push" && outcome == "unobservable" && !publication.retryable { "push_unobservable" } else { &publication.reason };
     if let Some((phase, trace)) = granular::mutate(sql, storage_key, project, &row, operation_id, |record| {
         if kind == "push" {
-            let server = trigger_ack_server(record, &publication.event_id, outcome)?;
-            let phase = apply_trigger_receipt(record, outcome, &publication.event_id, &publication.relay, &publication.attempt_id, reason, &server);
-            Ok(Mutation::Receipt(phase))
+            let server = trigger_ack_server(record, &publication.event_id, &publication.attempt_id, outcome, true)?;
+            let (phase, changed) = apply_trigger_receipt(record, outcome, &publication.event_id, &publication.relay, &publication.attempt_id, reason, &server);
+            Ok(if changed { Mutation::Receipt(phase) } else { Mutation::Unchanged(phase) })
         } else {
             let applied = apply_message_receipt(record, outcome, &publication.event_id, &publication.relay, &publication.attempt_id, reason)
                 .map_err(|error| error.to_string())?;
@@ -1291,7 +1291,7 @@ async fn acknowledge_inner(
     let session = open_committed(sql, storage_key, project, &row)?;
     let phase = if kind == "push" {
         let stored = session.storage().publication(operation_id).map_err(|error| error.to_string())?.ok_or("push publication is missing")?;
-        let server = trigger_ack_server(&stored, &publication.event_id, outcome)?;
+        let server = trigger_ack_server(&stored, &publication.event_id, &publication.attempt_id, outcome, granular::format(&row)?)?;
         session.note_trigger(operation_id, outcome, &publication.event_id, &publication.relay, &publication.attempt_id, reason, &server)
             .map_err(|error| error.to_string())?
     } else {
@@ -1305,15 +1305,32 @@ async fn acknowledge_inner(
     Ok((phase, Some(trace)))
 }
 
-fn trigger_ack_server(record: &marmot_worker_runtime::PreparedPublication, event_id: &str, phase: &str) -> std::result::Result<String, String> {
+fn trigger_ack_server(
+    record: &marmot_worker_runtime::PreparedPublication, event_id: &str, attempt_id: &str,
+    phase: &str, require_evidence: bool,
+) -> std::result::Result<String, String> {
+    let mut recorded = false;
+    if require_evidence {
+        for attempt in &record.publications {
+            if attempt.attempt_id == attempt_id && (attempt.role != "push" || attempt.event_id != event_id) {
+                return Err("push acknowledgement conflicts with the stored attempt".into());
+            }
+            recorded |= attempt.role == "push" && attempt.event_id == event_id;
+        }
+    }
     if let Some(bytes) = record.push_trigger.as_deref() {
         let prepared = push_event_ids(bytes);
-        if phase == "relay_accepted" && !prepared.is_empty() && !prepared.iter().any(|id| id == event_id) {
+        let matches = prepared.iter().any(|id| id == event_id);
+        if phase == "relay_accepted" && !prepared.is_empty() && !matches {
             return Err("push acknowledgement does not match the prepared trigger".into());
         }
-        return Ok(server_for_event(bytes, event_id));
+        if !require_evidence || matches || recorded {
+            return Ok(server_for_event(bytes, event_id));
+        }
+    } else if !require_evidence || recorded {
+        return Ok(String::new());
     }
-    Ok(String::new())
+    Err("push acknowledgement lacks prepared or attempted evidence".into())
 }
 
 fn push_event_ids(bytes: &[u8]) -> Vec<String> {

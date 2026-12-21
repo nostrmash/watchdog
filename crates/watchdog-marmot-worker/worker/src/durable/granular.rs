@@ -1340,22 +1340,28 @@ pub(super) fn qualify_corruption(
     }
     let incompatible = Session::open(&key, project_id, &row.account_hex, &row.sealed).is_err();
     results.insert("legacyReaderRejected".into(), json!(incompatible));
-    let mut older = Row {
-        revision: row.revision - 1,
-        writer: row.writer.clone(),
-        account_hex: row.account_hex.clone(),
-        floors: row.floors.clone(),
-        sealed: row.sealed.clone(),
-    };
-    // Re-seal the current head under a different revision to exercise SQL CAS,
-    // independent of the ciphertext revision check.
-    older.writer = writer_id()?;
-    let stale =
-        sql.transaction(|| store.set_head(&older, row.revision as u64 + 1, &row.floors, &head));
-    results.insert(
-        "staleWriterRejected".into(),
-        json!(stale.err().as_deref() == Some("revision_conflict")),
-    );
+    for (name, revision, writer) in [
+        (
+            "staleRevisionRejected",
+            row.revision - 1,
+            row.writer.clone(),
+        ),
+        ("staleWriterRejected", row.revision, writer_id()?),
+    ] {
+        let expected = Row {
+            revision,
+            writer,
+            account_hex: row.account_hex.clone(),
+            floors: row.floors.clone(),
+            sealed: row.sealed.clone(),
+        };
+        let stale = sql
+            .transaction(|| store.set_head(&expected, row.revision as u64 + 1, &row.floors, &head));
+        results.insert(
+            name.into(),
+            json!(stale.err().as_deref() == Some("revision_conflict")),
+        );
+    }
     Ok(Value::Object(results))
 }
 
