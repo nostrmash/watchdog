@@ -459,10 +459,6 @@ impl MemoryMdkStorage {
         self.mutate(|state| Ok(std::mem::take(&mut state.pending_tombstones)))
     }
 
-    pub fn retained_operation_high_water(&self) -> StorageResult<u64> {
-        Ok(self.lock()?.state.tombstone_high_water)
-    }
-
     pub fn tombstone_status(&self) -> StorageResult<(u64, Option<u64>)> {
         let bag = self.lock()?;
         let used = bag.state.operation_tombstones.len() as u64;

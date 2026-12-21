@@ -2761,6 +2761,14 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     let other_group = peer.join_welcome(next_welcome).await.unwrap();
     assert_ne!(other_group, group_id);
     let send = |id: &str, text: &str| json!({"op":"send", "operationId":id, "groupIdHex":group,"text":text});
+    let active = std::env::var("MARMOT_PHASE2A_ACTIVE").ok().map(|value| value.parse::<usize>().unwrap()).unwrap_or(0);
+    assert!(active <= 124);
+    for index in 0..active {
+        let prepared = post(send(&format!("phase2a-backlog-{index}"), "unresolved fixture"));
+        assert_eq!(prepared["messagePhase"], "accepted_pending");
+        let event = serde_json::from_value(prepared["message"].clone()).unwrap();
+        assert_eq!(peer.ingest(event).await.unwrap(), ["unresolved fixture"]);
+    }
     let pending = post(send("phase2a-chat", "original event before migration"));
     let pending_protocol_update = post(json!({"op":"self_update", "operationId":"phase2a-update", "groupIdHex":group}));
     let receipt = |id: &str, event: &Value, outcome: &str, fault: &str| {
@@ -2792,10 +2800,25 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     guard.0 = server.id();
     assert_eq!(post_status(migration("promote")).0, 400);
     assert_eq!(status()["revision"], legacy_revision);
-    assert_eq!(post(migration("stage"))["staged"], true);
+    let started = Instant::now();
+    let staged = post(migration("stage"));
+    assert_eq!(staged["staged"], true);
+    println!("phase2a-stage {} {}", started.elapsed().as_millis(), staged["trace"]);
     assert_eq!(post_status(migration("abort_promotion")).0, 400);
     assert_eq!(status()["revision"], legacy_revision);
-    assert_eq!(post(migration("promote"))["format"], "granular");
+    // The old authority remains writable during staging. A source change
+    // invalidates its old staged generation without overwriting current data.
+    let unchanged = post(json!({"op":"publication", "operationId":"phase2a-chat"}));
+    assert_eq!(unchanged["message"], pending["message"]);
+    let latest_source = status()["revision"].as_u64().unwrap();
+    assert!(latest_source > legacy_revision.as_u64().unwrap());
+    assert_eq!(post_status(migration("promote")).0, 400);
+    assert_eq!(status()["revision"], latest_source);
+    assert_eq!(post(migration("stage"))["staged"], true);
+    let started = Instant::now();
+    let promoted = post(migration("promote"));
+    assert_eq!(promoted["format"], "granular");
+    println!("phase2a-promote {} {}", started.elapsed().as_millis(), promoted["trace"]);
     let promoted_revision = status()["revision"].as_u64().unwrap();
     assert!(promoted_revision > legacy_revision.as_u64().unwrap());
     stop_child(&mut server);
@@ -2823,7 +2846,7 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     let integrity = post(json!({"op":"phase2a_integrity", "operationId":"phase2a-chat"}));
     assert!(integrity.as_object().unwrap().values().all(|value| *value == true), "{integrity}");
     assert_eq!(post_status(receipt("phase2a-chat", &json!("00".repeat(32)), "relay_accepted", "")).0, 400);
-    for fault in ["before_head", "sqlite_full"] {
+    for fault in ["before_head", "sqlite_full", "capacity_candidate"] {
         assert_eq!(post_status(receipt("phase2a-chat", &pending["messageEventId"], "relay_accepted", fault)).0, 400);
         assert_eq!(status()["revision"], promoted_revision);
         assert_ne!(stored("phase2a-chat")["messagePhase"], "relay_accepted");
@@ -2838,6 +2861,10 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     assert_eq!(trace["recordsWritten"], 3, "{ack}");
     assert!(trace["authorityBytes"].as_u64().unwrap() < 4134);
     println!("phase2a-ack {legacy_bytes} {} {trace}", started.elapsed().as_millis());
+    let ready = capacity_sample(SENDER, "phase2a-granular");
+    assert!(ready["publicationDebt"]["welcomeRecords"].as_u64().unwrap() >= 2);
+    assert!(ready["publicationDebt"]["unresolvedBytes"].as_u64().unwrap() > 0);
+    assert_eq!(ready["committedRevision"], status()["revision"]);
     if target > 0 {
         assert!(legacy_ack["trace"]["payloadWritten"].as_u64().unwrap() >= 100 * trace["payloadWritten"].as_u64().unwrap());
     }
@@ -2847,11 +2874,14 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     assert_eq!(status()["revision"], prior);
     assert_eq!(stored("phase2a-chat")["message"], pending["message"]);
     assert_eq!(peer.ingest(serde_json::from_value(pending["message"].clone()).unwrap()).await.unwrap(), ["original event before migration"]);
-    assert_eq!(post_status(receipt("phase2a-update", &pending_protocol_update["messageEventId"], "relay_accepted", "before_head")).0, 400);
-    assert_eq!(status()["revision"], prior);
+    for fault in ["before_head", "sqlite_full"] {
+        assert_eq!(post_status(receipt("phase2a-update", &pending_protocol_update["messageEventId"], "relay_accepted", fault)).0, 400);
+        assert_eq!(status()["revision"], prior);
+    }
     assert_ne!(stored("phase2a-update")["messagePhase"], "relay_accepted");
     let confirmed = post(receipt("phase2a-update", &pending_protocol_update["messageEventId"], "relay_accepted", ""));
     assert_eq!(confirmed["trace"]["protocolWrites"], 1, "requires combined commit");
+    println!("phase2a-protocol-confirm {}", confirmed["trace"]);
     assert_eq!(confirmed["phase"], "relay_accepted");
     assert_eq!(stored("phase2a-update")["message"], pending_protocol_update["message"]);
     stop_child(&mut server);
@@ -2873,9 +2903,45 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     let inbound = post(json!({"op":"ingest", "message":second_group_message}));
     assert_eq!(inbound["chats"][0], "separate migrated group");
     assert_eq!(stored("phase2a-chat")["message"], pending["message"]);
+    if target == 0 && active == 0 {
+        qualify_granular_multi_welcome(&worker_dir, &persist.0, &relay.url).await;
+    }
     stop_child(&mut relay.child);
     stop_child(&mut server);
     std::mem::forget(guard);
+}
+
+async fn qualify_granular_multi_welcome(worker_dir: &Path, persist: &Path, relay: &str) {
+    let project = "phase2a-welcomes";
+    let one = OfficialRecipient::generate().unwrap();
+    let two = OfficialRecipient::generate().unwrap();
+    let profile = json!({"mode":"group", "name":"Phase 2A two recipients"});
+    let onboard = post_to(project, json!({"op":"onboard", "generateTestIdentity":true, "operationId":"setup",
+        "recipient":one.public_key_hex(), "extraRecipients":[two.public_key_hex()], "relays":[relay], "conversation":profile}));
+    assert_eq!(onboard["ok"], true);
+    publish_key_package(worker_dir, relay, persist, &one).await;
+    publish_key_package(worker_dir, relay, persist, &two).await;
+    let create = post_to(project, json!({"op":"establish", "operationId":"welcome-many", "relays":[relay],
+        "conversation":profile, "fault":"before_welcome_publish"}));
+    let original = create["welcomes"].as_array().unwrap();
+    assert_eq!(original.len(), 2);
+    let stage = |action| post_to(project, json!({"op":"phase2a_migration", "text":action}));
+    assert_eq!(stage("stage")["staged"], true);
+    assert_eq!(stage("promote")["format"], "granular");
+    let receipt = |index: usize| {
+        let event: TransportMessage = serde_json::from_value(original[index].clone()).unwrap();
+        post_to(project, json!({"op":"phase2a_receipt", "operationId":"welcome-many", "message":{
+            "eventId":marmot_worker_runtime::Session::message_id_hex(&event), "outcome":"relay_accepted", "relay":relay,
+            "attemptId":format!("welcome-result-{index}"), "role":"message"}}))
+    };
+    assert_ne!(receipt(0)["phase"], "relay_accepted");
+    assert_ne!(receipt(0)["phase"], "relay_accepted");
+    let ready = || post_to(project, json!({"op":"readiness", "conversation":profile}));
+    assert_eq!(ready()["onboarding"]["welcomeAccepted"], false);
+    assert_eq!(receipt(1)["phase"], "relay_accepted");
+    assert_eq!(ready()["onboarding"]["welcomeAccepted"], true);
+    let saved = post_to(project, json!({"op":"publication", "operationId":"welcome-many"}));
+    assert_eq!(saved["message"], create["welcomes"][0]);
 }
 
 fn copy_fixture(source: &Path, target: &Path) {

@@ -15,7 +15,8 @@ const WIDTH: usize = 8;
 const PAGES: usize = ACTIVE / WIDTH;
 const HEAD_LIMIT: usize = 4096;
 const PAGE_LIMIT: usize = 4096;
-const DIRECTORY_LIMIT: usize = 16 * 1024;
+// The ordered keys and slot map both hold all 128 64-character tags.
+const DIRECTORY_LIMIT: usize = 24 * 1024;
 const HISTORY_LIMIT: usize = 32 * 1024;
 const RECORD_LIMIT: usize = 512 * 1024;
 const PROTOCOL_LIMIT: usize = 1_900_000;
@@ -60,6 +61,8 @@ struct Head {
     active: usize,
     retirable: usize,
     unresolved: usize,
+    retired: usize,
+    history_peak: usize,
     committed_at_ms: u64,
     activation: Option<Pointer>,
     // Bound the protocol floor metadata without putting a per-group table in the head.
@@ -797,18 +800,13 @@ impl Store<'_> {
     ) -> Result<Pointer> {
         let (body, profile) =
             commands::readiness_snapshot(session, project, &ConversationConfig::default())?;
-        let mut capacity: Map<String, Value> = session
+        let capacity = session
             .storage()
             .capacity_usage()
             .map_err(|error| error.to_string())?
             .into_iter()
             .map(|(name, reading)| (name.to_owned(), json!(reading)))
             .collect();
-        let retired = session
-            .storage()
-            .retained_operation_high_water()
-            .map_err(|error| error.to_string())?;
-        capacity.insert("retiredOperations".into(), json!(retired));
         self.write(
             "readiness",
             ACCOUNT,
@@ -862,11 +860,15 @@ pub(super) fn commit(
     writer: &str,
     floors: &HashMap<String, u64>,
     history: &HistoryManifest,
+    retired: usize,
+    touched_bucket_peak: usize,
 ) -> Result<Trace> {
     let mut store = Store::new(sql, &key, project, previous)?;
     let mut head = store.head(previous)?;
     let directory = store.directory(&head)?;
     let floors = serde_json::to_string(floors).map_err(|error| error.to_string())?;
+    head.retired = head.retired.checked_add(retired).ok_or_else(corrupt)?;
+    head.history_peak = head.history_peak.max(touched_bucket_peak);
     head.writer = writer.into();
     head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
     head.floors_digest = digest(floors.as_bytes());
@@ -1008,8 +1010,13 @@ pub(super) fn mutate<T>(
     head.writer = writer_id()?;
     head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
     entry.set_summary(&publication)?;
-    sql.transaction(|| {
-        entry.receipt = store.write("receipt", &entry.key, next, &receipt, RECORD_LIMIT)?;
+    let status = sql.transaction(|| {
+        let limit = if fault == Some("capacity_candidate") {
+            1
+        } else {
+            RECORD_LIMIT
+        };
+        entry.receipt = store.write("receipt", &entry.key, next, &receipt, limit)?;
         page[slot % WIDTH] = Some(entry.clone());
         store.write_page(&mut head, slot / WIDTH, next, &page)?;
         if fault == Some("before_head") {
@@ -1019,7 +1026,24 @@ pub(super) fn mutate<T>(
             return Err("SQLITE_FULL: injected quota failure".into());
         }
         store.set_head(account, next, &account.floors, &head)
-    })?;
+    });
+    if let Err(error) = &status {
+        let kind = if error == "storage capacity exhausted" {
+            Some("application_capacity")
+        } else if error.contains("SQLITE_FULL") || error.contains("database or disk is full") {
+            Some("sqlite_full_provider_error_text")
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            console_warn!(
+                "{}",
+                json!({"event": "marmot_granular_receipt_failed", "project": project,
+                "committedRevision": account.revision, "kind": kind})
+            );
+        }
+    }
+    status?;
     Ok(Some((result, store.trace)))
 }
 
@@ -1081,6 +1105,8 @@ pub(super) fn migrate(
             active: 0,
             retirable: 0,
             unresolved: 0,
+            retired: count_operations(sql)?.try_into().map_err(|_| corrupt())?,
+            history_peak: history_peak(sql)?,
             committed_at_ms: 0,
             activation: None,
             floors_digest: digest(row.floors.as_bytes()),
@@ -1172,7 +1198,10 @@ pub(super) fn migrate(
     {
         return Err(corrupt());
     }
-    verify_all_history(sql, &row.account_hex, project, &key, &history)?;
+    let (retired, peak) = verify_all_history(sql, &row.account_hex, project, &key, &history)?;
+    if retired != plan.head.retired || peak != plan.head.history_peak {
+        return Err(corrupt());
+    }
     plan.head.writer = writer_id()?;
     plan.head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
     sql.transaction(|| {
@@ -1224,11 +1253,13 @@ fn verify_all_history(
     project: &str,
     key: &[u8; 32],
     manifest: &HistoryManifest,
-) -> Result<()> {
+) -> Result<(usize, usize)> {
     let mut expected = 0;
+    let mut peak = 0;
     for bucket_id in 0..=u8::MAX {
         let bucket = history_bucket(sql, manifest, bucket_id)?;
-        expected += bucket.len() as i64;
+        peak = peak.max(bucket.len());
+        expected += bucket.len();
         for (id, hash) in bucket {
             let raw = read_operation(sql, &id)?.ok_or_else(corrupt)?;
             let stone: OperationTombstone = serde_json::from_str(&raw).map_err(|_| corrupt())?;
@@ -1239,10 +1270,10 @@ fn verify_all_history(
             verify_tombstone(&stone, key, project, account, manifest).map_err(|_| corrupt())?;
         }
     }
-    if count_operations(sql)? != expected {
+    if count_operations(sql)? != expected as i64 {
         return Err(corrupt());
     }
-    Ok(())
+    Ok((expected, peak))
 }
 
 pub(super) fn active(sql: &AccountSql) -> Result<bool> {
@@ -1360,12 +1391,15 @@ pub(super) fn readiness(
         .sender_pubkey
         .as_ref()
         .is_some_and(|sender| sender != &row.account_hex)
-        || command
-            .recipient
-            .as_ref()
-            .is_some_and(|recipient| body["recipient"].as_str() != Some(recipient))
     {
-        return Err("conversation identity mismatch".into());
+        return Err("sender identity mismatch".into());
+    }
+    if command
+        .recipient
+        .as_ref()
+        .is_some_and(|recipient| body["recipient"].as_str() != Some(recipient))
+    {
+        return Err("recipient identity mismatch".into());
     }
     body["configuredConversationMode"] = json!(command.conversation.mode);
     body["migrationRequired"] = json!(profile
@@ -1389,6 +1423,11 @@ pub(super) fn readiness(
     );
     capacity.insert("granularAuthorityBytes".into(), json!(row.sealed.len()));
     capacity.insert("sqliteDatabaseBytes".into(), json!(sql.database_size()));
+    capacity.insert("retiredOperations".into(), json!(head.retired));
+    capacity.insert(
+        "historyRecordsPerBucket".into(),
+        json!(CapacityReading::new(head.history_peak, MAX_HISTORY_BUCKET)),
+    );
     capacity.insert("committedRevision".into(), json!(row.revision));
     capacity.insert(
         "sampledAtMs".into(),

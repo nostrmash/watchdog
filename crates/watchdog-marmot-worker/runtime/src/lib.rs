@@ -1100,6 +1100,9 @@ impl Session {
         if result == AttemptStart::Recorded {
             self.storage.put_publication(existing).map_err(map_storage)?;
         }
+        if result == AttemptStart::Conflict {
+            return Err(SessionError::Engine("attempt identity conflicts with the prepared event".into()));
+        }
         Ok(result != AttemptStart::Accepted)
     }
 
@@ -1706,26 +1709,24 @@ pub fn apply_trigger_receipt(
     if count_outcome && matches!(outcome, "relay_accepted" | "rejected" | "unobservable") {
         existing.push_attempts = existing.push_attempts.saturating_add(1);
     }
-    if let Some(bytes) = existing.push_trigger.clone() {
-        if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            if let Some(items) = value.as_array_mut() {
-                for item in items.iter_mut() {
-                    let id = item
-                        .pointer("/event/id")
-                        .and_then(|entry| entry.as_str())
-                        .unwrap_or("");
-                    if id == event_id {
-                        if let Some(map) = item.as_object_mut() {
-                            map.insert(
-                                "phase".into(),
-                                serde_json::Value::String(outcome.to_owned()),
-                            );
+    if let Some(bytes) = existing.push_trigger.as_deref() {
+        if let Ok(serde_json::Value::Array(mut items)) = serde_json::from_slice(bytes) {
+            let phase = serde_json::Value::String(outcome.to_owned());
+            let mut changed = false;
+            for item in &mut items {
+                if item.pointer("/event/id").and_then(serde_json::Value::as_str) == Some(event_id) {
+                    if let Some(map) = item.as_object_mut() {
+                        if map.get("phase") != Some(&phase) {
+                            map.insert("phase".into(), phase.clone());
+                            changed = true;
                         }
                     }
                 }
             }
-            if let Ok(encoded) = serde_json::to_vec(&value) {
-                existing.push_trigger = Some(encoded);
+            if changed {
+                if let Ok(encoded) = serde_json::to_vec(&items) {
+                    existing.push_trigger = Some(encoded);
+                }
             }
         }
     }
@@ -1744,6 +1745,7 @@ pub enum AttemptStart {
     Accepted,
     AlreadyRecorded,
     Recorded,
+    Conflict,
 }
 
 pub fn apply_network_attempt(
@@ -1758,12 +1760,12 @@ pub fn apply_network_attempt(
     }) {
         return AttemptStart::Accepted;
     }
-    if existing
-        .publications
-        .iter()
-        .any(|record| record.attempt_id == attempt_id)
-    {
-        return AttemptStart::AlreadyRecorded;
+    if let Some(previous) = existing.publications.iter().find(|record| record.attempt_id == attempt_id) {
+        return if previous.event_id == event_id && previous.role == role {
+            AttemptStart::AlreadyRecorded
+        } else {
+            AttemptStart::Conflict
+        };
     }
     let now = clock::unix_ms();
     if role == "push" {

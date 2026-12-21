@@ -37,6 +37,7 @@ else
   export MARMOT_PHASE2A_LEGACY_WORKER="$scratch/baseline/$workspace/worker"
   npm ci --no-audit --no-fund --prefix "$MARMOT_PHASE2A_LEGACY_WORKER"
   sh "$MARMOT_PHASE2A_LEGACY_WORKER/build-release.sh"
+  MARMOT_PHASE2A_ACTIVE=124 qualify granular_publications_migrate_and_commit_canonical_receipts
   for bytes in 875000 1220000; do
     MARMOT_PHASE2A_FIXTURE_BYTES=$bytes qualify granular_publications_migrate_and_commit_canonical_receipts
   done

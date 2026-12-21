@@ -80,7 +80,8 @@ impl GateFailure {
                 | "historical record is bound to another operation"
                 | "backend failure: corrupted historical record" =>
                 (Code::HistoricalIndexIntegrityFailed, false, Admission::Unknown),
-            "storage: storage capacity exhausted" | "history capacity exhausted"
+            "storage: storage capacity exhausted" | "history capacity exhausted" | "storage capacity exhausted"
+                | "granular protocol capacity exhausted"
                 | "sealed account capacity exhausted"
                 | "storage: backend failure: publication journal exceeded its bound" =>
                     (Code::StorageCapacityExhausted, false, Admission::Unknown),
@@ -242,7 +243,9 @@ impl AccountSql {
         let mut callback = || action().map_err(|error| JsValue::from_str(&error));
         let closure = ScopedClosure::<dyn FnMut() -> std::result::Result<(), JsValue>>::borrow_mut_assert_unwind_safe(&mut callback);
         method.call1(&self.raw_storage, closure.as_ref())
-            .map_err(|error| error.as_string().unwrap_or_else(|| "SQLite transaction failed".into()))?;
+            .map_err(|error| error.as_string().or_else(|| {
+                js_sys::Reflect::get(&error, &JsValue::from_str("message")).ok()?.as_string()
+            }).unwrap_or_else(|| "SQLite transaction failed".into()))?;
         Ok(())
     }
 }
@@ -619,7 +622,7 @@ async fn execute(
     })
 }
 
-fn storage_capacity(sql: &AccountSql, session: &Session, row: Option<&Row>) -> std::result::Result<Value, String> {
+fn history_peak(sql: &AccountSql) -> std::result::Result<usize, String> {
     // A single query visits at most 256 compact buckets in operator diagnostics.
     // Counts are advisory. Operation lookups still authenticate the bucket and record.
     let buckets = sql.exec(
@@ -628,8 +631,12 @@ fn storage_capacity(sql: &AccountSql, session: &Session, row: Option<&Row>) -> s
     ).map_err(|error| error.to_string())?;
     let raw = buckets.raw().next().transpose().map_err(|error| error.to_string())?
         .ok_or("history capacity unavailable")?;
-    let peak_bucket = usize::try_from(sql_i64(raw.first().ok_or("history capacity unavailable")?)?)
-        .map_err(|_| "history capacity is invalid")?;
+    usize::try_from(sql_i64(raw.first().ok_or("history capacity unavailable")?)?)
+        .map_err(|_| "history capacity is invalid".into())
+ }
+
+fn storage_capacity(sql: &AccountSql, session: &Session, row: Option<&Row>) -> std::result::Result<Value, String> {
+    let peak_bucket = history_peak(sql)?;
     let counts = session.storage().capacity_usage().map_err(|error| error.to_string())?;
     let readings = counts.into_iter().chain([
         ("plainSnapshotBytes", CapacityReading::new(session.committed_plain_bytes().unwrap_or(0), MAX_DOCUMENT_BYTES)),
@@ -1208,6 +1215,7 @@ async fn begin_attempt(
                 AttemptStart::Accepted => Mutation::Unchanged(false),
                 AttemptStart::AlreadyRecorded => Mutation::Unchanged(true),
                 AttemptStart::Recorded => Mutation::Receipt(true),
+                AttemptStart::Conflict => return Err("attempt identity conflicts with the prepared event".into()),
             })
         }, None)? { return Ok(started); }
     }
@@ -1396,7 +1404,7 @@ fn commit_account_traced(
             return Err("crash_injected:before_index_insert".into());
         }
         let mut manifest = original.clone().unwrap_or_default();
-        write_pending_operations(sql, &stamped, &mut manifest)?;
+        let touched_bucket_peak = write_pending_operations(sql, &stamped, &mut manifest)?;
         if fault == Some("after_index_insert") {
             return Err("crash_injected:after_index_insert".into());
         }
@@ -1406,7 +1414,7 @@ fn commit_account_traced(
         if granular::active(sql)? {
             let previous = load(sql)?.ok_or("account is not initialized")?;
             if expected != Some(previous.revision as u64) || fault == Some("lose_history_cas") { return Err("revision_conflict".into()); }
-            trace = granular::commit(sql, storage_key, project, &previous, session, next, &writer, &floors, &manifest)?;
+            trace = granular::commit(sql, storage_key, project, &previous, session, next, &writer, &floors, &manifest, stamped.len(), touched_bucket_peak)?;
             if fault == Some("before_head") { return Err("crash_injected:before_head".into()); }
             if fault == Some("sqlite_full") { return Err("SQLITE_FULL: injected quota failure".into()); }
             return Ok(());
@@ -2105,7 +2113,8 @@ fn count_operations(sql: &AccountSql) -> std::result::Result<i64, String> {
 
 fn write_pending_operations(
     sql: &AccountSql, stones: &[OperationTombstone], manifest: &mut HistoryManifest,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<usize, String> {
+    let mut peak = 0;
     for stone in stones {
         let bucket = bucket_for(&stone.alert_id);
         let mut entries = history_bucket(sql, manifest, bucket)?;
@@ -2120,6 +2129,7 @@ fn write_pending_operations(
             "INSERT INTO marmot_operation (alert_id, record) VALUES (?, ?)",
             vec![stone.alert_id.clone().into(), record.into()],
         ).map_err(|error| error.to_string())?;
+        peak = peak.max(entries.len());
         let serialized = serde_json::to_string(&entries).map_err(|error| error.to_string())?;
         manifest.buckets.insert(bucket, history_digest(&serialized));
         sql.exec(
@@ -2128,7 +2138,7 @@ fn write_pending_operations(
             vec![(bucket as i64).into(), serialized.into()],
         ).map_err(|error| error.to_string())?;
     }
-    Ok(())
+    Ok(peak)
 }
 
 async fn read_limited(req: &mut Request) -> Result<Vec<u8>> {
