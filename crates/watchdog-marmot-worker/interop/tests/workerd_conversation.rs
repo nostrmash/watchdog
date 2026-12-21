@@ -901,6 +901,58 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
         assert_eq!(post_to(sender, json!({"op":"phase2a_migration","text":"promote"}))["format"], "granular");
     }
 
+    let adaptive = std::env::var_os("MARMOT_INTEROP_ADAPTIVE").is_some();
+    if adaptive {
+        let history = |step: &str| json!({"op":"phase2a_history", "text":step});
+        let history_status = |value: &Value| post_raw(
+            standalone_port(), sender, &serde_json::to_vec(value).unwrap(), true
+        );
+        let revision = post_to(sender, json!({"op":"status"}))["revision"].clone();
+        assert_eq!(history_status(&json!({"op":"phase2a_history","text":"stage","fault":"before_checkpoint"})).0, 400);
+        assert_eq!(post_to(sender, json!({"op":"status"}))["revision"], revision);
+        let stage = post_to(sender, history("stage"));
+        assert_eq!(stage["active"], false);
+        assert_eq!(stage["ready"], false);
+        assert_eq!(history_status(&history("promote")).0, 400);
+        let drift = post_to(sender, json!({
+            "op":"deliver","operationId":"history-source-drift","text":"retire while staging","publish":true
+        }));
+        assert_eq!(drift["disposition"], "settled");
+        let (code, error) = history_status(&history("stage"));
+        assert_eq!(code, 400);
+        assert!(error.contains("history_source_revision_conflict"), "{error}");
+        assert_eq!(post_to(sender, history("abort"))["abortPending"], false);
+        assert_eq!(post_to(sender, history("stage"))["active"], false);
+        stop_child(&mut workerd);
+        workerd = start_workerd(&worker_dir, &persist);
+        workerd_guard.0 = workerd.id();
+        let mut stage = Value::Null;
+        for _ in 0..64 {
+            stage = post_to(sender, history("stage"));
+            if stage["ready"] == true { break; }
+        }
+        assert_eq!(stage["ready"], true, "{stage}");
+        let before = post_to(sender, json!({"op":"status"}));
+        assert_eq!(stage["history"]["facts"], before["historicalOperations"]);
+        let failure = history_status(&json!({"op":"phase2a_history","text":"promote","fault":"after_promotion"}));
+        assert_eq!(failure.0, 400, "{failure:?}");
+        assert_eq!(post_to(sender, json!({"op":"status"}))["revision"], before["revision"]);
+        let converted = post_to(sender, history("promote"));
+        assert_eq!(converted["active"], true);
+        assert_eq!(converted["history"]["facts"], stage["history"]["facts"]);
+        let active = post_to(sender, json!({"op":"status"}));
+        for fault in ["after_index_insert", "before_head", "lose_history_cas", "sqlite_full"] {
+            let failure = history_status(&json!({
+                "op":"deliver","operationId":format!("history-fail-{fault}"),"text":"not committed","publish":true,"fault":fault
+            }));
+            assert_eq!(failure.0, 400, "{failure:?}");
+            let check = post_to(sender, json!({"op":"status"}));
+            assert_eq!(check["revision"], active["revision"]);
+            assert_eq!(check["historicalOperations"], active["historicalOperations"]);
+        }
+        println!("phase2b-autonomous-converted {}", converted);
+    }
+
     let removal = {
         let mut tombstone = record.clone();
         tombstone.removed = true;
@@ -1047,11 +1099,19 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
     assert!(restored["unresolvedJournal"]["used"].as_u64().unwrap() > 0);
     assert!(restored["publicationDebt"]["unresolvedBytes"].as_u64().unwrap() > 0);
     assert!(restored["publicationDebt"]["oldestUnresolvedAgeMs"].as_u64().unwrap() > 0);
-    assert!(restored["historyRecordsPerBucket"]["used"].as_u64().unwrap() > 0);
+    if adaptive {
+        assert!(restored["historyRecordsPerBucket"].is_null());
+        assert_eq!(restored["authenticatedHistory"]["facts"], restored["retiredOperations"]);
+        assert!(restored["authenticatedHistory"]["facts"].as_u64().unwrap() > 9);
+        let conflict = json!({"op":"deliver","operationId":"alert-auto","text":"different payload","publish":true});
+        assert_eq!(post_raw(standalone_port(), sender, &serde_json::to_vec(&conflict).unwrap(), true).0, 400);
+    } else {
+        assert!(restored["historyRecordsPerBucket"]["used"].as_u64().unwrap() > 0);
+    }
 
     stop_child(&mut workerd);
     assert!(port_closed(standalone_port()));
-    remove_historical_record(&persist, "alert-auto");
+    remove_historical_record(&persist, "alert-auto", adaptive);
     workerd = start_workerd(&worker_dir, &persist);
     workerd_guard.0 = workerd.id();
     let reconcile = json!({"op": "reconcile", "operationId": "alert-auto", "publish": true});
@@ -1062,7 +1122,7 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
         true,
     );
     assert_eq!(failure.0, 400, "{failure:?}");
-    assert!(failure.1.contains("index is incomplete"), "{failure:?}");
+    assert!(failure.1.contains(if adaptive { "granular account integrity" } else { "index is incomplete" }), "{failure:?}");
     let new_alert = json!({"op": "deliver", "operationId": "after-integrity-failure", "text": "blocked", "publish": true});
     let blocked = post_raw(
         standalone_port(),
@@ -1279,7 +1339,7 @@ fn capacity_sample(sender: &str, stage: &str) -> Value {
     let started = Instant::now();
     let result = post_to(sender, json!({"op": "readiness"}));
     let capacity = result["storageCapacity"].clone();
-    if result["storageFormat"] == "granular_publications_v1" {
+    if result["storageFormat"].as_str().is_some_and(|format| format.starts_with("granular_publications")) {
         assert!(capacity["granularProtocolSealedBytes"]["used"].as_u64().unwrap() > 0);
         assert!(capacity["granularAuthorityBytes"]["used"].as_u64().unwrap() > 0);
     } else {
@@ -1537,12 +1597,16 @@ fn start_workerd_configured(worker_dir: &Path, persist: &Path, compatible_only: 
     let mut command = Command::new(worker_dir.join("node_modules/.bin/wrangler"));
     command
         .current_dir(worker_dir)
+        .env("WRANGLER_SEND_METRICS", "false")
+        .env("CLOUDFLARE_CF_FETCH_ENABLED", "false")
         .args([
             "dev",
             "--config",
             "wrangler.toml",
             "--port",
             &standalone_port().to_string(),
+            "--inspector-port",
+            "0",
             "--ip",
             "127.0.0.1",
             "--persist-to",
@@ -1668,20 +1732,22 @@ fn post_raw(port: u16, sender: &str, body: &[u8], authorized: bool) -> (u16, Str
     (status.trim().parse().unwrap_or(0), body.to_owned())
 }
 
-fn remove_historical_record(persist: &Path, operation: &str) {
+fn remove_historical_record(persist: &Path, operation: &str, adaptive: bool) {
     let script = r#"
 import pathlib, sqlite3, sys
 for path in pathlib.Path(sys.argv[1], 'v3', 'do').rglob('*.sqlite'):
     with sqlite3.connect(path) as db:
         if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'marmot_operation'").fetchone():
-            deleted = db.execute('DELETE FROM marmot_operation WHERE alert_id = ?', (sys.argv[2],)).rowcount
+            statement = ("DELETE FROM marmot_granular WHERE family = 'history_fact' AND name = ?" if sys.argv[3] == '1'
+                         else 'DELETE FROM marmot_operation WHERE alert_id = ?')
+            deleted = db.execute(statement, (sys.argv[2],)).rowcount
             if deleted:
                 break
 else:
     raise RuntimeError('fixture historical record missing')
 "#;
     assert!(Command::new("python3")
-        .args(["-c", script, persist.to_str().unwrap(), operation])
+        .args(["-c", script, persist.to_str().unwrap(), operation, if adaptive { "1" } else { "0" }])
         .status()
         .unwrap()
         .success());
@@ -2857,7 +2923,7 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     let promoted = post(migration("promote"));
     assert_eq!(promoted["format"], "granular");
     println!("phase2a-promote {} {}", started.elapsed().as_millis(), promoted["trace"]);
-    let promoted_revision = status()["revision"].as_u64().unwrap();
+    let mut promoted_revision = status()["revision"].as_u64().unwrap();
     assert!(promoted_revision > legacy_revision.as_u64().unwrap());
     stop_child(&mut server);
     if let Some(old) = std::env::var_os("MARMOT_PHASE2A_LEGACY_WORKER") {
@@ -2878,6 +2944,20 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     }
     server = start_phase2a(&worker_dir, &persist.0, false);
     guard.0 = server.id();
+    let pressure = std::env::var_os("MARMOT_INTEROP_PRESSURE").is_some();
+    if pressure {
+        assert!(legacy_bytes < 1_500_000);
+        promote_adaptive_history(SENDER, Some(1));
+        promoted_revision = status()["revision"].as_u64().unwrap();
+        let readiness = capacity_sample(SENDER, "phase2b-admission-pressure");
+        assert!(readiness["settlementReserveBytes"].as_u64().unwrap() > 0);
+        assert!(readiness["warnings"].as_array().unwrap().iter().any(|name| name == "granularAdmissionBytes"));
+        let denied = post_status(send("pressure-denied", "must not be externalized"));
+        assert_eq!(denied.0, 400, "{denied:?}");
+        assert!(denied.1.contains("elective admission capacity"), "{denied:?}");
+        assert_eq!(status()["revision"], promoted_revision);
+        assert_eq!(post(json!({"op":"inspect_operation","operationId":"pressure-denied"}))["admission"], "absent");
+    }
     let stored = |id| post(json!({"op":"publication", "operationId":id}));
     assert_eq!(stored("phase2a-chat")["message"], pending["message"]);
     assert_eq!(stored("phase2a-update")["message"], pending_protocol_update["message"]);
@@ -2932,6 +3012,15 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     peer.ingest(serde_json::from_value(pending_protocol_update["message"].clone()).unwrap()).await.unwrap();
     peer.settle(&group_id).await.unwrap();
     assert!(peer.epoch(&group_id).unwrap() > epoch);
+    if pressure {
+        let incoming = peer.send_chat(&other_group, "required inbound under pressure").await.unwrap();
+        assert_eq!(post(json!({"op":"ingest","message":incoming}))["chats"][0], "required inbound under pressure");
+        assert_eq!(stored("phase2a-chat")["message"], pending["message"]);
+        stop_child(&mut relay.child);
+        stop_child(&mut server);
+        std::mem::forget(guard);
+        return;
+    }
     let mut following = send("phase2a-after", "new epoch after compatible reopen");
     following["publish"] = json!(true);
     let following = post(following);
@@ -2962,6 +3051,87 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     assert_eq!(phase2a_https(migration("stage")).0, 403);
     println!("phase2a-compatible-reader-current-state revision={revision} activation=403");
     stop_child(&mut relay.child);
+    stop_child(&mut server);
+    std::mem::forget(guard);
+}
+
+fn promote_adaptive_history(project: &str, budget: Option<u64>) -> Value {
+    let mut progress = Value::Null;
+    for _ in 0..96 {
+        progress = post_to(project, json!({"op":"phase2a_history","text":"stage"}));
+        if progress["ready"] == true { break; }
+    }
+    assert_eq!(progress["ready"], true, "{progress}");
+    let promoted = post_to(project, json!({"op":"phase2a_history","text":"promote",
+        "message":{"admissionBudgetBytes":budget}}));
+    assert_eq!(promoted["active"], true);
+    promoted
+}
+
+#[tokio::test]
+#[ignore = "qualifies the actual encrypted history in isolated workerd SQLite"]
+async fn adaptive_history_scales_and_fails_closed_in_workerd() {
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    write_dev_vars(&worker_dir);
+    let persist = TestDirectory::new();
+    let mut server = start_phase2a(&worker_dir, &persist.0, false);
+    let mut guard = KillProcess(server.id());
+    let project = "phase2b-history-scale";
+    let peer = OfficialRecipient::generate().unwrap();
+    let onboard = post_to(project, json!({"op":"onboard","generateTestIdentity":true,
+        "operationId":"history-scale-bootstrap", "recipient":peer.public_key_hex()}));
+    assert_eq!(onboard["ok"], true);
+    assert_eq!(post_to(project, json!({"op":"phase2a_migration","text":"stage"}))["staged"], true);
+    assert_eq!(post_to(project, json!({"op":"phase2a_migration","text":"promote"}))["format"], "granular");
+    assert_eq!(promote_adaptive_history(project, None)["history"]["facts"], 0);
+    let amount = std::env::var("MARMOT_INTEROP_HISTORY_FACTS").ok()
+        .map(|value| value.parse::<usize>().unwrap()).unwrap_or(96);
+    assert!((96..=1_000_000).contains(&amount));
+    let command = |action: &str, index, records| json!({"op":"phase2a_history","text":action,
+        "message":{"index":index,"records":records}});
+    let raw = |request: &Value| post_raw(standalone_port(), project, &serde_json::to_vec(request).unwrap(), true);
+    let mut fault = command("qualify_insert", 0, 32);
+    fault["fault"] = json!("after_pages");
+    assert_eq!(raw(&fault).0, 400);
+    assert_eq!(post_to(project, command("qualify_lookup", 16, 0))["present"], false);
+    let start = Instant::now();
+    let mut observations = Vec::new();
+    let mut proof_reads = Vec::new();
+    let mut sample = Value::Null;
+    for index in (0..amount).step_by(256) {
+        let before = Instant::now();
+        sample = post_to(project, command("qualify_insert", index, 256.min(amount - index)));
+        observations.push(before.elapsed().as_millis());
+        if (index / 256) % 25 == 0 {
+            let lookup = post_to(project, command("qualify_lookup", index, 0));
+            assert_eq!(lookup["present"], true);
+            proof_reads.push(lookup["trace"]["recordReads"].as_u64().unwrap());
+        }
+    }
+    let integrity = post_to(project, command("qualify_integrity", 16, 0));
+    assert!(integrity.as_object().unwrap().values().all(|value| *value == true), "{integrity}");
+    assert_eq!(sample["history"]["facts"], amount);
+    assert!(sample["history"]["splits"].as_u64().unwrap() > 0);
+    assert_eq!(raw(&command("qualify_insert", amount - 1, 1)).0, 400);
+    stop_child(&mut server);
+    server = start_phase2a(&worker_dir, &persist.0, false);
+    guard.0 = server.id();
+    for index in [0, amount / 2, amount - 1] {
+        assert_eq!(post_to(project, command("qualify_lookup", index, 0))["present"], true);
+    }
+    assert_eq!(post_to(project, command("qualify_lookup", amount, 0))["present"], false);
+    let reopened = post_to(project, json!({"op":"status"}));
+    assert_eq!(reopened["historicalOperations"], amount);
+    observations.sort_unstable();
+    println!("phase2b-history-scale {}", json!({
+        "history": sample["history"], "lastBatchTrace": sample["trace"],
+        "databaseBytes": reopened["databaseBytes"], "batches": observations.len(),
+        "batchP50Ms": observations[observations.len()/2],
+        "batchP95Ms": observations[(observations.len()-1)*95/100],
+        "batchMaxMs": observations.last(), "wallMs": start.elapsed().as_millis(),
+        "maximumSampledProofRecordReads": proof_reads.into_iter().max(),
+    }));
     stop_child(&mut server);
     std::mem::forget(guard);
 }

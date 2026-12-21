@@ -1156,3 +1156,30 @@ fn granular_capacity_requires_current_protocol_envelope() {
     assert_eq!(view["warnings"][0]["level"], "critical");
     assert_eq!(view["integrityScope"], "projection");
 }
+
+#[test]
+fn capacity_trends_wait_for_recent_comparable_days() {
+    let mut daily = Value::Null;
+    let mut current = serde_json::json!({"binding":"authenticated","storageIntegrity":true});
+    for day in 1..=31 {
+        current["storageCapacity"] = serde_json::json!({
+            "sampledAtMs": day * DAY_MS, "committedRevision": day,
+            "sealedSnapshotBytes": {"used": 1000 + day * 10, "limit": 2000}
+        });
+        let (points, trend) = capacity_trend(&current, &daily, day * DAY_MS);
+        assert_eq!(points.len(), day as usize);
+        assert_eq!(trend["forecast"].is_object(), day >= 28);
+        daily = serde_json::json!(points);
+    }
+    let (_, stale) = capacity_trend(&current, &daily, 32 * DAY_MS);
+    assert_eq!(stale["fresh"], false);
+    assert!(stale["forecast"].is_null());
+    let now = 31 * DAY_MS + 1;
+    current["storageFormat"] = serde_json::json!("granular_publications_v2_history");
+    current["storageCapacity"]["granularProtocolSealedBytes"] = serde_json::json!({"used": 1200, "limit": 3000});
+    current["storageCapacity"]["activeGeneration"] = serde_json::json!(1);
+    let (same_day, switched) = capacity_trend(&current, &daily, now);
+    assert_eq!(same_day.len(), 31);
+    assert_eq!(switched["consecutiveComparableDays"], 1);
+    assert!(switched["forecast"].is_null());
+}

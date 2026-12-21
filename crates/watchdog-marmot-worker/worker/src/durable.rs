@@ -85,6 +85,8 @@ impl GateFailure {
                 | "sealed account capacity exhausted"
                 | "storage: backend failure: publication journal exceeded its bound" =>
                     (Code::StorageCapacityExhausted, false, Admission::Unknown),
+            "granular elective admission capacity exhausted" =>
+                (Code::StorageCapacityExhausted, true, Admission::NotAttempted),
             "group epoch is unsettled" => (Code::EpochUnsettled, true, Admission::NotAttempted),
             "group epoch changed before encryption" => (Code::EpochChanged, true, Admission::NotAttempted),
             "group epoch requires repair" | "refusing to persist an earlier MLS epoch" =>
@@ -235,18 +237,25 @@ impl Deref for AccountSql {
 }
 
 impl AccountSql {
-    fn transaction(&self, mut action: impl FnMut() -> std::result::Result<(), String>) -> std::result::Result<(), String> {
+    fn transaction<T>(&self, action: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<T, String> {
         // workers-rs exposes the underlying context but does not bind transactionSync.
         let method = js_sys::Reflect::get(&self.raw_storage, &JsValue::from_str("transactionSync"))
             .and_then(|value| value.dyn_into::<js_sys::Function>())
             .map_err(|_| "synchronous SQLite transaction is unavailable")?;
-        let mut callback = || action().map_err(|error| JsValue::from_str(&error));
-        let closure = ScopedClosure::<dyn FnMut() -> std::result::Result<(), JsValue>>::borrow_mut_assert_unwind_safe(&mut callback);
-        method.call1(&self.raw_storage, closure.as_ref())
-            .map_err(|error| error.as_string().or_else(|| {
-                js_sys::Reflect::get(&error, &JsValue::from_str("message")).ok()?.as_string()
-            }).unwrap_or_else(|| "SQLite transaction failed".into()))?;
-        Ok(())
+        let mut output = None;
+        let mut action = Some(action);
+        {
+            let mut callback = || action.take()
+                .ok_or_else(|| JsValue::from_str("SQLite transaction callback ran twice"))?()
+                .map(|result| output = Some(result))
+                .map_err(|error| JsValue::from_str(&error));
+            let closure = ScopedClosure::<dyn FnMut() -> std::result::Result<(), JsValue>>::borrow_mut_assert_unwind_safe(&mut callback);
+            method.call1(&self.raw_storage, closure.as_ref())
+                .map_err(|error| error.as_string().or_else(|| {
+                    js_sys::Reflect::get(&error, &JsValue::from_str("message")).ok()?.as_string()
+                }).unwrap_or_else(|| "SQLite transaction failed".into()))?;
+        }
+        output.ok_or_else(|| "SQLite transaction callback did not run".into())
     }
 }
 
@@ -469,8 +478,11 @@ async fn execute(
     {
         return Err(GateFailure::at(Stage::Request)("project identity mismatch".into()));
     }
-    if matches!(command.op.as_str(), "phase2a_migration" | "phase2a_receipt" | "phase2a_integrity") {
+    if matches!(command.op.as_str(), "phase2a_migration" | "phase2a_receipt" | "phase2a_integrity" | "phase2a_history") {
         if !allow_loopback { return Err("diagnostic commands are test-only".into()); }
+        if command.op == "phase2a_history" {
+            return Ok(response_gate(granular::convert_history(sql, storage_key, project, command.text.as_deref().unwrap_or(""), command.fault.as_deref(), command.message.as_ref())?));
+        }
         if command.op == "phase2a_migration" {
             return Ok(response_gate(granular::migrate(sql, storage_key, project, command.text.as_deref().unwrap_or(""))?));
         }
@@ -587,20 +599,21 @@ async fn execute(
         body["storageCapacity"] = storage_capacity(sql, &session, loaded.as_ref())?;
     }
     if command.op == "readiness" || body["admission"] == "absent"
-        || (command.op == "publication" && loaded.as_ref().is_some_and(|row| row.sealed.starts_with(granular::MAGIC))) {
+        || (command.op == "publication" && loaded.as_ref().is_some_and(|row| granular::is_granular(row))) {
         return Ok(Gate { response: body, publish: None, pull: None, hide: false, follow_push: false });
     }
     if fault.as_deref() == Some("before_store") {
         return Err("crash_injected:before_store".into());
     }
     remember_consistent(&session).map_err(GateFailure::at(Stage::PersistAdmission))?;
-    commit_account(
-        sql,
-        storage_key,
-        project,
-        &session,
+    let elective = matches!(command.op.as_str(),
+        "send" | "deliver" | "self_update" | "create_group" | "roster_prepare" | "migrate_test")
+        .then(|| command.operation_id.as_deref().or(command.operation_id_camel.as_deref()))
+        .flatten();
+    commit_account_with_admission(
+        sql, storage_key, project, &session,
         loaded.as_ref().map(|row| row.revision as u64),
-        fault.as_deref(),
+        fault.as_deref(), elective,
     ).map_err(GateFailure::at(Stage::PersistAdmission))?;
     if fault.as_deref() == Some("after_store") {
         return Ok(Gate {
@@ -1425,6 +1438,13 @@ fn commit_account_traced(
     sql: &AccountSql, storage_key: [u8; 32], project: &str, session: &Session,
     expected: Option<u64>, fault: Option<&str>,
 ) -> std::result::Result<granular::Trace, String> {
+    commit_account_with_admission(sql, storage_key, project, session, expected, fault, None)
+}
+
+fn commit_account_with_admission(
+    sql: &AccountSql, storage_key: [u8; 32], project: &str, session: &Session,
+    expected: Option<u64>, fault: Option<&str>, elective: Option<&str>,
+) -> std::result::Result<granular::Trace, String> {
     remember_consistent(session)?;
     let pending = session
         .storage()
@@ -1447,6 +1467,16 @@ fn commit_account_traced(
         // this callback rolls back both, including writes made before a lost CAS.
         if fault == Some("before_index_insert") {
             return Err("crash_injected:before_index_insert".into());
+        }
+        if granular::adaptive_active(sql)? {
+            let previous = load(sql)?.ok_or("account is not initialized")?;
+            if expected != Some(previous.revision as u64) || fault == Some("lose_history_cas") {
+                return Err("revision_conflict".into());
+            }
+            trace = granular::commit_adaptive(sql, storage_key, project, &previous, session, next, &writer, &floors, &stamped, fault, elective)?;
+            if fault == Some("before_head") { return Err("crash_injected:before_head".into()); }
+            if fault == Some("sqlite_full") { return Err("SQLITE_FULL: injected quota failure".into()); }
+            return Ok(());
         }
         let mut manifest = original.clone().unwrap_or_default();
         let touched_bucket_peak = write_pending_operations(sql, &stamped, &mut manifest)?;
@@ -1995,12 +2025,22 @@ fn consult_operation(
 ) -> std::result::Result<(), String> {
     let manifest = session.storage().history_manifest().map_err(|error| error.to_string())?
         .unwrap_or_default();
-    let found = verified_operation(sql, &session.public_key_hex(), project, storage_key, operation_id, &manifest);
+    let found = authoritative_retired_operation(sql, &session.public_key_hex(), project, storage_key, operation_id, &manifest);
     if found.is_err() {
         sql.exec("INSERT OR IGNORE INTO marmot_history_bucket VALUES (-1, 'integrity_failure')", None)
             .map_err(|error| error.to_string())?;
     }
     session.storage().consult_history(operation_id, found?).map_err(|error| error.to_string())
+}
+
+fn authoritative_retired_operation(
+    sql: &AccountSql, account: &str, project: &str, storage_key: &[u8; 32],
+    operation_id: &str, manifest: &HistoryManifest,
+) -> std::result::Result<Option<OperationTombstone>, String> {
+    match granular::lookup_adaptive(sql, storage_key, project, operation_id)? {
+        Some(found) => Ok(found),
+        None => verified_operation(sql, account, project, storage_key, operation_id, manifest),
+    }
 }
 
 fn verified_operation(
@@ -2038,7 +2078,7 @@ fn inspect_operation(
 ) -> std::result::Result<Value, String> {
     let manifest = session.storage().history_manifest().map_err(|error| error.to_string())?
         .ok_or("account history integrity check failed")?;
-    let retired = verified_operation(sql, &session.public_key_hex(), project, storage_key, operation, &manifest)?;
+    let retired = authoritative_retired_operation(sql, &session.public_key_hex(), project, storage_key, operation, &manifest)?;
     let active = session.storage().publication(operation).map_err(|error| error.to_string())?;
     let group = active.as_ref().map(|row| row.group_id.clone())
         .or_else(|| retired.as_ref().map(|row| row.group_id.clone()));
@@ -2328,7 +2368,11 @@ fn status(sql: &AccountSql, storage_key: [u8; 32], project: &str) -> std::result
     let binding = session.binding().map_err(|error| error.to_string())?;
     let onboarding = session.onboarding_view().map_err(|error| error.to_string())?;
     let (_used, remaining) = session.storage().tombstone_status().map_err(|error| error.to_string())?;
-    let historical = count_operations(sql)?;
+    let adaptive = granular::history_status(sql, &storage_key, project, &row)?;
+    let historical = match &adaptive {
+        Some(history) => history["facts"].clone(),
+        None => json!(count_operations(sql)?),
+    };
     Ok(json!({
         "ready": true,
         "revision": row.revision,
@@ -2338,7 +2382,8 @@ fn status(sql: &AccountSql, storage_key: [u8; 32], project: &str) -> std::result
         "recipient": binding.recipient_hex,
         "onboarding": onboarding,
         "historicalOperations": historical,
-        "historicalCapacityRemaining": remaining,
+        "historicalCapacityRemaining": (adaptive.is_none()).then_some(remaining),
+        "authenticatedHistory": adaptive,
         "databaseBytes": sql.database_size()
     }))
 }

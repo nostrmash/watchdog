@@ -7,7 +7,10 @@ use marmot_worker_runtime::{
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Map;
 
-pub(super) const MAGIC: &[u8] = b"MWGP";
+mod history;
+
+const MAGIC: &[u8] = b"MWGP";
+const ADAPTIVE_MAGIC: &[u8] = b"MWG2";
 const GENERATION: u64 = 1;
 const ACTIVE: usize = 128;
 const TARGET: usize = 64;
@@ -83,6 +86,10 @@ struct Head {
     writer: String,
     protocol: Pointer,
     history: Pointer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adaptive: Option<history::History>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission_budget: Option<u64>,
     readiness: Pointer,
     directory: Pointer,
     pages: [Option<Pointer>; PAGES],
@@ -194,8 +201,12 @@ fn retirable(row: &PreparedPublication) -> bool {
     row.operation_kind != "welcome" && row.settled()
 }
 
+pub(super) fn is_granular(row: &Row) -> bool {
+    row.sealed.starts_with(MAGIC) || row.sealed.starts_with(ADAPTIVE_MAGIC)
+}
+
 pub(super) fn format(row: &Row) -> Result<bool> {
-    if row.sealed.starts_with(MAGIC) {
+    if is_granular(row) {
         Ok(true)
     } else if row.sealed.starts_with(b"MWDO") {
         Ok(false)
@@ -378,7 +389,9 @@ impl<'a> Store<'a> {
     }
 
     fn head(&mut self, row: &Row) -> Result<Head> {
-        let sealed = row.sealed.strip_prefix(MAGIC).ok_or_else(corrupt)?;
+        let adaptive = row.sealed.starts_with(ADAPTIVE_MAGIC);
+        let marker = if adaptive { ADAPTIVE_MAGIC } else { MAGIC };
+        let sealed = row.sealed.strip_prefix(marker).ok_or_else(corrupt)?;
         self.trace.record_reads += 1;
         self.trace.payload_read += row.sealed.len();
         self.trace.authority_bytes = row.sealed.len();
@@ -390,7 +403,13 @@ impl<'a> Store<'a> {
                 HEAD_LIMIT,
             )
             .map_err(|_| corrupt())?;
-        if head.generation != GENERATION
+        if adaptive != head.adaptive.is_some()
+            || head
+                .adaptive
+                .as_ref()
+                .is_some_and(|tree| tree.facts != head.retired)
+            || (!adaptive && head.admission_budget.is_some())
+            || head.generation != GENERATION
             || head.writer != row.writer
             || head.active > ACTIVE
             || head.retirable > head.active
@@ -459,7 +478,12 @@ impl<'a> Store<'a> {
     }
 
     fn set_head(&mut self, previous: &Row, next: u64, floors: &str, head: &Head) -> Result<()> {
-        let mut bytes = MAGIC.to_vec();
+        let mut bytes = if head.adaptive.is_some() {
+            ADAPTIVE_MAGIC
+        } else {
+            MAGIC
+        }
+        .to_vec();
         bytes.extend(
             self.cipher
                 .seal(Self::scope("head", ACCOUNT, next), head, HEAD_LIMIT)
@@ -873,7 +897,9 @@ impl Store<'_> {
             return Err("granular protocol capacity exhausted".into());
         }
         head.protocol = self.write_raw("protocol", ACCOUNT, rev, protocol)?;
-        head.history = self.write("history", ACCOUNT, rev, history, HISTORY_LIMIT)?;
+        if head.adaptive.is_none() {
+            head.history = self.write("history", ACCOUNT, rev, history, HISTORY_LIMIT)?;
+        }
         head.readiness = self.write_readiness(session, project, rev)?;
         self.write_journal(head, rev, journal, previous)
     }
@@ -920,6 +946,157 @@ pub(super) fn commit(
     Ok(store.trace)
 }
 
+fn retired_fact(
+    store: &mut Store<'_>,
+    row: &Row,
+    head: &Head,
+    project: &str,
+    key: &[u8; 32],
+    operation: &str,
+) -> Result<Option<OperationTombstone>> {
+    if let Some(tree) = &head.adaptive {
+        let retired = tree.lookup(store, operation)?;
+        if let Some(fact) = &retired {
+            let authority = HistoryManifest {
+                revision: row.revision as u64,
+                writer: head.writer.clone(),
+                ..HistoryManifest::default()
+            };
+            verify_tombstone(fact, key, project, &row.account_hex, &authority)
+                .map_err(|_| corrupt())?;
+        }
+        Ok(retired)
+    } else {
+        let history = store.history(head)?;
+        verified_operation(
+            store.sql,
+            &row.account_hex,
+            project,
+            key,
+            operation,
+            &history,
+        )
+    }
+}
+
+pub(super) fn lookup_adaptive(
+    sql: &AccountSql,
+    key: &[u8; 32],
+    project: &str,
+    operation: &str,
+) -> Result<Option<Option<OperationTombstone>>> {
+    if !adaptive_active(sql)? {
+        return Ok(None);
+    }
+    let row = load(sql)?.ok_or_else(corrupt)?;
+    let mut store = Store::new(sql, key, project, &row)?;
+    let head = store.head(&row)?;
+    Ok(Some(retired_fact(
+        &mut store, &row, &head, project, key, operation,
+    )?))
+}
+
+pub(super) fn history_status(
+    sql: &AccountSql,
+    key: &[u8; 32],
+    project: &str,
+    row: &Row,
+) -> Result<Option<Value>> {
+    if !row.sealed.starts_with(ADAPTIVE_MAGIC) {
+        return Ok(None);
+    }
+    let head = Store::new(sql, key, project, row)?.head(row)?;
+    Ok(Some(head.adaptive.ok_or_else(corrupt)?.stats()))
+}
+
+// Conservative local candidate bytes, anchored to the actual SQL size at
+// the transaction boundary. These reservations are not a physical quota.
+const SHARED_PROGRESS_BYTES: u64 = 2 * (PROTOCOL_LIMIT as u64 + HEAD_LIMIT as u64);
+const SETTLEMENT_BYTES_PER_DEBT: u64 =
+    RECORD_LIMIT as u64 + PAGE_LIMIT as u64 + HEAD_LIMIT as u64 + history::MUTATION_ENVELOPE;
+
+fn resources(sql: &AccountSql, head: &Head) -> (u64, u64) {
+    let sqlite_size = sql.database_size() as u64;
+    let required = SHARED_PROGRESS_BYTES + head.unresolved as u64 * SETTLEMENT_BYTES_PER_DEBT;
+    (sqlite_size, required)
+}
+
+pub(super) fn adaptive_active(sql: &AccountSql) -> Result<bool> {
+    let result = sql
+        .exec(
+            "SELECT substr(sealed,1,4) FROM marmot_account WHERE id=?",
+            vec![ACCOUNT.into()],
+        )
+        .map_err(|error| error.to_string())?
+        .raw()
+        .next()
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    result
+        .map(|row| Ok(sql_blob(&row[0])?.as_slice() == ADAPTIVE_MAGIC))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+// Runs inside the same transaction that handles canonical retirement, protocol
+// persistence, journal removal and the final authority CAS.
+pub(super) fn commit_adaptive(
+    sql: &AccountSql,
+    key: [u8; 32],
+    project: &str,
+    previous: &Row,
+    session: &Session,
+    next: u64,
+    writer: &str,
+    floors: &HashMap<String, u64>,
+    stamped: &[OperationTombstone],
+    fault: Option<&str>,
+    elective: Option<&str>,
+) -> Result<Trace> {
+    let mut store = Store::new(sql, &key, project, previous)?;
+    let mut head = store.head(previous)?;
+    let frozen_legacy_history = store.history(&head)?;
+    let directory = store.directory(&head)?;
+    let check_admission = elective
+        .filter(|_| head.admission_budget.is_some())
+        .map(|operation| store.cipher.operation_key(operation).map_err(|_| corrupt()))
+        .transpose()?
+        .filter(|tag| !directory.slots.contains_key(tag));
+    let mut tree = head.adaptive.take().ok_or_else(corrupt)?;
+    for fact in stamped {
+        tree.insert(&mut store, next, fact)?;
+    }
+    if fault == Some("after_index_insert") {
+        return Err("crash_injected:after_index_insert".into());
+    }
+    head.retired = tree.facts;
+    head.adaptive = Some(tree);
+    head.writer = writer.into();
+    head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
+    let floors = serde_json::to_string(floors).map_err(|error| error.to_string())?;
+    head.floors_digest = digest(floors.as_bytes());
+    store.save_snapshot(
+        &mut head,
+        session,
+        &key,
+        project,
+        next,
+        &frozen_legacy_history,
+        Some(directory),
+    )?;
+    if let Some((tag, budget)) = check_admission.zip(head.admission_budget) {
+        let (used, reserve) = resources(sql, &head);
+        if store.directory(&head)?.slots.contains_key(&tag) && used.saturating_add(reserve) > budget
+        {
+            return Err("granular elective admission capacity exhausted".into());
+        }
+    }
+    store.set_head(previous, next, &floors, &head)?;
+    Ok(store.trace)
+}
+
+pub(super) use history::convert as convert_history;
+
 fn find_operation(
     store: &mut Store<'_>,
     account: &Row,
@@ -934,15 +1111,7 @@ fn find_operation(
         .operation_key(operation)
         .map_err(|_| corrupt())?;
     let selected = store.slot(head, &directory, &identity)?;
-    let history = store.history(head)?;
-    let retired = verified_operation(
-        store.sql,
-        &account.account_hex,
-        project,
-        key,
-        operation,
-        &history,
-    )?;
+    let retired = retired_fact(store, account, head, project, key, operation)?;
     if retired.is_some() && selected.is_some() {
         return Err(corrupt());
     }
@@ -1134,6 +1303,8 @@ pub(super) fn migrate(
             writer: row.writer.clone(),
             protocol: placeholder.clone(),
             history: placeholder.clone(),
+            adaptive: None,
+            admission_budget: None,
             readiness: placeholder.clone(),
             directory: placeholder,
             pages: std::array::from_fn(|_| None),
@@ -1326,7 +1497,7 @@ pub(super) fn active(sql: &AccountSql) -> Result<bool> {
         return Ok(false);
     };
     match sql_blob(&row[0])?.as_slice() {
-        MAGIC => Ok(true),
+        MAGIC | ADAPTIVE_MAGIC => Ok(true),
         b"MWDO" => Ok(false),
         _ => Err(corrupt()),
     }
@@ -1360,7 +1531,7 @@ pub(super) fn qualify_corruption(
         "orphan",
     ] {
         let mut rejected = false;
-        let result = sql.transaction(|| {
+        let result: Result<()> = sql.transaction(|| {
             let query = match test {
                 "missing" => "DELETE FROM marmot_granular WHERE generation=1 AND family='receipt' AND name=?",
                 "wrong_revision" => "UPDATE marmot_granular SET revision=revision-1 WHERE generation=1 AND family='receipt' AND name=?",
@@ -1492,10 +1663,27 @@ pub(super) fn readiness(
     );
     capacity.insert("sqliteDatabaseBytes".into(), json!(sql.database_size()));
     capacity.insert("retiredOperations".into(), json!(head.retired));
-    capacity.insert(
-        "historyRecordsPerBucket".into(),
-        json!(CapacityReading::new(head.history_peak, MAX_HISTORY_BUCKET)),
-    );
+    if let Some(tree) = &head.adaptive {
+        capacity.remove("historyRecordsPerBucket");
+        capacity.insert("authenticatedHistory".into(), tree.stats());
+        let (used, reserve) = resources(sql, &head);
+        capacity.insert("settlementReserveBytes".into(), json!(reserve));
+        if let Some(budget) = head.admission_budget {
+            capacity.insert(
+                "granularAdmissionBytes".into(),
+                json!(CapacityReading::new(
+                    used.saturating_add(reserve) as usize,
+                    budget as usize,
+                )),
+            );
+        }
+    } else {
+        capacity.insert(
+            "historyRecordsPerBucket".into(),
+            json!(CapacityReading::new(head.history_peak, MAX_HISTORY_BUCKET)),
+        );
+    }
+    capacity.insert("activeGeneration".into(), json!(head.generation));
     capacity.insert("committedRevision".into(), json!(row.revision));
     capacity.insert(
         "sampledAtMs".into(),
@@ -1565,7 +1753,11 @@ pub(super) fn readiness(
             })
             .collect::<Vec<_>>()),
     );
-    body["storageFormat"] = json!("granular_publications_v1");
+    body["storageFormat"] = json!(if head.adaptive.is_some() {
+        "granular_publications_v2_history"
+    } else {
+        "granular_publications_v1"
+    });
     body["storageIntegrity"] = json!("authenticated_projection");
     body["storageIntegrityScope"] =
         json!("head, readiness, publication pages and protocol row metadata");

@@ -1,0 +1,637 @@
+//! Authenticated, path-compressed prefix pages for exact retirement facts.
+use super::*;
+
+const FACT: &str = "history_fact";
+const NODE: &str = "history_node";
+const STAGE: &str = "history_build";
+const FACT_LIMIT: usize = 64 * 1024;
+const PAGE_LIMIT: usize = 12 * 1024;
+const LEAF_LIMIT: usize = 16;
+const ROUTE_LIMIT: usize = 64 + 2 * 128 + 1;
+pub(super) const MUTATION_ENVELOPE: u64 =
+    ((ROUTE_LIMIT + 17) * (PAGE_LIMIT + 30) + FACT_LIMIT + 30) as u64;
+const BATCH_FACTS: usize = 32;
+const BATCH_BUCKETS: u16 = 16;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct History {
+    root: Option<Pointer>,
+    pub(super) facts: usize,
+    pages: usize,
+    fact_bytes: usize,
+    page_bytes: usize,
+    splits: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Node {
+    Leaf(BTreeMap<String, Pointer>),
+    Branch {
+        prefix: String,
+        children: BTreeMap<u8, Pointer>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stage {
+    source: String,
+    source_revision: u64,
+    validation: bool,
+    source_facts: usize,
+    bucket: u16,
+    after: Option<String>,
+    tree: History,
+}
+
+fn nibble(byte: u8) -> bool {
+    byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase() || byte == b'g'
+}
+
+fn key(prefix: &str, digit: u8) -> String {
+    format!("{prefix}{}", char::from(digit))
+}
+
+fn common<'a>(route: &'a str, other: &str) -> &'a str {
+    let count = route
+        .bytes()
+        .zip(other.bytes())
+        .take_while(|(left, right)| left == right)
+        .count();
+    &route[..count]
+}
+
+fn route_with_tag(tag: &str, id: &str) -> String {
+    // The non-hex terminator distinguishes identities with a shared prefix.
+    format!("{tag}{}g", hex::encode(id))
+}
+
+fn route(store: &Store<'_>, id: &str) -> Result<String> {
+    if !valid_name(id) {
+        return Err(corrupt());
+    }
+    let tag = store
+        .cipher
+        .operation_key(&format!("history-route\0{id}"))
+        .map_err(|_| corrupt())?;
+    Ok(route_with_tag(&tag, id))
+}
+
+fn check_absent(store: &Store<'_>, family: &str, identity: &str) -> Result<()> {
+    let present = store
+        .sql
+        .exec(
+            "SELECT 1 FROM marmot_granular WHERE generation=? AND family=? AND name=?",
+            vec![(GENERATION as i64).into(), family.into(), identity.into()],
+        )
+        .map_err(|error| error.to_string())?
+        .raw()
+        .next()
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .is_some();
+    if present {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+fn read_node(store: &mut Store<'_>, path: &str, pointer: &Pointer) -> Result<Node> {
+    let node = store.read(NODE, path, pointer, PAGE_LIMIT)?;
+    let valid = match &node {
+        Node::Leaf(facts) => {
+            !facts.is_empty() && facts.len() <= LEAF_LIMIT && facts.keys().all(|id| valid_name(id))
+        }
+        Node::Branch { prefix, children } => {
+            prefix.starts_with(path)
+                && prefix.len() < ROUTE_LIMIT
+                && prefix.bytes().all(|byte| nibble(byte) && byte != b'g')
+                && (2..=17).contains(&children.len())
+                && children.keys().copied().all(nibble)
+        }
+    };
+    if !valid {
+        return Err(corrupt());
+    }
+    Ok(node)
+}
+
+impl History {
+    pub(super) fn stats(&self) -> Value {
+        json!({
+            "facts": self.facts, "pages": self.pages, "splits": self.splits,
+            "factSealedBytes": self.fact_bytes, "pageSealedBytes": self.page_bytes,
+            "maxFactSealedBytes": FACT_LIMIT + 30, "maxPageSealedBytes": PAGE_LIMIT + 30,
+            "rootSealedBytes": self.root.as_ref().map_or(0, |root| root.sealed_bytes),
+        })
+    }
+
+    pub(super) fn lookup(
+        &self,
+        store: &mut Store<'_>,
+        id: &str,
+    ) -> Result<Option<OperationTombstone>> {
+        let route = route(store, id)?;
+        let mut path = String::new();
+        let mut pointer = self.root.clone();
+        while let Some(point) = pointer {
+            match read_node(store, &path, &point)? {
+                Node::Leaf(facts) => {
+                    if let Some(expected) = facts.get(id) {
+                        let fact: OperationTombstone =
+                            store.read(FACT, id, expected, FACT_LIMIT)?;
+                        if fact.alert_id != id {
+                            return Err(corrupt());
+                        }
+                        return Ok(Some(fact));
+                    }
+                    break;
+                }
+                Node::Branch { prefix, children } => {
+                    if !route.starts_with(&prefix) {
+                        break;
+                    }
+                    let digit = *route.as_bytes().get(prefix.len()).ok_or_else(corrupt)?;
+                    path = key(&prefix, digit);
+                    pointer = children.get(&digit).cloned();
+                    if pointer.is_none() {
+                        check_absent(store, NODE, &path)?;
+                    }
+                }
+            }
+        }
+        if self.root.is_none() {
+            check_absent(store, NODE, "")?;
+        }
+        check_absent(store, FACT, id)?;
+        Ok(None)
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        store: &mut Store<'_>,
+        revision: u64,
+        fact: &OperationTombstone,
+    ) -> Result<()> {
+        let id = &fact.alert_id;
+        if self.lookup(store, id)?.is_some() {
+            return Err("retired operation already recorded".into());
+        }
+        let route = route(store, id)?;
+        let pointer = store.write(FACT, id, revision, fact, FACT_LIMIT)?;
+        self.fact_bytes += pointer.sealed_bytes;
+        let root = self.root.clone();
+        self.root =
+            Some(self.insert_at(store, revision, "", root.as_ref(), &route, id, pointer)?);
+        self.facts += 1;
+        Ok(())
+    }
+
+    fn write_node(
+        &mut self,
+        store: &mut Store<'_>,
+        revision: u64,
+        path: &str,
+        old: Option<&Pointer>,
+        node: &Node,
+    ) -> Result<Pointer> {
+        if old.is_none() {
+            check_absent(store, NODE, path)?;
+        }
+        let point = store.write(NODE, path, revision, node, PAGE_LIMIT)?;
+        self.pages += usize::from(old.is_none());
+        self.page_bytes = self
+            .page_bytes
+            .checked_sub(old.map_or(0, |previous| previous.sealed_bytes))
+            .ok_or_else(corrupt)?
+            + point.sealed_bytes;
+        Ok(point)
+    }
+
+    fn insert_at(
+        &mut self,
+        store: &mut Store<'_>,
+        revision: u64,
+        path: &str,
+        old: Option<&Pointer>,
+        destination: &str,
+        id: &str,
+        fact: Pointer,
+    ) -> Result<Pointer> {
+        let updated = match old.map(|point| read_node(store, path, point)).transpose()? {
+            None => Node::Leaf(BTreeMap::from([(id.into(), fact)])),
+            Some(Node::Leaf(mut facts)) => {
+                if facts.insert(id.into(), fact).is_some() {
+                    return Err(corrupt());
+                }
+                if facts.len() <= LEAF_LIMIT {
+                    Node::Leaf(facts)
+                } else {
+                    let mut shared = destination;
+                    let mut routed = Vec::with_capacity(facts.len());
+                    for (id, point) in facts {
+                        let location = route(store, &id)?;
+                        shared = common(shared, &location);
+                        routed.push((location, id, point));
+                    }
+                    if !shared.starts_with(path) {
+                        return Err(corrupt());
+                    }
+                    let mut groups = BTreeMap::<u8, BTreeMap<_, _>>::new();
+                    for (location, id, point) in routed {
+                        let digit = *location.as_bytes().get(shared.len()).ok_or_else(corrupt)?;
+                        groups.entry(digit).or_default().insert(id, point);
+                    }
+                    let mut children = BTreeMap::new();
+                    for (digit, facts) in groups {
+                        let child = key(shared, digit);
+                        let point =
+                            self.write_node(store, revision, &child, None, &Node::Leaf(facts))?;
+                        children.insert(digit, point);
+                    }
+                    self.splits += 1;
+                    Node::Branch {
+                        prefix: shared.into(),
+                        children,
+                    }
+                }
+            }
+            Some(Node::Branch {
+                prefix,
+                mut children,
+            }) => {
+                let shared = common(destination, &prefix);
+                let digit = *destination
+                    .as_bytes()
+                    .get(shared.len())
+                    .ok_or_else(corrupt)?;
+                if shared.len() == prefix.len() {
+                    let child = key(&prefix, digit);
+                    let point = self.insert_at(
+                        store,
+                        revision,
+                        &child,
+                        children.get(&digit),
+                        destination,
+                        id,
+                        fact,
+                    )?;
+                    children.insert(digit, point);
+                    Node::Branch { prefix, children }
+                } else {
+                    let old_digit = prefix.as_bytes()[shared.len()];
+                    let old_child = key(shared, old_digit);
+                    let old_point = self.write_node(
+                        store,
+                        revision,
+                        &old_child,
+                        None,
+                        &Node::Branch { prefix, children },
+                    )?;
+                    let child = key(shared, digit);
+                    let new_point = self.write_node(
+                        store,
+                        revision,
+                        &child,
+                        None,
+                        &Node::Leaf(BTreeMap::from([(id.into(), fact)])),
+                    )?;
+                    self.splits += 1;
+                    Node::Branch {
+                        prefix: shared.into(),
+                        children: BTreeMap::from([(old_digit, old_point), (digit, new_point)]),
+                    }
+                }
+            }
+        };
+        self.write_node(store, revision, path, old, &updated)
+    }
+}
+
+fn count(store: &Store<'_>, family: &str) -> Result<usize> {
+    let count = store
+        .sql
+        .exec(
+            "SELECT count(*) FROM marmot_granular WHERE generation=? AND family=?",
+            vec![(GENERATION as i64).into(), family.into()],
+        )
+        .map_err(|error| error.to_string())?
+        .raw()
+        .next()
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(corrupt)?;
+    usize::try_from(sql_i64(&count[0])?).map_err(|_| corrupt())
+}
+
+fn stage_batch(
+    store: &mut Store<'_>,
+    row: &Row,
+    project: &str,
+    key: &[u8; 32],
+    history: &HistoryManifest,
+    stage: &mut Stage,
+) -> Result<()> {
+    let last = (stage.bucket + BATCH_BUCKETS).min(256);
+    let mut processed = 0;
+    while stage.bucket < last && processed < BATCH_FACTS {
+        let bucket_number = stage.bucket as u8;
+        let entries = history_bucket(store.sql, history, bucket_number)?;
+        let after = stage.after.clone();
+        let allowance = BATCH_FACTS - processed;
+        let mut read = 0;
+        for (id, hash) in entries
+            .iter()
+            .filter(|(id, _)| after.as_ref().is_none_or(|last| *id > last))
+            .take(allowance)
+        {
+            let encoded = read_operation(store.sql, id)?.ok_or_else(corrupt)?;
+            let fact: OperationTombstone = serde_json::from_str(&encoded).map_err(|_| corrupt())?;
+            if fact.alert_id != *id
+                || bucket_for(id) != bucket_number
+                || history_digest(&encoded) != *hash
+            {
+                return Err(corrupt());
+            }
+            verify_tombstone(&fact, key, project, &row.account_hex, history)
+                .map_err(|_| corrupt())?;
+            if stage.validation {
+                if stage.tree.lookup(store, id)?.as_ref() != Some(&fact) {
+                    return Err(corrupt());
+                }
+            } else {
+                stage.tree.insert(store, row.revision as u64, &fact)?;
+            }
+            stage.after = Some(id.clone());
+            read += 1;
+        }
+        processed += read;
+        if read < allowance {
+            stage.after = None;
+            stage.bucket += 1;
+        }
+    }
+    if stage.bucket == 256 && !stage.validation {
+        if stage.tree.facts != stage.source_facts
+            || count_operations(store.sql)? != stage.source_facts as i64
+        {
+            return Err(corrupt());
+        }
+        stage.validation = true;
+        stage.bucket = 0;
+    }
+    Ok(())
+}
+
+pub(in crate::durable) fn convert(
+    sql: &AccountSql,
+    master: [u8; 32],
+    project: &str,
+    action: &str,
+    fault: Option<&str>,
+    qualification: Option<&Value>,
+) -> Result<Value> {
+    let row = load(sql)?.ok_or_else(corrupt)?;
+    let mut store = Store::new(sql, &master, project, &row)?;
+    let mut head = store.head(&row)?;
+    if let Some(tree) = head.adaptive.clone() {
+        if action.starts_with("qualify_") {
+            if project != "phase2b-history-scale" {
+                return Err("isolated history qualification project required".into());
+            }
+            return qualify(
+                &mut store,
+                &row,
+                project,
+                &master,
+                head,
+                tree,
+                action,
+                fault,
+                qualification,
+            );
+        }
+        return Ok(json!({"active": true, "history": tree.stats(), "revision": row.revision}));
+    }
+    if action == "abort" {
+        return sql.transaction(|| {
+            for family in [FACT, NODE] {
+                sql.exec(
+                    "DELETE FROM marmot_granular WHERE generation=? AND family=? AND name IN (
+                     SELECT name FROM marmot_granular WHERE generation=? AND family=? ORDER BY name LIMIT 128)",
+                    vec![(GENERATION as i64).into(), family.into(), (GENERATION as i64).into(), family.into()],
+                ).map_err(|error| error.to_string())?;
+            }
+            let more = count(&store, NODE)? != 0 || count(&store, FACT)? != 0;
+            if !more {
+                sql.exec("DELETE FROM marmot_granular WHERE generation=? AND family=? AND name=?",
+                    vec![(GENERATION as i64).into(), STAGE.into(), ACCOUNT.into()])
+                    .map_err(|error| error.to_string())?;
+            } else {
+                // Invalidate the cursor before any subsequent resume.
+                store.write(STAGE, ACCOUNT, row.revision as u64, &"abort_in_progress", 2048)?;
+            }
+            Ok(json!({"active": false, "abortPending": more}))
+        });
+    }
+    let history = store.history(&head)?;
+    let source = digest(&serde_json::to_vec(&history.buckets).map_err(|_| corrupt())?);
+    let staged = store.raw(STAGE, ACCOUNT, 2048 + 30)?;
+    let mut stage: Stage = if let Some((revision, bytes)) = staged {
+        store
+            .cipher
+            .open(Store::scope(STAGE, ACCOUNT, revision), &bytes, 2048)
+            .map_err(|_| corrupt())?
+    } else {
+        if action != "stage" || count(&store, NODE)? != 0 || count(&store, FACT)? != 0 {
+            return Err("history stage is missing or has orphaned records".into());
+        }
+        Stage {
+            source: source.clone(),
+            source_revision: row.revision as u64,
+            source_facts: head.retired,
+            validation: false,
+            bucket: 0,
+            after: None,
+            tree: History::default(),
+        }
+    };
+    if stage.source != source
+        || stage.source_facts != head.retired
+        || stage.source_revision > row.revision as u64
+    {
+        return Err("history_source_revision_conflict".into());
+    }
+    if stage.bucket > 256 || stage.tree.facts > head.retired {
+        return Err(corrupt());
+    }
+    if action == "promote" {
+        if !stage.validation || stage.bucket != 256 {
+            return Err("history stage is incomplete".into());
+        }
+        return sql.transaction(|| {
+            if count(&store, FACT)? != stage.tree.facts
+                || count(&store, NODE)? != stage.tree.pages
+                || count_operations(sql)? != stage.source_facts as i64
+            {
+                return Err(corrupt());
+            }
+            if let Some(point) = &stage.tree.root {
+                read_node(&mut store, "", point)?;
+            }
+            let stats = stage.tree.stats();
+            head.adaptive = Some(stage.tree);
+            head.admission_budget =
+                qualification.and_then(|config| config["admissionBudgetBytes"].as_u64());
+            if head
+                .admission_budget
+                .is_some_and(|budget| budget > 2_000_000_000 || budget == 0)
+            {
+                return Err("invalid synthetic admission budget".into());
+            }
+            head.writer = writer_id()?;
+            head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
+            let next = next_revision(&row)?;
+            store.set_head(&row, next, &row.floors, &head)?;
+            if fault == Some("after_promotion") {
+                return Err("crash_injected:after_history_promotion".into());
+            }
+            sql.exec(
+                "DELETE FROM marmot_granular WHERE generation=? AND family=? AND name=?",
+                vec![(GENERATION as i64).into(), STAGE.into(), ACCOUNT.into()],
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(json!({"active": true, "history": stats, "revision": next}))
+        });
+    }
+    if action != "stage" {
+        return Err("invalid history conversion command".into());
+    }
+    sql.transaction(|| {
+        stage_batch(&mut store, &row, project, &master, &history, &mut stage)?;
+        if fault == Some("before_checkpoint") {
+            return Err("crash_injected:before_history_checkpoint".into());
+        }
+        store.write(STAGE, ACCOUNT, row.revision as u64, &stage, 2048)?;
+        Ok(json!({
+            "active": false, "ready": stage.validation && stage.bucket == 256,
+            "validation": stage.validation, "nextBucket": stage.bucket,
+            "history": stage.tree.stats(), "sourceRevision": stage.source_revision,
+            "trace": store.trace,
+        }))
+    })
+}
+
+fn fixture_id(index: usize) -> String {
+    format!("history-qualification-{index:08}")
+}
+
+fn fixture_fact(index: usize) -> Result<OperationTombstone> {
+    serde_json::from_value(json!({
+        "alert_id": fixture_id(index), "operation_kind": "chat",
+        "payload_sha256": Sha256::digest(index.to_be_bytes()).to_vec(),
+        "group_id": vec![0x11u8; 32], "message_phase": "relay_accepted",
+        "message_event_id": "44".repeat(32), "push_phase": "expired",
+        "started_at_ms": 10, "updated_at_ms": 15, "message_attempts": 1,
+        "message_publication_attempts": 1, "message_reconcile_attempts": 0,
+        "unknown_attempts": 0, "token_wait_attempts": 0, "push_publication_attempts": 0,
+        "unobservable_attempts": 0, "push_attempts": 0,
+    }))
+    .map_err(|error| error.to_string())
+}
+
+fn qualify(
+    store: &mut Store<'_>,
+    row: &Row,
+    project: &str,
+    master: &[u8; 32],
+    mut head: Head,
+    mut tree: History,
+    action: &str,
+    fault: Option<&str>,
+    parameters: Option<&Value>,
+) -> Result<Value> {
+    let index = parameters
+        .and_then(|config| config["index"].as_u64())
+        .unwrap_or(0) as usize;
+    if index > 1_000_000 {
+        return Err("synthetic history index is out of bounds".into());
+    }
+    if action == "qualify_lookup" {
+        let fact = retired_fact(store, row, &head, project, master, &fixture_id(index))?;
+        return Ok(json!({"present": fact.is_some(), "trace": store.trace}));
+    }
+    if action == "qualify_integrity" {
+        let id = fixture_id(index);
+        let absent = fixture_id(1_000_001);
+        let absent_ok = tree.lookup(store, &absent)?.is_none();
+        let present_ok = tree.lookup(store, &id)?.is_some();
+        let mut results = Map::new();
+        for (case, query, target) in [
+            ("missingFact", "DELETE FROM marmot_granular WHERE generation=1 AND family='history_fact' AND name=?", &id),
+            ("staleFact", "UPDATE marmot_granular SET revision=revision-1 WHERE generation=1 AND family='history_fact' AND name=?", &id),
+            ("orphanFact", "INSERT INTO marmot_granular VALUES (1,'history_fact',?,1,x'01')", &absent),
+            ("corruptRoot", "UPDATE marmot_granular SET sealed=x'01' WHERE generation=1 AND family='history_node' AND name=?",
+                &String::new()),
+        ] {
+            let mut rejected = false;
+            let rollback: Result<()> = store.sql.transaction(|| {
+                store.sql.exec(query, vec![target.as_str().into()]).map_err(|error| error.to_string())?;
+                let search = if case == "orphanFact" { &absent } else { &id };
+                rejected = tree.lookup(store, search).err().as_deref() == Some(INTEGRITY);
+                Err("rollback history integrity qualification".into())
+            });
+            if rollback.err().as_deref() != Some("rollback history integrity qualification") {
+                return Err("history integrity injection failed".into());
+            }
+            results.insert(case.into(), json!(rejected));
+        }
+        let collision_tag = "a".repeat(64);
+        let first = route_with_tag(&collision_tag, "x");
+        let second = route_with_tag(&collision_tag, "x-");
+        let prefix = common(&first, &second);
+        results.insert(
+            "collisionDisambiguated".into(),
+            json!(prefix.len() == 66 && first.as_bytes()[66] != second.as_bytes()[66]),
+        );
+        results.insert(
+            "absenceRestored".into(),
+            json!(absent_ok && tree.lookup(store, &absent)?.is_none()),
+        );
+        results.insert(
+            "presenceRestored".into(),
+            json!(present_ok && tree.lookup(store, &id)?.is_some()),
+        );
+        return Ok(results.into());
+    }
+    if action != "qualify_insert" {
+        return Err("invalid synthetic history command".into());
+    }
+    let records = parameters
+        .and_then(|config| config["records"].as_u64())
+        .unwrap_or(1) as usize;
+    if !(1..=256).contains(&records) || index + records > 1_000_000 {
+        return Err("synthetic history batch is out of bounds".into());
+    }
+    store.sql.transaction(|| {
+        let next = next_revision(row)?;
+        let writer = writer_id()?;
+        for next_index in index..index + records {
+            let fact = stamp_tombstone(fixture_fact(next_index)?, master, project, &row.account_hex, next, &writer)
+                .map_err(|error| error.to_string())?;
+            tree.insert(store, next, &fact)?;
+        }
+        if fault == Some("after_pages") {
+            return Err("crash_injected:after_history_pages".into());
+        }
+        let stats = tree.stats();
+        head.retired = tree.facts;
+        head.adaptive = Some(tree);
+        head.writer = writer;
+        head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
+        store.set_head(row, next, &row.floors, &head)?;
+        Ok(json!({"history": stats, "trace": store.trace, "databaseBytes": store.sql.database_size()}))
+    })
+}

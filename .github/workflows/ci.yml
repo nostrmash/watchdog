@@ -695,7 +695,8 @@ jobs:
           cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
             -p marmot-worker-interop --test workerd_conversation -- --ignored --test-threads=1 \
             --skip public --skip browser_setup_sends_one_test_alert_through_the_operator_page \
-            --skip granular_publications_migrate_and_commit_canonical_receipts --show-output
+            --skip granular_publications_migrate_and_commit_canonical_receipts \
+            --skip adaptive_history_scales_and_fails_closed_in_workerd --show-output
 
       - name: Execute the focused granular publication qualification
         run: |
@@ -715,6 +716,24 @@ jobs:
           cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
             -p marmot-worker-interop --test workerd_conversation \
             autonomous_delivery_discovers_tokens_and_publishes_the_trigger -- --ignored --exact --test-threads=1
+
+      - name: Qualify adaptive history conversion, settlement pressure and integrity
+        env:
+          MARMOT_INTEROP_GRANULAR: "1"
+          MARMOT_INTEROP_ADAPTIVE: "1"
+        run: |
+          qualify() {
+            log="$RUNNER_TEMP/$1.log"
+            cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
+              -p marmot-worker-interop --test workerd_conversation "$1" \
+              -- --ignored --exact --test-threads=1 > "$log" 2>&1 || { cat "$log"; exit 1; }
+            cat "$log"
+            grep -Fx 'running 1 test' "$log"
+            grep -Fx "test $1 ... ok" "$log"
+          }
+          qualify adaptive_history_scales_and_fails_closed_in_workerd
+          qualify autonomous_delivery_discovers_tokens_and_publishes_the_trigger
+          MARMOT_INTEROP_PRESSURE=1 qualify granular_publications_migrate_and_commit_canonical_receipts
 
       - name: Install Chrome
         id: chrome
