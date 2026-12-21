@@ -97,7 +97,9 @@ impl WorkerNotifier {
             "recipientDevices": value["recipientDevices"],
             "activeRecipientTokens": value["recipientTokenCount"],
             "recipientTokenReady": value["recipientTokenCount"].as_u64().is_some_and(|count| count > 0),
-            "storageIntegrity": value["storageIntegrity"] == "checked",
+            "storageIntegrity": value["storageIntegrity"] == "checked" || value["storageIntegrity"] == "authenticated_projection",
+            "storageIntegrityScope": value["storageIntegrityScope"],
+            "storageFormat": value["storageFormat"],
             "storageCapacity": value["storageCapacity"],
         })
     }

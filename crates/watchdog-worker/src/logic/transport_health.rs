@@ -22,6 +22,11 @@ const CHANNELS: [Destination; 3] = [
 const CAPACITY_TYPES: &[&str] = &[
     "sealedSnapshotBytes",
     "plainSnapshotBytes",
+    "granularProtocolSealedBytes",
+    "granularAuthorityBytes",
+    "granularDirectoryBytes",
+    "granularPreparedRecordBytes",
+    "granularReceiptRecordBytes",
     "activeJournal",
     "unresolvedJournal",
     "messagesPerGroup",
@@ -277,7 +282,10 @@ fn capacity_view(authority: &Value, enabled: bool, warning: u64, critical: u64) 
         .collect();
     let status = if !enabled {
         Health::Disabled
-    } else if readings.is_null() {
+    } else if readings.is_null()
+        || (authority["storageFormat"].as_str().is_some_and(|format| format.starts_with("granular_publications"))
+            && !readings["granularProtocolSealedBytes"]["limit"].as_u64().is_some_and(|limit| limit > 0))
+    {
         Health::Unverified
     } else if warnings.is_empty() {
         Health::Healthy
@@ -290,6 +298,8 @@ fn capacity_view(authority: &Value, enabled: bool, warning: u64, critical: u64) 
     }
     json!({
         "health": status, "readings": readings, "warnings": warnings,
+        "storageFormat": authority["storageFormat"],
+        "integrityScope": authority["storageIntegrityScope"],
         "warningThresholdPercent": warning, "criticalThresholdPercent": critical,
     })
 }
@@ -309,6 +319,8 @@ fn authority_contract(authority: &Value, last_sync: Option<i64>) -> Value {
         "conversationReady",
         "recipientTokenReady",
         "storageIntegrity",
+        "storageIntegrityScope",
+        "storageFormat",
         "failure",
     ] {
         stored.insert(

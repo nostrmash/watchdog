@@ -1280,8 +1280,8 @@ fn capacity_sample(sender: &str, stage: &str) -> Value {
     let result = post_to(sender, json!({"op": "readiness"}));
     let capacity = result["storageCapacity"].clone();
     if result["storageFormat"] == "granular_publications_v1" {
-        assert!(capacity["granularProtocolSealedBytes"].as_u64().unwrap() > 0);
-        assert!(capacity["granularAuthorityBytes"].as_u64().unwrap() > 0);
+        assert!(capacity["granularProtocolSealedBytes"]["used"].as_u64().unwrap() > 0);
+        assert!(capacity["granularAuthorityBytes"]["used"].as_u64().unwrap() > 0);
     } else {
         assert!(capacity["plainSnapshotBytes"]["used"].as_u64().unwrap() > 0);
         assert!(capacity["sealedSnapshotBytes"]["used"].as_u64().unwrap() > 0);

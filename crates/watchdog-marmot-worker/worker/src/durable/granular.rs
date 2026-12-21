@@ -21,6 +21,34 @@ const HISTORY_LIMIT: usize = 32 * 1024;
 const RECORD_LIMIT: usize = 512 * 1024;
 const PROTOCOL_LIMIT: usize = 1_900_000;
 const INTEGRITY: &str = "granular account integrity check failed";
+// Everything outside these two explicit sets requires a format decision.
+const PREPARATION_FIELDS: &[&str] = &[
+    "alert_id",
+    "recipient_hex",
+    "authorized_recipients",
+    "membership_generation",
+    "device_authorization",
+    "operation_kind",
+    "payload_sha256",
+    "group_id",
+    "message",
+    "needs_mdk_confirm",
+    "welcomes",
+    "push_trigger",
+    "started_at_ms",
+];
+
+fn preparation_schema(fields: &Map<String, Value>) -> Result<()> {
+    if fields.len() != PREPARATION_FIELDS.len()
+        || PREPARATION_FIELDS
+            .iter()
+            .any(|field| !fields.contains_key(*field))
+    {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
 const RECEIPT_FIELDS: &[&str] = &[
     "confirmed",
     "message_phase",
@@ -493,6 +521,7 @@ fn split(publication: &PreparedPublication) -> Result<(Map<String, Value>, Recei
             ))
         })
         .collect::<Result<_>>()?;
+    preparation_schema(&material)?;
     Ok((
         material,
         Receipt {
@@ -503,6 +532,7 @@ fn split(publication: &PreparedPublication) -> Result<(Map<String, Value>, Recei
 }
 
 fn join(material: &Map<String, Value>, receipt: &Receipt) -> Result<PreparedPublication> {
+    preparation_schema(material)?;
     let mut row = material.clone();
     if receipt.fields.len() != RECEIPT_FIELDS.len()
         || receipt
@@ -746,6 +776,11 @@ impl Store<'_> {
                     == serde_json::to_value(&publication).map_err(|_| corrupt())?
                 {
                     continue;
+                }
+                if PREPARATION_FIELDS.iter().any(|field| {
+                    *field != "push_trigger" && prior.get(*field) != material.get(*field)
+                }) {
+                    return Err("immutable publication preparation changed".into());
                 }
                 if unchanged_preparation(&prior, &material, &mut receipt)
                     && serde_json::to_value(join(&prior, &receipt)?).map_err(|_| corrupt())?
@@ -1310,6 +1345,13 @@ pub(super) fn qualify_corruption(
     let (slot, page) = selected.ok_or_else(corrupt)?;
     let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
     let mut results = Map::new();
+    let orphan = "phase2a-absent";
+    let absent =
+        |store: &mut Store<'_>| find_operation(store, &row, &head, project_id, &key, orphan);
+    results.insert(
+        "authenticatedAbsence".into(),
+        json!(matches!(absent(&mut store), Ok((None, None)))),
+    );
     for test in [
         "missing",
         "wrong_revision",
@@ -1326,11 +1368,14 @@ pub(super) fn qualify_corruption(
                 "oversized" => "UPDATE marmot_granular SET sealed=zeroblob(524319) WHERE generation=1 AND family='receipt' AND name=?",
                 _ => "INSERT INTO marmot_granular VALUES (1,'receipt',?,1,x'01')",
             };
-            let orphan = "phase2a-absent";
             let orphan_key = store.cipher.operation_key(orphan).map_err(|_| corrupt())?;
             sql.exec(query, vec![(if test == "orphan" { &orphan_key } else { &entry.key }).as_str().into()])
                 .map_err(|error| error.to_string())?;
-            rejected = project(sql, key, project_id, &row, if test == "orphan" { orphan } else { operation }).is_err();
+            rejected = if test == "orphan" {
+                absent(&mut store).err().as_deref() == Some(INTEGRITY)
+            } else {
+                project(sql, key, project_id, &row, operation).err().as_deref() == Some(INTEGRITY)
+            };
             Err("rollback integrity qualification".into())
         });
         if result.err().as_deref() != Some("rollback integrity qualification") {
@@ -1338,6 +1383,10 @@ pub(super) fn qualify_corruption(
         }
         results.insert(test.into(), json!(rejected));
     }
+    results.insert(
+        "absenceAfterRollback".into(),
+        json!(matches!(absent(&mut store), Ok((None, None)))),
+    );
     let incompatible = Session::open(&key, project_id, &row.account_hex, &row.sealed).is_err();
     results.insert("legacyReaderRejected".into(), json!(incompatible));
     for (name, revision, writer) in [
@@ -1425,9 +1474,22 @@ pub(super) fn readiness(
     );
     capacity.insert(
         "granularProtocolSealedBytes".into(),
-        json!(head.protocol.sealed_bytes),
+        json!(CapacityReading::new(
+            head.protocol.sealed_bytes,
+            PROTOCOL_LIMIT
+        )),
     );
-    capacity.insert("granularAuthorityBytes".into(), json!(row.sealed.len()));
+    capacity.insert(
+        "granularAuthorityBytes".into(),
+        json!(CapacityReading::new(row.sealed.len(), HEAD_LIMIT + 34)),
+    );
+    capacity.insert(
+        "granularDirectoryBytes".into(),
+        json!(CapacityReading::new(
+            head.directory.sealed_bytes,
+            DIRECTORY_LIMIT + 30
+        )),
+    );
     capacity.insert("sqliteDatabaseBytes".into(), json!(sql.database_size()));
     capacity.insert("retiredOperations".into(), json!(head.retired));
     capacity.insert(
@@ -1450,9 +1512,13 @@ pub(super) fn readiness(
     let mut welcome_operations = 0;
     let mut welcome_bytes = 0;
     let mut journal_sealed_bytes = 0;
+    let mut prepared_peak = 0;
+    let mut receipt_peak = 0;
     for index in 0..PAGES {
         for entry in store.page(&head, index)?.into_iter().flatten() {
             journal_sealed_bytes += entry.prepared.sealed_bytes + entry.receipt.sealed_bytes;
+            prepared_peak = prepared_peak.max(entry.prepared.sealed_bytes);
+            receipt_peak = receipt_peak.max(entry.receipt.sealed_bytes);
             if let Some(started) = entry.unresolved_since {
                 unresolved += 1;
                 unresolved_bytes += entry.logical_bytes;
@@ -1476,6 +1542,14 @@ pub(super) fn readiness(
         "granularJournalSealedBytes".into(),
         json!(journal_sealed_bytes),
     );
+    capacity.insert(
+        "granularPreparedRecordBytes".into(),
+        json!(CapacityReading::new(prepared_peak, RECORD_LIMIT + 30)),
+    );
+    capacity.insert(
+        "granularReceiptRecordBytes".into(),
+        json!(CapacityReading::new(receipt_peak, RECORD_LIMIT + 30)),
+    );
     capacity.insert("publicationDebt".into(), json!({
         "unresolvedBytes": unresolved_bytes, "oldestUnresolvedAgeMs": oldest,
         "welcomeRecords": welcome_records, "welcomeOperations": welcome_operations, "welcomeOperationBytes": welcome_bytes,
@@ -1492,6 +1566,9 @@ pub(super) fn readiness(
             .collect::<Vec<_>>()),
     );
     body["storageFormat"] = json!("granular_publications_v1");
+    body["storageIntegrity"] = json!("authenticated_projection");
+    body["storageIntegrityScope"] =
+        json!("head, readiness, publication pages and protocol row metadata");
     body["storageCapacity"] = Value::Object(capacity);
     Ok(Some(body))
 }

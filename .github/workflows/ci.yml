@@ -694,7 +694,19 @@ jobs:
           sh scripts/build-production-workers.sh
           cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
             -p marmot-worker-interop --test workerd_conversation -- --ignored --test-threads=1 \
-            --skip public --skip browser_setup_sends_one_test_alert_through_the_operator_page --show-output
+            --skip public --skip browser_setup_sends_one_test_alert_through_the_operator_page \
+            --skip granular_publications_migrate_and_commit_canonical_receipts --show-output
+
+      - name: Execute the focused granular publication qualification
+        run: |
+          log="$RUNNER_TEMP/marmot-granular-focus.log"
+          cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
+            -p marmot-worker-interop --test workerd_conversation \
+            granular_publications_migrate_and_commit_canonical_receipts \
+            -- --ignored --exact --test-threads=1 > "$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          grep -Fx 'running 1 test' "$log"
+          grep -Fx 'test granular_publications_migrate_and_commit_canonical_receipts ... ok' "$log"
 
       - name: Resume a migrated Marmot account with live and retired operations
         env:

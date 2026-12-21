@@ -1,0 +1,170 @@
+{
+  "candidate": "334adb29cee42e2f93abf1988661c91b638efebc",
+  "measurementKind": "local workerd, one observation per transition",
+  "targetBacklogBytes": 1300000,
+  "incomingMessages": 464,
+  "groups": 2,
+  "legacyCapacity": {
+    "activeJournal": {
+      "limit": 128,
+      "used": 24
+    },
+    "checkpointsPerGroup": {
+      "limit": 32,
+      "used": 0
+    },
+    "groups": {
+      "limit": 64,
+      "used": 2
+    },
+    "historyRecordsPerBucket": {
+      "limit": 256,
+      "used": 0
+    },
+    "messagesPerGroup": {
+      "limit": 4096,
+      "used": 509
+    },
+    "mlsEntries": {
+      "limit": 20000,
+      "used": 25
+    },
+    "plainSnapshotBytes": {
+      "limit": 8388608,
+      "used": 3985583
+    },
+    "retiredOperations": 0,
+    "sealedSnapshotBytes": {
+      "limit": 1500000,
+      "used": 1390087
+    },
+    "snapshotsPerGroup": {
+      "limit": 32,
+      "used": 1
+    },
+    "targetJournal": {
+      "limit": 64,
+      "used": 24
+    },
+    "unresolvedJournal": {
+      "limit": 128,
+      "used": 23
+    },
+    "warnings": [
+      "sealedSnapshotBytes"
+    ]
+  },
+  "granularCapacity": {
+    "activeJournal": {
+      "limit": 128,
+      "used": 24
+    },
+    "checkpointsPerGroup": {
+      "limit": 32,
+      "used": 0
+    },
+    "committedRevision": 494,
+    "granularAuthorityBytes": 1317,
+    "granularJournalSealedBytes": 177820,
+    "granularProtocolSealedBytes": 1345626,
+    "groups": {
+      "limit": 64,
+      "used": 2
+    },
+    "historyRecordsPerBucket": {
+      "limit": 256,
+      "used": 0
+    },
+    "lastAuthoritativeWriteAtMs": 1797883106327,
+    "messagesPerGroup": {
+      "limit": 4096,
+      "used": 509
+    },
+    "mlsEntries": {
+      "limit": 20000,
+      "used": 25
+    },
+    "publicationDebt": {
+      "oldestUnresolvedAgeMs": 48617,
+      "unresolvedBytes": 138276,
+      "welcomeOperationBytes": 74332,
+      "welcomeOperations": 2,
+      "welcomeRecords": 2
+    },
+    "retiredOperations": 0,
+    "sampledAtMs": 1797883106340,
+    "snapshotsPerGroup": {
+      "limit": 32,
+      "used": 1
+    },
+    "sqliteDatabaseBytes": 1601536,
+    "targetJournal": {
+      "limit": 64,
+      "used": 24
+    },
+    "unresolvedJournal": {
+      "limit": 128,
+      "used": 23
+    },
+    "warnings": []
+  },
+  "legacy-ack": {
+    "wallMs": 237,
+    "authorityBytes": 0,
+    "payloadRead": 1390087,
+    "payloadWritten": 1390275,
+    "preparedWrites": 0,
+    "protocolHydrations": 1,
+    "protocolSerializations": 1,
+    "protocolWrites": 1,
+    "recordReads": 0,
+    "recordsWritten": 1
+  },
+  "stage": {
+    "wallMs": 309,
+    "authorityBytes": 0,
+    "payloadRead": 0,
+    "payloadWritten": 1539513,
+    "preparedWrites": 24,
+    "protocolHydrations": 0,
+    "protocolSerializations": 0,
+    "protocolWrites": 1,
+    "recordReads": 0,
+    "recordsWritten": 56
+  },
+  "promote": {
+    "wallMs": 169,
+    "authorityBytes": 1317,
+    "payloadRead": 2885167,
+    "payloadWritten": 1350,
+    "preparedWrites": 0,
+    "protocolHydrations": 1,
+    "protocolSerializations": 0,
+    "protocolWrites": 0,
+    "recordReads": 57,
+    "recordsWritten": 2
+  },
+  "ack": {
+    "wallMs": 11,
+    "authorityBytes": 1317,
+    "payloadRead": 12648,
+    "payloadWritten": 5235,
+    "preparedWrites": 0,
+    "protocolHydrations": 0,
+    "protocolSerializations": 0,
+    "protocolWrites": 0,
+    "recordReads": 7,
+    "recordsWritten": 3
+  },
+  "protocol-confirm": {
+    "authorityBytes": 1317,
+    "payloadRead": 193384,
+    "payloadWritten": 1364161,
+    "preparedWrites": 0,
+    "protocolHydrations": 1,
+    "protocolSerializations": 1,
+    "protocolWrites": 1,
+    "recordReads": 54,
+    "recordsWritten": 6
+  }
+}
