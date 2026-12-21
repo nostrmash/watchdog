@@ -204,6 +204,14 @@ mod tests {
              1ae10b594f09e26a7e902ecbd0600691"
                 .replace([' ', '\n', '\\'], "")
         );
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../testdata/crypto-pre-upgrade/fixtures.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            hex(&sealed),
+            fixture["chacha20poly1305Rfc8439"].as_str().unwrap()
+        );
         let opened = cipher
             .decrypt(
                 &Nonce::from(nonce),
@@ -225,6 +233,37 @@ mod tests {
                 },
             )
             .is_err());
+    }
+
+    #[test]
+    fn a_pre_upgrade_sealed_snapshot_remains_readable() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../testdata/crypto-pre-upgrade/fixtures.json"
+        ))
+        .unwrap();
+        let snapshot = &fixture["snapshot"];
+        let key = hex::decode(snapshot["keyHex"].as_str().unwrap()).unwrap();
+        let key: [u8; 32] = key.try_into().unwrap();
+        let account_hex = snapshot["accountHex"].as_str().unwrap();
+        let binding = SealBinding {
+            project_id: snapshot["projectId"].as_str().unwrap(),
+            account_hex,
+        };
+        let sealed = hex::decode(snapshot["sealedHex"].as_str().unwrap()).unwrap();
+        let opened = open_sealed(&key, binding, &sealed).unwrap();
+        assert_eq!(opened.format, snapshot["format"].as_u64().unwrap() as u32);
+        assert!(open_sealed(&[8u8; 32], binding, &sealed).is_err());
+        let other = SealBinding {
+            project_id: "other-project",
+            account_hex,
+        };
+        assert!(open_sealed(&key, other, &sealed).is_err());
+        let mut truncated = sealed.clone();
+        truncated.pop();
+        assert!(open_sealed(&key, binding, &truncated).is_err());
+        let mut bad_nonce = sealed.clone();
+        bad_nonce[6] ^= 1;
+        assert!(open_sealed(&key, binding, &bad_nonce).is_err());
     }
 
     #[test]
@@ -284,6 +323,14 @@ mod tests {
         assert_eq!(
             hex(&okm),
             "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../testdata/crypto-pre-upgrade/fixtures.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            hex(&okm),
+            fixture["hkdfSha256Rfc5869Case1"].as_str().unwrap()
         );
     }
 }
