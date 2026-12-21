@@ -1084,6 +1084,7 @@ pub(super) fn commit_adaptive(
         &frozen_legacy_history,
         Some(directory),
     )?;
+    store.set_head(previous, next, &floors, &head)?;
     if let Some((tag, budget)) = check_admission.zip(head.admission_budget) {
         let (used, reserve) = resources(sql, &head);
         if store.directory(&head)?.slots.contains_key(&tag) && used.saturating_add(reserve) > budget
@@ -1091,7 +1092,6 @@ pub(super) fn commit_adaptive(
             return Err("granular elective admission capacity exhausted".into());
         }
     }
-    store.set_head(previous, next, &floors, &head)?;
     Ok(store.trace)
 }
 
@@ -1540,6 +1540,19 @@ pub(super) fn qualify_corruption(
     let (slot, page) = selected.ok_or_else(corrupt)?;
     let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
     let mut results = Map::new();
+    let (mut material, receipt, publication) = store.journal_row(entry)?;
+    results.insert(
+        "schemaRoundTrip".into(),
+        json!(
+            serde_json::to_value(join(&material, &receipt)?).map_err(|_| corrupt())?
+                == serde_json::to_value(&publication).map_err(|_| corrupt())?
+        ),
+    );
+    material.insert("unknown_prepared_field".into(), json!(true));
+    results.insert(
+        "unknownPreparationField".into(),
+        json!(join(&material, &receipt).err().as_deref() == Some(INTEGRITY)),
+    );
     let orphan = "phase2a-absent";
     let absent =
         |store: &mut Store<'_>| find_operation(store, &row, &head, project_id, &key, orphan);

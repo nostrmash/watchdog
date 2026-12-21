@@ -1,0 +1,38 @@
+{
+  "candidate": "b2ea30f9298e435afea0debd25de47bed4b3d042",
+  "environment": {
+    "kind": "local workerd",
+    "os": "Darwin arm64",
+    "rust": "1.100.0",
+    "node": "24.9.0",
+    "wrangler": "4.176.0",
+    "workerd": "1.20261216.1",
+    "workerBuild": "0.9.0"
+  },
+  "fixture": {
+    "historyBuckets": 256,
+    "factsPerBucket": 256,
+    "maxFactsPerStep": 32,
+    "maxBucketsPerStep": 16,
+    "realProtocolLoad": false
+  },
+  "command": "sh probes/marmot-phase2b/run.sh max-legacy",
+  "metrics": {
+    "adaptiveMigrationMs": 92446,
+    "facts": 65536,
+    "fullMigrationMs": 119402,
+    "history": {
+      "factSealedBytes": 70244428,
+      "facts": 65536,
+      "maxFactSealedBytes": 65566,
+      "maxPageSealedBytes": 12318,
+      "pageSealedBytes": 13574865,
+      "pages": 24656,
+      "rootSealedBytes": 1958,
+      "splits": 2051
+    },
+    "seedMs": 17932,
+    "stagingAndValidationBatches": 4098,
+    "validationBatches": 2049
+  }
+}
