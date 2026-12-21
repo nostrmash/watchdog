@@ -731,7 +731,7 @@ jobs:
               -- --ignored --exact --test-threads=1 > "$log" 2>&1 || { cat "$log"; exit 1; }
             cat "$log"
             grep -Fx 'running 1 test' "$log"
-            grep -Fx "test $1 ... ok" "$log"
+            grep -E '^test result: ok\. 1 passed; 0 failed;' "$log"
           }
           qualify adaptive_history_scales_and_fails_closed_in_workerd
           qualify bounded_legacy_history_conversion_resumes_in_workerd
