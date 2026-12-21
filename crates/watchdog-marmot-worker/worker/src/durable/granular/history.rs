@@ -714,7 +714,7 @@ fn qualify(
         head.writer = writer;
         head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
         store.set_head(row, next, &row.floors, &head)?;
-        Ok(json!({"history": stats, "trace": store.trace, "databaseBytes": store.sql.database_size()}))
+        Ok(json!({"history": stats, "trace": store.trace, "databaseBytes": store.sql.database_bytes()?}))
     })
 }
 

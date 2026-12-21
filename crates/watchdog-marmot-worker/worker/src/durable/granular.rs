@@ -1015,10 +1015,10 @@ const SHARED_PROGRESS_BYTES: u64 = 2 * (PROTOCOL_LIMIT as u64 + HEAD_LIMIT as u6
 const SETTLEMENT_BYTES_PER_DEBT: u64 =
     RECORD_LIMIT as u64 + PAGE_LIMIT as u64 + HEAD_LIMIT as u64 + history::MUTATION_ENVELOPE;
 
-fn resources(sql: &AccountSql, head: &Head) -> (u64, u64) {
-    let sqlite_size = sql.database_size() as u64;
+fn resources(sql: &AccountSql, head: &Head) -> Result<(u64, u64)> {
+    let sqlite_size = sql.database_bytes()?;
     let required = SHARED_PROGRESS_BYTES + head.unresolved as u64 * SETTLEMENT_BYTES_PER_DEBT;
-    (sqlite_size, required)
+    Ok((sqlite_size, required))
 }
 
 pub(super) fn adaptive_active(sql: &AccountSql) -> Result<bool> {
@@ -1086,7 +1086,7 @@ pub(super) fn commit_adaptive(
     )?;
     store.set_head(previous, next, &floors, &head)?;
     if let Some((tag, budget)) = check_admission.zip(head.admission_budget) {
-        let (used, reserve) = resources(sql, &head);
+        let (used, reserve) = resources(sql, &head)?;
         if store.directory(&head)?.slots.contains_key(&tag) && used.saturating_add(reserve) > budget
         {
             return Err("granular elective admission capacity exhausted".into());
@@ -1698,20 +1698,17 @@ pub(super) fn readiness(
             DIRECTORY_LIMIT + 30
         )),
     );
-    capacity.insert("sqliteDatabaseBytes".into(), json!(sql.database_size()));
+    capacity.insert("sqliteDatabaseBytes".into(), json!(sql.database_bytes()?));
     capacity.insert("retiredOperations".into(), json!(head.retired));
     if let Some(tree) = &head.adaptive {
         capacity.remove("historyRecordsPerBucket");
         capacity.insert("authenticatedHistory".into(), tree.stats());
-        let (used, reserve) = resources(sql, &head);
+        let (used, reserve) = resources(sql, &head)?;
         capacity.insert("settlementReserveBytes".into(), json!(reserve));
         if let Some(budget) = head.admission_budget {
             capacity.insert(
                 "granularAdmissionBytes".into(),
-                json!(CapacityReading::new(
-                    used.saturating_add(reserve) as usize,
-                    budget as usize,
-                )),
+                json!({"used": used.saturating_add(reserve), "limit": budget}),
             );
         }
     } else {

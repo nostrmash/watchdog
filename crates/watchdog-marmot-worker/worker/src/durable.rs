@@ -237,6 +237,17 @@ impl Deref for AccountSql {
 }
 
 impl AccountSql {
+    fn database_bytes(&self) -> std::result::Result<u64, String> {
+        // workers-rs converts databaseSize to usize, which saturates at 4 GiB
+        // in WASM. The platform SQLite quota can exceed that envelope.
+        let bytes = js_sys::Reflect::get(&self.raw_storage, &JsValue::from_str("sql"))
+            .and_then(|sql| js_sys::Reflect::get(&sql, &JsValue::from_str("databaseSize")))
+            .ok().and_then(|result| result.as_f64())
+            .filter(|bytes| (0.0..=9_007_199_254_740_991.0).contains(bytes) && bytes.fract() == 0.0)
+            .ok_or("SQLite database size is unavailable")?;
+        Ok(bytes as u64)
+    }
+
     fn transaction<T>(&self, action: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<T, String> {
         // workers-rs exposes the underlying context but does not bind transactionSync.
         let method = js_sys::Reflect::get(&self.raw_storage, &JsValue::from_str("transactionSync"))
@@ -686,7 +697,7 @@ fn storage_capacity(sql: &AccountSql, session: &Session, row: Option<&Row>) -> s
     let sampled_at_ms = marmot_worker_runtime::clock::unix_ms();
     output.insert("committedRevision".into(), json!(row.map(|row| row.revision)));
     output.insert("sampledAtMs".into(), json!(sampled_at_ms));
-    output.insert("sqliteDatabaseBytes".into(), json!(sql.database_size()));
+    output.insert("sqliteDatabaseBytes".into(), json!(sql.database_bytes()?));
     output.insert("lastAuthoritativeWriteAtMs".into(), json!(match row {
         Some(row) => observed_write_ms(sql, row.revision),
         None => None,
@@ -2360,7 +2371,7 @@ fn status(sql: &AccountSql, storage_key: [u8; 32], project: &str) -> std::result
             "revision": null,
             "pubkey": null,
             "groups": 0,
-            "databaseBytes": sql.database_size(),
+            "databaseBytes": sql.database_bytes()?,
             "historicalOperations": 0,
             "historicalCapacityRemaining": 4096
         }));
@@ -2386,7 +2397,7 @@ fn status(sql: &AccountSql, storage_key: [u8; 32], project: &str) -> std::result
         "historicalOperations": historical,
         "historicalCapacityRemaining": (adaptive.is_none()).then_some(remaining),
         "authenticatedHistory": adaptive,
-        "databaseBytes": sql.database_size()
+        "databaseBytes": sql.database_bytes()?
     }))
 }
 
