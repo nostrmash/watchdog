@@ -326,28 +326,71 @@ fn count(store: &Store<'_>, family: &str) -> Result<usize> {
     usize::try_from(sql_i64(&count[0])?).map_err(|_| corrupt())
 }
 
-fn stage_batch(
-    store: &mut Store<'_>,
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LegacyProgress {
+    bucket: u16,
+    after: Option<String>,
+    pub(super) facts: usize,
+    pub(super) peak: usize,
+}
+
+impl LegacyProgress {
+    pub(super) fn done(&self) -> bool {
+        self.bucket == 256
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        sql: &AccountSql,
+        row: &Row,
+        project: &str,
+        key: &[u8; 32],
+        history: &HistoryManifest,
+        consume: impl FnMut(&OperationTombstone) -> Result<()>,
+    ) -> Result<()> {
+        let (facts, peak) = scan_legacy(
+            sql,
+            row,
+            project,
+            key,
+            history,
+            &mut self.bucket,
+            &mut self.after,
+            consume,
+        )?;
+        self.facts += facts;
+        self.peak = self.peak.max(peak);
+        Ok(())
+    }
+}
+
+fn scan_legacy(
+    sql: &AccountSql,
     row: &Row,
     project: &str,
     key: &[u8; 32],
     history: &HistoryManifest,
-    stage: &mut Stage,
-) -> Result<()> {
-    let last = (stage.bucket + BATCH_BUCKETS).min(256);
+    bucket: &mut u16,
+    after: &mut Option<String>,
+    mut consume: impl FnMut(&OperationTombstone) -> Result<()>,
+) -> Result<(usize, usize)> {
+    let last = (*bucket + BATCH_BUCKETS).min(256);
     let mut processed = 0;
-    while stage.bucket < last && processed < BATCH_FACTS {
-        let bucket_number = stage.bucket as u8;
-        let entries = history_bucket(store.sql, history, bucket_number)?;
-        let after = stage.after.clone();
+    let mut peak = 0;
+    while *bucket < last && processed < BATCH_FACTS {
+        let bucket_number = *bucket as u8;
+        let entries = history_bucket(sql, history, bucket_number)?;
+        peak = peak.max(entries.len());
+        let previous = after.clone();
         let allowance = BATCH_FACTS - processed;
         let mut read = 0;
         for (id, hash) in entries
             .iter()
-            .filter(|(id, _)| after.as_ref().is_none_or(|last| *id > last))
+            .filter(|(id, _)| previous.as_ref().is_none_or(|last| *id > last))
             .take(allowance)
         {
-            let encoded = read_operation(store.sql, id)?.ok_or_else(corrupt)?;
+            let encoded = read_operation(sql, id)?.ok_or_else(corrupt)?;
             let fact: OperationTombstone = serde_json::from_str(&encoded).map_err(|_| corrupt())?;
             if fact.alert_id != *id
                 || bucket_for(id) != bucket_number
@@ -357,22 +400,46 @@ fn stage_batch(
             }
             verify_tombstone(&fact, key, project, &row.account_hex, history)
                 .map_err(|_| corrupt())?;
-            if stage.validation {
-                if stage.tree.lookup(store, id)?.as_ref() != Some(&fact) {
-                    return Err(corrupt());
-                }
-            } else {
-                stage.tree.insert(store, row.revision as u64, &fact)?;
-            }
-            stage.after = Some(id.clone());
+            consume(&fact)?;
+            *after = Some(id.clone());
             read += 1;
         }
         processed += read;
         if read < allowance {
-            stage.after = None;
-            stage.bucket += 1;
+            *after = None;
+            *bucket += 1;
         }
     }
+    Ok((processed, peak))
+}
+
+fn stage_batch(
+    store: &mut Store<'_>,
+    row: &Row,
+    project: &str,
+    key: &[u8; 32],
+    history: &HistoryManifest,
+    stage: &mut Stage,
+) -> Result<()> {
+    scan_legacy(
+        store.sql,
+        row,
+        project,
+        key,
+        history,
+        &mut stage.bucket,
+        &mut stage.after,
+        |fact| {
+            if stage.validation {
+                if stage.tree.lookup(store, &fact.alert_id)?.as_ref() != Some(fact) {
+                    return Err(corrupt());
+                }
+            } else {
+                stage.tree.insert(store, row.revision as u64, fact)?;
+            }
+            Ok(())
+        },
+    )?;
     if stage.bucket == 256 && !stage.validation {
         if stage.tree.facts != stage.source_facts
             || count_operations(store.sql)? != stage.source_facts as i64
@@ -394,6 +461,21 @@ pub(in crate::durable) fn convert(
     qualification: Option<&Value>,
 ) -> Result<Value> {
     let row = load(sql)?.ok_or_else(corrupt)?;
+    if action == "qualify_legacy" {
+        if project != "phase2b-history-legacy" || format(&row)? {
+            return Err("isolated legacy history qualification project required".into());
+        }
+        let bucket = qualification
+            .and_then(|config| config["bucket"].as_u64())
+            .ok_or("missing fixture bucket")?;
+        let amount = qualification
+            .and_then(|config| config["records"].as_u64())
+            .ok_or("missing fixture count")?;
+        if bucket > 255 || !(1..=256).contains(&amount) {
+            return Err("synthetic legacy history batch is out of bounds".into());
+        }
+        return qualify_legacy(sql, master, project, &row, bucket as u8, amount as usize);
+    }
     let mut store = Store::new(sql, &master, project, &row)?;
     let mut head = store.head(&row)?;
     if let Some(tree) = head.adaptive.clone() {
@@ -633,5 +715,56 @@ fn qualify(
         head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
         store.set_head(row, next, &row.floors, &head)?;
         Ok(json!({"history": stats, "trace": store.trace, "databaseBytes": store.sql.database_size()}))
+    })
+}
+
+fn qualify_legacy(
+    sql: &AccountSql,
+    master: [u8; 32],
+    project: &str,
+    row: &Row,
+    bucket: u8,
+    amount: usize,
+) -> Result<Value> {
+    let session = open_committed(sql, master, project, row)?;
+    let mut manifest = session
+        .storage()
+        .history_manifest()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(corrupt)?;
+    if manifest.buckets.contains_key(&bucket) {
+        return Err("synthetic legacy bucket already initialized".into());
+    }
+    let next = next_revision(row)?;
+    let writer = writer_id()?;
+    let mut facts = Vec::with_capacity(amount);
+    for counter in 0..250_000u32 {
+        if facts.len() == amount {
+            break;
+        }
+        let identity = format!("legacy-qualification-{bucket:03}-{counter:06}");
+        if bucket_for(&identity) != bucket {
+            continue;
+        }
+        let mut fact = fixture_fact(counter as usize)?;
+        fact.alert_id = identity;
+        facts.push(
+            stamp_tombstone(fact, &master, project, &row.account_hex, next, &writer)
+                .map_err(|error| error.to_string())?,
+        );
+    }
+    if facts.len() != amount {
+        return Err("synthetic legacy bucket input exhausted".into());
+    }
+    let sample = facts.last().ok_or_else(corrupt)?.alert_id.clone();
+    sql.transaction(|| {
+        write_pending_operations(sql, &facts, &mut manifest)?;
+        manifest.revision = next;
+        manifest.writer = writer.clone();
+        session.storage().set_history_manifest(manifest).map_err(|error| error.to_string())?;
+        let bytes = session.seal(&master, project).map_err(|error| error.to_string())?;
+        let floors = floor_map(&session)?;
+        super::super::store(sql, Some(row.revision as u64), next, &writer, &row.account_hex, &floors, &bytes)?;
+        Ok(json!({"facts": count_operations(sql)?, "identity": sample, "sampleEventId": "44".repeat(32)}))
     })
 }

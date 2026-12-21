@@ -1268,6 +1268,8 @@ struct StagePlan {
     source_digest: String,
     source_writer: String,
     head: Head,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_validation: Option<history::LegacyProgress>,
 }
 
 /// Called only by the authenticated loopback qualification command. A staged
@@ -1350,6 +1352,7 @@ pub(super) fn migrate(
                 source_digest: digest(&row.sealed),
                 source_writer: row.writer.clone(),
                 head: head.clone(),
+                history_validation: None,
             };
             store.write("stage", ACCOUNT, next, &plan, HEAD_LIMIT + 512)?;
             Ok(())
@@ -1358,7 +1361,7 @@ pub(super) fn migrate(
             json!({"format": "legacy", "sourceRevision": row.revision, "staged": action == "stage", "trace": store.trace}),
         );
     }
-    if !matches!(action, "promote" | "abort_promotion") {
+    if !matches!(action, "promote" | "abort_promotion" | "validate_history") {
         return Err("unknown publication migration action".into());
     }
     let (revision, bytes) = store
@@ -1380,6 +1383,15 @@ pub(super) fn migrate(
         || plan.head.generation != GENERATION
     {
         return Err(corrupt());
+    }
+    if action == "validate_history" {
+        return sql.transaction(|| {
+            let progress = plan.history_validation.get_or_insert_with(Default::default);
+            progress.advance(sql, &row, project, &key, &history, |_| Ok(()))?;
+            let result = json!({"validatedFacts": progress.facts, "historyReady": progress.done()});
+            store.write("stage", ACCOUNT, next, &plan, HEAD_LIMIT + 512)?;
+            Ok(result)
+        });
     }
     validate_staging_inventory(sql, &plan.head)?;
     let promoted = store.open_snapshot(&row, &plan.head, &key, project)?;
@@ -1404,7 +1416,19 @@ pub(super) fn migrate(
     {
         return Err(corrupt());
     }
-    let (retired, peak) = verify_all_history(sql, &row.account_hex, project, &key, &history)?;
+    let (retired, peak) = if plan.head.retired <= 128 {
+        verify_all_history(sql, &row.account_hex, project, &key, &history)?
+    } else {
+        let progress = plan
+            .history_validation
+            .as_ref()
+            .filter(|progress| progress.done())
+            .ok_or("bounded legacy history validation is incomplete")?;
+        if count_operations(sql)? != progress.facts as i64 {
+            return Err(corrupt());
+        }
+        (progress.facts, progress.peak)
+    };
     if retired != plan.head.retired || peak != plan.head.history_peak {
         return Err(corrupt());
     }
@@ -1699,12 +1723,14 @@ pub(super) fn readiness(
     let mut welcome_records = 0;
     let mut welcome_operations = 0;
     let mut welcome_bytes = 0;
-    let mut journal_sealed_bytes = 0;
+    let mut prepared_sealed_bytes = 0;
+    let mut receipt_sealed_bytes = 0;
     let mut prepared_peak = 0;
     let mut receipt_peak = 0;
     for index in 0..PAGES {
         for entry in store.page(&head, index)?.into_iter().flatten() {
-            journal_sealed_bytes += entry.prepared.sealed_bytes + entry.receipt.sealed_bytes;
+            prepared_sealed_bytes += entry.prepared.sealed_bytes;
+            receipt_sealed_bytes += entry.receipt.sealed_bytes;
             prepared_peak = prepared_peak.max(entry.prepared.sealed_bytes);
             receipt_peak = receipt_peak.max(entry.receipt.sealed_bytes);
             if let Some(started) = entry.unresolved_since {
@@ -1728,7 +1754,15 @@ pub(super) fn readiness(
     }
     capacity.insert(
         "granularJournalSealedBytes".into(),
-        json!(journal_sealed_bytes),
+        json!(prepared_sealed_bytes + receipt_sealed_bytes),
+    );
+    capacity.insert(
+        "granularPreparedSealedBytes".into(),
+        json!(prepared_sealed_bytes),
+    );
+    capacity.insert(
+        "granularReceiptsSealedBytes".into(),
+        json!(receipt_sealed_bytes),
     );
     capacity.insert(
         "granularPreparedRecordBytes".into(),

@@ -1109,6 +1109,18 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
         assert!(restored["historyRecordsPerBucket"]["used"].as_u64().unwrap() > 0);
     }
 
+    if adaptive {
+        if let Some(floor) = std::env::var_os("MARMOT_HISTORY_READER_WORKER").map(PathBuf::from) {
+            stop_child(&mut workerd);
+            write_dev_vars(&floor);
+            workerd = start_workerd(&floor, &persist);
+            workerd_guard.0 = workerd.id();
+            let recovered = post_to(sender, json!({"op":"reconcile","operationId":"alert-auto","publish":true}));
+            assert_eq!(recovered["retired"], true);
+            assert_eq!(recovered["messageEventId"], accepted_id);
+            println!("phase2b-distinct-reader-preserved-retired-operation");
+        }
+    }
     stop_child(&mut workerd);
     assert!(port_closed(standalone_port()));
     remove_historical_record(&persist, "alert-auto", adaptive);
@@ -2952,11 +2964,7 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
         let readiness = capacity_sample(SENDER, "phase2b-admission-pressure");
         assert!(readiness["settlementReserveBytes"].as_u64().unwrap() > 0);
         assert!(readiness["warnings"].as_array().unwrap().iter().any(|name| name == "granularAdmissionBytes"));
-        let denied = post_status(send("pressure-denied", "must not be externalized"));
-        assert_eq!(denied.0, 400, "{denied:?}");
-        assert!(denied.1.contains("elective admission capacity"), "{denied:?}");
-        assert_eq!(status()["revision"], promoted_revision);
-        assert_eq!(post(json!({"op":"inspect_operation","operationId":"pressure-denied"}))["admission"], "absent");
+
     }
     let stored = |id| post(json!({"op":"publication", "operationId":id}));
     assert_eq!(stored("phase2a-chat")["message"], pending["message"]);
@@ -3013,6 +3021,13 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     peer.settle(&group_id).await.unwrap();
     assert!(peer.epoch(&group_id).unwrap() > epoch);
     if pressure {
+        let settled_revision = status()["revision"].clone();
+        let denied = post_status(send("pressure-denied", "must not be externalized"));
+        assert_eq!(denied.0, 400, "{denied:?}");
+        assert!(denied.1.contains("elective admission capacity"), "{denied:?}");
+        assert_eq!(status()["revision"], settled_revision);
+        assert_eq!(post(json!({"op":"inspect_operation","operationId":"pressure-denied"}))["admission"], "absent");
+        assert!(capacity_sample(SENDER, "phase2b-pressure-after-settlement")["unresolvedJournal"]["used"].is_u64());
         let incoming = peer.send_chat(&other_group, "required inbound under pressure").await.unwrap();
         assert_eq!(post(json!({"op":"ingest","message":incoming}))["chats"][0], "required inbound under pressure");
         assert_eq!(stored("phase2a-chat")["message"], pending["message"]);
@@ -3036,20 +3051,65 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     if target == 0 && active == 0 {
         qualify_granular_multi_welcome(&worker_dir, &persist.0, &relay.url).await;
     }
-    let received_id = event["messageEventId"].clone();
+    let rollback_reader = std::env::var_os("MARMOT_HISTORY_READER_WORKER").map(PathBuf::from);
+    let mut received = event;
+    let mut latest_operation = "phase2a-after";
+    if rollback_reader.is_some() {
+        promote_adaptive_history(SENDER, None);
+        let epoch = peer.epoch(&group_id).unwrap();
+        let update = post(json!({"op":"self_update", "operationId":"history-floor-update", "groupIdHex":group}));
+        let change = post(receipt("history-floor-update", &update["messageEventId"], "relay_accepted", ""));
+        assert_eq!(change["trace"]["protocolWrites"], 1);
+        peer.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
+        peer.settle(&group_id).await.unwrap();
+        assert!(peer.epoch(&group_id).unwrap() > epoch);
+        latest_operation = "history-floor-after";
+        let mut message = send(latest_operation, "peer reads the new history-era MLS epoch");
+        message["publish"] = json!(true);
+        assert_eq!(post(message)["messagePhase"], "relay_accepted");
+        received = stored(latest_operation);
+        assert_eq!(peer.ingest(serde_json::from_value(received["message"].clone()).unwrap()).await.unwrap(),
+            ["peer reads the new history-era MLS epoch"]);
+    }
+    let received_id = received["messageEventId"].clone();
     let revision = status()["revision"].clone();
     stop_child(&mut server);
-    server = start_phase2a(&worker_dir, &persist.0, true);
+    if rollback_reader.is_some() {
+        if let Some(incompatible) = std::env::var_os("MARMOT_PHASE2A_READER_WORKER").map(PathBuf::from) {
+            write_dev_vars(&incompatible);
+            let copy = TestDirectory::new();
+            copy_fixture(&persist.0, &copy.0);
+            let mut older = start_phase2a(&incompatible, &copy.0, false);
+            let older_guard = KillProcess(older.id());
+            assert_eq!(post_status(json!({"op":"status"})).0, 400);
+            assert_eq!(post_status(send("prehistory-floor-writer", "must be fenced")).0, 400);
+            stop_child(&mut older);
+            std::mem::forget(older_guard);
+        }
+    }
+    let floor = rollback_reader.as_deref().unwrap_or(&worker_dir);
+    write_dev_vars(floor);
+    server = start_phase2a(floor, &persist.0, true);
     guard.0 = server.id();
     let (code, response) = phase2a_https(json!({"op":"status"}));
     assert_eq!(code, 200, "{response}");
     assert_eq!(response["revision"], revision);
-    let (code, response) = phase2a_https(json!({"op":"publication", "operationId":"phase2a-after"}));
+    let (code, response) = phase2a_https(json!({"op":"publication", "operationId":latest_operation}));
     assert_eq!(code, 200, "{response}");
     assert_eq!(response["messageEventId"], received_id);
     assert_eq!(response["messagePhase"], "relay_accepted");
     assert_eq!(phase2a_https(migration("stage")).0, 403);
-    println!("phase2a-compatible-reader-current-state revision={revision} activation=403");
+    if rollback_reader.is_some() {
+        assert_eq!(phase2a_https(json!({"op":"phase2a_history","text":"stage"})).0, 403);
+        let message = peer.send_chat(&group_id, "the rollback reader continues the current epoch").await.unwrap();
+        let (code, following) = phase2a_https(json!({"op":"ingest","message":message}));
+        assert_eq!(code, 200, "{following}");
+        assert_eq!(following["chats"][0], "the rollback reader continues the current epoch");
+        assert!(phase2a_https(json!({"op":"status"})).1["revision"].as_u64().unwrap() > revision.as_u64().unwrap());
+        println!("phase2b-distinct-reader-continued-current-state revision={revision}");
+    } else {
+        println!("phase2a-compatible-reader-current-state revision={revision} activation=403");
+    }
     stop_child(&mut relay.child);
     stop_child(&mut server);
     std::mem::forget(guard);
@@ -3131,6 +3191,81 @@ async fn adaptive_history_scales_and_fails_closed_in_workerd() {
         "batchP95Ms": observations[(observations.len()-1)*95/100],
         "batchMaxMs": observations.last(), "wallMs": start.elapsed().as_millis(),
         "maximumSampledProofRecordReads": proof_reads.into_iter().max(),
+    }));
+    stop_child(&mut server);
+    std::mem::forget(guard);
+}
+
+#[tokio::test]
+#[ignore = "qualifies bounded conversion of authenticated legacy operation history in workerd"]
+async fn bounded_legacy_history_conversion_resumes_in_workerd() {
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    write_dev_vars(&worker_dir);
+    let persist = TestDirectory::new();
+    let mut server = start_phase2a(&worker_dir, &persist.0, false);
+    let mut guard = KillProcess(server.id());
+    let project = "phase2b-history-legacy";
+    let peer = OfficialRecipient::generate().unwrap();
+    let onboard = post_to(project, json!({"op":"onboard","generateTestIdentity":true,
+        "operationId":"history-legacy-bootstrap","recipient":peer.public_key_hex()}));
+    assert_eq!(onboard["ok"], true);
+    let full = std::env::var_os("MARMOT_INTEROP_MAX_LEGACY_HISTORY").is_some();
+    let bucket_count = if full { 256 } else { 1 };
+    let fact_count = if full { 256 } else { 132 };
+    let mut sample = Value::Null;
+    let seed = Instant::now();
+    for bucket in 0..bucket_count {
+        sample = post_to(project, json!({"op":"phase2a_history","text":"qualify_legacy",
+            "message":{"bucket":bucket,"records":fact_count}}));
+    }
+    let setup_ms = seed.elapsed().as_millis();
+    assert_eq!(sample["facts"], bucket_count * fact_count);
+    let id = sample["identity"].as_str().unwrap();
+    let publication = json!({"op":"reconcile","operationId":id});
+    let prior = post_to(project, publication.clone());
+    assert_eq!(prior["retired"], true);
+    let migrate = |step: &str| json!({"op":"phase2a_migration","text":step});
+    let history = || json!({"op":"phase2a_history","text":"stage"});
+    let migration = Instant::now();
+    assert_eq!(post_to(project, migrate("stage"))["staged"], true);
+    let unavailable = post_raw(standalone_port(), project, &serde_json::to_vec(&migrate("promote")).unwrap(), true);
+    assert_eq!(unavailable.0, 400, "{unavailable:?}");
+    assert!(unavailable.1.contains("validation is incomplete"), "{unavailable:?}");
+    let progress = post_to(project, migrate("validate_history"));
+    assert_eq!(progress["validatedFacts"], 32);
+    stop_child(&mut server);
+    server = start_phase2a(&worker_dir, &persist.0, false);
+    guard.0 = server.id();
+    let mut validation_batches = 1;
+    loop {
+        let progress = post_to(project, migrate("validate_history"));
+        validation_batches += 1;
+        if progress["historyReady"] == true {
+            assert_eq!(progress["validatedFacts"], sample["facts"]);
+            break;
+        }
+        assert!(validation_batches < 2100);
+    }
+    assert_eq!(post_to(project, migrate("promote"))["format"], "granular");
+    let mut batches = 0;
+    let began = Instant::now();
+    loop {
+        batches += 1;
+        let progress = post_to(project, history());
+        if progress["ready"] == true { break; }
+        assert!(batches < 4200);
+    }
+    let converted = post_to(project, json!({"op":"phase2a_history","text":"promote"}));
+    assert_eq!(converted["history"]["facts"], sample["facts"]);
+    let after = post_to(project, publication);
+    assert_eq!(after["retired"], true);
+    assert_eq!(after["messageEventId"], prior["messageEventId"]);
+    println!("phase2b-legacy-conversion {}", json!({
+        "facts": sample["facts"], "validationBatches": validation_batches,
+        "stagingAndValidationBatches": batches, "seedMs": setup_ms,
+        "fullMigrationMs": migration.elapsed().as_millis(),
+        "adaptiveMigrationMs": began.elapsed().as_millis(), "history": converted["history"],
     }));
     stop_child(&mut server);
     std::mem::forget(guard);

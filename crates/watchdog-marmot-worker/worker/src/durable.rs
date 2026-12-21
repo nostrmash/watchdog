@@ -1537,7 +1537,9 @@ fn commit_account_with_admission(
 // Keep existing operator responses and admission semantics. This is diagnostic
 // classification after the transaction callback has rolled back.
 fn capacity_failure_kind(error: &str, candidate: Option<usize>) -> Option<(&'static str, &'static str)> {
-    if candidate.is_some_and(|bytes| bytes > MAX_SEALED_ACCOUNT_BYTES) {
+    if error == "granular elective admission capacity exhausted" {
+        Some(("elective_admission_reserve", "authoritative_transaction_check"))
+    } else if candidate.is_some_and(|bytes| bytes > MAX_SEALED_ACCOUNT_BYTES) {
         Some(("application_capacity", "verified_candidate_limit"))
     } else if error.contains("SQLITE_FULL") || error.contains("database or disk is full") {
         Some(("sqlite_full", "provider_error_text"))
