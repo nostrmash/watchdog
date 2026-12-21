@@ -1,0 +1,965 @@
+diff --git a/crates/watchdog-marmot-worker/worker/src/durable.rs b/crates/watchdog-marmot-worker/worker/src/durable.rs
+--- a/crates/watchdog-marmot-worker/worker/src/durable.rs
++++ b/crates/watchdog-marmot-worker/worker/src/durable.rs
+@@ -28,7 +28,7 @@
+ const ACCOUNT: &str = "self";
+ const MAX_BODY: usize = 256 * 1024;
+ const MAX_HISTORY_BUCKET: usize = 256;
+-const MAX_SEALED_ACCOUNT_BYTES: usize = 1_500_000;
++const MAX_SEALED_ACCOUNT_BYTES: usize = 2_000_000;
+ const MAX_TRIGGER_ATTEMPTS: usize = 3;
+ const MAX_PUSH_AGE_MS: u64 = 900_000;
+
+diff --git a/crates/watchdog-marmot-worker/Cargo.lock b/crates/watchdog-marmot-worker/Cargo.lock
+--- a/crates/watchdog-marmot-worker/Cargo.lock
++++ b/crates/watchdog-marmot-worker/Cargo.lock
+@@ -1830,6 +1830,7 @@
+  "k256",
+  "marmot-worker-runtime",
+  "nostr",
++ "serde",
+  "serde_json",
+  "sha2 0.11.3",
+  "storage-sqlite",
+diff --git a/crates/watchdog-marmot-worker/interop/Cargo.toml b/crates/watchdog-marmot-worker/interop/Cargo.toml
+--- a/crates/watchdog-marmot-worker/interop/Cargo.toml
++++ b/crates/watchdog-marmot-worker/interop/Cargo.toml
+@@ -24,3 +24,5 @@
+ base64 = { workspace = true }
+ marmot-worker-runtime = { path = "../runtime" }
+ serde_json = { workspace = true }
++
++serde = { workspace = true }
+diff --git a/crates/watchdog-marmot-worker/interop/tests/workerd_conversation.rs b/crates/watchdog-marmot-worker/interop/tests/workerd_conversation.rs
+--- a/crates/watchdog-marmot-worker/interop/tests/workerd_conversation.rs
++++ b/crates/watchdog-marmot-worker/interop/tests/workerd_conversation.rs
+@@ -1487,6 +1487,10 @@
+ }
+
+ fn start_workerd(worker_dir: &Path, persist: &Path) -> Child {
++    start_workerd_config(worker_dir, persist, "wrangler.toml")
++}
++
++fn start_workerd_config(worker_dir: &Path, persist: &Path, config: &str) -> Child {
+     let log_path = persist.join("wrangler.log");
+     let log = File::create(&log_path).expect("wrangler log");
+     let mut command = Command::new(worker_dir.join("node_modules/.bin/wrangler"));
+@@ -1495,7 +1499,8 @@
+         .args([
+             "dev",
+             "--config",
+-            "wrangler.toml",
++            config,
++            "--local",
+             "--port",
+             &standalone_port().to_string(),
+             "--ip",
+@@ -2701,3 +2706,6 @@
+     );
+     stop_child(&mut worker.0);
+ }
++
++#[path = "ceiling_qualification/fixture.rs"]
++mod ceiling_qualification;
+diff --git a/crates/watchdog-marmot-worker/worker/wrangler.ceiling-baseline.toml b/crates/watchdog-marmot-worker/worker/wrangler.ceiling-baseline.toml
+new file mode 100644
+--- /dev/null
++++ b/crates/watchdog-marmot-worker/worker/wrangler.ceiling-baseline.toml
+@@ -0,0 +1,22 @@
++name = "marmot-sender-probe"
++main = "ceiling-qualification/baseline/worker/shim.mjs"
++compatibility_date = "2026-11-26"
++workers_dev = false
++
++[observability]
++enabled = true
++
++[observability.traces]
++enabled = true
++
++[vars]
++MARMOT_ALLOW_LOOPBACK = "0"
++
++[durable_objects]
++bindings = [
++  { name = "MARMOT_SENDER", class_name = "MarmotSender" }
++]
++
++[[migrations]]
++tag = "v1"
++new_sqlite_classes = ["MarmotSender"]
+diff --git a/crates/watchdog-marmot-worker/interop/tests/ceiling_qualification/fixture.rs b/crates/watchdog-marmot-worker/interop/tests/ceiling_qualification/fixture.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/watchdog-marmot-worker/interop/tests/ceiling_qualification/fixture.rs
+@@ -0,0 +1,725 @@
++use super::*;
++use std::collections::BTreeMap;
++
++use cgka_traits::GroupId;
++use marmot_worker_runtime::{
++    clock, stamp_tombstone, verify_tombstone, HistoryManifest, OperationTombstone, ServerRelays,
++    Session,
++};
++use sha2::Sha256;
++
++mod report;
++
++const CAP: usize = 2_000_000;
++const MIN_SEED: usize = 1_970_000;
++const KEY_HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
++
++#[derive(Default)]
++struct History {
++    manifest: HistoryManifest,
++    records: BTreeMap<String, OperationTombstone>,
++    buckets: BTreeMap<u8, BTreeMap<String, String>>,
++}
++
++impl History {
++    fn commit(&mut self, session: &Session, key: &[u8; 32]) {
++        let revision = session.storage().bump_revision().expect("fixture revision");
++        self.manifest.revision = revision;
++        self.manifest.writer = format!("{revision:032x}");
++        for stone in session
++            .storage()
++            .take_pending_tombstones()
++            .expect("retirements")
++        {
++            let stone = stamp_tombstone(
++                stone,
++                key,
++                SENDER,
++                &session.public_key_hex(),
++                revision,
++                &self.manifest.writer,
++            )
++            .expect("stamp retirement");
++            let id = stone.alert_id.clone();
++            let bucket = Sha256::digest(id.as_bytes())[0];
++            let encoded = serde_json::to_vec(&stone).expect("tombstone");
++            let entries = self.buckets.entry(bucket).or_default();
++            assert!(entries
++                .insert(id.clone(), hex::encode(Sha256::digest(&encoded)))
++                .is_none());
++            assert!(self.records.insert(id, stone).is_none());
++            let bytes = serde_json::to_vec(entries).expect("bucket");
++            self.manifest
++                .buckets
++                .insert(bucket, hex::encode(Sha256::digest(bytes)));
++        }
++        session
++            .storage()
++            .set_history_manifest(self.manifest.clone())
++            .expect("manifest");
++    }
++}
++
++struct Backlog {
++    session: Session,
++    recipient: OfficialRecipient,
++    group: GroupId,
++    history: History,
++    pending: Vec<String>,
++    sealed: Vec<u8>,
++    logical_exchanges: usize,
++    report_now: u64,
++}
++
++fn synthetic_text(sequence: usize, limit: usize) -> String {
++    let mut text = format!("Fixture alert {sequence:06} ");
++    let mut block = 0;
++    while text.len() < limit {
++        text.push_str(&hex::encode(Sha256::digest(format!(
++            "synthetic-message/{sequence}/{block}"
++        ))));
++        block += 1;
++    }
++    text.truncate(limit);
++    text
++}
++
++async fn backlog(key: &[u8; 32], relay: &str) -> Backlog {
++    let session = Session::generate().expect("new sender");
++    let recipient = OfficialRecipient::generate().expect("new peer");
++    session
++        .configure(SENDER, &recipient.public_key_hex(), &[relay.into()], false)
++        .expect("bind");
++    let mut package = recipient.fresh_key_package().await.expect("package");
++    package.source = Some(KeyPackageSource {
++        event_id: MessageId::new(vec![55; 32]),
++    });
++    let (group, welcome) = session
++        .create_group(
++            "seed-welcome",
++            "synthetic backlog",
++            vec![package],
++            vec![relay.into()],
++        )
++        .await
++        .expect("group");
++    assert_eq!(
++        recipient
++            .join_welcome(welcome[0].clone())
++            .await
++            .expect("join"),
++        group
++    );
++    session
++        .note_publication("seed-welcome", true)
++        .await
++        .expect("welcome accepted");
++    session
++        .storage()
++        .enable_incremental_history()
++        .expect("history");
++    let mut history = History::default();
++    history.commit(&session, key);
++    let mut pending = Vec::new();
++
++    for epoch in 1..=8 {
++        let before = session.epoch(&group).expect("epoch");
++        let body = synthetic_text(epoch, 420);
++        let id = format!("prior-chat-{epoch}");
++        session
++            .storage()
++            .consult_history(&id, None)
++            .expect("new operation");
++        let event = session
++            .send_chat(&id, &group, &body)
++            .await
++            .expect("send in previous epoch");
++        assert_eq!(
++            recipient.ingest(event).await.expect("peer receives"),
++            vec![body.clone()]
++        );
++        session
++            .note_publication(&id, true)
++            .await
++            .expect("acceptance");
++        session
++            .note_push(&id, "not_required", None)
++            .expect("terminal");
++        assert_eq!(
++            session
++                .ingest(recipient.send_chat(&group, &body).await.expect("reply"))
++                .await
++                .expect("reply received"),
++            vec![body]
++        );
++        let id = format!("update-{epoch}");
++        session
++            .storage()
++            .consult_history(&id, None)
++            .expect("new update");
++        let (commit, _) = session
++            .self_update(&id, &group)
++            .await
++            .expect("stage update");
++        session.confirm(&id).await.expect("confirm update");
++        recipient.ingest(commit).await.expect("peer commit");
++        recipient.settle(&group).await.expect("peer settles");
++        assert!(session.epoch(&group).expect("advanced epoch") > before);
++        assert_eq!(
++            session.epoch(&group).unwrap(),
++            recipient.epoch(&group).unwrap()
++        );
++        history.commit(&session, key);
++    }
++
++    let report_now = clock::unix_ms();
++    let hour = inbox_ttl();
++    let directories = [
++        (hour + 20_000, false),
++        (hour, true),
++        (hour - 1, false),
++        (10, true),
++        (hour + 20_000, false),
++        (10, false),
++    ]
++    .into_iter()
++    .enumerate()
++    .map(|(index, (age, negative))| ServerRelays {
++        server_pubkey_hex: hex::encode(Sha256::digest(format!(
++            "synthetic-directory-{}",
++            index.min(4)
++        ))),
++        relays: if negative {
++            vec![]
++        } else {
++            vec![relay.to_owned()]
++        },
++        observed_at_ms: report_now - age,
++        negative,
++    })
++    .collect();
++    session
++        .storage()
++        .put_server_relays(directories)
++        .expect("synthetic cache");
++
++    let id = "aged-push";
++    session
++        .storage()
++        .consult_history(id, None)
++        .expect("new push operation");
++    let event = session
++        .send_chat(id, &group, "fixture message with a pending wake")
++        .await
++        .expect("send");
++    assert_eq!(
++        recipient.ingest(event).await.expect("peer receives").len(),
++        1
++    );
++    session.note_publication(id, true).await.expect("accepted");
++    session
++        .stage_push(id, b"synthetic pending push payload")
++        .expect("stage");
++    let mut aged = session
++        .storage()
++        .publication(id)
++        .expect("journal")
++        .expect("push");
++    aged.started_at_ms = report_now - 900_001;
++    session
++        .storage()
++        .put_publication(aged)
++        .expect("set synthetic fixture age");
++
++    let mut staged = false;
++    let mut sample_each_exchange = false;
++    for i in 1..=2000 {
++        let text = synthetic_text(i + 100, 500);
++        if i % 2 == 0 {
++            let id = format!("backlog-{i:04}");
++            session
++                .storage()
++                .consult_history(&id, None)
++                .expect("new alert");
++            let event = session
++                .send_chat(&id, &group, &text)
++                .await
++                .expect("stage alert");
++            if pending.len() < 32 && staged {
++                pending.push(id);
++            } else {
++                assert_eq!(
++                    recipient.ingest(event).await.expect("peer receives"),
++                    vec![text]
++                );
++                session.note_publication(&id, true).await.expect("ack");
++                session
++                    .note_push(&id, "not_required", None)
++                    .expect("terminal push");
++            }
++        } else {
++            let reply = recipient.send_chat(&group, &text).await.expect("peer send");
++            assert_eq!(
++                session.ingest(reply).await.expect("sender receives"),
++                vec![text]
++            );
++        }
++        history.commit(&session, key);
++        if i % 10 == 0 || sample_each_exchange {
++            let sealed = session.seal(key, SENDER).expect("fixture plain bound");
++            staged |= sealed.len() >= 1_750_000;
++            sample_each_exchange |= sealed.len() >= 1_925_000;
++            if sealed.len() >= MIN_SEED {
++                assert!(
++                    sealed.len() < CAP - 15_000,
++                    "seed overshot, {}",
++                    sealed.len()
++                );
++                assert!(pending.len() >= 20, "expected a real pending queue");
++                eprintln!(
++                    "BACKLOG exchanges={i} bytes={} pending={}",
++                    sealed.len(),
++                    pending.len()
++                );
++                return Backlog {
++                    session,
++                    recipient,
++                    group,
++                    history,
++                    pending,
++                    sealed,
++                    logical_exchanges: i,
++                    report_now,
++                };
++            }
++        }
++    }
++    panic!("failed to reach target");
++}
++
++fn inbox_ttl() -> u64 {
++    marmot_worker_runtime::inbox::CACHE_TTL_MS
++}
++
++fn seed(persist: &Path, backlog: &Backlog) {
++    let encoded = base64::engine::general_purpose::STANDARD.encode(&backlog.sealed);
++    let data = json!({
++        "revision": backlog.history.manifest.revision,
++        "writer": backlog.history.manifest.writer,
++        "account": backlog.session.public_key_hex(),
++        "floors": {hex::encode(backlog.group.as_slice()): backlog.session.storage().epoch_floor(&backlog.group).unwrap()},
++        "sealed": encoded,
++        "records": backlog.history.records.iter().map(|(id, row)| (id,serde_json::to_string(row).unwrap())).collect::<BTreeMap<_,_>>(),
++        "buckets": backlog.history.buckets.iter().map(|(bucket,entries)| (bucket,serde_json::to_string(entries).unwrap())).collect::<BTreeMap<_,_>>(),
++    });
++    let fixture = persist.join("synthetic-seed.json");
++    fs::write(
++        &fixture,
++        serde_json::to_vec(&data).expect("seed serialization"),
++    )
++    .expect("seed file");
++    let script = r#"
++import base64, json, pathlib, sqlite3, sys
++root = pathlib.Path(sys.argv[1])
++seed = json.loads((root / 'synthetic-seed.json').read_text())
++for path in (root / 'v3' / 'do').rglob('*.sqlite'):
++    with sqlite3.connect(path.resolve().as_uri()+'?mode=rw', uri=True) as db:
++        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='marmot_account'").fetchone():
++            continue
++        db.execute('INSERT INTO marmot_account VALUES(?,?,?,?,?,?)',
++            ('self', seed['revision'], seed['writer'], seed['account'], json.dumps(seed['floors']), base64.b64decode(seed['sealed'])))
++        db.executemany('INSERT INTO marmot_operation VALUES(?,?)', seed['records'].items())
++        db.executemany('INSERT INTO marmot_history_bucket VALUES(?,?)', seed['buckets'].items())
++        break
++else:
++    raise RuntimeError('missing synthetic DO schema')
++"#;
++    assert!(Command::new("python3")
++        .args(["-c", script, persist.to_str().unwrap()])
++        .status()
++        .unwrap()
++        .success());
++    fs::remove_file(fixture).expect("remove temporary seed from isolated fixture");
++}
++
++fn read_verified_fixture(persist: &Path, key: &[u8; 32]) -> (Session, Vec<OperationTombstone>) {
++    let script = r#"
++import base64, json, pathlib, sqlite3, sys
++for path in (pathlib.Path(sys.argv[1]) / 'v3' / 'do').rglob('*.sqlite'):
++    with sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True) as db:
++        db.execute('PRAGMA query_only=ON')
++        db.execute('BEGIN')
++        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='marmot_account'").fetchone():
++            continue
++        result = db.execute("SELECT revision,writer,account_hex,floors,sealed FROM marmot_account WHERE id='self'").fetchone()
++        records = db.execute('SELECT alert_id,record FROM marmot_operation ORDER BY alert_id').fetchall()
++        buckets = db.execute('SELECT bucket,entries FROM marmot_history_bucket ORDER BY bucket').fetchall()
++        print(json.dumps({'row': [*result[:-1], base64.b64encode(result[-1]).decode()], 'records': records,'buckets': buckets}))
++        break
++else:
++    raise RuntimeError('missing synthetic DO database')
++"#;
++    let result = Command::new("python3")
++        .args(["-c", script, persist.to_str().unwrap()])
++        .output()
++        .unwrap();
++    assert!(
++        result.status.success(),
++        "{}",
++        String::from_utf8_lossy(&result.stderr)
++    );
++    let export: Value =
++        serde_json::from_slice(&result.stdout).expect("local encrypted fixture rows");
++    let (revision, writer, account, floors, blob): (u64, String, String, String, String) =
++        serde_json::from_value(export["row"].clone()).expect("account metadata");
++    let sealed = base64::engine::general_purpose::STANDARD
++        .decode(blob)
++        .expect("encrypted fixture");
++    let session = Session::open(key, SENDER, &account, &sealed).expect("authenticate report input");
++    let manifest = session
++        .storage()
++        .history_manifest()
++        .unwrap()
++        .expect("committed manifest");
++    assert_eq!(manifest.revision, revision);
++    assert_eq!(manifest.writer, writer);
++    let saved_floors: BTreeMap<String, u64> = serde_json::from_str(&floors).expect("SQL floors");
++    let grouped_floors: BTreeMap<String, u64> = {
++        use cgka_traits::storage::GroupStorage;
++        session
++            .storage()
++            .list_groups()
++            .unwrap()
++            .into_iter()
++            .map(|group| {
++                (
++                    hex::encode(group.as_slice()),
++                    session.storage().epoch_floor(&group).unwrap(),
++                )
++            })
++            .collect()
++    };
++    assert_eq!(saved_floors, grouped_floors);
++    let mut committed = BTreeMap::new();
++    for (bucket, raw) in
++        serde_json::from_value::<Vec<(u8, String)>>(export["buckets"].clone()).unwrap()
++    {
++        assert_eq!(
++            manifest.buckets.get(&bucket),
++            Some(&hex::encode(Sha256::digest(raw.as_bytes())))
++        );
++        let entries: BTreeMap<String, String> = serde_json::from_str(&raw).expect("bucket entries");
++        assert!(entries.len() <= 256);
++        for (id, digest) in entries {
++            assert_eq!(Sha256::digest(id.as_bytes())[0], bucket);
++            assert!(committed.insert(id, digest).is_none());
++        }
++    }
++    assert_eq!(
++        manifest.buckets.len(),
++        export["buckets"].as_array().unwrap().len()
++    );
++    let records = serde_json::from_value::<Vec<(String, String)>>(export["records"].clone())
++        .unwrap()
++        .into_iter()
++        .map(|(id, raw)| {
++            assert_eq!(
++                committed.remove(&id),
++                Some(hex::encode(Sha256::digest(raw.as_bytes())))
++            );
++            let row: OperationTombstone = serde_json::from_str(&raw).expect("tombstone");
++            assert_eq!(row.alert_id, id);
++            verify_tombstone(&row, key, SENDER, &account, &manifest)
++                .expect("verify retired evidence");
++            row
++        })
++        .collect();
++    assert!(committed.is_empty());
++    (session, records)
++}
++
++fn sql_identity(persist: &Path) -> String {
++    let script = r#"
++import hashlib, json, pathlib, sqlite3, sys
++for path in (pathlib.Path(sys.argv[1]) / 'v3' / 'do').rglob('*.sqlite'):
++    with sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True) as db:
++        db.execute('PRAGMA query_only=ON')
++        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='marmot_account'").fetchone():
++            continue
++        row = db.execute("SELECT revision,writer,account_hex,floors,sealed FROM marmot_account WHERE id='self'").fetchone()
++        operations = db.execute('SELECT * FROM marmot_operation ORDER BY alert_id').fetchall()
++        buckets = db.execute('SELECT * FROM marmot_history_bucket ORDER BY bucket').fetchall()
++        print(hashlib.sha256(json.dumps([row[:-1], list(row[-1]), operations, buckets]).encode()).hexdigest())
++        break
++else:
++    raise RuntimeError('missing synthetic DO database')
++"#;
++    let result = Command::new("python3")
++        .args(["-c", script, persist.to_str().unwrap()])
++        .output()
++        .unwrap();
++    assert!(
++        result.status.success(),
++        "{}",
++        String::from_utf8_lossy(&result.stderr)
++    );
++    String::from_utf8(result.stdout).unwrap()
++}
++
++fn step(name: &str, body: Value, expected: u16) -> Value {
++    let started = Instant::now();
++    let (status, result) = post_status(body);
++    eprintln!(
++        "STEP {name} status={status} wall_ms={}",
++        started.elapsed().as_millis()
++    );
++    assert_eq!(status, expected, "{name}: {result}");
++    if expected >= 400 {
++        assert!(
++            result.contains("sealed account capacity exhausted"),
++            "{name}: {result}"
++        );
++        return Value::Null;
++    }
++    serde_json::from_str(&result).expect("local response")
++}
++
++fn capacity(name: &str) -> Value {
++    let cap = step(name, json!({"op":"readiness"}), 200)["storageCapacity"].clone();
++    eprintln!("CAPACITY {name} {cap}");
++    cap
++}
++
++fn terminate(process: &mut Child) {
++    stop_child(process);
++    assert!(port_closed(standalone_port()));
++}
++
++#[tokio::test]
++#[ignore = "synthetic backlog requires the original and modified Worker bundles"]
++async fn synthetic_backlog_qualifies_two_megabytes_and_reports_expiry() {
++    let _standalone = choose_standalone_port();
++    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
++    let tmp = TestDirectory::new();
++    let persist = tmp.0.join("state");
++    fs::create_dir_all(&persist).expect("isolated persisted workerd");
++    write_dev_vars(&worker_dir);
++    let mut relay = start_relay(&worker_dir);
++    let _relay_guard = KillProcess(relay.child.id());
++    let key: [u8; 32] = hex::decode(KEY_HEX).unwrap().try_into().unwrap();
++    let backlog = backlog(&key, &relay.url).await;
++    assert!(backlog.logical_exchanges > 200);
++    let old_account = backlog.session.public_key_hex();
++    let epoch = backlog.session.epoch(&backlog.group).unwrap();
++    let group = hex::encode(backlog.group.as_slice());
++    let old_operation = backlog.history.records.keys().next().unwrap();
++    assert!(backlog.history.records.len() > 100);
++
++    let mut workerd = start_workerd_config(&worker_dir, &persist, "wrangler.ceiling-baseline.toml");
++    let _boot_guard = KillProcess(workerd.id());
++    assert_eq!(post(json!({"op":"status"}))["ready"], false);
++    terminate(&mut workerd);
++    seed(&persist, &backlog);
++    let identity_before = sql_identity(&persist);
++    let (restored, records) = read_verified_fixture(&persist, &key);
++    let before = serde_json::to_vec(&restored.storage().to_document().unwrap()).unwrap();
++    let eligibility = report::scan(&restored, &records, backlog.report_now);
++    let after = serde_json::to_vec(&restored.storage().to_document().unwrap()).unwrap();
++    assert!(
++        before == after,
++        "read-only report mutated the opened document"
++    );
++    assert_eq!(
++        sql_identity(&persist),
++        identity_before,
++        "report mutated the isolated database"
++    );
++    assert_eq!(eligibility.expired_inbox.records, 2);
++    assert_eq!(eligibility.fresh_or_ambiguous_inbox.records, 4);
++    assert_eq!(
++        eligibility
++            .overdue_push_envelope_expire_through_worker
++            .records,
++        1
++    );
++    assert!(eligibility.terminal_chat_retire_through_journal.records > 0);
++    assert_eq!(
++        eligibility
++            .exact_primary_welcome_duplicate_convert_only
++            .records,
++        1
++    );
++    assert!(!eligibility.old_mdk_records_retain_by_state.is_empty());
++    eprintln!(
++        "ELIGIBILITY {}",
++        serde_json::to_string(&eligibility).unwrap()
++    );
++
++    let ordinary_text = synthetic_text(5001, 600);
++    let canary = json!({"op":"send","operationId":"capacity-canary","groupIdHex":group,"text":ordinary_text,"publish":true});
++    let mut workerd = start_workerd_config(&worker_dir, &persist, "wrangler.ceiling-baseline.toml");
++    let _baseline_guard = KillProcess(workerd.id());
++    assert_eq!(
++        capacity("baseline_open")["sealedSnapshotBytes"]["limit"],
++        1_500_000
++    );
++    step("baseline_rejects_write", canary.clone(), 400);
++    terminate(&mut workerd);
++    assert_eq!(sql_identity(&persist), identity_before);
++
++    let mut workerd = start_workerd(&worker_dir, &persist);
++    let _raised_guard = KillProcess(workerd.id());
++    let cap = capacity("raised_open");
++    assert_eq!(cap["sealedSnapshotBytes"]["limit"], CAP);
++    assert_eq!(cap["sealedSnapshotBytes"]["used"], backlog.sealed.len());
++    let verified = step(
++        "retired_lookup",
++        json!({"op":"inspect_operation","operationId":old_operation}),
++        200,
++    );
++    assert_eq!(verified["admission"], "admitted");
++    let sent = step("send_and_real_relay_ack", canary.clone(), 200);
++    assert_eq!(sent["messagePhase"], "relay_accepted");
++    let sent_message: TransportMessage =
++        serde_json::from_value(sent["message"].clone()).expect("fixture wire");
++    assert_eq!(
++        backlog
++            .recipient
++            .ingest(sent_message.clone())
++            .await
++            .expect("official peer decrypts"),
++        vec![ordinary_text]
++    );
++    let found = query_relay(
++        &worker_dir,
++        &relay.url,
++        &json!({"ids":[sent["messageEventId"]]}),
++    );
++    assert_eq!(found.len(), 1);
++
++    let server_key = Keys::new(SecretKey::from_slice(&[9u8; 32]).expect("test server"));
++    let server_hex = hex::encode(server_key.public_key().to_bytes());
++    let token = b"fixture-capacity-test-token";
++    let encrypted =
++        push::encrypt_token(Platform::Fcm, token, &server_hex).expect("test push token");
++    let mut wake = token_record(
++        &group,
++        &backlog.recipient.public_key_hex(),
++        backlog
++            .recipient
++            .own_leaf(&backlog.group)
++            .expect("peer leaf"),
++        &server_hex,
++        &relay.url,
++        token,
++        &encrypted,
++    );
++    wake.owner_sig =
++        push::sign_owner_proof(backlog.recipient.keys(), &wake, false).expect("owner proof");
++    publish_gossip(
++        &worker_dir,
++        &relay.url,
++        &persist,
++        &backlog.recipient,
++        &backlog.group,
++        447,
++        &json!({"v":"marmot-push-v1","tokens":[gossip_entry(&wake)]}).to_string(),
++    )
++    .await;
++    let incoming = "fixture sync after send";
++    let reply = backlog
++        .recipient
++        .send_chat(&backlog.group, incoming)
++        .await
++        .expect("new peer reply");
++    publish_value(
++        &worker_dir,
++        &relay.url,
++        &persist,
++        &nostr_event(&serde_json::to_value(reply).unwrap()),
++    );
++    let synced = step(
++        "sync_relay_page",
++        json!({"op":"sync","relays":[relay.url]}),
++        200,
++    );
++    assert_eq!(synced["ok"], true);
++    assert!(synced["chats"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .any(|text| text == incoming));
++    let ready = step("push_token_ready", json!({"op":"readiness"}), 200);
++    assert_eq!(ready["recipientTokenCount"], 1);
++    let pushed = step(
++        "deliver_and_push",
++        json!({"op":"deliver","operationId":"capacity-push","text":"fixture delivery with wake","publish":true}),
++        200,
++    );
++    assert_eq!(pushed["messagePhase"], "relay_accepted");
++    assert_eq!(pushed["pushPhase"], "relay_accepted");
++    assert_eq!(gift_wraps(&worker_dir, &relay.url).len(), 1);
++    let expired = step(
++        "aged_push_expired_by_normal_lifecycle",
++        json!({"op":"inspect_operation","operationId":"aged-push"}),
++        200,
++    );
++    assert_eq!(expired["messagePhase"], "relay_accepted");
++    assert_eq!(expired["pushPhase"], "expired");
++    let before_rejection = capacity("after_send_sync_push");
++    assert!(
++        before_rejection["sealedSnapshotBytes"]["used"]
++            .as_u64()
++            .unwrap()
++            < CAP as u64
++    );
++    terminate(&mut workerd);
++    let latest = sql_identity(&persist);
++
++    let mut workerd = start_workerd(&worker_dir, &persist);
++    let _over_guard = KillProcess(workerd.id());
++    let excessive = json!({"op":"send","operationId":"capacity-rejected","groupIdHex":group,"text":synthetic_text(6001,16384),"publish":true});
++    let before_relay = relay_stats(&relay.http);
++    step("oversized_transaction", excessive, 400);
++    assert_eq!(
++        relay_stats(&relay.http),
++        before_relay,
++        "oversize attempt reached the relay"
++    );
++    let absent = step(
++        "rejected_operation_absent",
++        json!({"op":"inspect_operation","operationId":"capacity-rejected"}),
++        200,
++    );
++    assert_eq!(absent["admission"], "absent");
++    assert_eq!(capacity("unchanged_after_reject"), before_rejection);
++    terminate(&mut workerd);
++    assert_eq!(
++        sql_identity(&persist),
++        latest,
++        "capacity error changed committed account or index"
++    );
++
++    let mut workerd = start_workerd(&worker_dir, &persist);
++    let _restart_guard = KillProcess(workerd.id());
++    let replay = step("cold_restart_exact_retry", canary, 200);
++    let replay_message: TransportMessage =
++        serde_json::from_value(replay["message"].clone()).unwrap();
++    assert_eq!(replay_message, sent_message);
++    assert_eq!(replay["messagePhase"], "relay_accepted");
++    let old_pending = &backlog.pending[0];
++    let resumed = step(
++        "ack_pre_restart_pending",
++        json!({"op":"ack","operationId":old_pending,"accepted":true}),
++        200,
++    );
++    assert_eq!(resumed["messagePhase"], "relay_accepted");
++    let stable = step("identity_after_restart", json!({"op":"status"}), 200);
++    assert_eq!(stable["pubkey"], old_account);
++    assert_eq!(stable["groups"], 1);
++    assert_eq!(backlog.recipient.epoch(&backlog.group).unwrap(), epoch);
++    let final_cap = capacity("final");
++    assert!(final_cap["sealedSnapshotBytes"]["used"].as_u64().unwrap() < CAP as u64);
++    terminate(&mut workerd);
++    stop_child(&mut relay.child);
++}
+diff --git a/crates/watchdog-marmot-worker/interop/tests/ceiling_qualification/report.rs b/crates/watchdog-marmot-worker/interop/tests/ceiling_qualification/report.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/watchdog-marmot-worker/interop/tests/ceiling_qualification/report.rs
+@@ -0,0 +1,140 @@
++use std::collections::BTreeMap;
++
++use cgka_traits::storage::{GroupStorage, MessageStorage};
++use cgka_traits::EpochId;
++use marmot_worker_runtime::{inbox, OperationTombstone, Session};
++use serde::Serialize;
++
++const PAST_EPOCHS: u64 = 5; // Pinned MDK v1 app message window.
++const PUSH_AGE_MS: u64 = 900_000; // Current Worker's expiration policy.
++
++#[derive(Default, Debug, Serialize)]
++pub struct Count {
++    pub records: usize,
++    pub json_bytes: usize,
++}
++
++impl Count {
++    fn add(&mut self, value: &impl Serialize) {
++        self.records += 1;
++        self.json_bytes += serde_json::to_vec(value).expect("record encoding").len();
++    }
++}
++
++#[derive(Default, Debug, Serialize)]
++pub struct Eligibility {
++    pub expired_inbox: Count,
++    pub fresh_or_ambiguous_inbox: Count,
++    pub terminal_chat_retire_through_journal: Count,
++    pub overdue_push_envelope_expire_through_worker: Count,
++    pub journal_retain: Count,
++    pub exact_primary_welcome_duplicate_convert_only: Count,
++    pub old_mdk_records_retain_by_state: BTreeMap<String, Count>,
++    pub recent_or_current_mdk_retain: Count,
++    pub retired_operation_evidence_retain: Count,
++    pub protected_state_records: BTreeMap<String, Count>,
++}
++
++/// Inspect the active account and verified SQLite operation rows. Return counts
++/// and serialized sizes only. No transaction, data mutation, or expiry call.
++pub fn scan(session: &Session, retired: &[OperationTombstone], now_ms: u64) -> Eligibility {
++    let store = session.storage();
++    let mut report = Eligibility::default();
++    let snapshot =
++        serde_json::to_value(store.to_document().expect("snapshot boundary")).expect("inventory");
++    let directories = store.server_relays().expect("directory");
++    let mut cache_slots = BTreeMap::<&str, usize>::new();
++    for row in &directories {
++        *cache_slots.entry(&row.server_pubkey_hex).or_default() += 1;
++    }
++    for row in &directories {
++        let target = if cache_slots[row.server_pubkey_hex.as_str()] == 1
++            && !inbox::cache_fresh(row.observed_at_ms, now_ms)
++        {
++            &mut report.expired_inbox
++        } else {
++            &mut report.fresh_or_ambiguous_inbox
++        };
++        target.add(row);
++    }
++    for saved in snapshot["state"]["journal"]
++        .as_array()
++        .expect("publication journal")
++    {
++        let operation = saved["alert_id"].as_str().expect("operation ID");
++        let row = store
++            .publication(operation)
++            .expect("journal lookup")
++            .expect("publication");
++
++        if row.operation_kind == "chat" && row.settled() {
++            report.terminal_chat_retire_through_journal.add(&row);
++        } else {
++            report.journal_retain.add(&row);
++        }
++        if row.operation_kind == "chat"
++            && row.message_phase == "relay_accepted"
++            && !row.settled()
++            && now_ms.saturating_sub(row.started_at_ms) >= PUSH_AGE_MS
++        {
++            if let Some(envelope) = &row.push_trigger {
++                report
++                    .overdue_push_envelope_expire_through_worker
++                    .add(envelope);
++            }
++        }
++        if row.operation_kind == "welcome" && row.welcomes.first() == Some(&row.message) {
++            report
++                .exact_primary_welcome_duplicate_convert_only
++                .add(&row.message);
++        }
++    }
++    assert_eq!(
++        report.terminal_chat_retire_through_journal.records + report.journal_retain.records,
++        store.journal_len().expect("complete journal inventory")
++    );
++    for group in store.list_groups().expect("group inventory") {
++        let head = store.get_group(&group).expect("group").epoch.0;
++        for row in store.list_messages(&group, EpochId(0)).expect("messages") {
++            if row.epoch.0 < head.saturating_sub(PAST_EPOCHS) {
++                report
++                    .old_mdk_records_retain_by_state
++                    .entry(format!("{:?}", row.state))
++                    .or_default()
++                    .add(&row);
++            } else {
++                report.recent_or_current_mdk_retain.add(&row);
++            }
++        }
++    }
++    for row in retired {
++        report.retired_operation_evidence_retain.add(row);
++    }
++    for name in [
++        "ingress",
++        "processed",
++        "mls",
++        "snapshots",
++        "checkpoints",
++        "floors",
++        "wakes",
++        "observed_leaves",
++        "sync_cursors",
++        "pending_events",
++        "welcomes",
++        "queued",
++        "own_commits",
++        "obligations",
++        "evolutions",
++        "transport_fanouts",
++    ] {
++        let count = report
++            .protected_state_records
++            .entry(name.to_owned())
++            .or_default();
++        for row in snapshot["state"][name].as_array().expect("array field") {
++            count.add(row);
++        }
++    }
++    report
++}

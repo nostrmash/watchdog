@@ -46,7 +46,7 @@ use openmls_traits::storage::CURRENT_VERSION;
 use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
 use zeroize::Zeroizing;
 
-pub use persist::{Document, MAX_DOCUMENT_BYTES, PersistError, SealBinding, open_sealed, open_sealed_with_size, seal};
+pub use persist::{Document, RecordCipher, RecordScope, MAX_DOCUMENT_BYTES, PersistError, SealBinding, open_sealed, open_sealed_with_size, seal, split_sealed, verify_split_protocol};
 
 use state::{
     Forgotten, GroupImage, SnapKey, State, export_mls, import_mls, is_key_package_storage_key,
@@ -96,6 +96,30 @@ impl CapacityReading {
 
     pub fn approaching_limit(self) -> bool {
         self.used.saturating_mul(5) >= self.limit.saturating_mul(4)
+    }
+}
+
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicationDebt {
+    pub unresolved_bytes: usize,
+    pub oldest_unresolved_age_ms: Option<u64>,
+    pub welcome_operations: usize,
+    pub welcome_records: usize,
+    pub welcome_operation_bytes: usize,
+}
+
+#[derive(Default)]
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -174,6 +198,37 @@ impl MemoryMdkStorage {
         ])
     }
 
+    /// Sample only the bounded active journal. Count the uncompressed JSON
+    /// row encoding without retaining or returning any serialized material.
+    pub fn publication_debt(&self, now_ms: u64) -> StorageResult<PublicationDebt> {
+        let bag = self.lock()?;
+        let mut result = PublicationDebt::default();
+        for row in &bag.state.journal {
+            let unresolved = !row.settled();
+            let welcome = row.operation_kind == "welcome";
+            if !unresolved && !welcome {
+                continue;
+            }
+            let mut size = ByteCount::default();
+            serde_json::to_writer(&mut size, row)
+                .map_err(|_| StorageError::Backend("publication size sampling failed".into()))?;
+            if unresolved {
+                result.unresolved_bytes += size.0;
+                if row.started_at_ms != 0 {
+                    result.oldest_unresolved_age_ms = result.oldest_unresolved_age_ms.max(
+                        Some(now_ms.saturating_sub(row.started_at_ms)),
+                    );
+                }
+            }
+            if welcome {
+                result.welcome_operations += 1;
+                result.welcome_records += row.welcomes.len().max(1);
+                result.welcome_operation_bytes += size.0;
+            }
+        }
+        Ok(result)
+    }
+
     pub fn account_secret(&self) -> Option<[u8; 32]> {
         self.lock().ok().and_then(|bag| {
             bag.state.account_secret.as_ref().and_then(|secret| {
@@ -201,11 +256,25 @@ impl MemoryMdkStorage {
         Ok(self.lock()?.state.revision)
     }
 
+    pub fn revision_after(&self, floor: u64) -> StorageResult<u64> {
+        self.mutate(|state| {
+            if state.revision <= floor {
+                state.revision = floor.checked_add(1)
+                    .ok_or_else(|| StorageError::Backend("account revision exhausted".into()))?;
+            }
+            Ok(state.revision)
+        })
+    }
+
     pub fn bump_revision(&self) -> StorageResult<u64> {
         self.mutate(|state| {
             state.revision = state.revision.saturating_add(1);
             Ok(state.revision)
         })
+    }
+
+    pub fn publications(&self) -> StorageResult<Vec<PreparedPublication>> {
+        Ok(self.lock()?.state.journal.clone())
     }
 
     pub fn journal_len(&self) -> StorageResult<usize> {

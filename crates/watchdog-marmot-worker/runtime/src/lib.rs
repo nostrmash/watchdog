@@ -13,7 +13,7 @@ pub mod publication;
 pub mod push;
 
 pub use mdk_do_storage::{
-    CapacityReading, HistoryManifest, MAX_DOCUMENT_BYTES,
+    CapacityReading, HistoryManifest, MAX_DOCUMENT_BYTES, PreparedPublication, RecordCipher, RecordScope, SealBinding, split_sealed, verify_split_protocol,
     verify_tombstone, stamp_tombstone, ConversationMigration, OperationTombstone, ServerRelays, StoredWake,
 };
 pub use watchdog_core::marmot_conversation::{ConversationConfig, MarmotConversationMode};
@@ -39,7 +39,7 @@ use cgka_traits::{
 use k256::schnorr::SigningKey;
 use k256::schnorr::signature::hazmat::PrehashSigner;
 use mdk_do_storage::{
-    AccountBinding, MemoryMdkStorage, PersistError, PreparedPublication, PublicationRecord, SealBinding,
+    AccountBinding, MemoryMdkStorage, PersistError, PublicationRecord,
 };
 use nostr::key::{Keys, SecretKey};
 use sha2::{Digest, Sha256};
@@ -125,6 +125,24 @@ impl Session {
             sealed,
         )
         .map_err(persist)?;
+        Self::open_document(document, plain_bytes, account_hex)
+    }
+
+    pub fn open_publications(
+        storage_key: &[u8; 32], project_id: &str, account_hex: &str, sealed: &[u8],
+        journal: Vec<PreparedPublication>,
+    ) -> Result<Self, SessionError> {
+        let (mut document, plain_bytes) = mdk_do_storage::open_sealed_with_size(
+            storage_key, SealBinding { project_id, account_hex }, sealed,
+        ).map_err(persist)?;
+        if !document.take_publications().is_empty() {
+            return Err(SessionError::Storage("granular protocol snapshot contains publications".into()));
+        }
+        document.set_publications(journal);
+        Self::open_document(document, plain_bytes, account_hex)
+    }
+
+    fn open_document(document: mdk_do_storage::Document, plain_bytes: usize, account_hex: &str) -> Result<Self, SessionError> {
         let storage = MemoryMdkStorage::from_document(document).map_err(persist)?;
         let secret = storage
             .account_secret()
@@ -152,6 +170,15 @@ impl Session {
             &document,
         )
         .map_err(persist)
+    }
+
+    pub fn seal_protocol(&self, storage_key: &[u8; 32], project_id: &str) -> Result<(Vec<u8>, Vec<PreparedPublication>), SessionError> {
+        let mut document = self.storage.to_document().map_err(persist)?;
+        let journal = document.take_publications();
+        let sealed = mdk_do_storage::seal(
+            storage_key, SealBinding { project_id, account_hex: &self.public_key_hex() }, &document,
+        ).map_err(persist)?;
+        Ok((sealed, journal))
     }
 
     /// Observers queued by MDK. Run them only after the Durable Object
@@ -1046,95 +1073,11 @@ impl Session {
         let Some(mut existing) = self.storage.publication(operation_id).map_err(map_storage)? else {
             return Err(SessionError::MissingPublication(operation_id.to_owned()));
         };
-        if !event_matches_publication(&existing, event_id) {
-            return Err(SessionError::Engine(
-                "acknowledgement does not match the prepared event".into(),
-            ));
-        }
-        if existing
-            .publications
-            .iter()
-            .any(|record| record.event_id == event_id && record.phase == "relay_accepted")
-        {
+        let Some(confirm) = apply_message_receipt(&mut existing, outcome, event_id, destination, attempt_id, reason)? else {
             return Ok(());
-        }
-        let now = clock::unix_ms();
-        let reason = match reason {
-            "publication_timeout" => "publication_timeout",
-            "relay_disconnected" => "relay_disconnected",
-            "relay_rejected" => "relay_rejected",
-            _ => "",
         };
-        if let Some(record) = existing
-            .publications
-            .iter_mut()
-            .find(|record| record.attempt_id == attempt_id)
-        {
-            if record.phase == outcome {
-                return Ok(());
-            }
-            record.phase = outcome.to_owned();
-            record.destination = destination.to_owned();
-            record.reason = reason.to_owned();
-            record.finished_at_ms = now;
-        } else {
-            existing.publications.push(PublicationRecord {
-                attempt_id: attempt_id.to_owned(),
-                event_id: event_id.to_owned(),
-                role: existing.operation_kind.clone(),
-                destination: destination.to_owned(),
-                phase: outcome.to_owned(),
-                server: String::new(),
-                reason: reason.to_owned(),
-                started_at_ms: now,
-                finished_at_ms: now,
-            });
-        }
-        let welcome_ids = existing
-            .welcomes
-            .iter()
-            .filter_map(transport_event_id)
-            .collect::<Vec<_>>();
-        if existing.operation_kind == "welcome" && !welcome_ids.is_empty() {
-            let all_accepted = welcome_ids.iter().all(|id| {
-                existing
-                    .publications
-                    .iter()
-                    .any(|record| record.event_id == *id && record.phase == "relay_accepted")
-            });
-            if all_accepted && existing.message_phase != "relay_accepted" {
-                existing.message_phase = "relay_accepted".into();
-                existing.message_reconcile_attempts =
-                    existing.message_reconcile_attempts.saturating_add(1);
-            } else if outcome == "completion_unknown" && existing.message_phase != "relay_accepted" {
-                existing.message_phase = "completion_unknown".into();
-                existing.unknown_attempts = existing.unknown_attempts.saturating_add(1);
-            } else if outcome == "rejected" && existing.message_phase != "relay_accepted" {
-                existing.message_phase = "rejected".into();
-            }
-        } else if existing.message_phase != "relay_accepted" {
-            match outcome {
-                "relay_accepted" => {
-                    existing.message_phase = "relay_accepted".into();
-                    existing.message_reconcile_attempts =
-                        existing.message_reconcile_attempts.saturating_add(1);
-                }
-                "rejected" => existing.message_phase = "rejected".into(),
-                "completion_unknown" => {
-                    existing.message_phase = "completion_unknown".into();
-                    existing.unknown_attempts = existing.unknown_attempts.saturating_add(1);
-                }
-                _ => {
-                    return Err(SessionError::Engine(
-                        "publication outcome is not recognized".into(),
-                    ))
-                }
-            }
-        }
-        existing.updated_at_ms = clock::unix_ms();
-        let needs_confirm = existing.needs_mdk_confirm && existing.message_phase == "relay_accepted";
         self.storage.put_publication(existing).map_err(map_storage)?;
-        if needs_confirm {
+        if confirm {
             self.confirm(operation_id).await?;
         }
         Ok(())
@@ -1153,40 +1096,14 @@ impl Session {
         let Some(mut existing) = self.storage.publication(operation_id).map_err(map_storage)? else {
             return Err(SessionError::MissingPublication(operation_id.to_owned()));
         };
-        if existing.publications.iter().any(|record| {
-            record.event_id == event_id && record.phase == "relay_accepted"
-        }) {
-            return Ok(false);
+        let result = apply_network_attempt(&mut existing, role, attempt_id, event_id, destination);
+        if result == AttemptStart::Recorded {
+            self.storage.put_publication(existing).map_err(map_storage)?;
         }
-        if existing
-            .publications
-            .iter()
-            .any(|record| record.attempt_id == attempt_id)
-        {
-            return Ok(true);
+        if result == AttemptStart::Conflict {
+            return Err(SessionError::Engine("attempt identity conflicts with the prepared event".into()));
         }
-        let now = clock::unix_ms();
-        if role == "push" {
-            existing.push_publication_attempts =
-                existing.push_publication_attempts.saturating_add(1);
-        } else {
-            existing.message_publication_attempts =
-                existing.message_publication_attempts.saturating_add(1);
-        }
-        existing.publications.push(PublicationRecord {
-            attempt_id: attempt_id.to_owned(),
-            event_id: event_id.to_owned(),
-            role: role.to_owned(),
-            destination: destination.to_owned(),
-            phase: "publication_attempted".into(),
-            server: String::new(),
-            reason: String::new(),
-            started_at_ms: now,
-            finished_at_ms: 0,
-        });
-        existing.updated_at_ms = now;
-        self.storage.put_publication(existing).map_err(map_storage)?;
-        Ok(true)
+        Ok(result != AttemptStart::Accepted)
     }
 
     pub fn record_trigger_target(
@@ -1227,82 +1144,12 @@ impl Session {
         };
         let message = existing.message.clone();
         let message_phase = existing.message_phase.clone();
-        if existing.publications.iter().any(|record| {
-            record.role == "push" && record.event_id == event_id && record.phase == "relay_accepted"
-        }) {
-            return Ok(aggregate_push(&existing.publications));
-        }
-        let now = clock::unix_ms();
-        let mut count_outcome = true;
-        if let Some(record) = existing
-            .publications
-            .iter_mut()
-            .find(|record| record.attempt_id == attempt_id)
-        {
-            if record.phase == outcome {
-                count_outcome = false;
-            } else {
-                record.phase = outcome.to_owned();
-                record.destination = destination.to_owned();
-                record.reason = reason.to_owned();
-                record.server = server.to_owned();
-                record.finished_at_ms = now;
-            }
-        } else {
-            existing.publications.push(PublicationRecord {
-                attempt_id: attempt_id.to_owned(),
-                event_id: event_id.to_owned(),
-                role: "push".into(),
-                destination: destination.to_owned(),
-                phase: outcome.to_owned(),
-                server: server.to_owned(),
-                reason: reason.to_owned(),
-                started_at_ms: now,
-                finished_at_ms: now,
-            });
-        }
-        if count_outcome && outcome == "unobservable" {
-            existing.unobservable_attempts = existing.unobservable_attempts.saturating_add(1);
-        }
-        if count_outcome && matches!(outcome, "relay_accepted" | "rejected" | "unobservable") {
-            existing.push_attempts = existing.push_attempts.saturating_add(1);
-        }
-        if let Some(bytes) = existing.push_trigger.clone() {
-            if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                if let Some(items) = value.as_array_mut() {
-                    for item in items.iter_mut() {
-                        let id = item
-                            .pointer("/event/id")
-                            .and_then(|entry| entry.as_str())
-                            .unwrap_or("");
-                        if id == event_id {
-                            if let Some(map) = item.as_object_mut() {
-                                map.insert(
-                                    "phase".into(),
-                                    serde_json::Value::String(outcome.to_owned()),
-                                );
-                            }
-                        }
-                    }
-                }
-                if let Ok(encoded) = serde_json::to_vec(&value) {
-                    existing.push_trigger = Some(encoded);
-                }
-            }
-        }
-        let phase = aggregate_push(&existing.publications);
-        existing.push_phase = phase.clone();
-        existing.push_published = phase == "relay_accepted";
-        existing.push_event_id = existing.publications.iter().find(|record|
-            record.role == "push" && record.phase == "relay_accepted"
-        ).map(|record| record.event_id.clone());
-        existing.updated_at_ms = now;
+        let (phase, changed) = apply_trigger_receipt(&mut existing, outcome, event_id, destination, attempt_id, reason, server);
+        if !changed { return Ok(phase); }
         self.storage.put_publication(existing).map_err(map_storage)?;
         let stored = self.storage.publication(operation_id).map_err(map_storage)?.unwrap();
         if stored.message != message || stored.message_phase != message_phase {
-            return Err(SessionError::Engine(
-                "push result changed the application message".into(),
-            ));
+            return Err(SessionError::Engine("push result changed the application message".into()));
         }
         Ok(phase)
     }
@@ -1505,51 +1352,8 @@ impl Session {
                 "updatedAtMs": stone.updated_at_ms,
             }));
         };
-        let error = push_error(&row);
-        let push_retryable = row.terminal_push_records().is_none();
-        let settled = row.settled();
-        let retry_after = if settled { 0 } else { 15_000 };
-        let mut body = publication_counters(&row);
-        let map = body.as_object_mut().expect("counters");
         let project_id = self.binding().map(|binding| binding.project_id).unwrap_or_default();
-        map.insert("projectId".into(), serde_json::json!(project_id));
-        map.insert("operationId".into(), serde_json::json!(operation_id));
-        map.insert("messagePhase".into(), serde_json::json!(row.message_phase));
-        map.insert("messageState".into(), serde_json::json!(row.message_phase));
-        map.insert(
-            "messageEventId".into(),
-            serde_json::json!(Self::message_id_hex(&row.message)),
-        );
-        map.insert("pushPhase".into(), serde_json::json!(row.push_phase));
-        map.insert("pushState".into(), serde_json::json!(row.push_phase));
-        map.insert("pushEventId".into(), serde_json::json!(row.push_event_id));
-        map.insert("triggers".into(), trigger_evidence(&row));
-        map.insert("targets".into(), target_evidence(&row));
-        let has_accepted_push = row.publications.iter().any(|record| record.role == "push" && record.phase == "relay_accepted");
-        let evidence = if has_accepted_push && row.push_phase != "relay_accepted" {
-            "partial_push"
-        } else if row.message_phase == "relay_accepted" {
-            "relay_acknowledgement"
-        } else {
-            "not_observed"
-        };
-        map.insert("evidence".into(), serde_json::json!(evidence));
-        map.insert("error".into(), serde_json::json!(error));
-        if let Some(failure) = publication_failure(&row) {
-            map.insert("failure".into(), serde_json::json!(failure));
-        }
-        map.insert("settled".into(), serde_json::json!(settled));
-        map.insert(
-            "disposition".into(),
-            serde_json::json!(if settled { "settled" } else { "reconcile" }),
-        );
-        map.insert("retryAfterMs".into(), serde_json::json!(retry_after));
-        map.insert("retryAtMs".into(), serde_json::json!(retry_after));
-        map.insert("reconcileAfterMs".into(), serde_json::json!(retry_after));
-        map.insert("phoneDelivery".into(), serde_json::json!(false));
-        map.insert("pushRetryable".into(), serde_json::json!(push_retryable));
-        map.insert("ok".into(), serde_json::json!(true));
-        Ok(body)
+        Ok(project_live_publication(&row, &project_id, operation_id))
     }
 
     pub async fn ensure_key_package_event(&self) -> Result<serde_json::Value, SessionError> {
@@ -1810,7 +1614,287 @@ fn unix_now() -> u64 {
     clock::unix_secs()
 }
 
-fn event_matches_publication(row: &PreparedPublication, event_id: &str) -> bool {
+pub fn project_live_publication(row: &PreparedPublication, project_id: &str, operation_id: &str) -> serde_json::Value {
+    let error = push_error(row);
+    let push_retryable = row.terminal_push_records().is_none();
+    let settled = row.settled();
+    let retry_after = if settled { 0 } else { 15_000 };
+    let mut body = publication_counters(row);
+    let map = body.as_object_mut().expect("counters");
+    map.insert("projectId".into(), serde_json::json!(project_id));
+    map.insert("operationId".into(), serde_json::json!(operation_id));
+    map.insert("messagePhase".into(), serde_json::json!(row.message_phase));
+    map.insert("messageState".into(), serde_json::json!(row.message_phase));
+    map.insert(
+        "messageEventId".into(),
+        serde_json::json!(Session::message_id_hex(&row.message)),
+    );
+    map.insert("pushPhase".into(), serde_json::json!(row.push_phase));
+    map.insert("pushState".into(), serde_json::json!(row.push_phase));
+    map.insert("pushEventId".into(), serde_json::json!(row.push_event_id));
+    map.insert("triggers".into(), trigger_evidence(row));
+    map.insert("targets".into(), target_evidence(row));
+    let has_accepted_push = row.publications.iter().any(|record| record.role == "push" && record.phase == "relay_accepted");
+    let evidence = if has_accepted_push && row.push_phase != "relay_accepted" {
+        "partial_push"
+    } else if row.message_phase == "relay_accepted" {
+        "relay_acknowledgement"
+    } else {
+        "not_observed"
+    };
+    map.insert("evidence".into(), serde_json::json!(evidence));
+    map.insert("error".into(), serde_json::json!(error));
+    if let Some(failure) = publication_failure(row) {
+        map.insert("failure".into(), serde_json::json!(failure));
+    }
+    map.insert("settled".into(), serde_json::json!(settled));
+    map.insert(
+        "disposition".into(),
+        serde_json::json!(if settled { "settled" } else { "reconcile" }),
+    );
+    map.insert("retryAfterMs".into(), serde_json::json!(retry_after));
+    map.insert("retryAtMs".into(), serde_json::json!(retry_after));
+    map.insert("reconcileAfterMs".into(), serde_json::json!(retry_after));
+    map.insert("phoneDelivery".into(), serde_json::json!(false));
+    map.insert("pushRetryable".into(), serde_json::json!(push_retryable));
+    map.insert("ok".into(), serde_json::json!(true));
+    body
+ }
+
+pub fn apply_trigger_receipt(
+    existing: &mut PreparedPublication,
+    outcome: &str,
+    event_id: &str,
+    destination: &str,
+    attempt_id: &str,
+    reason: &str,
+    server: &str,
+) -> (String, bool) {
+    if existing.publications.iter().any(|record| {
+        record.role == "push" && record.event_id == event_id && record.phase == "relay_accepted"
+    }) {
+        return (aggregate_push(&existing.publications), false);
+    }
+    let now = clock::unix_ms();
+    let mut count_outcome = true;
+    if let Some(record) = existing
+        .publications
+        .iter_mut()
+        .find(|record| record.attempt_id == attempt_id)
+    {
+        if record.phase == outcome {
+            count_outcome = false;
+        } else {
+            record.phase = outcome.to_owned();
+            record.destination = destination.to_owned();
+            record.reason = reason.to_owned();
+            record.server = server.to_owned();
+            record.finished_at_ms = now;
+        }
+    } else {
+        existing.publications.push(PublicationRecord {
+            attempt_id: attempt_id.to_owned(),
+            event_id: event_id.to_owned(),
+            role: "push".into(),
+            destination: destination.to_owned(),
+            phase: outcome.to_owned(),
+            server: server.to_owned(),
+            reason: reason.to_owned(),
+            started_at_ms: now,
+            finished_at_ms: now,
+        });
+    }
+    if count_outcome && outcome == "unobservable" {
+        existing.unobservable_attempts = existing.unobservable_attempts.saturating_add(1);
+    }
+    if count_outcome && matches!(outcome, "relay_accepted" | "rejected" | "unobservable") {
+        existing.push_attempts = existing.push_attempts.saturating_add(1);
+    }
+    if let Some(bytes) = existing.push_trigger.as_deref() {
+        if let Ok(serde_json::Value::Array(mut items)) = serde_json::from_slice(bytes) {
+            let phase = serde_json::Value::String(outcome.to_owned());
+            let mut changed = false;
+            for item in &mut items {
+                if item.pointer("/event/id").and_then(serde_json::Value::as_str) == Some(event_id) {
+                    if let Some(map) = item.as_object_mut() {
+                        if map.get("phase") != Some(&phase) {
+                            map.insert("phase".into(), phase.clone());
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                if let Ok(encoded) = serde_json::to_vec(&items) {
+                    existing.push_trigger = Some(encoded);
+                }
+            }
+        }
+    }
+    let phase = aggregate_push(&existing.publications);
+    existing.push_phase = phase.clone();
+    existing.push_published = phase == "relay_accepted";
+    existing.push_event_id = existing.publications.iter().find(|record|
+        record.role == "push" && record.phase == "relay_accepted"
+    ).map(|record| record.event_id.clone());
+    existing.updated_at_ms = now;
+    (phase, true)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AttemptStart {
+    Accepted,
+    AlreadyRecorded,
+    Recorded,
+    Conflict,
+}
+
+pub fn apply_network_attempt(
+    existing: &mut PreparedPublication,
+    role: &str,
+    attempt_id: &str,
+    event_id: &str,
+    destination: &str,
+) -> AttemptStart {
+    if existing.publications.iter().any(|record| {
+        record.event_id == event_id && record.phase == "relay_accepted"
+    }) {
+        return AttemptStart::Accepted;
+    }
+    if let Some(previous) = existing.publications.iter().find(|record| record.attempt_id == attempt_id) {
+        return if previous.event_id == event_id && previous.role == role {
+            AttemptStart::AlreadyRecorded
+        } else {
+            AttemptStart::Conflict
+        };
+    }
+    let now = clock::unix_ms();
+    if role == "push" {
+        existing.push_publication_attempts =
+            existing.push_publication_attempts.saturating_add(1);
+    } else {
+        existing.message_publication_attempts =
+            existing.message_publication_attempts.saturating_add(1);
+    }
+    existing.publications.push(PublicationRecord {
+        attempt_id: attempt_id.to_owned(),
+        event_id: event_id.to_owned(),
+        role: role.to_owned(),
+        destination: destination.to_owned(),
+        phase: "publication_attempted".into(),
+        server: String::new(),
+        reason: String::new(),
+        started_at_ms: now,
+        finished_at_ms: 0,
+    });
+    existing.updated_at_ms = now;
+    AttemptStart::Recorded
+}
+
+/// `None` represents an idempotent result. `Some(true)` requires the MDK
+/// confirmation to commit in the same unit as the updated receipt.
+pub fn apply_message_receipt(
+    existing: &mut PreparedPublication,
+    outcome: &str,
+    event_id: &str,
+    destination: &str,
+    attempt_id: &str,
+    reason: &str,
+) -> Result<Option<bool>, SessionError> {
+    if !event_matches_publication(existing, event_id) {
+        return Err(SessionError::Engine(
+            "acknowledgement does not match the prepared event".into(),
+        ));
+    }
+    if existing
+        .publications
+        .iter()
+        .any(|record| record.event_id == event_id && record.phase == "relay_accepted")
+    {
+        return Ok(None);
+    }
+    if existing.publications.iter().any(|record| record.attempt_id == attempt_id
+        && (record.event_id != event_id || record.role == "push")) {
+        return Err(SessionError::Engine("acknowledgement conflicts with the stored attempt".into()));
+    }
+    let now = clock::unix_ms();
+    let reason = match reason {
+        "publication_timeout" => "publication_timeout",
+        "relay_disconnected" => "relay_disconnected",
+        "relay_rejected" => "relay_rejected",
+        _ => "",
+    };
+    if let Some(record) = existing
+        .publications
+        .iter_mut()
+        .find(|record| record.attempt_id == attempt_id)
+    {
+        if record.phase == outcome {
+            return Ok(None);
+        }
+        record.phase = outcome.to_owned();
+        record.destination = destination.to_owned();
+        record.reason = reason.to_owned();
+        record.finished_at_ms = now;
+    } else {
+        existing.publications.push(PublicationRecord {
+            attempt_id: attempt_id.to_owned(),
+            event_id: event_id.to_owned(),
+            role: existing.operation_kind.clone(),
+            destination: destination.to_owned(),
+            phase: outcome.to_owned(),
+            server: String::new(),
+            reason: reason.to_owned(),
+            started_at_ms: now,
+            finished_at_ms: now,
+        });
+    }
+    let welcome_ids = existing
+        .welcomes
+        .iter()
+        .filter_map(transport_event_id)
+        .collect::<Vec<_>>();
+    if existing.operation_kind == "welcome" && !welcome_ids.is_empty() {
+        let all_accepted = welcome_ids.iter().all(|id| {
+            existing
+                .publications
+                .iter()
+                .any(|record| record.event_id == *id && record.phase == "relay_accepted")
+        });
+        if all_accepted && existing.message_phase != "relay_accepted" {
+            existing.message_phase = "relay_accepted".into();
+            existing.message_reconcile_attempts =
+                existing.message_reconcile_attempts.saturating_add(1);
+        } else if outcome == "completion_unknown" && existing.message_phase != "relay_accepted" {
+            existing.message_phase = "completion_unknown".into();
+            existing.unknown_attempts = existing.unknown_attempts.saturating_add(1);
+        } else if outcome == "rejected" && existing.message_phase != "relay_accepted" {
+            existing.message_phase = "rejected".into();
+        }
+    } else if existing.message_phase != "relay_accepted" {
+        match outcome {
+            "relay_accepted" => {
+                existing.message_phase = "relay_accepted".into();
+                existing.message_reconcile_attempts =
+                    existing.message_reconcile_attempts.saturating_add(1);
+            }
+            "rejected" => existing.message_phase = "rejected".into(),
+            "completion_unknown" => {
+                existing.message_phase = "completion_unknown".into();
+                existing.unknown_attempts = existing.unknown_attempts.saturating_add(1);
+            }
+            _ => {
+                return Err(SessionError::Engine(
+                    "publication outcome is not recognized".into(),
+                ))
+            }
+        }
+    }
+    existing.updated_at_ms = clock::unix_ms();
+    Ok(Some(existing.needs_mdk_confirm && existing.message_phase == "relay_accepted"))
+}
+
+pub fn event_matches_publication(row: &PreparedPublication, event_id: &str) -> bool {
     transport_event_id(&row.message).as_deref() == Some(event_id)
         || row
             .welcomes

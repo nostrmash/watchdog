@@ -334,3 +334,128 @@ mod tests {
         );
     }
 }
+
+impl Document {
+    pub fn take_publications(&mut self) -> Vec<crate::PreparedPublication> {
+        std::mem::take(&mut self.state.journal)
+    }
+
+    pub fn set_publications(&mut self, journal: Vec<crate::PreparedPublication>) {
+        self.state.journal = journal;
+    }
+}
+
+/// Application encryption for a versioned granular record. The SQL record
+/// identity and its revision are part of the authenticated context.
+pub struct RecordScope<'a> {
+    pub generation: u64,
+    pub family: &'a str,
+    pub identity: &'a str,
+    pub revision: u64,
+}
+
+pub struct RecordCipher(Zeroizing<[u8; 32]>);
+
+impl RecordCipher {
+    pub fn new(master: &[u8; 32], binding: SealBinding<'_>) -> Result<Self, PersistError> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(b"watchdog/marmot/granular-publication/v1"), master)
+            .expand(&associated_data(binding, FORMAT_VERSION)?, &mut *key)
+            .map_err(|_| PersistError::Corrupt)?;
+        Ok(Self(key))
+    }
+
+    fn context(scope: &RecordScope<'_>) -> Result<Vec<u8>, PersistError> {
+        serde_json::to_vec(&(1u8, KEY_VERSION, scope.generation, scope.family, scope.identity, scope.revision))
+            .map_err(|_| PersistError::Corrupt)
+    }
+
+    pub fn seal<T: Serialize>(&self, scope: RecordScope<'_>, value: &T, limit: usize) -> Result<Vec<u8>, PersistError> {
+        let bytes = Zeroizing::new(serde_json::to_vec(value).map_err(|_| PersistError::Corrupt)?);
+        if bytes.len() > limit { return Err(PersistError::Capacity); }
+        let mut nonce = [0u8; 12];
+        getrandom::getrandom(&mut nonce).map_err(|_| PersistError::Random)?;
+        let cipher = ChaCha20Poly1305::new((&*self.0).into());
+        let sealed = cipher.encrypt(&Nonce::from(nonce), Payload { msg: &bytes, aad: &Self::context(&scope)? })
+            .map_err(|_| PersistError::Corrupt)?;
+        let mut output = vec![1, KEY_VERSION];
+        output.extend_from_slice(&nonce);
+        output.extend(sealed);
+        Ok(output)
+    }
+
+    pub fn open<T: serde::de::DeserializeOwned>(&self, scope: RecordScope<'_>, bytes: &[u8], limit: usize) -> Result<T, PersistError> {
+        if !(30..=limit + 30).contains(&bytes.len()) || bytes[..2] != [1, KEY_VERSION] {
+            return Err(PersistError::Corrupt);
+        }
+        let nonce = Nonce::try_from(&bytes[2..14]).map_err(|_| PersistError::Corrupt)?;
+        let cipher = ChaCha20Poly1305::new((&*self.0).into());
+        let value = Zeroizing::new(cipher.decrypt(&nonce, Payload { msg: &bytes[14..], aad: &Self::context(&scope)? })
+            .map_err(|_| PersistError::Corrupt)?);
+        serde_json::from_slice(&value).map_err(|_| PersistError::Corrupt)
+    }
+
+    /// Use a separate derivation domain for the SQL operation lookup key.
+    pub fn operation_key(&self, operation: &str) -> Result<String, PersistError> {
+        let mut tag = [0u8; 32];
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(b"watchdog/marmot/publication-index/v1"), &*self.0)
+            .expand(operation.as_bytes(), &mut tag).map_err(|_| PersistError::Corrupt)?;
+        Ok(hex::encode(tag))
+    }
+}
+
+/// The Phase 2A conversion takes the journal directly from the authenticated
+/// document. It preserves the protocol data without round-tripping hash maps
+/// or importing and exporting the OpenMLS provider.
+pub fn split_sealed(
+    key: &[u8; 32], binding: SealBinding<'_>, source: &[u8],
+) -> Result<(Vec<u8>, Vec<crate::PreparedPublication>), PersistError> {
+    let mut document = open_sealed(key, binding, source)?;
+    document.format = FORMAT_VERSION;
+    let journal = document.take_publications();
+    Ok((seal(key, binding, &document)?, journal))
+}
+
+pub fn verify_split_protocol(
+    key: &[u8; 32], binding: SealBinding<'_>, source: &[u8], protocol: &[u8],
+) -> Result<Vec<crate::PreparedPublication>, PersistError> {
+    let mut source = open_sealed(key, binding, source)?;
+    source.format = FORMAT_VERSION;
+    let journal = source.take_publications();
+    let protocol = open_sealed(key, binding, protocol)?;
+    let expected = Zeroizing::new(serde_json::to_vec(&source).map_err(|_| PersistError::Corrupt)?);
+    let actual = Zeroizing::new(serde_json::to_vec(&protocol).map_err(|_| PersistError::Corrupt)?);
+    if *expected != *actual { return Err(PersistError::Corrupt); }
+    Ok(journal)
+}
+
+#[cfg(test)]
+mod granular_scope_tests {
+    use super::*;
+
+    #[test]
+    fn granular_record_binds_each_context_component_independently() {
+        let master = [17; 32];
+        let account = "a".repeat(64);
+        let key = RecordCipher::new(&master, SealBinding { project_id: "alpha", account_hex: &account }).unwrap();
+        let scope = || RecordScope { generation: 1, family: "receipt", identity: "first", revision: 3 };
+        let bytes = key.seal(scope(), &"record", 100).unwrap();
+        assert_eq!(key.open::<String>(scope(), &bytes, 100).unwrap(), "record");
+        let other_project = RecordCipher::new(&master, SealBinding { project_id: "beta", account_hex: &account }).unwrap();
+        let other_account = RecordCipher::new(&master, SealBinding { project_id: "alpha", account_hex: &"b".repeat(64) }).unwrap();
+        for wrong in [other_project, other_account] {
+            assert!(wrong.open::<String>(scope(), &bytes, 100).is_err());
+        }
+        for wrong in [RecordScope { generation: 2, ..scope() }, RecordScope { family: "prepared", ..scope() },
+                      RecordScope { identity: "other", ..scope() }, RecordScope { revision: 4, ..scope() }] {
+            assert!(key.open::<String>(wrong, &bytes, 100).is_err());
+        }
+        for offset in [0, 1, 16] {
+            let mut corrupted = bytes.clone();
+            corrupted[offset] ^= 1;
+            assert!(key.open::<String>(scope(), &corrupted, 100).is_err());
+        }
+        assert!(key.open::<String>(scope(), &bytes, 3).is_err());
+        assert!(key.seal(scope(), &"record", 3).is_err());
+    }
+}

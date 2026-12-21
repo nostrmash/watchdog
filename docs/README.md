@@ -16,3 +16,5 @@
 | [../SECURITY.md](../SECURITY.md)         | Private vulnerability reports.                                      |
 
 Start with the [README](../README.md) for install and commands.
+
+See the [Marmot persistence architecture assessment](marmot-persistence-assessment.md) for storage capacity, benchmarks, and the proposed migration.

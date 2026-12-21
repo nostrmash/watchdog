@@ -22,6 +22,11 @@ const CHANNELS: [Destination; 3] = [
 const CAPACITY_TYPES: &[&str] = &[
     "sealedSnapshotBytes",
     "plainSnapshotBytes",
+    "granularProtocolSealedBytes",
+    "granularAuthorityBytes",
+    "granularDirectoryBytes",
+    "granularPreparedRecordBytes",
+    "granularReceiptRecordBytes",
     "activeJournal",
     "unresolvedJournal",
     "messagesPerGroup",
@@ -275,9 +280,13 @@ fn capacity_view(authority: &Value, enabled: bool, warning: u64, critical: u64) 
             }))
         })
         .collect();
+    let granular = authority["storageFormat"]
+        .as_str()
+        .is_some_and(|format| format.starts_with("granular_publications"));
+    let protocol_limit = readings["granularProtocolSealedBytes"]["limit"].as_u64();
     let status = if !enabled {
         Health::Disabled
-    } else if readings.is_null() {
+    } else if readings.is_null() || (granular && protocol_limit.unwrap_or(0) == 0) {
         Health::Unverified
     } else if warnings.is_empty() {
         Health::Healthy
@@ -290,6 +299,8 @@ fn capacity_view(authority: &Value, enabled: bool, warning: u64, critical: u64) 
     }
     json!({
         "health": status, "readings": readings, "warnings": warnings,
+        "storageFormat": authority["storageFormat"],
+        "integrityScope": authority["storageIntegrityScope"],
         "warningThresholdPercent": warning, "criticalThresholdPercent": critical,
     })
 }
@@ -315,6 +326,11 @@ fn authority_contract(authority: &Value, last_sync: Option<i64>) -> Value {
             key.to_owned(),
             authority.get(key).cloned().unwrap_or(Value::Null),
         );
+    }
+    for key in ["storageIntegrityScope", "storageFormat"] {
+        if let Some(value) = authority.get(key).filter(|value| !value.is_null()) {
+            stored.insert(key.to_owned(), value.clone());
+        }
     }
     stored.insert(
         "lastSuccessfulSynchronizationAt".to_owned(),

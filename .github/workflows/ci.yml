@@ -34,6 +34,12 @@ jobs:
       - run: pnpm audit
       - run: pnpm --dir frontend audit
       - run: pnpm lint
+      - name: Check Marmot persistence qualification tools
+        run: |
+          python3 probes/marmot-persistence/maintenance.py
+          python3 probes/marmot-persistence/history_exceptions.py
+          python3 probes/marmot-persistence/model.py --history 1024 --large-messages 1024 --layouts records granular
+          sh probes/marmot-persistence/qualify.sh space
       - run: pnpm typecheck
       - run: pnpm --dir frontend typecheck
       - run: pnpm test:tools
@@ -688,7 +694,28 @@ jobs:
           sh scripts/build-production-workers.sh
           cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
             -p marmot-worker-interop --test workerd_conversation -- --ignored --test-threads=1 \
-            --skip public --skip browser_setup_sends_one_test_alert_through_the_operator_page --show-output
+            --skip public --skip browser_setup_sends_one_test_alert_through_the_operator_page \
+            --skip granular_publications_migrate_and_commit_canonical_receipts --show-output
+
+      - name: Execute the focused granular publication qualification
+        run: |
+          log="$RUNNER_TEMP/marmot-granular-focus.log"
+          cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
+            -p marmot-worker-interop --test workerd_conversation \
+            granular_publications_migrate_and_commit_canonical_receipts \
+            -- --ignored --exact --test-threads=1 > "$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          grep -Fx 'running 1 test' "$log"
+          # A workerd subprocess can write to stderr between the libtest name and verdict.
+          grep -E '^test result: ok\. 1 passed; 0 failed;' "$log"
+
+      - name: Resume a migrated Marmot account with live and retired operations
+        env:
+          MARMOT_INTEROP_GRANULAR: "1"
+        run: |
+          cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
+            -p marmot-worker-interop --test workerd_conversation \
+            autonomous_delivery_discovers_tokens_and_publishes_the_trigger -- --ignored --exact --test-threads=1
 
       - name: Install Chrome
         id: chrome
