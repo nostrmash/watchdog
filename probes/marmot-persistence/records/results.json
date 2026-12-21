@@ -1,0 +1,300 @@
+{
+  "baseline": "4fd398aacddc124ace21fbe46b2efd8f1baabfd0",
+  "platform": "Darwin arm64",
+  "rust": "1.100.0",
+  "node": "24.9.0",
+  "workerBuild": "0.9.0",
+  "wrangler": "4.176.0",
+  "workerd": "1.20261216.1",
+  "mdk": "ca52a04718628f08ed76b777df9c444594074182",
+  "openmls": "6100df3fb1d8c3eeab53e349fcbd621f98c44fe2",
+  "test": "granular_records_in_workerd_survive_restart_and_reject_corruption",
+  "testPassed": true,
+  "scope": "Local workerd, one two-party active fixture group and one unselected row. Counts cover payload bytes at the SQL interface, excluding head CAS metadata, file I/O and billed bytes.",
+  "observations": {
+    "protocolMutationAborted": {
+      "hooksRun": 0,
+      "rolledBack": true,
+      "trace": {
+        "authority": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 1109,
+          "sealedBytesWritten": 0
+        },
+        "mls-item": {
+          "plainBytesWritten": 8683,
+          "rowsDeleted": 0,
+          "rowsRead": 13,
+          "rowsWritten": 1,
+          "sealedBytesRead": 26923,
+          "sealedBytesWritten": 8713
+        },
+        "prepared": {
+          "plainBytesWritten": 4544,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 37070,
+          "sealedBytesWritten": 4574
+        },
+        "protocol-account": {
+          "plainBytesWritten": 1839,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1435,
+          "sealedBytesWritten": 1869
+        },
+        "protocol-group": {
+          "plainBytesWritten": 55246,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 47640,
+          "sealedBytesWritten": 55276
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 4934,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 4964,
+          "sealedBytesWritten": 4964
+        },
+        "receipt": {
+          "plainBytesWritten": 38,
+          "rowsDeleted": 0,
+          "rowsRead": 0,
+          "rowsWritten": 1,
+          "sealedBytesRead": 0,
+          "sealedBytesWritten": 68
+        }
+      }
+    },
+    "selectedGroupSend": {
+      "hooksRun": 1,
+      "mlsChanged": true,
+      "revision": 2,
+      "trace": {
+        "authority": {
+          "plainBytesWritten": 1392,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1109,
+          "sealedBytesWritten": 1422
+        },
+        "mls-item": {
+          "plainBytesWritten": 8683,
+          "rowsDeleted": 0,
+          "rowsRead": 13,
+          "rowsWritten": 1,
+          "sealedBytesRead": 26923,
+          "sealedBytesWritten": 8713
+        },
+        "prepared": {
+          "plainBytesWritten": 4541,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 37070,
+          "sealedBytesWritten": 4571
+        },
+        "protocol-account": {
+          "plainBytesWritten": 1839,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1435,
+          "sealedBytesWritten": 1869
+        },
+        "protocol-group": {
+          "plainBytesWritten": 55297,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 47640,
+          "sealedBytesWritten": 55327
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 4936,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 4964,
+          "sealedBytesWritten": 4966
+        },
+        "receipt": {
+          "plainBytesWritten": 38,
+          "rowsDeleted": 0,
+          "rowsRead": 0,
+          "rowsWritten": 1,
+          "sealedBytesRead": 0,
+          "sealedBytesWritten": 68
+        }
+      }
+    },
+    "publicationOnlyAcknowledgement": {
+      "receipt": {
+        "accepted": true,
+        "operation": "alert"
+      },
+      "trace": {
+        "authority": {
+          "plainBytesWritten": 1392,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1422,
+          "sealedBytesWritten": 1422
+        },
+        "prepared": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 4571,
+          "sealedBytesWritten": 0
+        },
+        "receipt": {
+          "plainBytesWritten": 37,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 68,
+          "sealedBytesWritten": 67
+        }
+      }
+    },
+    "integrityChecks": {
+      "boundedBlob": true,
+      "crossAccount": true,
+      "crossProject": true,
+      "expectedAbsence": true,
+      "incompleteGeneration": true,
+      "orphan": true,
+      "rows": {
+        "metadata": true,
+        "missing": true,
+        "stale": true,
+        "substituted": true,
+        "tampered": true
+      },
+      "staleWriter": true
+    },
+    "coldPeer": {
+      "received": true,
+      "trace": {
+        "authority": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 1422,
+          "sealedBytesWritten": 0
+        },
+        "fixture-peer": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 73151,
+          "sealedBytesWritten": 0
+        },
+        "prepared": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 4571,
+          "sealedBytesWritten": 0
+        }
+      }
+    },
+    "protocolConfirmAborted": {
+      "rolledBack": true
+    },
+    "protocolConfirm": {
+      "epochAfter": 2,
+      "epochBefore": 1,
+      "revision": 5,
+      "trace": {
+        "authority": {
+          "plainBytesWritten": 1696,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1739,
+          "sealedBytesWritten": 1726
+        },
+        "mls-item": {
+          "plainBytesWritten": 30912,
+          "rowsDeleted": 1,
+          "rowsRead": 13,
+          "rowsWritten": 10,
+          "sealedBytesRead": 45569,
+          "sealedBytesWritten": 31212
+        },
+        "prepared": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 3,
+          "rowsWritten": 0,
+          "sealedBytesRead": 47287,
+          "sealedBytesWritten": 0
+        },
+        "protocol-account": {
+          "plainBytesWritten": 1839,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1869,
+          "sealedBytesWritten": 1869
+        },
+        "protocol-group": {
+          "plainBytesWritten": 151868,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 66075,
+          "sealedBytesWritten": 151898
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 4942,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 4970,
+          "sealedBytesWritten": 4972
+        },
+        "receipt": {
+          "plainBytesWritten": 32,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 63,
+          "sealedBytesWritten": 62
+        }
+      }
+    }
+  },
+  "nativeReserve": {
+    "sqlite": "3.54.0",
+    "pageBytes": 4096,
+    "reservePages": 32,
+    "mandatoryPayloadBytes": {
+      "already_admitted_settlement": 16384,
+      "exact_receipt": 8192,
+      "required_inbound": 32768,
+      "history_retirement": 8192,
+      "recovery": 16384
+    },
+    "deferredCandidatePayloadBytes": 65536,
+    "oversizedCandidateRolledBack": true,
+    "reservedSettlementCommitted": true,
+    "settlementAtFullQuotaRolledBack": true
+  }
+}
