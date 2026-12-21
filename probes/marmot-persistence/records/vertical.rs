@@ -760,14 +760,50 @@ fn negative_cases(mut db: Store<'_>, root: &Authority, rev: i64, sealed: &[u8]) 
         .err()
         .as_deref()
         == Some("stale authority writer");
-    db.generation += 1;
-    let inactive = db.decode::<Authority>("authority", rev, sealed).is_err();
-    db.generation -= 1;
-    db.account = "00".repeat(32);
+    db.decode::<Value>(path, point, &original)?;
+    db.decode::<Authority>("authority", rev, sealed)?;
+    let original_account = std::mem::replace(&mut db.account, "00".repeat(32));
     let cross_account = db.decode::<Value>(path, point, &original).is_err();
-    db.project = "other-project";
+    db.account = original_account;
+    let project = std::mem::replace(&mut db.project, "other-project");
     let cross_project = db.decode::<Authority>("authority", rev, sealed).is_err();
+    db.project = project;
+    let wrong_family = db.decode::<Value>("other/alert", point, &original).is_err();
+    let wrong_identity = db
+        .decode::<Value>("receipt/other", point, &original)
+        .is_err();
+    let wrong_revision = db.decode::<Value>(path, point + 1, &original).is_err();
+    let mut invalid_format = original.clone();
+    invalid_format[0] += 1;
+    let wrong_format = db.decode::<Value>(path, point, &invalid_format).is_err();
+    db.generation += 1;
+    let wrong_generation = db.decode::<Authority>("authority", rev, sealed).is_err();
+    db.generation -= 1;
+    // Persist one staged-generation row without its required sibling. An
+    // authenticated staged pointer is not a promotion until completeness holds.
+    let staged_ciphertext = db.sql.transaction(|| {
+        db.generation += 1;
+        let staged = db.write("staged/receipt", rev + 1, &true)?;
+        db.write("staged/manifest", rev + 1, &staged)?;
+        db.generation -= 1;
+        Ok(())
+    });
+    staged_ciphertext?;
+    let (version, row) = db.raw("staged/manifest")?.ok_or("stage did not persist")?;
+    db.generation += 1;
+    let staged: Pointer = db.decode("staged/manifest", version, &row)?;
+    db.read_point::<Value>(&staged, "staged/receipt")?;
+    let missing_required_sibling = db
+        .read_point::<Value>(&staged, "staged/required-sibling")
+        .is_err();
+    db.generation -= 1;
+    let incomplete =
+        missing_required_sibling && db.decode::<Authority>("authority", rev, sealed).is_ok();
     Ok(
-        json!({"rows": tests, "expectedAbsence": root_missing_record, "orphan": orphan, "boundedBlob": bounded, "incompleteGeneration": inactive, "crossAccount": cross_account, "crossProject": cross_project, "staleWriter": stale_writer}),
+        json!({"rows": tests, "expectedAbsence": root_missing_record, "orphan": orphan,
+        "boundedBlob": bounded, "incompleteGeneration": incomplete, "wrongGeneration": wrong_generation,
+        "wrongFamily": wrong_family, "wrongIdentity": wrong_identity, "wrongFormat": wrong_format,
+        "wrongRevision": wrong_revision, "crossAccount": cross_account, "crossProject": cross_project,
+        "staleWriter": stale_writer}),
     )
 }
