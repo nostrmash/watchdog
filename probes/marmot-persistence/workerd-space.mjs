@@ -1,8 +1,12 @@
 /* Local-only Cloudflare SQLite probe. Uses the repository's locked Miniflare. */
-const assert = require("node:assert/strict");
-const { mkdtemp, rm } = require("node:fs/promises");
-const { tmpdir } = require("node:os");
-const { join, resolve } = require("node:path");
+import assert from "node:assert/strict";
+import console from "node:console";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import process from "node:process";
+import { pathToFileURL } from "node:url";
 
 const script = `
 import { DurableObject } from "cloudflare:workers";
@@ -46,9 +50,8 @@ async function main() {
   const workerDirectory = process.argv[2];
   if (!workerDirectory)
     throw new Error("Pass the local Marmot Worker directory with npm dependencies");
-  const { Miniflare } = require(
-    require.resolve("miniflare", { paths: [resolve(workerDirectory)] }),
-  );
+  const resolveLocal = createRequire(join(resolve(workerDirectory), "package.json")).resolve;
+  const { Miniflare } = await import(pathToFileURL(resolveLocal("miniflare")).href);
   const root = await mkdtemp(join(tmpdir(), "marmot-workerd-space-"));
   let emulator;
   try {

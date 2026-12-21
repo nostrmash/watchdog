@@ -6,6 +6,27 @@ probe=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$probe" rev-parse --show-toplevel)
 baseline=4fd398aacddc124ace21fbe46b2efd8f1baabfd0
 mode=${1:-protocol}
+if [ "$#" -gt 2 ]; then
+  echo "usage: $0 [protocol|ceiling|codec|space] [output-directory]" >&2
+  exit 2
+fi
+if [ "$#" -eq 2 ]; then
+  mkdir -p "$2"
+  report=$(CDPATH= cd -- "$2" && pwd)
+  exec > "$report/$mode.log" 2>&1
+fi
+if ! git -C "$repo" cat-file -e "$baseline^{commit}" 2>/dev/null; then
+  git -C "$repo" fetch --no-tags --depth=1 https://github.com/nostrmash/watchdog.git "$baseline"
+fi
+# The local fixture config and relay never use a real account binding.
+unset CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_KEY CLOUDFLARE_EMAIL
+unset CF_API_TOKEN CF_API_KEY WRANGLER_API_TOKEN WRANGLER_HYPERDRIVE_LOCAL_CONNECTION_STRING_DB
+printf 'fixture=%s baseline=%s\n' "$mode" "$baseline"
+uname -sm
+rustc -V
+node -v
+npm -v
+python3 --version
 case "$mode" in
   protocol|ceiling|codec|space) ;;
   *) echo "usage: $0 [protocol|ceiling|codec|space]" >&2; exit 2 ;;
@@ -58,6 +79,6 @@ DEPS
     ;;
   space)
     npm ci --no-audit --no-fund --prefix "$worker"
-    node "$probe/workerd-space.cjs" "$worker"
+    node "$probe/workerd-space.mjs" "$worker"
     ;;
 esac

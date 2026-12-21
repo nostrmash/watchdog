@@ -34,6 +34,10 @@ jobs:
       - run: pnpm audit
       - run: pnpm --dir frontend audit
       - run: pnpm lint
+      - name: Check Marmot persistence qualification tools
+        run: |
+          python3 probes/marmot-persistence/model.py --history 1024 --large-messages 1024 --layouts records granular
+          sh probes/marmot-persistence/qualify.sh space
       - run: pnpm typecheck
       - run: pnpm --dir frontend typecheck
       - run: pnpm test:tools
