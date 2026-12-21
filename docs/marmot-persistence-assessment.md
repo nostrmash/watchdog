@@ -8,7 +8,7 @@ Keep the existing SQLite-backed `MarmotSender` Durable Object and project identi
 
 The supplied production reading is **1,218,682 of 1,500,000 sealed bytes (81.25%), with 281,318 bytes free**. Watchdog already uses SQLite and imposes this threshold in code. The capacity issue comes from a single growing BLOB on the critical path of each project conversation. A metadata-only acknowledgement can rewrite the same BLOB as a new MLS message. The isolated benchmark demonstrates the resulting CPU and write amplification and gives an indication of the benefit of separating these operations.
 
-See the [local 2 MB rehearsal and read-only purge report](marmot-capacity-qualification.md) for follow-up measurements.
+See the [local 2 MB rehearsal and read-only purge report](marmot-capacity-qualification.md) for follow-up measurements. The [lifecycle inventory](marmot-persistence-lifecycle.md) and [implementation programme](marmot-persistence-programme.md) extend this decision with automated maintenance, authenticated history, capacity reserves and qualification gates.
 
 ## 1. Current architecture
 

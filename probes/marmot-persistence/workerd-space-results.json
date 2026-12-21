@@ -1,0 +1,36 @@
+{
+  "before": 6692864,
+  "after": 286720,
+  "refill": 3497984,
+  "rowsDeleted": 736,
+  "results": {
+    "PRAGMA page_size": {
+      "supported": true,
+      "rows": [
+        {
+          "page_size": 4096
+        }
+      ]
+    },
+    "PRAGMA freelist_count": {
+      "supported": false,
+      "error": "Error: not authorized: SQLITE_AUTH"
+    },
+    "PRAGMA auto_vacuum": {
+      "supported": false,
+      "error": "Error: not authorized: SQLITE_AUTH"
+    },
+    "PRAGMA incremental_vacuum": {
+      "supported": false,
+      "error": "Error: not authorized: SQLITE_AUTH"
+    },
+    "PRAGMA optimize": {
+      "supported": true,
+      "rows": []
+    },
+    "VACUUM": {
+      "supported": false,
+      "error": "Error: cannot VACUUM from within a transaction: SQLITE_ERROR"
+    }
+  }
+}

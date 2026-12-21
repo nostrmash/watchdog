@@ -1,0 +1,265 @@
+{
+  "python": "3.9.6",
+  "sqlite": "3.54.0",
+  "layouts": [
+    {
+      "layout": "snapshot",
+      "messages": 512,
+      "groups": 2,
+      "identities": 1,
+      "fixture_plain_account_bytes": 780994,
+      "modeled_sealed_payload_bytes": 444440,
+      "stored_payload_rows": 1,
+      "main_page_bytes": 466944,
+      "reusable_bytes": 0,
+      "allocated_page_bytes": 466944,
+      "cold_read_ms": 2.049,
+      "cold_peak_rss_bytes": 22085632,
+      "warm_peak_rss_bytes": 28835840,
+      "ack": {
+        "p50_ms": 11.817,
+        "p95_ms": 13.674
+      },
+      "ack_modeled_read_bytes": 444473,
+      "ack_modeled_write_bytes": 444473,
+      "ack_sql_data_rows_written": 1,
+      "reopen_and_verify_ms": 2.284,
+      "scoped_group_model": null
+    },
+    {
+      "layout": "journal",
+      "messages": 512,
+      "groups": 2,
+      "identities": 1,
+      "fixture_plain_account_bytes": 780994,
+      "modeled_sealed_payload_bytes": 445054,
+      "stored_payload_rows": 3,
+      "main_page_bytes": 466944,
+      "reusable_bytes": 0,
+      "allocated_page_bytes": 466944,
+      "cold_read_ms": 0.709,
+      "cold_peak_rss_bytes": 19562496,
+      "warm_peak_rss_bytes": 20398080,
+      "ack": {
+        "p50_ms": 3.624,
+        "p95_ms": 4.816
+      },
+      "ack_modeled_read_bytes": 145053,
+      "ack_modeled_write_bytes": 145053,
+      "ack_sql_data_rows_written": 2,
+      "reopen_and_verify_ms": 0.921,
+      "scoped_group_model": null
+    },
+    {
+      "layout": "records",
+      "messages": 512,
+      "groups": 2,
+      "identities": 1,
+      "fixture_plain_account_bytes": 780994,
+      "modeled_sealed_payload_bytes": 447435,
+      "stored_payload_rows": 66,
+      "main_page_bytes": 585728,
+      "reusable_bytes": 0,
+      "allocated_page_bytes": 585728,
+      "cold_read_ms": 0.054,
+      "cold_peak_rss_bytes": 18694144,
+      "warm_peak_rss_bytes": 18923520,
+      "ack": {
+        "p50_ms": 0.096,
+        "p95_ms": 0.186
+      },
+      "ack_modeled_read_bytes": 2350,
+      "ack_modeled_write_bytes": 2350,
+      "ack_sql_data_rows_written": 2,
+      "reopen_and_verify_ms": 0.326,
+      "scoped_group_model": null
+    },
+    {
+      "layout": "granular",
+      "messages": 512,
+      "groups": 2,
+      "identities": 1,
+      "fixture_plain_account_bytes": 780994,
+      "modeled_sealed_payload_bytes": 476951,
+      "stored_payload_rows": 579,
+      "main_page_bytes": 655360,
+      "reusable_bytes": 0,
+      "allocated_page_bytes": 655360,
+      "cold_read_ms": 0.053,
+      "cold_peak_rss_bytes": 18710528,
+      "warm_peak_rss_bytes": 18972672,
+      "ack": {
+        "p50_ms": 0.094,
+        "p95_ms": 0.168
+      },
+      "ack_modeled_read_bytes": 2350,
+      "ack_modeled_write_bytes": 2350,
+      "ack_sql_data_rows_written": 2,
+      "reopen_and_verify_ms": 0.304,
+      "scoped_group_model": {
+        "group_rows_read": 33,
+        "modeled_read_bytes": 24866,
+        "read_ms": 0.269,
+        "group_rows_written": 3,
+        "modeled_write_bytes": 5467,
+        "commit_ms": 0.22
+      }
+    },
+    {
+      "layout": "snapshot",
+      "messages": 8192,
+      "groups": 16,
+      "identities": 4,
+      "fixture_plain_account_bytes": 8617176,
+      "modeled_sealed_payload_bytes": 4873320,
+      "stored_payload_rows": 1,
+      "main_page_bytes": 4898816,
+      "reusable_bytes": 0,
+      "allocated_page_bytes": 4898816,
+      "cold_read_ms": 20.886,
+      "cold_peak_rss_bytes": 58015744,
+      "warm_peak_rss_bytes": 386711552,
+      "ack": {
+        "p50_ms": 132.941,
+        "p95_ms": 136.658
+      },
+      "ack_modeled_read_bytes": 4873341,
+      "ack_modeled_write_bytes": 4873341,
+      "ack_sql_data_rows_written": 1,
+      "reopen_and_verify_ms": 20.03,
+      "scoped_group_model": null
+    },
+    {
+      "layout": "journal",
+      "messages": 8192,
+      "groups": 16,
+      "identities": 4,
+      "fixture_plain_account_bytes": 8617176,
+      "modeled_sealed_payload_bytes": 4873937,
+      "stored_payload_rows": 3,
+      "main_page_bytes": 4907008,
+      "reusable_bytes": 0,
+      "allocated_page_bytes": 4907008,
+      "cold_read_ms": 0.747,
+      "cold_peak_rss_bytes": 19742720,
+      "warm_peak_rss_bytes": 20545536,
+      "ack": {
+        "p50_ms": 3.54,
+        "p95_ms": 4.29
+      },
+      "ack_modeled_read_bytes": 145053,
+      "ack_modeled_write_bytes": 145053,
+      "ack_sql_data_rows_written": 2,
+      "reopen_and_verify_ms": 0.873,
+      "scoped_group_model": null
+    },
+    {
+      "layout": "records",
+      "messages": 8192,
+      "groups": 16,
+      "identities": 4,
+      "fixture_plain_account_bytes": 8617176,
+      "modeled_sealed_payload_bytes": 4876318,
+      "stored_payload_rows": 66,
+      "main_page_bytes": 5021696,
+      "reusable_bytes": 0,
+      "allocated_page_bytes": 5021696,
+      "cold_read_ms": 0.062,
+      "cold_peak_rss_bytes": 18710528,
+      "warm_peak_rss_bytes": 18989056,
+      "ack": {
+        "p50_ms": 0.092,
+        "p95_ms": 0.171
+      },
+      "ack_modeled_read_bytes": 2350,
+      "ack_modeled_write_bytes": 2350,
+      "ack_sql_data_rows_written": 2,
+      "reopen_and_verify_ms": 0.304,
+      "scoped_group_model": null
+    },
+    {
+      "layout": "granular",
+      "messages": 8192,
+      "groups": 16,
+      "identities": 4,
+      "fixture_plain_account_bytes": 8617176,
+      "modeled_sealed_payload_bytes": 5353968,
+      "stored_payload_rows": 8273,
+      "main_page_bytes": 6160384,
+      "reusable_bytes": 0,
+      "allocated_page_bytes": 6160384,
+      "cold_read_ms": 0.066,
+      "cold_peak_rss_bytes": 18677760,
+      "warm_peak_rss_bytes": 18923520,
+      "ack": {
+        "p50_ms": 0.096,
+        "p95_ms": 0.181
+      },
+      "ack_modeled_read_bytes": 2350,
+      "ack_modeled_write_bytes": 2350,
+      "ack_sql_data_rows_written": 2,
+      "reopen_and_verify_ms": 0.336,
+      "scoped_group_model": {
+        "group_rows_read": 33,
+        "modeled_read_bytes": 24903,
+        "read_ms": 0.287,
+        "group_rows_written": 3,
+        "modeled_write_bytes": 5467,
+        "commit_ms": 0.223
+      }
+    }
+  ],
+  "history": {
+    "rows": 100000,
+    "first_legacy_bucket_overflow_at": 56914,
+    "max_legacy_bucket": 447,
+    "verified_lookup": {
+      "p50_ms": 0.054,
+      "p95_ms": 0.062
+    },
+    "max_proof_pages_sampled": 4,
+    "staged_insert_only": {
+      "p50_ms": 0.166,
+      "p95_ms": 0.25
+    },
+    "mean_node_payload_bytes_written": 6460,
+    "sqlite": {
+      "main_page_bytes": 46301184,
+      "reusable_bytes": 16384,
+      "allocated_page_bytes": 46284800
+    }
+  },
+  "cleanup": {
+    "initial_backlog": 4096,
+    "remaining_backlog": 0,
+    "rows_per_batch": 64,
+    "cycles": 64,
+    "batch_ms": {
+      "p50_ms": 0.21,
+      "p95_ms": 0.268
+    },
+    "native_sqlite_full_rolled_back": true,
+    "before": {
+      "main_page_bytes": 6025216,
+      "reusable_bytes": 0,
+      "allocated_page_bytes": 6025216
+    },
+    "after": {
+      "main_page_bytes": 6025216,
+      "reusable_bytes": 5656576,
+      "allocated_page_bytes": 368640
+    },
+    "after_refill": {
+      "main_page_bytes": 6025216,
+      "reusable_bytes": 2822144,
+      "allocated_page_bytes": 3203072
+    }
+  },
+  "interrupted_migration": {
+    "staged_rows": 8192,
+    "batch_rows": 128,
+    "recovered_progress": 256,
+    "stale_writes_rejected": true,
+    "complete_generation_activated": true
+  }
+}
