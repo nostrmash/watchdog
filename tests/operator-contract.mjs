@@ -97,7 +97,8 @@ test("dashboard fixtures keep the documented operator response keys", () => {
         if (monitor.security.coverage === "complete") {
           assert.equal(monitor.security.advisoriesStale, false, `${name} complete advisories`);
           assert.equal(monitor.security.releasesStale, false, `${name} complete releases`);
-          assert.equal(monitor.status === "healthy" || monitor.status === "disabled" || true, true);
+          assert.equal(monitor.security.advisoriesState, "fresh", `${name} complete advisoriesState`);
+          assert.equal(monitor.security.releasesState, "fresh", `${name} complete releasesState`);
         }
       }
     }
@@ -178,6 +179,18 @@ test("matching keys with the wrong types are not healthy evidence", () => {
     delivery.deliveries[0].state = "";
     assert.equal(parseBody(deliveriesSchema, delivery).ok, false);
   }
+});
+
+test("service availability and vendor coverage remain independent evidence", () => {
+  const bundle = fixture("coverage-gap");
+  const alby = bundle.overview.monitors.find((monitor) => monitor.id === "sfs-alby-hub");
+  const btcpay = bundle.overview.monitors.find((monitor) => monitor.id === "sfs-btcpay");
+  assert.ok(alby?.security, "coverage-gap includes Alby Hub");
+  assert.ok(btcpay?.security, "coverage-gap includes BTCPay");
+  assert.equal(alby.status, "healthy");
+  assert.equal(alby.security.coverage, "unavailable");
+  assert.equal(btcpay.status, "down");
+  assert.equal(btcpay.security.coverage, "unavailable");
 });
 
 test("unavailable or stale vendor coverage is not complete", () => {
