@@ -364,6 +364,7 @@ fn capacity_trend(authority: &Value, previous: &Value, now: i64) -> (Vec<Value>,
             "receiptBytes",
             metric["granularReceiptsSealedBytes"].as_u64(),
         ),
+        ("publicationLogicalBytes", metric["granularPublicationLogicalBytes"].as_u64()),
         ("historyBytes", history),
         ("retiredOperations", metric["retiredOperations"].as_u64()),
         (

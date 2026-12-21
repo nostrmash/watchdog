@@ -42,11 +42,11 @@ fn transition_id_ok(id: &str) -> bool {
         })
 }
 
-fn welcome_id(id: &str) -> String {
+pub fn welcome_id(id: &str) -> String {
     format!("roster-welcome:{id}")
 }
 
-pub(super) fn test_id(id: &str) -> String {
+pub fn test_id(id: &str) -> String {
     format!("roster-test:{id}")
 }
 

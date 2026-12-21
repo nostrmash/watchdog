@@ -271,7 +271,7 @@ async fn op_roster_test(
     let message = session.send_roster_test(&operation, &text).await.map_err(|error| error.to_string())?;
     Ok(json!({
         "ok": true,
-        "operationId": format!("roster-test:{operation}"),
+        "operationId": marmot_worker_runtime::roster_test_id(&operation),
         "message": message
     }))
 }

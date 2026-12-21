@@ -3042,8 +3042,10 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
             "importWallMs":import_ms,"validateWallMs":validation_ms,"maxStepMs":maximum
         }));
         let started = Instant::now();
-        let converted = post(json!({"op":"phase2a_history","text":"promote"}));
+        let converted = post(json!({"op":"phase2a_history","text":"promote",
+            "message":{"segmentedAttempts":true}}));
         assert_eq!(converted["history"]["facts"], 65_536);
+        assert_eq!(post(json!({"op":"readiness"}))["storageFormat"], "granular_publications_v3_attempts");
         migration_metrics.insert("adaptivePromotion".into(), json!({
             "wallMs":started.elapsed().as_millis(),"history":converted["history"]
         }));
@@ -3100,7 +3102,7 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     for field in ["protocolHydrations", "protocolSerializations", "protocolWrites", "preparedWrites"] {
         assert_eq!(trace[field], 0, "{ack}");
     }
-    assert_eq!(trace["recordsWritten"], 3, "{ack}");
+    assert_eq!(trace["recordsWritten"], if combined { 5 } else { 3 }, "{ack}");
     assert!(trace["authorityBytes"].as_u64().unwrap() < 4134);
     println!("phase2a-ack {legacy_bytes} {} {trace}", started.elapsed().as_millis());
     let ready = capacity_sample(SENDER, "phase2a-granular");
@@ -3352,6 +3354,10 @@ async fn long_lived_attempts_settle_without_a_single_receipt_blob() {
     assert_eq!(append["evidence"]["attempts"], 1793);
     assert!(append["trace"]["payloadWritten"].as_u64().unwrap() < 64 * 1024);
     assert_eq!(append["trace"]["protocolWrites"], 0);
+    let capacity = post_to(project, json!({"op":"readiness"}))["storageCapacity"].clone();
+    assert!(capacity["granularPublicationLogicalBytes"].as_u64().unwrap()
+        > append["evidence"]["plainEvidenceBytes"].as_u64().unwrap());
+    assert!(capacity["granularReceiptsSealedBytes"].as_u64().unwrap() < 512 * 1024);
     let read = || post_to(project, json!({"op":"publication","operationId":"long-lived"}));
     assert_eq!(read()["message"], prepared["message"]);
     let accept = json!({"op":"phase2a_receipt","operationId":"long-lived","message":{
@@ -3491,24 +3497,25 @@ async fn alternate_admission_routes_cannot_bypass_settlement_reserve() {
     publish_key_package(&worker_dir, &relay.url, &persist.0, &peer).await;
     let boot = |project| post_to(project, json!({"op":"onboard","generateTestIdentity":true,"operationId":"reserve-onboard",
         "recipient":peer.public_key_hex(),"relays":[relay.url]}));
-    let promote = |project| {
+    let promote = |project, budget| {
         assert_eq!(post_to(project, json!({"op":"phase2a_migration","text":"stage"}))["staged"], true);
         assert_eq!(post_to(project, json!({"op":"phase2a_migration","text":"promote"}))["format"], "granular");
-        promote_adaptive_history(project, Some(8_000_000));
+        promote_adaptive_history(project, Some(budget));
     };
     let rejected = |project, command: Value| {
         let before = post_to(project, json!({"op":"status"}));
         let result = post_raw(standalone_port(), project, &serde_json::to_vec(&command).unwrap(), true);
-        assert_eq!(result.0, 400, "{result:?}");
-        assert!(result.1.contains("elective admission capacity"), "{result:?}");
+        assert_eq!(result.0, 400, "{}: {result:?}", command["op"]);
+        assert!(result.1.contains("elective admission capacity"), "{}: {result:?}", command["op"]);
         let after = post_to(project, json!({"op":"status"}));
         assert_eq!(after["revision"], before["revision"]);
         assert_eq!(after["groups"], before["groups"]);
         assert_eq!(after["historicalOperations"], before["historicalOperations"]);
     };
     let empty = "phase2b-no-existing-group";
+    let relay_before = query_relay(&worker_dir, &relay.url, &json!({"limit":64})).len();
     assert_eq!(boot(empty)["ok"], true);
-    promote(empty);
+    promote(empty, 8_000_000);
     rejected(empty, json!({"op":"establish","operationId":"under-pressure-establish"}));
     let bound = "phase2b-existing-group";
     assert_eq!(boot(bound)["ok"], true);
@@ -3517,15 +3524,25 @@ async fn alternate_admission_routes_cannot_bypass_settlement_reserve() {
         "name":"existing explicit group","members":[{"bytesHex":hex::encode(package.bytes),
         "protocolProfile":"current","eventIdHex":"30".repeat(32)}]}));
     assert!(group["groupIdHex"].is_string());
-    promote(bound);
+    promote(bound, 8_000_000);
     rejected(bound, json!({"op":"migrate_prepare","operationId":"under-pressure-migrate",
         "conversation":{"mode":"group","name":"new voluntary group"}}));
     let package = replacement.fresh_key_package().await.unwrap();
     rejected(bound, json!({"op":"roster_prepare","operationId":"under-pressure-roster",
         "name":"replacement roster","relays":[relay.url],"roster":[replacement.public_key_hex()],
         "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"31".repeat(32)}]}));
-    let events = query_relay(&worker_dir, &relay.url, &json!({"kinds":[444,445],"limit":64}));
-    assert!(events.is_empty(), "a denied obligation was externalized");
+    let events = query_relay(&worker_dir, &relay.url, &json!({"limit":64}));
+    assert_eq!(events.len(), relay_before, "a denied obligation was externalized");
+    let admitted = "phase2b-admission-with-headroom";
+    assert_eq!(boot(admitted)["ok"], true);
+    promote(admitted, 9_000_000);
+    let allowed = post_to(admitted, json!({"op":"establish","operationId":"with-reserve"}));
+    assert_eq!(allowed["messagePhase"], "relay_accepted", "{allowed}");
+    assert_eq!(post_to(admitted, json!({"op":"status"}))["groups"], 1);
+    let event: TransportMessage = serde_json::from_value(allowed["welcomes"][0].clone()).unwrap();
+    let id = marmot_worker_runtime::Session::message_id_hex(&event);
+    let events = query_relay(&worker_dir, &relay.url, &json!({"ids":[id]}));
+    assert_eq!(events.len(), 1, "the admitted Welcome was persisted then published");
     stop_child(&mut server);
     stop_child(&mut relay.child);
     std::mem::forget(server_guard);

@@ -228,12 +228,15 @@ pub(super) fn format(row: &Row) -> Result<bool> {
 }
 
 fn create(sql: &AccountSql) -> Result<()> {
+    // A rowid table keeps typical sealed facts inline. With a WITHOUT ROWID
+    // composite key, the same payload spills to mostly empty overflow pages.
+    // Existing tables keep their layout and the same logical primary key.
     sql.exec(
         "CREATE TABLE IF NOT EXISTS marmot_granular (
             generation INTEGER NOT NULL, family TEXT NOT NULL, name TEXT NOT NULL,
             revision INTEGER NOT NULL, sealed BLOB NOT NULL,
             PRIMARY KEY (generation, family, name)
-        ) WITHOUT ROWID",
+        )",
         None,
     )
     .map_err(|error| error.to_string())?;
@@ -2081,12 +2084,14 @@ pub(super) fn readiness(
     let mut welcome_bytes = 0;
     let mut prepared_sealed_bytes = 0;
     let mut receipt_sealed_bytes = 0;
+    let mut publication_logical_bytes = 0;
     let mut prepared_peak = 0;
     let mut receipt_peak = 0;
     for index in 0..PAGES {
         for entry in store.page(&head, index)?.into_iter().flatten() {
             prepared_sealed_bytes += entry.prepared.sealed_bytes;
             receipt_sealed_bytes += entry.receipt.sealed_bytes;
+            publication_logical_bytes += entry.logical_bytes;
             prepared_peak = prepared_peak.max(entry.prepared.sealed_bytes);
             receipt_peak = receipt_peak.max(entry.receipt.sealed_bytes);
             if let Some(started) = entry.unresolved_since {
@@ -2112,6 +2117,7 @@ pub(super) fn readiness(
         "granularJournalSealedBytes".into(),
         json!(prepared_sealed_bytes + receipt_sealed_bytes),
     );
+    capacity.insert("granularPublicationLogicalBytes".into(), json!(publication_logical_bytes));
     capacity.insert(
         "granularPreparedSealedBytes".into(),
         json!(prepared_sealed_bytes),

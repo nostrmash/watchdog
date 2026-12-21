@@ -7,6 +7,7 @@
 pub mod clock;
 mod roster;
 use roster::Admission;
+pub use roster::{test_id as roster_test_id, welcome_id as roster_welcome_id};
 pub use watchdog_core::marmot_failure;
 pub mod inbox;
 pub mod publication;

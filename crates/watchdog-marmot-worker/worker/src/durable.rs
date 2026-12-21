@@ -685,6 +685,17 @@ async fn execute(
         consult_operation(sql, &session, project, &storage_key, &migration_test_id(id))
             .map_err(GateFailure::at(Stage::VerifyHistory))?;
     }
+    let derived_roster_operation: Option<fn(&str) -> String> = match command.op.as_str() {
+        "roster_prepare" => Some(marmot_worker_runtime::roster_welcome_id),
+        "roster_test" => Some(marmot_worker_runtime::roster_test_id),
+        _ => None,
+    };
+    if let Some(derive) = derived_roster_operation {
+        let id = command.operation_id.as_deref().or(command.operation_id_camel.as_deref())
+            .ok_or("operationId is required")?;
+        consult_operation(sql, &session, project, &storage_key, &derive(id))
+            .map_err(GateFailure::at(Stage::VerifyHistory))?;
+    }
     if matches!(command.op.as_str(), "key_package" | "maintain") {
         consult_operation(
             sql,
