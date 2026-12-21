@@ -1604,10 +1604,6 @@ fn start_workerd(worker_dir: &Path, persist: &Path) -> Child {
 }
 
 fn start_workerd_configured(worker_dir: &Path, persist: &Path, compatible_only: bool) -> Child {
-    start_workerd_with_activation(worker_dir, persist, compatible_only, None)
-}
-
-fn start_workerd_with_activation(worker_dir: &Path, persist: &Path, compatible_only: bool, activation: Option<&str>) -> Child {
     let log_path = persist.join("wrangler.log");
     let log = File::create(&log_path).expect("wrangler log");
     let mut command = Command::new(worker_dir.join("node_modules/.bin/wrangler"));
@@ -1637,12 +1633,6 @@ fn start_workerd_with_activation(worker_dir: &Path, persist: &Path, compatible_o
         .stdout(Stdio::from(log.try_clone().expect("log")))
         .stderr(Stdio::from(log))
         .process_group(0);
-    if let Some(project) = activation {
-        command.args([
-            "--var", &format!("MARMOT_PERSISTENCE_ACTIVATION_PROJECT:{project}"),
-            "--var", "MARMOT_PERSISTENCE_ACTIVATION_BUDGET_BYTES:64000000",
-        ]);
-    }
     let child = command.spawn().expect("wrangler");
     let started = Instant::now();
     loop {
@@ -3264,7 +3254,7 @@ async fn long_lived_attempts_settle_without_a_single_receipt_blob() {
         "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"38".repeat(32)}]}));
     let group = welcome["groupIdHex"].as_str().unwrap();
     let group_id = group_from_hex(group);
-    peer.join_welcome(serde_json::from_value(welcome["welcomes"][0].clone()).unwrap()).await.unwrap();
+    assert_eq!(peer.join_welcome(serde_json::from_value(welcome["welcomes"][0].clone()).unwrap()).await.unwrap(), group_id);
     let prepared = post_to(project, json!({"op":"send","operationId":"long-lived","groupIdHex":group,"text":"exact original"}));
     let event_id = prepared["messageEventId"].as_str().unwrap();
     let migrate = |step: &str| post_to(project, json!({"op":"phase2a_migration","text":step}));
@@ -3363,8 +3353,10 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
     {
         let mut devvars = std::fs::OpenOptions::new().append(true).open(worker_dir.join(".dev.vars")).unwrap();
         writeln!(devvars, "MARMOT_PERSISTENCE_ACTIVATION_TOKEN={secret}").unwrap();
+        writeln!(devvars, "MARMOT_PERSISTENCE_ACTIVATION_PROJECT={SENDER}").unwrap();
+        writeln!(devvars, "MARMOT_PERSISTENCE_ACTIVATION_BUDGET_BYTES=64000000").unwrap();
     }
-    server = start_workerd_with_activation(&worker_dir, &persist.0, true, Some(SENDER));
+    server = start_phase2a(&worker_dir, &persist.0, true);
     guard.0 = server.id();
     assert_eq!(request(plan("MWDO", "MWGP", 0, revision, "stage"), "wrong").0, 403);
     assert_eq!(request(plan("MWDO", "MWGP", 0, revision + 1, "stage"), &secret).1["error"], "source_drift");

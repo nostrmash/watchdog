@@ -66,6 +66,16 @@ rm -f "$scratch/secrets.json"
 MARMOT_ISOLATED_QUALIFICATION_URL=$(sed -n "s|.*\(https://$name\.[a-zA-Z0-9.-]*\.workers.dev\).*|\1|p" "$out/deploy.log" | head -1)
 test -n "$MARMOT_ISOLATED_QUALIFICATION_URL"
 export MARMOT_ISOLATED_QUALIFICATION_URL
+# A new workers.dev route can return 1042 while it propagates. This check is
+# unauthorized, so it cannot initialize the synthetic Durable Object.
+attempt=0
+while :; do
+  code=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "$MARMOT_ISOLATED_QUALIFICATION_URL" || true)
+  [ "$code" = 403 ] && break
+  attempt=$((attempt + 1))
+  [ "$attempt" -lt 24 ] || { echo "Disposable route did not become ready ($code)" >&2; exit 1; }
+  sleep 5
+done
 cargo test --manifest-path "$repo/crates/watchdog-marmot-worker/Cargo.toml" --locked --release \
   -p marmot-worker-interop --test workerd_conversation long_lived_attempts_settle_without_a_single_receipt_blob \
   -- --ignored --exact --nocapture --test-threads=1 > "$out/workload.log" 2>&1 || { cat "$out/workload.log"; exit 1; }
