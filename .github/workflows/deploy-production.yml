@@ -257,3 +257,10 @@ jobs:
         if: steps.mode.outputs.upload != 'true'
         working-directory: candidate
         run: sh scripts/deploy-gate.test.sh && sh scripts/verify-production.test.sh && sh scripts/production-evidence.test.sh
+
+      - name: Report that production deployment is disabled
+        if: steps.mode.outputs.upload == 'false'
+        run: |
+          echo 'Production deployment is disabled. The live Worker was not changed or verified.' >> "$GITHUB_STEP_SUMMARY"
+          echo '::error::Deployment is disabled. Review WATCHDOG_PRODUCTION_DEPLOY before retrying.'
+          exit 1
