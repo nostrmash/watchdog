@@ -1,10 +1,11 @@
 //! Lossless authenticated attempt pages. A leaf retains insertion order so
 //! canonical runtime outcome precedence is the same after a reopen.
-use super::*;
+use super::{history::IndexScope, *};
 
 const FAMILY: &str = "attempt_page";
 const INDEX: &str = "attempt_index";
 pub(super) const WIDTH: usize = 16;
+pub(super) const ARCHIVE_LIMIT: usize = 2048;
 const LEAF_LIMIT: usize = 256 * 1024;
 const BRANCH_LIMIT: usize = 4096;
 const MAX_HEIGHT: u8 = 7;
@@ -15,6 +16,8 @@ pub(super) struct Attempts {
     len: u32,
     height: u8,
     root: Pointer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    index: Option<history::History>,
 }
 
 type Branch = [Option<Pointer>; WIDTH];
@@ -107,6 +110,7 @@ impl Attempts {
         old: Option<&Self>,
         previous: &[Value],
         current: &[Value],
+        authenticated_index: bool,
     ) -> Result<Option<Self>> {
         if current.is_empty() && old.is_none() {
             return Ok(None);
@@ -117,15 +121,22 @@ impl Attempts {
                 return Err("would remove authoritative attempt evidence".into());
             }
         }
+        if old.is_some_and(|tree| tree.index.is_some() != authenticated_index) {
+            return Err(corrupt());
+        }
         let mut result = old.cloned();
+        let mut index = old
+            .and_then(|tree| tree.index.clone())
+            .or_else(|| authenticated_index.then(history::History::default));
         let indexed = old.map_or(0, |tree| tree.len as usize);
-        for (index, record) in current.iter().enumerate().skip(indexed) {
+        for (position, record) in current.iter().enumerate().skip(indexed) {
             let id = record["attempt_id"].as_str().ok_or_else(corrupt)?;
             let name = attempt_name(store, key, id)?;
-            if store.raw(INDEX, &name, 62)?.is_some() {
-                return Err("attempt identity is already indexed".into());
+            history::check_absent(store, INDEX, &name)?;
+            let point = store.write(INDEX, &name, revision, &(position as u32), 32)?;
+            if let Some(index) = &mut index {
+                index.insert_pointer(store, IndexScope::Attempts(key), revision, id, point)?;
             }
-            store.write(INDEX, &name, revision, &(index as u32), 32)?;
         }
         for (index, records) in current.chunks(WIDTH).enumerate() {
             if old.is_some() && previous.chunks(WIDTH).nth(index) == Some(records) {
@@ -152,10 +163,16 @@ impl Attempts {
             }
             let root =
                 Self::write_path(store, key, revision, height, page, root.as_ref(), records)?;
-            result = Some(Self { len, height, root });
+            result = Some(Self {
+                len,
+                height,
+                root,
+                index: None,
+            });
         }
         if let Some(tree) = &mut result {
             tree.len = len;
+            tree.index = index;
         }
         Ok(result)
     }
@@ -167,19 +184,102 @@ impl Attempts {
         id: &str,
     ) -> Result<Option<(u32, Vec<Value>)>> {
         let name = attempt_name(store, key, id)?;
-        let Some((revision, bytes)) = store.raw(INDEX, &name, 62)? else {
-            // The SQL hint cannot authenticate absence. Older rows and
-            // unknown outcomes use the canonical full-evidence path.
-            return Ok(None);
+        let index: u32 = if let Some(index) = &self.index {
+            if index.facts != self.len as usize {
+                return Err(corrupt());
+            }
+            let Some(point) = index.lookup_pointer(store, IndexScope::Attempts(key), id)? else {
+                history::check_absent(store, INDEX, &name)?;
+                return Ok(None);
+            };
+            store.read(INDEX, &name, &point, 32)?
+        } else {
+            let Some((revision, bytes)) = store.raw(INDEX, &name, 62)? else {
+                // MWG3 only has a hint. It cannot authorize absence.
+                return Ok(None);
+            };
+            store
+                .cipher
+                .open(Store::scope(INDEX, &name, revision), &bytes, 32)
+                .map_err(|_| corrupt())?
         };
-        let index: u32 = store
-            .cipher
-            .open(Store::scope(INDEX, &name, revision), &bytes, 32)
-            .map_err(|_| corrupt())?;
         if index >= self.len || self.height > MAX_HEIGHT {
             return Err(corrupt());
         }
         let page = u64::from(index) / WIDTH as u64;
+        let records = self.page(store, key, page)?;
+        if records
+            .get(index as usize % WIDTH)
+            .and_then(|record| record["attempt_id"].as_str())
+            != Some(id)
+        {
+            return Err(corrupt());
+        }
+        Ok(Some((index, records)))
+    }
+
+    pub(super) fn len(&self) -> u32 {
+        self.len
+    }
+
+    pub(super) fn is_indexed(&self) -> bool {
+        self.index.is_some()
+    }
+
+    pub(super) fn qualify_index(
+        &self,
+        store: &mut Store<'_>,
+        owner: &str,
+        id: &str,
+        absent: &str,
+    ) -> Result<Value> {
+        let name = attempt_name(store, owner, id)?;
+        let orphan = attempt_name(store, owner, absent)?;
+        let (position, _) = self.indexed_page(store, owner, id)?.ok_or_else(corrupt)?;
+        let (revision, _) = store.raw(INDEX, &name, 62)?.ok_or_else(corrupt)?;
+        if self.indexed_page(store, owner, absent)?.is_some() {
+            return Err(corrupt());
+        }
+        let mut outcomes = Map::new();
+        for case in ["missing", "stale", "substitution", "orphan"] {
+            let mut denied = false;
+            let rollback: Result<()> = store.sql.transaction(|| {
+                match case {
+                    "missing" => {
+                        store.sql.exec("DELETE FROM marmot_granular WHERE generation=? AND family=? AND name=?",
+                            vec![(GENERATION as i64).into(), INDEX.into(), name.as_str().into()])
+                            .map_err(|error| error.to_string())?;
+                    }
+                    "stale" => { store.write(INDEX, &name, revision - 1, &position, 32)?; }
+                    "substitution" => { store.write(INDEX, &name, revision, &position.saturating_add(1), 32)?; }
+                    "orphan" => { store.write(INDEX, &orphan, revision, &position, 32)?; }
+                    _ => return Err(corrupt()),
+                }
+                let selected = if case == "orphan" { absent } else { id };
+                denied = self.indexed_page(store, owner, selected).err().as_deref() == Some(INTEGRITY);
+                Err("rollback attempt index qualification".into())
+            });
+            if rollback.err().as_deref() != Some("rollback attempt index qualification") {
+                return Err(corrupt());
+            }
+            outcomes.insert(case.into(), json!(denied));
+        }
+        outcomes.insert(
+            "presenceRestored".into(),
+            json!(self.indexed_page(store, owner, id)?.is_some()),
+        );
+        outcomes.insert(
+            "absenceRestored".into(),
+            json!(self.indexed_page(store, owner, absent)?.is_none()),
+        );
+        Ok(outcomes.into())
+    }
+
+    pub(super) fn page(&self, store: &mut Store<'_>, key: &str, page: u64) -> Result<Vec<Value>> {
+        let count = u64::from(self.len).div_ceil(WIDTH as u64);
+        if self.height > MAX_HEIGHT || page >= count || count > slots(self.height) {
+            return Err(corrupt());
+        }
         let mut point = self.root.clone();
         for height in (1..=self.height).rev() {
             let node: Branch = store.read(
@@ -192,15 +292,63 @@ impl Attempts {
             point = node[digit].clone().ok_or_else(corrupt)?;
         }
         let records: Vec<Value> = store.read(FAMILY, &path(key, 0, page), &point, LEAF_LIMIT)?;
-        if records
-            .get(index as usize % WIDTH)
-            .and_then(|record| record["attempt_id"].as_str())
-            != Some(id)
-            || records.len() != ((self.len as usize - page as usize * WIDTH).min(WIDTH))
-        {
+        if records.len() != ((self.len as usize - page as usize * WIDTH).min(WIDTH)) {
             return Err(corrupt());
         }
-        Ok(Some((index, records)))
+        Ok(records)
+    }
+
+    /// Append to just the rightmost page. The caller must be in the same
+    /// transaction as the authenticated receipt and authority update.
+    pub(super) fn append(
+        &mut self,
+        store: &mut Store<'_>,
+        owner: &str,
+        revision: u64,
+        record: Value,
+    ) -> Result<()> {
+        let id = record["attempt_id"]
+            .as_str()
+            .ok_or_else(corrupt)?
+            .to_owned();
+        if self.index.is_none() || self.indexed_page(store, owner, &id)?.is_some() {
+            return Err(corrupt());
+        }
+        let position = self.len;
+        let length = position.checked_add(1).ok_or_else(corrupt)?;
+        let page = u64::from(position) / WIDTH as u64;
+        let mut records = if position as usize % WIDTH == 0 {
+            Vec::new()
+        } else {
+            self.page(store, owner, page)?
+        };
+        records.push(record);
+        let mut height = self.height;
+        let mut root = self.root.clone();
+        if page >= slots(height) {
+            height += 1;
+            if height > MAX_HEIGHT {
+                return Err(corrupt());
+            }
+            let mut branch: Branch = Default::default();
+            branch[0] = Some(root);
+            let name = path(owner, height, 0);
+            history::check_absent(store, FAMILY, &name)?;
+            root = store.write(FAMILY, &name, revision, &branch, BRANCH_LIMIT)?;
+        }
+        let name = attempt_name(store, owner, &id)?;
+        let point = store.write(INDEX, &name, revision, &position, 32)?;
+        self.index.as_mut().ok_or_else(corrupt)?.insert_pointer(
+            store,
+            IndexScope::Attempts(owner),
+            revision,
+            &id,
+            point,
+        )?;
+        self.root = Self::write_path(store, owner, revision, height, page, Some(&root), &records)?;
+        self.height = height;
+        self.len = length;
+        Ok(())
     }
 
     pub(super) fn replace_indexed(
@@ -239,6 +387,9 @@ impl Attempts {
         records: &[Value],
     ) -> Result<Pointer> {
         let name = path(key, height, page / slots(height));
+        if point.is_none() {
+            history::check_absent(store, FAMILY, &name)?;
+        }
         if height == 0 {
             return store.write(FAMILY, &name, revision, &records, LEAF_LIMIT);
         }

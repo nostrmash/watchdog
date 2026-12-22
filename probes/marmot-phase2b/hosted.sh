@@ -83,7 +83,11 @@ while :; do
   [ "$attempt" -lt 24 ] || { echo 'Disposable route did not confirm an empty synthetic Durable Object' >&2; exit 1; }
   sleep 5
 done
+test_name=long_lived_attempts_settle_without_a_single_receipt_blob
+if [ "${MARMOT_HOSTED_INDEXED:-0}" = 1 ]; then
+  test_name=indexed_chat_attempts_append_and_settle_without_a_history_scan
+fi
 cargo test --manifest-path "$repo/crates/watchdog-marmot-worker/Cargo.toml" --locked --release \
-  -p marmot-worker-interop --test workerd_conversation long_lived_attempts_settle_without_a_single_receipt_blob \
+  -p marmot-worker-interop --test workerd_conversation "$test_name" \
   -- --ignored --exact --nocapture --test-threads=1 > "$out/workload.log" 2>&1 || { cat "$out/workload.log"; exit 1; }
 cat "$out/workload.log"

@@ -13,10 +13,11 @@ unset CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_KEY CLOUDFLARE_E
 unset MARMOT_INTEROP_HISTORY_FACTS MARMOT_INTEROP_MAX_LEGACY_HISTORY MARMOT_INTEROP_PRESSURE MARMOT_INTEROP_GRANULAR MARMOT_INTEROP_ADAPTIVE MARMOT_PHASE2A_ACTIVE MARMOT_PHASE2A_FIXTURE_BYTES
 unset MARMOT_INTEROP_COMBINED_LEGACY MARMOT_INTEROP_LAYOUT MARMOT_INTEROP_ROW_ENVELOPE MARMOT_ISOLATED_QUALIFICATION_URL MARMOT_ISOLATED_QUALIFICATION_TOKEN
 unset MARMOT_INTEROP_OVERSIZED_LEGACY_RECEIPT MARMOT_INTEROP_SEGMENTED_ROLLBACK
+unset MARMOT_INTEROP_INDEXED_LARGE MARMOT_INTEROP_INDEXED_COMBINED
 export WRANGLER_SEND_METRICS=false CLOUDFLARE_CF_FETCH_ENABLED=false CARGO_INCREMENTAL=0 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 workspace=crates/watchdog-marmot-worker
 mode=${1:-quick}
-case "$mode" in quick|scale|layout|rollback|rollback-segmented|max-legacy|combined|row-envelope) ;; *) echo 'usage: run.sh [quick|scale|layout|rollback|rollback-segmented|max-legacy|combined|row-envelope]' >&2; exit 2 ;; esac
+case "$mode" in quick|scale|layout|rollback|rollback-segmented|max-legacy|combined|indexed-combined|row-envelope|indexed-large) ;; *) echo 'usage: run.sh [quick|scale|layout|rollback|rollback-segmented|max-legacy|combined|indexed-combined|row-envelope|indexed-large]' >&2; exit 2 ;; esac
 if [ "$mode" = rollback-segmented ]; then
   phase2a=$floor
   floor=$segmented_floor
@@ -54,6 +55,8 @@ case "$mode" in
     qualify bounded_legacy_history_conversion_resumes_in_workerd
     MARMOT_INTEROP_PRESSURE=1 qualify granular_publications_migrate_and_commit_canonical_receipts
     qualify long_lived_attempts_settle_without_a_single_receipt_blob
+    qualify indexed_chat_attempts_append_and_settle_without_a_history_scan
+    qualify indexed_attempt_archive_is_anchored_to_the_retired_fact
     MARMOT_INTEROP_OVERSIZED_LEGACY_RECEIPT=1 qualify long_lived_attempts_settle_without_a_single_receipt_blob
     qualify persistence_activation_is_fenced_and_default_disabled
     qualify alternate_admission_routes_cannot_bypass_settlement_reserve
@@ -68,12 +71,16 @@ case "$mode" in
   max-legacy)
     MARMOT_INTEROP_MAX_LEGACY_HISTORY=1 qualify bounded_legacy_history_conversion_resumes_in_workerd
     ;;
-  combined)
+  combined|indexed-combined)
+    if [ "$mode" = indexed-combined ]; then export MARMOT_INTEROP_INDEXED_COMBINED=1; fi
     MARMOT_PHASE2A_ACTIVE=20 MARMOT_PHASE2A_FIXTURE_BYTES=1300000 MARMOT_INTEROP_COMBINED_LEGACY=1 \
       qualify granular_publications_migrate_and_commit_canonical_receipts
     ;;
   row-envelope)
     MARMOT_INTEROP_ROW_ENVELOPE=1 qualify long_lived_attempts_settle_without_a_single_receipt_blob
+    ;;
+  indexed-large)
+    MARMOT_INTEROP_INDEXED_LARGE=1 qualify indexed_chat_attempts_append_and_settle_without_a_history_scan
     ;;
   rollback)
     bundle "$scratch/reader" "$floor"

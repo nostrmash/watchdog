@@ -97,8 +97,8 @@ impl Activation {
                     .map_err(|_| "source_unavailable")?
                     .ok_or("source_unavailable")?;
                 let preflight =
-                    granular::activation_preflight(sql, key, project, &row, self.budget, action)
-                        .map_err(|_| "integrity_rejected")?;
+                    granular::activation_preflight(sql, key, project, &row, self.budget)
+                        .map_err(|error| migration_error(&error))?;
                 if action == "preflight" {
                     return Ok(preflight);
                 }
@@ -116,7 +116,7 @@ impl Activation {
                 } else {
                     action
                 };
-                granular::migrate(sql, key, project, step)
+                granular::migrate(sql, key, project, step, Some(self.budget))
             }
         } else {
             granular::convert_history(
@@ -126,16 +126,12 @@ impl Activation {
                 action,
                 None,
                 Some(&json!({"admissionBudgetBytes": self.budget, "segmentedAttempts": true})),
+                Some(self.budget),
             )
         };
         let code = match &result {
             Ok(_) => "applied",
-            Err(error) if error.contains("revision_conflict") => "source_drift",
-            Err(error) if error.contains("incomplete") => "incomplete_stage",
-            Err(error) if error.contains("envelope") || error.contains("capacity") => {
-                "unsupported_envelope"
-            }
-            Err(_) => "integrity_or_storage_rejected",
+            Err(error) => migration_error(error),
         };
         console_log!(
             "{}",
@@ -146,5 +142,25 @@ impl Activation {
             })
         );
         result.map_err(|_| code)
+    }
+}
+
+fn migration_error(error: &str) -> &'static str {
+    if error.contains("revision_conflict") {
+        "source_drift"
+    } else if error.contains("incomplete") {
+        "incomplete_stage"
+    } else if error == "migration_reserve_deficit" {
+        "migration_reserve_deficit"
+    } else if error.starts_with("prepared publication exceeds") {
+        "prepared_publication_too_large"
+    } else if error.starts_with("receipt exceeds") {
+        "publication_receipt_too_large"
+    } else if error == "granular protocol capacity exhausted" {
+        "protocol_snapshot_too_large"
+    } else if error.contains("envelope") || error.contains("capacity") {
+        "unsupported_envelope"
+    } else {
+        "integrity_or_storage_rejected"
     }
 }

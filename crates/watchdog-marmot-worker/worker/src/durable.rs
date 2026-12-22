@@ -582,13 +582,32 @@ async fn execute(
         }, command.fault.as_deref())?.ok_or("qualification requires granular receipt mutation")?;
         return Ok(response_gate(json!({"evidence":result.0,"trace":result.1})));
     }
+    if matches!(command.op.as_str(), "phase2a_bounded_attempt" | "phase2a_attempt_index_integrity") {
+        if !allow_loopback || project != "phase2b-attempts" {
+            return Err("diagnostic commands are test-only".into());
+        }
+        let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
+        let payload = command.message.as_ref().ok_or("receipt is required")?;
+        let attempt = payload["attemptId"].as_str().ok_or("attempt identity is required")?;
+        let row = load(sql)?.ok_or("account is not initialized")?;
+        if command.op == "phase2a_attempt_index_integrity" {
+            let absent = payload["absentId"].as_str().ok_or("absent identity is required")?;
+            return Ok(response_gate(granular::qualify_attempt_index(sql, storage_key, project, &row, operation, attempt, absent)?));
+        }
+        let event = payload["eventId"].as_str().ok_or("event ID is required")?;
+        let (granular::ChatResult::Start(started), trace) = granular::mutate_indexed_chat(
+            sql, storage_key, project, &row, operation, event, attempt, "ws://127.0.0.1:8556",
+            granular::ChatAttempt::Start, command.fault.as_deref(),
+        )?.ok_or("bounded attempt path is unavailable")? else { return Err("unexpected attempt result".into()); };
+        return Ok(response_gate(json!({"started":started,"trace":trace})));
+    }
     if matches!(command.op.as_str(), "phase2a_migration" | "phase2a_receipt" | "phase2a_integrity" | "phase2a_history") {
         if !allow_loopback { return Err("diagnostic commands are test-only".into()); }
         if command.op == "phase2a_history" {
-            return Ok(response_gate(granular::convert_history(sql, storage_key, project, command.text.as_deref().unwrap_or(""), command.fault.as_deref(), command.message.as_ref())?));
+            return Ok(response_gate(granular::convert_history(sql, storage_key, project, command.text.as_deref().unwrap_or(""), command.fault.as_deref(), command.message.as_ref(), None)?));
         }
         if command.op == "phase2a_migration" {
-            return Ok(response_gate(granular::migrate(sql, storage_key, project, command.text.as_deref().unwrap_or(""))?));
+            return Ok(response_gate(granular::migrate(sql, storage_key, project, command.text.as_deref().unwrap_or(""), None)?));
         }
         let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
         if command.op == "phase2a_integrity" {
@@ -1356,6 +1375,10 @@ async fn begin_attempt(
 ) -> std::result::Result<bool, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
     if kind != "push" {
+        if let Some((granular::ChatResult::Start(started), _)) = granular::mutate_indexed_chat(
+            sql, storage_key, project, &row, operation_id, event_id, attempt_id, destination,
+            granular::ChatAttempt::Start, None,
+        )? { return Ok(started); }
         if let Some((started, _)) = granular::mutate(sql, storage_key, project, &row, operation_id, |record| {
             use marmot_worker_runtime::{apply_network_attempt, AttemptStart};
             use granular::Mutation;
@@ -1427,6 +1450,12 @@ async fn acknowledge_inner(
         _ => "completion_unknown",
     };
     let reason = if kind == "push" && outcome == "unobservable" && !publication.retryable { "push_unobservable" } else { &publication.reason };
+    if kind != "push" {
+        if let Some((granular::ChatResult::Receipt(phase), trace)) = granular::mutate_indexed_chat(
+            sql, storage_key, project, &row, operation_id, &publication.event_id, &publication.attempt_id,
+            &publication.relay, granular::ChatAttempt::Receipt { outcome, reason }, fault,
+        )? { return Ok((phase, Some(trace))); }
+    }
     if kind != "push" && outcome == "relay_accepted" && fault.is_none() {
         if let Some((phase, trace)) = granular::settle_indexed_message(
             sql, storage_key, project, &row, operation_id, &publication.event_id,

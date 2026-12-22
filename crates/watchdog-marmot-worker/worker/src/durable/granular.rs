@@ -13,6 +13,7 @@ mod history;
 const MAGIC: &[u8] = b"MWGP";
 const ADAPTIVE_MAGIC: &[u8] = b"MWG2";
 const SEGMENTED_MAGIC: &[u8] = b"MWG3";
+const INDEXED_MAGIC: &[u8] = b"MWG4";
 const GENERATION: u64 = 1;
 const ACTIVE: usize = 128;
 const TARGET: usize = 64;
@@ -94,6 +95,8 @@ struct Head {
     admission_budget: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     segmented: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    indexed_attempts: bool,
     readiness: Pointer,
     directory: Pointer,
     pages: [Option<Pointer>; PAGES],
@@ -159,12 +162,36 @@ struct Receipt {
     push_phases: Option<Vec<Option<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     attempts: Option<attempts::Attempts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acceptance: Option<AttemptAcceptance>,
+}
+
+#[derive(Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttemptAcceptance {
+    messages: std::collections::BTreeSet<String>,
+    has_push: bool,
+}
+
+impl AttemptAcceptance {
+    fn from_records(records: &[Value]) -> Result<Self> {
+        let mut result = Self::default();
+        for record in records {
+            if record["role"] == "push" {
+                result.has_push = true;
+            } else if record["phase"] == "relay_accepted" {
+                result.messages.insert(record["event_id"].as_str().ok_or_else(corrupt)?.to_owned());
+            }
+        }
+        Ok(result)
+    }
 }
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Trace {
     record_reads: usize,
+    point_absence_checks: usize,
     payload_read: usize,
     payload_written: usize,
     records_written: usize,
@@ -215,6 +242,11 @@ pub(super) fn is_granular(row: &Row) -> bool {
     row.sealed.starts_with(MAGIC)
         || row.sealed.starts_with(ADAPTIVE_MAGIC)
         || row.sealed.starts_with(SEGMENTED_MAGIC)
+        || row.sealed.starts_with(INDEXED_MAGIC)
+}
+
+fn is_adaptive_marker(bytes: &[u8]) -> bool {
+    matches!(bytes.get(..4), Some(ADAPTIVE_MAGIC | SEGMENTED_MAGIC | INDEXED_MAGIC))
 }
 
 pub(super) fn format(row: &Row) -> Result<bool> {
@@ -404,9 +436,12 @@ impl<'a> Store<'a> {
     }
 
     fn head(&mut self, row: &Row) -> Result<Head> {
-        let segmented = row.sealed.starts_with(SEGMENTED_MAGIC);
+        let indexed = row.sealed.starts_with(INDEXED_MAGIC);
+        let segmented = indexed || row.sealed.starts_with(SEGMENTED_MAGIC);
         let adaptive = segmented || row.sealed.starts_with(ADAPTIVE_MAGIC);
-        let marker = if segmented {
+        let marker = if indexed {
+            INDEXED_MAGIC
+        } else if segmented {
             SEGMENTED_MAGIC
         } else if adaptive {
             ADAPTIVE_MAGIC
@@ -425,7 +460,8 @@ impl<'a> Store<'a> {
                 HEAD_LIMIT,
             )
             .map_err(|_| corrupt())?;
-        if segmented != head.segmented
+        if indexed != head.indexed_attempts
+            || segmented != head.segmented
             || adaptive != head.adaptive.is_some()
             || head
                 .adaptive
@@ -489,11 +525,15 @@ impl<'a> Store<'a> {
         mut receipt: Receipt,
         previous: Option<&Receipt>,
         segmented: bool,
+        indexed: bool,
         limit: usize,
     ) -> Result<Pointer> {
         if segmented {
             let records = receipt.fields.remove("publications").ok_or_else(corrupt)?;
             let records = records.as_array().ok_or_else(corrupt)?;
+            if indexed {
+                receipt.acceptance = Some(AttemptAcceptance::from_records(records)?);
+            }
             let old = previous.and_then(|receipt| receipt.attempts.as_ref());
             let previous_records = previous
                 .and_then(|receipt| receipt.fields.get("publications"))
@@ -501,7 +541,7 @@ impl<'a> Store<'a> {
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             receipt.attempts =
-                attempts::Attempts::write(self, name, revision, old, previous_records, records)?;
+                attempts::Attempts::write(self, name, revision, old, previous_records, records, indexed)?;
             if receipt.attempts.is_none() {
                 receipt
                     .fields
@@ -530,6 +570,11 @@ impl<'a> Store<'a> {
                 return Err(corrupt());
             }
             let records = attempts.restore(self, &entry.key)?;
+            if let Some(expected) = &receipt.acceptance {
+                if *expected != AttemptAcceptance::from_records(&records)? {
+                    return Err(corrupt());
+                }
+            }
             receipt
                 .fields
                 .insert("publications".into(), Value::Array(records));
@@ -547,7 +592,9 @@ impl<'a> Store<'a> {
     }
 
     fn set_head(&mut self, previous: &Row, next: u64, floors: &str, head: &Head) -> Result<()> {
-        let mut bytes = if head.segmented {
+        let mut bytes = if head.indexed_attempts {
+            INDEXED_MAGIC
+        } else if head.segmented {
             SEGMENTED_MAGIC
         } else if head.adaptive.is_some() {
             ADAPTIVE_MAGIC
@@ -631,6 +678,7 @@ fn split(publication: &PreparedPublication) -> Result<(Map<String, Value>, Recei
             fields,
             push_phases: None,
             attempts: None,
+            acceptance: None,
         },
     ))
 }
@@ -856,7 +904,7 @@ impl Store<'_> {
                     directory.slots.insert(key.clone(), slot as u8);
                     occupied[slot] = true;
                 } else {
-                    if head.segmented {
+                    if head.segmented && !head.indexed_attempts {
                         let receipt: Receipt =
                             self.read("receipt", key, &entry.receipt, RECORD_LIMIT)?;
                         if let Some(attempts) = receipt.attempts {
@@ -931,6 +979,7 @@ impl Store<'_> {
                 receipt,
                 prior_receipt.as_ref(),
                 head.segmented,
+                head.indexed_attempts,
                 RECORD_LIMIT,
             )?;
             let mut entry = Entry {
@@ -1110,7 +1159,7 @@ pub(super) fn history_status(
     project: &str,
     row: &Row,
 ) -> Result<Option<Value>> {
-    if !row.sealed.starts_with(ADAPTIVE_MAGIC) && !row.sealed.starts_with(SEGMENTED_MAGIC) {
+    if !is_adaptive_marker(&row.sealed) {
         return Ok(None);
     }
     let head = Store::new(sql, key, project, row)?.head(row)?;
@@ -1145,7 +1194,7 @@ pub(super) fn adaptive_active(sql: &AccountSql) -> Result<bool> {
         .map(|row| {
             Ok(matches!(
                 sql_blob(&row[0])?.as_slice(),
-                ADAPTIVE_MAGIC | SEGMENTED_MAGIC
+                ADAPTIVE_MAGIC | SEGMENTED_MAGIC | INDEXED_MAGIC
             ))
         })
         .transpose()
@@ -1172,7 +1221,28 @@ pub(super) fn commit_adaptive(
     let directory = store.directory(&head)?;
     let mut tree = head.adaptive.take().ok_or_else(corrupt)?;
     for fact in stamped {
-        tree.insert(&mut store, next, fact)?;
+        let archive = if head.indexed_attempts {
+            let identity = store.cipher.operation_key(&fact.alert_id).map_err(|_| corrupt())?;
+            let (slot, page) = store.slot(&head, &directory, &identity)?.ok_or_else(corrupt)?;
+            let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
+            let receipt: Receipt = store.read("receipt", &identity, &entry.receipt, RECORD_LIMIT)?;
+            history::check_absent(&mut store, "retired_receipt", &identity)?;
+            if let Some(attempts) = receipt.attempts {
+                Some(store.write("retired_receipt", &identity, next, &attempts, attempts::ARCHIVE_LIMIT)?)
+            } else if receipt.fields.get("publications").and_then(Value::as_array).is_some_and(|records| !records.is_empty()) {
+                // A receipt carried across MWGP can still be inline. Preserve
+                // its ordering and exact evidence before it leaves the directory.
+                let records = receipt.fields["publications"].as_array().ok_or_else(corrupt)?;
+                let evidence = attempts::Attempts::write(&mut store, &identity, next, None, &[], records, true)?
+                    .ok_or_else(corrupt)?;
+                Some(store.write("retired_receipt", &identity, next, &evidence, attempts::ARCHIVE_LIMIT)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        tree.insert_with_archive(&mut store, next, fact, archive)?;
     }
     if fault == Some("after_index_insert") {
         return Err("crash_injected:after_index_insert".into());
@@ -1239,7 +1309,26 @@ pub(super) fn project(
     let head = store.head(account)?;
     let (selected, retired) = find_operation(&mut store, account, &head, project, &key, operation)?;
     if let Some((slot, page)) = selected {
-        let (_, _, row) = store.journal_row(page[slot % WIDTH].as_ref().ok_or_else(corrupt)?)?;
+        let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
+        if head.indexed_attempts {
+            let material: Map<String, Value> = store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+            let mut receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+            if material.get("operation_kind").and_then(Value::as_str) == Some("chat")
+                && receipt.fields.get("message_phase").and_then(Value::as_str) != Some("completion_unknown")
+                && receipt.acceptance.as_ref().is_some_and(|summary| !summary.has_push)
+                && receipt.attempts.as_ref().is_some_and(attempts::Attempts::is_indexed)
+            {
+                // This projection needs attempt rows only for push evidence
+                // and completion-unknown timeout classification.
+                if receipt.fields.insert("publications".into(), json!([])).is_some() {
+                    return Err(corrupt());
+                }
+                let publication = join(&material, &receipt)?;
+                if publication.alert_id != operation { return Err(corrupt()); }
+                return Ok(Some(marmot_worker_runtime::project_live_publication(&publication, project, operation)));
+            }
+        }
+        let (_, _, row) = store.journal_row(entry)?;
         return Ok(Some(marmot_worker_runtime::project_live_publication(
             &row, project, operation,
         )));
@@ -1362,6 +1451,121 @@ pub(super) enum Mutation<T> {
     Receipt(T),
 }
 
+pub(super) enum ChatAttempt<'a> {
+    Start,
+    Receipt { outcome: &'a str, reason: &'a str },
+}
+
+pub(super) fn qualify_attempt_index(
+    sql: &AccountSql, key: [u8; 32], project: &str, account: &Row, operation: &str,
+    present: &str, absent: &str,
+) -> Result<Value> {
+    let mut store = Store::new(sql, &key, project, account)?;
+    let head = store.head(account)?;
+    if !head.indexed_attempts { return Err(corrupt()); }
+    let (selected, _) = find_operation(&mut store, account, &head, project, &key, operation)?;
+    let (slot, page) = selected.ok_or_else(corrupt)?;
+    let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
+    let receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+    receipt.attempts.ok_or_else(corrupt)?.qualify_index(&mut store, &entry.key, present, absent)
+}
+
+pub(super) enum ChatResult {
+    Start(bool),
+    Receipt(String),
+}
+
+/// Point processing for an ordinary chat without push evidence. Protocol and
+/// retirement transitions still use the existing combined transaction.
+pub(super) fn mutate_indexed_chat(
+    sql: &AccountSql, key: [u8; 32], project: &str, account: &Row, operation: &str,
+    event_id: &str, attempt_id: &str, destination: &str, action: ChatAttempt<'_>, fault: Option<&str>,
+) -> Result<Option<(ChatResult, Trace)>> {
+    use marmot_worker_runtime::{apply_network_attempt_with_acceptance, apply_message_receipt_with_acceptance, AttemptStart};
+    if !account.sealed.starts_with(INDEXED_MAGIC) { return Ok(None); }
+    let mut store = Store::new(sql, &key, project, account)?;
+    let mut head = store.head(account)?;
+    let (selected, _) = find_operation(&mut store, account, &head, project, &key, operation)?;
+    let Some((slot, mut page)) = selected else { return Ok(None); };
+    let mut entry = page[slot % WIDTH].clone().ok_or_else(corrupt)?;
+    let material: Map<String, Value> = store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+    let mut receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+    let Some(mut attempts) = receipt.attempts.take() else { return Ok(None); };
+    let mut acceptance = receipt.acceptance.take().ok_or_else(corrupt)?;
+    if !attempts.is_indexed() || receipt.fields.contains_key("publications") { return Err(corrupt()); }
+    if material.get("operation_kind").and_then(Value::as_str) != Some("chat")
+        || !material.get("push_trigger").is_some_and(Value::is_null) || acceptance.has_push {
+        return Ok(None);
+    }
+    let selected = attempts.indexed_page(&mut store, &entry.key, attempt_id)?;
+    let one = selected.as_ref().map(|(index, records)| records[*index as usize % attempts::WIDTH].clone());
+    receipt.fields.insert("publications".into(), json!(one.into_iter().collect::<Vec<_>>()));
+    let mut publication = join(&material, &receipt)?;
+    if publication.alert_id != operation || !publication.welcomes.is_empty() { return Err(corrupt()); }
+    let accepted = acceptance.messages.contains(event_id);
+    let was_retirable = usize::from(retirable(&publication));
+    let was_unresolved = usize::from(!publication.settled());
+    let previous_bytes = serde_json::to_vec(&publication).map_err(|_| corrupt())?.len();
+    let result = match action {
+        ChatAttempt::Start => {
+            if !marmot_worker_runtime::event_matches_publication(&publication, event_id) {
+                return Err("attempt does not match the prepared event".into());
+            }
+            match apply_network_attempt_with_acceptance(&mut publication, "message", attempt_id, event_id, destination, accepted) {
+                AttemptStart::Accepted => return Ok(Some((ChatResult::Start(false), store.trace))),
+                AttemptStart::AlreadyRecorded => return Ok(Some((ChatResult::Start(true), store.trace))),
+                AttemptStart::Conflict => return Err("attempt identity conflicts with the prepared event".into()),
+                AttemptStart::Recorded => ChatResult::Start(true),
+            }
+        }
+        ChatAttempt::Receipt { outcome, reason } => {
+            match apply_message_receipt_with_acceptance(&mut publication, outcome, event_id, destination, attempt_id, reason, accepted)
+                .map_err(|error| error.to_string())? {
+                None => return Ok(Some((ChatResult::Receipt(publication.message_phase), store.trace))),
+                Some(true) => return Ok(None),
+                Some(false) => {
+                    if outcome == "relay_accepted" { acceptance.messages.insert(event_id.to_owned()); }
+                    ChatResult::Receipt(publication.message_phase.clone())
+                }
+            }
+        }
+    };
+    let new_retirable = head.retirable.checked_sub(was_retirable).ok_or_else(corrupt)? + usize::from(retirable(&publication));
+    if head.active > TARGET && new_retirable != 0 { return Ok(None); }
+    head.retirable = new_retirable;
+    head.unresolved = head.unresolved.checked_sub(was_unresolved).ok_or_else(corrupt)? + usize::from(!publication.settled());
+    entry.unresolved_since = (!publication.settled()).then_some(publication.started_at_ms);
+    entry.logical_bytes = entry.logical_bytes.checked_sub(previous_bytes).ok_or_else(corrupt)?
+        + serde_json::to_vec(&publication).map_err(|_| corrupt())?.len()
+        + usize::from(selected.is_none() && attempts.len() != 0);
+    let (changed_preparation, mut updated) = split(&publication)?;
+    if !unchanged_preparation(&material, &changed_preparation, &mut updated) { return Err(corrupt()); }
+    let changed = updated.fields.remove("publications").and_then(|mut value| {
+        value.as_array_mut().filter(|items| items.len() == 1).and_then(Vec::pop)
+    }).ok_or_else(corrupt)?;
+    let next = next_revision(account)?;
+    head.writer = writer_id()?;
+    head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
+    sql.transaction(|| {
+        if let Some((index, records)) = selected {
+            attempts.replace_indexed(&mut store, &entry.key, next, index, records, changed)?;
+        } else {
+            attempts.append(&mut store, &entry.key, next, changed)?;
+        }
+        updated.attempts = Some(attempts);
+        updated.acceptance = Some(acceptance);
+        let limit = if fault == Some("capacity_candidate") { 1 } else { RECORD_LIMIT };
+        entry.receipt = store.write("receipt", &entry.key, next, &updated, limit)?;
+        if fault == Some("after_receipt") { return Err("crash_injected:after_receipt".into()); }
+        page[slot % WIDTH] = Some(entry);
+        store.write_page(&mut head, slot / WIDTH, next, &page)?;
+        if fault == Some("before_head") { return Err("crash_injected:before_head".into()); }
+        if fault == Some("sqlite_full") { return Err("SQLITE_FULL: injected quota failure".into()); }
+        store.set_head(account, next, &account.floors, &head)
+    })?;
+    Ok(Some((result, store.trace)))
+}
+
 /// One bounded receipt transition. The final transaction writes a single receipt,
 /// its fixed-width page, and the head. No snapshot is loaded by this function.
 pub(super) fn mutate<T>(
@@ -1437,6 +1641,7 @@ pub(super) fn mutate<T>(
             receipt,
             Some(&prior_receipt),
             head.segmented,
+            head.indexed_attempts,
             limit,
         )?;
         if fault == Some("after_receipt") {
@@ -1518,51 +1723,120 @@ pub(super) fn abort_legacy_staging(sql: &AccountSql, original: &Row) -> Result<V
     })
 }
 
+// Planning allowances. database_bytes() remains the authoritative occupancy
+// check inside each staging or promotion transaction.
+const PROMOTION_ALLOWANCE: u64 = 128 * 1024;
+const STAGE_FIXED_ALLOWANCE: u64 = 512 * 1024;
+const ESTIMATED_HISTORY_BYTES_PER_FACT: u64 = 8_192;
+
+fn staged_publication_bytes(store: &mut Store<'_>, plan: &StagePlan) -> Result<u64> {
+    let head = &plan.head;
+    let mut total = (head.protocol.sealed_bytes
+        + head.readiness.sealed_bytes
+        + head.history.sealed_bytes
+        + head.directory.sealed_bytes) as u64;
+    for (index, point) in head.pages.iter().enumerate() {
+        if let Some(point) = point {
+            total += point.sealed_bytes as u64;
+            for entry in store.page(head, index)?.into_iter().flatten() {
+                total += (entry.prepared.sealed_bytes + entry.receipt.sealed_bytes) as u64;
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn migration_room(
+    sql: &AccountSql,
+    budget: Option<u64>,
+    unresolved: usize,
+    remaining: u64,
+) -> Result<()> {
+    if let Some(budget) = budget {
+        let used = sql.database_bytes()?;
+        if used.saturating_add(settlement_allowance(unresolved)).saturating_add(remaining) > budget {
+            return Err("migration_reserve_deficit".into());
+        }
+    }
+    Ok(())
+}
+
+fn settlement_allowance(debt: usize) -> u64 {
+    SHARED_PROGRESS_BYTES + debt as u64 * SETTLEMENT_BYTES_PER_DEBT
+}
+
 pub(super) fn activation_preflight(
     sql: &AccountSql,
     key: [u8; 32],
     project: &str,
     row: &Row,
     budget: u64,
-    action: &str,
 ) -> Result<Value> {
     let sqlite_size = sql.database_bytes()?;
-    let (generation, debt, staging_estimate) = if format(row)? {
-        let mut store = Store::new(sql, &key, project, row)?;
+    let mut store = Store::new(sql, &key, project, row)?;
+    let (generation, debt, staging_estimate, staged_sealed, eligible, history_facts, protocol_bytes) = if format(row)? {
         let head = store.head(row)?;
+        let (imported, staged_sealed) = history::staged_progress(&mut store, row, &head)?;
         (
             head.generation,
             head.unresolved,
-            if action == "stage" {
-                head.retired as u64 * 8_192
-            } else {
-                0
-            },
+            (head.retired - imported) as u64 * ESTIMATED_HISTORY_BYTES_PER_FACT,
+            staged_sealed,
+            head.active,
+            head.retired,
+            head.protocol.sealed_bytes,
         )
     } else {
-        let session = open_committed(sql, key, project, row)?;
-        let debt = session
-            .storage()
-            .publications()
-            .map_err(|error| error.to_string())?
-            .iter()
-            .filter(|row| !row.settled())
-            .count();
-        let limit = if action == "stage" {
-            (2 * MAX_DOCUMENT_BYTES) as u64
+        legacy_guard(sql)?;
+        verify_history_hold(sql)?;
+        let binding = SealBinding { project_id: project, account_hex: &row.account_hex };
+        let (protocol, journal) = split_sealed(&key, binding, &row.sealed).map_err(|error| error.to_string())?;
+        if protocol.len() > PROTOCOL_LIMIT {
+            return Err("granular protocol capacity exhausted".into());
+        }
+        if journal.len() > ACTIVE {
+            return Err("publication journal exceeded the migration envelope".into());
+        }
+        let mut sealed = protocol.len() as u64;
+        let mut debt = 0;
+        for publication in &journal {
+            let (prepared, receipt) = split(publication)?;
+            let prepare_size = serde_json::to_vec(&prepared).map_err(|_| corrupt())?.len();
+            let receipt_size = serde_json::to_vec(&receipt).map_err(|_| corrupt())?.len();
+            if prepare_size > RECORD_LIMIT {
+                return Err("prepared publication exceeds the supported granular envelope".into());
+            }
+            if receipt_size > RECORD_LIMIT {
+                return Err("receipt exceeds the supported granular envelope".into());
+            }
+            sealed += (prepare_size + receipt_size + 60) as u64;
+            debt += usize::from(!publication.settled());
+        }
+        let retired = usize::try_from(count_operations(sql)?).map_err(|_| corrupt())?;
+        let (remaining, staged) = if has_staging(sql)? {
+            let plan = staged_plan(&mut store, row, next_revision(row)?)?;
+            if plan.source_digest != digest(&row.sealed) {
+                return Err("revision_conflict".into());
+            }
+            validate_staging_inventory(sql, &plan.head)?;
+            (0, staged_publication_bytes(&mut store, &plan)?)
         } else {
-            0
+            (sealed.saturating_mul(2).saturating_add(STAGE_FIXED_ALLOWANCE), 0)
         };
-        (0, debt, limit)
+        (0, debt, remaining, staged, journal.len(), retired, protocol.len())
     };
-    let reserve = SHARED_PROGRESS_BYTES + debt as u64 * SETTLEMENT_BYTES_PER_DEBT;
+    let reserve = settlement_allowance(debt);
     let fits = sqlite_size
         .saturating_add(reserve)
         .saturating_add(staging_estimate)
+        .saturating_add(PROMOTION_ALLOWANCE)
         <= budget;
     Ok(json!({
         "generation":generation, "sqliteDatabaseBytes":sqlite_size, "unresolved":debt,
-        "estimatedSettlementBytes":reserve, "estimatedStagingBytes":staging_estimate,
+        "estimatedSettlementBytes":reserve, "estimatedRemainingStagingBytes":staging_estimate,
+        "estimatedPromotionBytes":PROMOTION_ALLOWANCE, "inactiveStagedSealedBytes":staged_sealed,
+        "eligiblePublications":eligible, "historyFacts":history_facts,
+        "protocolSealedBytes":protocol_bytes, "protocolLimitBytes":PROTOCOL_LIMIT,
         "approvedBudgetBytes":budget, "withinBudget":fits,
     }))
 }
@@ -1573,6 +1847,7 @@ pub(super) fn activation_marker(row: &Row) -> Result<&'static str> {
         Some(MAGIC) => Ok("MWGP"),
         Some(ADAPTIVE_MAGIC) => Ok("MWG2"),
         Some(SEGMENTED_MAGIC) => Ok("MWG3"),
+        Some(INDEXED_MAGIC) => Ok("MWG4"),
         _ => Err(corrupt()),
     }
 }
@@ -1604,7 +1879,7 @@ fn staged_plan(store: &mut Store<'_>, row: &Row, next: u64) -> Result<StagePlan>
     Ok(plan)
 }
 
-fn validate_legacy_history_step(sql: &AccountSql, key: [u8; 32], project: &str) -> Result<Value> {
+fn validate_legacy_history_step(sql: &AccountSql, key: [u8; 32], project: &str, budget: Option<u64>) -> Result<Value> {
     // The full source snapshot was authenticated when staging wrote its
     // history commitment. A validation step reads only the source fence and
     // that authenticated commitment. Promotion independently reopens the full
@@ -1627,6 +1902,7 @@ fn validate_legacy_history_step(sql: &AccountSql, key: [u8; 32], project: &str) 
         let validated = progress.facts;
         let done = progress.done();
         store.write("stage", ACCOUNT, next, &plan, HEAD_LIMIT + 512)?;
+        migration_room(sql, budget, plan.head.unresolved, PROMOTION_ALLOWANCE)?;
         Ok(json!({
             "validatedFacts": validated, "historyReady": done, "protocolBytesRead": 0,
             "trace": store.trace
@@ -1639,9 +1915,10 @@ pub(super) fn migrate(
     key: [u8; 32],
     project: &str,
     action: &str,
+    budget: Option<u64>,
 ) -> Result<Value> {
     if action == "validate_history" {
-        return validate_legacy_history_step(sql, key, project);
+        return validate_legacy_history_step(sql, key, project, budget);
     }
     let row = load(sql)?.ok_or("account is not initialized")?;
     if format(&row)? {
@@ -1681,6 +1958,7 @@ pub(super) fn migrate(
             adaptive: None,
             admission_budget: None,
             segmented: false,
+            indexed_attempts: false,
             readiness: placeholder.clone(),
             directory: placeholder,
             pages: std::array::from_fn(|_| None),
@@ -1729,6 +2007,7 @@ pub(super) fn migrate(
                 history_validation: None,
             };
             store.write("stage", ACCOUNT, next, &plan, HEAD_LIMIT + 512)?;
+            migration_room(sql, budget, head.unresolved, PROMOTION_ALLOWANCE)?;
             Ok(())
         })?;
         return Ok(
@@ -1794,6 +2073,7 @@ pub(super) fn migrate(
             vec![(GENERATION as i64).into()],
         )
         .map_err(|error| error.to_string())?;
+        migration_room(sql, budget, plan.head.unresolved, 0)?;
         Ok(())
     })?;
     Ok(json!({"format": "granular", "revision": next, "trace": store.trace}))
@@ -1870,7 +2150,7 @@ pub(super) fn active(sql: &AccountSql) -> Result<bool> {
         return Ok(false);
     };
     match sql_blob(&row[0])?.as_slice() {
-        MAGIC | ADAPTIVE_MAGIC | SEGMENTED_MAGIC => Ok(true),
+        MAGIC | ADAPTIVE_MAGIC | SEGMENTED_MAGIC | INDEXED_MAGIC => Ok(true),
         b"MWDO" => Ok(false),
         _ => Err(corrupt()),
     }
@@ -2149,7 +2429,9 @@ pub(super) fn readiness(
             })
             .collect::<Vec<_>>()),
     );
-    body["storageFormat"] = json!(if head.segmented {
+    body["storageFormat"] = json!(if head.indexed_attempts {
+        "granular_publications_v4_indexed_attempts"
+    } else if head.segmented {
         "granular_publications_v3_attempts"
     } else if head.adaptive.is_some() {
         "granular_publications_v2_history"

@@ -2927,6 +2927,7 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     let status = || post(json!({"op":"status"}));
     let migration = |action| json!({"op":"phase2a_migration", "text":action});
     let combined = std::env::var_os("MARMOT_INTEROP_COMBINED_LEGACY").is_some();
+    let indexed_conversion = combined && std::env::var_os("MARMOT_INTEROP_INDEXED_COMBINED").is_some();
     let mut migration_metrics = serde_json::Map::new();
     if combined {
         assert!(target >= 1_220_000 && active >= 16);
@@ -3043,9 +3044,11 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
         }));
         let started = Instant::now();
         let converted = post(json!({"op":"phase2a_history","text":"promote",
-            "message":{"segmentedAttempts":true}}));
+            "message":{"segmentedAttempts":true,"indexedAttempts":indexed_conversion}}));
         assert_eq!(converted["history"]["facts"], 65_536);
-        assert_eq!(post(json!({"op":"readiness"}))["storageFormat"], "granular_publications_v3_attempts");
+        assert_eq!(post(json!({"op":"readiness"}))["storageFormat"], if indexed_conversion {
+            "granular_publications_v4_indexed_attempts"
+        } else { "granular_publications_v3_attempts" });
         migration_metrics.insert("adaptivePromotion".into(), json!({
             "wallMs":started.elapsed().as_millis(),"history":converted["history"]
         }));
@@ -3102,7 +3105,7 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     for field in ["protocolHydrations", "protocolSerializations", "protocolWrites", "preparedWrites"] {
         assert_eq!(trace[field], 0, "{ack}");
     }
-    assert_eq!(trace["recordsWritten"], if combined { 5 } else { 3 }, "{ack}");
+    assert_eq!(trace["recordsWritten"], if indexed_conversion { 6 } else if combined { 5 } else { 3 }, "{ack}");
     assert!(trace["authorityBytes"].as_u64().unwrap() < 4134);
     println!("phase2a-ack {legacy_bytes} {} {trace}", started.elapsed().as_millis());
     let ready = capacity_sample(SENDER, "phase2a-granular");
@@ -3399,6 +3402,184 @@ async fn long_lived_attempts_settle_without_a_single_receipt_blob() {
 }
 
 #[tokio::test]
+#[ignore = "qualifies the MWG4 indexed receipt candidate in isolated workerd"]
+async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    let persist = TestDirectory::new();
+    let hosted = std::env::var_os("MARMOT_ISOLATED_QUALIFICATION_URL").is_some();
+    let mut server = (!hosted).then(|| {
+        write_dev_vars(&worker_dir);
+        start_phase2a(&worker_dir, &persist.0, false)
+    });
+    let mut guard = server.as_ref().map(|server| KillProcess(server.id()));
+    let project = "phase2b-attempts";
+    let relay = "ws://127.0.0.1:8556";
+    let peer = OfficialRecipient::generate().unwrap();
+    let package = peer.fresh_key_package().await.unwrap();
+    assert_eq!(post_to(project, json!({"op":"onboard","generateTestIdentity":true,
+        "operationId":"indexed-onboard","recipient":peer.public_key_hex(),"relays":[relay]}))["ok"], true);
+    let welcome = post_to(project, json!({"op":"create_group","operationId":"indexed-welcome","relays":[relay],
+        "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"83".repeat(32)}]}));
+    let group = welcome["groupIdHex"].as_str().unwrap();
+    let group_id = group_from_hex(group);
+    assert_eq!(peer.join_welcome(serde_json::from_value(welcome["welcomes"][0].clone()).unwrap()).await.unwrap(), group_id);
+    let prepare = |id| post_to(project,json!({"op":"send","operationId":id,"groupIdHex":group,"text":id}));
+    let primary = prepare("indexed-primary");
+    let unrelated = prepare("indexed-unrelated");
+    let event = primary["messageEventId"].as_str().unwrap();
+    let migration = |step| post_to(project,json!({"op":"phase2a_migration","text":step}));
+    assert_eq!(migration("stage")["staged"], true);
+    assert_eq!(migration("promote")["format"], "granular");
+    for step in 0..96 {
+        let progress = post_to(project,json!({"op":"phase2a_history","text":"stage"}));
+        if progress["ready"] == true { break; }
+        assert!(step < 95);
+    }
+    assert_eq!(post_to(project,json!({"op":"phase2a_history","text":"promote","message":{
+        "indexedAttempts":true,"segmentedAttempts":true}}))["active"], true);
+    assert_eq!(post_to(project,json!({"op":"readiness"}))["storageFormat"], "granular_publications_v4_indexed_attempts");
+    let seed = |id, event: &Value, first, amount| post_to(project,json!({"op":"phase2a_attempt_batch","operationId":id,
+        "message":{"eventId":event,"first":first,"amount":amount}}));
+    seed("indexed-primary", &primary["messageEventId"], 0, 64);
+    let append = |id: &str| json!({"op":"phase2a_bounded_attempt","operationId":"indexed-primary",
+        "message":{"eventId":event,"attemptId":id}});
+    let http = |command: &Value| post_raw(standalone_port(), project, &serde_json::to_vec(command).unwrap(), true);
+    let sampled = |id| post_to(project, append(id));
+    let small = sampled("sample-after-64");
+    // Fixture ingestion may read the entire list. Each sampled mutation below
+    // bypasses it and uses the same point path as live relay publication.
+    let batches = if std::env::var_os("MARMOT_INTEROP_INDEXED_LARGE").is_some() { 64 } else { 10 };
+    for index in 1..batches {
+        seed("indexed-primary", &primary["messageEventId"], index * 64, 64);
+        seed("indexed-unrelated", &unrelated["messageEventId"], (index - 1) * 64, 64);
+    }
+    let capacity = || post_to(project, json!({"op":"readiness"}))["storageCapacity"].clone();
+    let before = capacity();
+    let mut interrupted = append("after-outage");
+    interrupted["fault"] = json!("after_receipt");
+    let revision = post_to(project,json!({"op":"status"}))["revision"].clone();
+    assert!(http(&interrupted).1.contains("crash_injected:after_receipt"));
+    if let Some(server) = &mut server {
+        stop_child(server);
+        *server = start_phase2a(&worker_dir, &persist.0, false);
+        guard.as_mut().unwrap().0 = server.id();
+    }
+    assert_eq!(post_to(project,json!({"op":"status"}))["revision"], revision);
+    let large = sampled("after-outage");
+    let duplicate = sampled("after-outage");
+    assert_eq!(large["started"], true);
+    assert_eq!(duplicate["trace"]["recordsWritten"], 0);
+    let mut wrong = append("after-outage");
+    wrong["message"]["eventId"] = json!("00".repeat(32));
+    assert_eq!(http(&wrong).0, 400);
+    let ack = |id, outcome| json!({"op":"phase2a_receipt","operationId":"indexed-primary","message":{
+        "eventId":event,"outcome":outcome,"relay":relay,"attemptId":id,"role":"message"}});
+    let mut append_latencies = Vec::new();
+    let mut receipt_latencies = Vec::new();
+    for index in 0..24 {
+        let id = format!("latency-{index}");
+        let start = Instant::now();
+        assert_eq!(sampled(&id)["started"], true);
+        append_latencies.push(start.elapsed().as_millis());
+        let start = Instant::now();
+        assert_eq!(post_to(project, ack(&id, "completion_unknown"))["phase"], "completion_unknown");
+        receipt_latencies.push(start.elapsed().as_millis());
+    }
+    let distribution = |mut observations: Vec<u128>| {
+        observations.sort_unstable();
+        let last = observations.len() - 1;
+        json!({"samples":observations.len(),"p50Ms":observations[last/2],"p95Ms":observations[last*95/100],"maxMs":observations[last]})
+    };
+    let unknown = post_to(project, ack("after-outage", "completion_unknown"));
+    assert_eq!(unknown["phase"], "completion_unknown");
+    let settled = post_to(project, ack("attempt-000000000000000000000000", "relay_accepted"));
+    assert_eq!(settled["phase"], "relay_accepted");
+    let stale = post_to(project, ack("after-outage", "rejected"));
+    assert_eq!(stale["phase"], "relay_accepted");
+    assert_eq!(stale["trace"]["recordsWritten"], 0);
+    let integrity = post_to(project, json!({"op":"phase2a_attempt_index_integrity","operationId":"indexed-primary",
+        "message":{"attemptId":"after-outage","absentId":"not-admitted"}}));
+    for check in ["missing", "stale", "substitution", "orphan", "presenceRestored", "absenceRestored"] {
+        assert_eq!(integrity[check], true, "{integrity}");
+    }
+    let other_settled = post_to(project, json!({"op":"phase2a_receipt","operationId":"indexed-unrelated","message":{
+        "eventId":unrelated["messageEventId"],"outcome":"relay_accepted","relay":relay,
+        "attemptId":"attempt-000000000000000000000000","role":"message"}}));
+    assert_eq!(other_settled["phase"], "relay_accepted");
+    let after = capacity();
+    for sample in [&small, &large, &unknown, &settled, &stale, &other_settled] {
+        let trace = &sample["trace"];
+        assert_eq!(trace["protocolHydrations"], 0);
+        assert_eq!(trace["preparedWrites"], 0);
+        assert!(trace["recordReads"].as_u64().unwrap() < 45, "{trace}");
+        assert!(trace["payloadRead"].as_u64().unwrap() < 128 * 1024, "{trace}");
+        assert!(trace["payloadWritten"].as_u64().unwrap() < 64 * 1024, "{trace}");
+    }
+    let read = post_to(project,json!({"op":"publication","operationId":"indexed-primary"}));
+    let message: TransportMessage = serde_json::from_value(read["message"].clone()).unwrap();
+    assert_eq!(read["message"], primary["message"]);
+    assert_eq!(peer.ingest(message).await.unwrap(), ["indexed-primary"]);
+    println!("phase2b-indexed-chat {}", json!({
+        "environment": if hosted { "isolated_hosted" } else { "local_workerd" },
+        "primaryAttempts":batches*64 + 26, "unrelatedAttempts":(batches-1)*64,
+        "appendAfter64":small["trace"],"appendAfterBacklog":large["trace"],
+        "unknown":unknown["trace"],"settled":settled["trace"],"stale":stale["trace"],
+        "secondSettlement":other_settled["trace"],
+        "sqliteBefore":before["sqliteDatabaseBytes"], "sqliteAfter":after["sqliteDatabaseBytes"],
+        "logicalPublicationsBefore":before["granularPublicationLogicalBytes"],
+        "logicalPublicationsAfter":after["granularPublicationLogicalBytes"],
+        "appendLatency":distribution(append_latencies),"unknownLatency":distribution(receipt_latencies),
+    }));
+    if let Some(server) = &mut server { stop_child(server); }
+    std::mem::forget(guard);
+}
+
+#[tokio::test]
+#[ignore = "qualifies the authenticated archive contract in isolated workerd"]
+async fn indexed_attempt_archive_is_anchored_to_the_retired_fact() {
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    write_dev_vars(&worker_dir);
+    let persist = TestDirectory::new();
+    let mut server = start_phase2a(&worker_dir, &persist.0, false);
+    let mut guard = KillProcess(server.id());
+    let project = "phase2b-history-scale";
+    let peer = OfficialRecipient::generate().unwrap();
+    let post = |body| post_to(project, body);
+    assert_eq!(post(json!({"op":"onboard","generateTestIdentity":true,"operationId":"archive-proof",
+        "recipient":peer.public_key_hex()}))["ok"], true);
+    assert_eq!(post(json!({"op":"phase2a_migration","text":"stage"}))["staged"], true);
+    assert_eq!(post(json!({"op":"phase2a_migration","text":"promote"}))["format"], "granular");
+    for step in 0..96 {
+        let progress = post(json!({"op":"phase2a_history","text":"stage"}));
+        if progress["ready"] == true { break; }
+        assert!(step < 95);
+    }
+    assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
+        "segmentedAttempts":true,"indexedAttempts":true}}))["active"], true);
+    let work = |action| json!({"op":"phase2a_history","text":action,"message":{
+        "index":0,"records":1,"archive":true}});
+    let mut interrupted = work("qualify_insert");
+    interrupted["fault"] = json!("after_pages");
+    let (status, err) = post_raw(standalone_port(), project, &serde_json::to_vec(&interrupted).unwrap(), true);
+    assert_eq!(status, 400);
+    assert!(err.contains("crash_injected:after_history_pages"));
+    assert_eq!(post(work("qualify_lookup"))["present"], false);
+    assert_eq!(post(work("qualify_insert"))["history"]["facts"], 1);
+    stop_child(&mut server);
+    server = start_phase2a(&worker_dir, &persist.0, false);
+    guard.0 = server.id();
+    assert_eq!(post(work("qualify_lookup"))["present"], true);
+    let integrity = post(work("qualify_archive_integrity"));
+    for check in ["missingArchive", "staleArchive", "substitutedArchive", "missingArchivePage", "archiveRestored"] {
+        assert_eq!(integrity[check], true, "{integrity}");
+    }
+    stop_child(&mut server);
+    std::mem::forget(guard);
+}
+
+#[tokio::test]
 #[ignore = "qualifies purpose-bound activation on isolated local workerd storage"]
 async fn persistence_activation_is_fenced_and_default_disabled() {
     use std::io::Write as _;
@@ -3412,6 +3593,8 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
     let initialized = post(json!({"op":"onboard","generateTestIdentity":true,"operationId":"activation-fixture",
         "recipient":peer.public_key_hex()}));
     let account = initialized["pubkey"].as_str().unwrap();
+    assert_eq!(post(json!({"op":"phase2a_history","text":"qualify_legacy",
+        "message":{"bucket":0,"records":40}}))["facts"], 40);
     let revision = post(json!({"op":"status"}))["revision"].as_u64().unwrap();
     let secret = "31".repeat(32);
     let plan = |source, target, gen, rev, step| json!({"project":SENDER,"accountHex":account,
@@ -3435,12 +3618,14 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
     let call = |action| request(plan("MWDO", "MWGP", 0, revision, action), &secret);
     assert_eq!(call("stage").0, 404);
     stop_child(&mut server);
-    {
+    let configure = |budget| {
+        write_dev_vars(&worker_dir);
         let mut devvars = std::fs::OpenOptions::new().append(true).open(worker_dir.join(".dev.vars")).unwrap();
         writeln!(devvars, "MARMOT_PERSISTENCE_ACTIVATION_TOKEN={secret}").unwrap();
         writeln!(devvars, "MARMOT_PERSISTENCE_ACTIVATION_PROJECT={SENDER}").unwrap();
-        writeln!(devvars, "MARMOT_PERSISTENCE_ACTIVATION_BUDGET_BYTES=64000000").unwrap();
-    }
+        writeln!(devvars, "MARMOT_PERSISTENCE_ACTIVATION_BUDGET_BYTES={budget}").unwrap();
+    };
+    configure(64_000_000);
     server = start_phase2a(&worker_dir, &persist.0, true);
     guard.0 = server.id();
     assert_eq!(request(plan("MWDO", "MWGP", 0, revision, "stage"), "wrong").0, 403);
@@ -3448,10 +3633,31 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
     let mut injected = plan("MWDO", "MWGP", 0, revision, "stage");
     injected["fault"] = json!("after_promotion");
     assert_eq!(request(injected, &secret).1["error"], "invalid_plan");
-    assert_eq!(call("preflight").1["withinBudget"], true);
+    let preflight = call("preflight").1;
+    assert_eq!(preflight["withinBudget"], true);
+    let budget_without_stage = preflight["sqliteDatabaseBytes"].as_u64().unwrap()
+        + preflight["estimatedSettlementBytes"].as_u64().unwrap()
+        + preflight["estimatedPromotionBytes"].as_u64().unwrap();
+    assert!(preflight["estimatedRemainingStagingBytes"].as_u64().unwrap() > 0);
+    assert_eq!(preflight["historyFacts"], 40);
+    assert_eq!(phase2a_https(json!({"op":"status"})).1["revision"], revision);
+    stop_child(&mut server);
+    configure(budget_without_stage);
+    server = start_phase2a(&worker_dir, &persist.0, true);
+    guard.0 = server.id();
+    assert_eq!(call("preflight").1["withinBudget"], false);
+    assert_eq!(call("stage").1["error"], "migration_reserve_deficit");
+    assert_eq!(phase2a_https(json!({"op":"status"})).1["revision"], revision);
+    stop_child(&mut server);
+    configure(64_000_000);
+    server = start_phase2a(&worker_dir, &persist.0, true);
+    guard.0 = server.id();
     assert_eq!(call("promote").1["error"], "incomplete_stage");
     assert_eq!(call("stage").1["staged"], true);
     assert_eq!(call("stage").1["resumed"], true);
+    let staged = call("preflight").1;
+    assert!(staged["inactiveStagedSealedBytes"].as_u64().unwrap() > 0);
+    assert_eq!(staged["estimatedRemainingStagingBytes"], 0);
     assert_eq!(call("validate").1["protocolBytesRead"], 0);
     assert_eq!(call("abort").1["abortPending"], false);
     assert_eq!(phase2a_https(json!({"op":"status"})).1["revision"], revision);
@@ -3461,6 +3667,14 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
     let superseded = call("stage");
     assert_eq!(superseded.1["error"], "source_drift");
     let next = granular.1["revision"].as_u64().unwrap();
+    let history_preflight = || request(plan("MWGP", "MWG3", 1, next, "preflight"), &secret).1;
+    let unstaged = history_preflight();
+    assert_eq!(unstaged["estimatedRemainingStagingBytes"], 40 * 8192);
+    let first = request(plan("MWGP", "MWG3", 1, next, "stage"), &secret);
+    assert_eq!(first.0, 200, "{first:?}");
+    let progress = history_preflight();
+    assert_eq!(progress["estimatedRemainingStagingBytes"], 8 * 8192);
+    assert!(progress["inactiveStagedSealedBytes"].as_u64().unwrap() > 0);
     let mut ready = false;
     for _ in 0..96 {
         let progress = request(plan("MWGP", "MWG3", 1, next, "stage"), &secret);
@@ -3471,6 +3685,7 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
         }
     }
     assert!(ready);
+    assert_eq!(history_preflight()["estimatedRemainingStagingBytes"], 0);
     assert_eq!(request(plan("MWGP", "MWG3", 1, next, "promote"), &secret).1["active"], true);
     let verified = phase2a_https(json!({"op":"readiness"}));
     assert_eq!(verified.0, 200);

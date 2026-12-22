@@ -2,6 +2,16 @@
 
 The production legacy envelope remains 1,500,000 sealed bytes. Phase 2B adds an adaptive authenticated history and an encrypted, ordered attempt representation in the existing project Durable Object. The operator path is disabled by default. Local diagnostic and fault-injection commands have a separate loopback guard.
 
+## Final representation candidate and release hold
+
+`MWG4` is an isolated qualification candidate. It reuses the authenticated prefix index for exact attempt identities and keeps the existing ordered receipt pages. A membership proof binds the exact attempt ID to its position. An absence proof follows the authenticated prefix tree and independently rejects any unreferenced SQL identity row. Ordinary chats with no push evidence use that proof for append, duplicate handling, and receipt updates. A page at the tail and the relevant index and order-tree paths change in the same transaction. The canonical runtime applies the outcome and retry rules. Existing `MWDO`, `MWGP`, `MWG2`, and `MWG3` retain their reader contracts. An older reader rejects `MWG4`, and the production operator interface does not authorize promotion to it.
+
+The immutable event stays in the prepared record. `MWG4` binds any retired attempt archive to the authenticated retired fact. The descriptor contains the ordered root and count. Selected archive pages authenticate expected occupancy and content. Older imported tombstones have no attempt archive guarantee. A bare authenticated record cannot establish archival presence independently of its fact. The archive is evidence for audit and correlation. Replay rejection continues to use the exact retired identity and payload binding.
+
+The migration preflight serializes the existing legacy publications against the exact intermediate record envelopes and checks the sealed protocol size. It computes the whole intended step using the current SQLite size, remaining staging estimate, promotion allowance, and outstanding settlement allowance. A validated staging plan or history cursor credits completed staging without deducting it from the measured SQLite size. The reported inactive staged sealed bytes are application payload, not a physical allocation metric. Staging, progress checkpoints, and promotion recheck budget inside their SQLite transactions. The history validation loop still opens zero legacy protocol bytes. A prior phase release has no read-only operator route capable of checking the exact production publication envelopes.
+
+The bounded chat path is narrower than the delivery working-set contract. `open_snapshot` still materializes every journal's attempt evidence for a combined protocol transition. Push, Welcome, KeyPackage repair, reconciliation and some readiness or response projections still depend on full arrays or the combined path. This includes late recovery with long unrelated histories. The modeled settlement allowances therefore remain provisional. Keep the candidate inactive until these paths have bounded evidence access with canonical semantics and hosted mixed-workload qualification, actual account eligibility is checked, and a distinct compatible reader is deployed. The activation commands later in this document describe the qualified historical `MWG3` synthetic workflow. They do not establish deployment approval for that representation or for `MWG4`.
+
 ## Reader compatibility
 
 | Build                                                                  | Legacy `MWDO`    | Granular `MWGP`                            | Adaptive `MWG2`                                                                 | Adaptive with paged attempts `MWG3`                                     |
@@ -50,6 +60,8 @@ sh probes/marmot-phase2b/run.sh layout
 sh probes/marmot-phase2b/run.sh max-legacy
 sh probes/marmot-phase2b/run.sh rollback
 sh probes/marmot-phase2b/run.sh rollback-segmented
+sh probes/marmot-phase2b/run.sh indexed-large
+sh probes/marmot-phase2b/run.sh indexed-combined
 ```
 
 The earlier [65,536-fact workerd conversion](../probes/marmot-phase2b/maximum-legacy-workerd-b2ea30f.json) took 119.4 s with a small protocol fixture. The `combined` workload uses two real MLS groups, outstanding Welcome and self-update operations, a near-capacity protocol, and all 256 legacy history buckets. Legacy history validation now verifies the authenticated staging commitment plus source writer, revision and floors without reading the protocol BLOB. Final promotion reopens and checks the exact source digest, staged equivalence, validated inventory and the authoritative CAS. The adaptive conversion import and validation use bounded progress and reject drift in the history source.

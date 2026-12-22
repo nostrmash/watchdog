@@ -12,6 +12,8 @@ const operations = new Set([
   "phase2a_migration",
   "phase2a_history",
   "phase2a_attempt_batch",
+  "phase2a_bounded_attempt",
+  "phase2a_attempt_index_integrity",
   "phase2a_receipt",
   "phase2a_storage_envelope",
 ]);

@@ -1757,9 +1757,23 @@ pub fn apply_network_attempt(
     event_id: &str,
     destination: &str,
 ) -> AttemptStart {
-    if existing.publications.iter().any(|record| {
+    let accepted = existing.publications.iter().any(|record| {
         record.event_id == event_id && record.phase == "relay_accepted"
-    }) {
+    });
+    apply_network_attempt_with_acceptance(existing, role, attempt_id, event_id, destination, accepted)
+}
+
+/// Apply the same transition with acceptance supplied by authenticated point
+/// evidence. `existing.publications` must contain the selected attempt, if any.
+pub fn apply_network_attempt_with_acceptance(
+    existing: &mut PreparedPublication,
+    role: &str,
+    attempt_id: &str,
+    event_id: &str,
+    destination: &str,
+    accepted: bool,
+) -> AttemptStart {
+    if accepted {
         return AttemptStart::Accepted;
     }
     if let Some(previous) = existing.publications.iter().find(|record| record.attempt_id == attempt_id) {
@@ -1802,16 +1816,29 @@ pub fn apply_message_receipt(
     attempt_id: &str,
     reason: &str,
 ) -> Result<Option<bool>, SessionError> {
+    let accepted = existing.publications.iter().any(|record| {
+        record.event_id == event_id && record.phase == "relay_accepted"
+    });
+    apply_message_receipt_with_acceptance(existing, outcome, event_id, destination, attempt_id, reason, accepted)
+}
+
+/// Use authenticated acceptance and the selected attempt for a chat. Welcome
+/// callers must still supply evidence for all required Welcome events.
+pub fn apply_message_receipt_with_acceptance(
+    existing: &mut PreparedPublication,
+    outcome: &str,
+    event_id: &str,
+    destination: &str,
+    attempt_id: &str,
+    reason: &str,
+    accepted: bool,
+) -> Result<Option<bool>, SessionError> {
     if !event_matches_publication(existing, event_id) {
         return Err(SessionError::Engine(
             "acknowledgement does not match the prepared event".into(),
         ));
     }
-    if existing
-        .publications
-        .iter()
-        .any(|record| record.event_id == event_id && record.phase == "relay_accepted")
-    {
+    if accepted {
         return Ok(None);
     }
     if existing.publications.iter().any(|record| record.attempt_id == attempt_id
@@ -2378,6 +2405,43 @@ mod tests {
             unobservable_attempts: 0,
             push_attempts: 0,
             publications: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn indexed_chat_evidence_matches_full_outcomes_in_both_arrival_orders() {
+        const EVENT: &str = "prepared-event";
+        const DESTINATION: &str = "wss://fixture.invalid";
+        for order in [["earlier", "later"], ["later", "earlier"]] {
+            let mut original = stored_chat("indexed-chat", EVENT);
+            original.message_phase = "accepted_pending".into();
+            for attempt in order {
+                assert!(apply_network_attempt(&mut original, "message", attempt, EVENT, DESTINATION) == AttemptStart::Recorded);
+            }
+            for (id, outcome) in [("later", "rejected"), ("earlier", "completion_unknown"),
+                                  ("earlier", "relay_accepted"), ("later", "rejected"),
+                                  ("missing", "completion_unknown")] {
+                let mut selected = original.clone();
+                let acceptance = original.publications.iter().any(|record| record.event_id == EVENT && record.phase == "relay_accepted");
+                selected.publications.retain(|record| record.attempt_id == id);
+                let canonical = apply_message_receipt(&mut original, outcome, EVENT, DESTINATION, id, "relay_disconnected").unwrap();
+                let point = apply_message_receipt_with_acceptance(&mut selected, outcome, EVENT, DESTINATION, id, "relay_disconnected", acceptance).unwrap();
+                assert_eq!(point, canonical);
+                assert_eq!(selected.message_phase, original.message_phase);
+                assert_eq!(selected.unknown_attempts, original.unknown_attempts);
+                assert_eq!(selected.message_reconcile_attempts, original.message_reconcile_attempts);
+                let expected = original.publications.iter().find(|record| record.attempt_id == id);
+                match (selected.publications.first(), expected) {
+                    (Some(actual), Some(expected)) => {
+                        assert_eq!(actual.attempt_id, expected.attempt_id);
+                        assert_eq!(actual.phase, expected.phase);
+                        assert_eq!(actual.reason, expected.reason);
+                        assert_eq!(actual.destination, expected.destination);
+                    }
+                    (None, None) => {}
+                    _ => panic!("the point transition changed attempt membership"),
+                }
+            }
         }
     }
 
