@@ -3445,7 +3445,7 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
     let append = |id: &str| json!({"op":"phase2a_bounded_attempt","operationId":"indexed-primary",
         "message":{"eventId":event,"attemptId":id}});
     let http = |command: &Value| post_raw(standalone_port(), project, &serde_json::to_vec(command).unwrap(), true);
-    let sampled = |id| post_to(project, append(id));
+    let sampled = |id: &str| post_to(project, append(id));
     let small = sampled("sample-after-64");
     // Fixture ingestion may read the entire list. Each sampled mutation below
     // bypasses it and uses the same point path as live relay publication.
