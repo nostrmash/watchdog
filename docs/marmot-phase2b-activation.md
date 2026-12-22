@@ -12,6 +12,10 @@ The migration preflight serializes the existing legacy publications against the 
 
 The bounded chat path is narrower than the delivery working-set contract. `open_snapshot` still materializes every journal's attempt evidence for a combined protocol transition. Push, Welcome, KeyPackage repair, reconciliation and some readiness or response projections still depend on full arrays or the combined path. This includes late recovery with long unrelated histories. The modeled settlement allowances therefore remain provisional. Keep the candidate inactive until these paths have bounded evidence access with canonical semantics and hosted mixed-workload qualification, actual account eligibility is checked, and a distinct compatible reader is deployed. The activation commands later in this document describe the qualified historical `MWG3` synthetic workflow. They do not establish deployment approval for that representation or for `MWG4`.
 
+With 4,122 attempts on one live publication and 4,032 on another, local workerd read 26,705 application bytes for the sampled append. It read 29,719 and 29,292 bytes for the two settlements. In the same fixture, the subsequent canonical MLS confirmation advanced the peer's epoch and read 4,280,029 application bytes across 560 records at the instrumented boundaries. This is a mandatory-path blocker. Hosted CPU, billed allocation, and peak memory are outside these counters. The `indexed-large` probe reproduces both the point and combined paths. [Qualification artifact](../probes/marmot-phase2b/closure-indexed-evidence.json).
+
+The disposable hosted Worker qualified actual `MWG4` migration from a 1,303,909-byte sealed legacy state with 3,574,320 plaintext bytes. It settled two live chat receipts with 666 and 576 attempts, verified exact prepared bytes and native peer decryption, and removed the Worker afterward. The hosted run did not exercise a combined MLS confirmation with large unrelated receipt histories, the proposed maximum protocol envelope, or a cross-version rollback. Isolate memory samples were unavailable. Hosted transport timings and sampled Worker CPU counters are recorded separately. [Hosted and local measurements](../probes/marmot-phase2b/closure-indexed-evidence.json).
+
 ## Reader compatibility
 
 | Build                                                                  | Legacy `MWDO`    | Granular `MWGP`                            | Adaptive `MWG2`                                                                 | Adaptive with paged attempts `MWG3`                                     |
@@ -62,6 +66,7 @@ sh probes/marmot-phase2b/run.sh rollback
 sh probes/marmot-phase2b/run.sh rollback-segmented
 sh probes/marmot-phase2b/run.sh indexed-large
 sh probes/marmot-phase2b/run.sh indexed-combined
+sh probes/marmot-phase2b/run.sh indexed-autonomous
 ```
 
 The earlier [65,536-fact workerd conversion](../probes/marmot-phase2b/maximum-legacy-workerd-b2ea30f.json) took 119.4 s with a small protocol fixture. The `combined` workload uses two real MLS groups, outstanding Welcome and self-update operations, a near-capacity protocol, and all 256 legacy history buckets. Legacy history validation now verifies the authenticated staging commitment plus source writer, revision and floors without reading the protocol BLOB. Final promotion reopens and checks the exact source digest, staged equivalence, validated inventory and the authoritative CAS. The adaptive conversion import and validation use bounded progress and reject drift in the history source.

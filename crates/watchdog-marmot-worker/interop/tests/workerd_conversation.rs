@@ -3547,6 +3547,19 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
     let message: TransportMessage = serde_json::from_value(read["message"].clone()).unwrap();
     assert_eq!(read["message"], primary["message"]);
     assert_eq!(peer.ingest(message).await.unwrap(), ["indexed-primary"]);
+    let combined = if std::env::var_os("MARMOT_INTEROP_INDEXED_COMBINED_RECEIPT").is_some() {
+        let epoch = peer.epoch(&group_id).unwrap();
+        let update = post_to(project, json!({"op":"self_update","operationId":"indexed-mixed-mls","groupIdHex":group}));
+        let acknowledged = post_to(project, json!({"op":"phase2a_receipt","operationId":"indexed-mixed-mls","message":{
+            "eventId": update["messageEventId"], "outcome":"relay_accepted", "relay":relay,
+            "attemptId":"combined-mls-attempt", "role":"message"}}));
+        assert_eq!(acknowledged["phase"], "relay_accepted");
+        assert_eq!(acknowledged["trace"]["protocolWrites"], 1);
+        peer.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
+        peer.settle(&group_id).await.unwrap();
+        assert!(peer.epoch(&group_id).unwrap() > epoch);
+        acknowledged["trace"].clone()
+    } else { Value::Null };
     println!("phase2b-indexed-chat {}", json!({
         "environment": if hosted { "isolated_hosted" } else { "local_workerd" },
         "primaryAttempts":batches*64 + 26, "unrelatedAttempts":(batches-1)*64,
@@ -3557,6 +3570,7 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
         "logicalPublicationsBefore":before["granularPublicationLogicalBytes"],
         "logicalPublicationsAfter":after["granularPublicationLogicalBytes"],
         "appendLatency":distribution(append_latencies),"unknownLatency":distribution(receipt_latencies),
+        "combinedMlsWithUnrelatedHistory":combined,
     }));
     if let Some(server) = &mut server { stop_child(server); }
     std::mem::forget(guard);
