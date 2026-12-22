@@ -139,7 +139,7 @@ The production entry point forwards HTTP and cron events to the monitoring modul
 
 ### Build and deploy
 
-PRs target `main` and must pass the existing CI and secret scan. Tag the exact qualified commit with a stable `vMAJOR.MINOR.PATCH` version. The native image workflow builds, checksums and prepares the GitHub draft. After that workflow passes, publish the draft using your authorized GitHub identity. An automation using `GITHUB_TOKEN` to publish must dispatch `deploy-production.yml` on `main` with that published release ID. A main merge, tag or draft does not upload the Worker.
+PRs target `main` and must pass the existing CI and secret scan. Tag the exact qualified commit with a stable `vMAJOR.MINOR.PATCH` version. The native image workflow builds, checksums and prepares the GitHub draft. After that workflow passes, use `scripts/finish-pinned-draft.sh` with your authorized GitHub identity to recheck the manifest and archives and publish the draft. An automation using `GITHUB_TOKEN` to publish must dispatch `deploy-production.yml` on `main` with that published release ID. A main merge, tag or draft does not upload the Worker.
 
 The production workflow qualifies the immutable release SHA, builds that source, serializes rollouts and records the active Worker version. It checks the live ancestor before any write, reuses a healthy identical revision and preserves the existing D1 forward-compatibility and pre-upload identity checks. Secret-only versions are traced back to the annotated version only when their script and data bindings agree.
 
