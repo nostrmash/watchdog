@@ -10,6 +10,7 @@ const operations = new Set([
   "ingest",
   "publication",
   "readiness",
+  "status",
   "phase2a_migration",
   "phase2a_history",
   "phase2a_attempt_batch",
