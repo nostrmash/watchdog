@@ -1,4 +1,4 @@
-name: Release image
+name: Prepare release image
 on:
   push:
     tags: ["v*.*.*"]
@@ -226,7 +226,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
-      - name: Publish one manifest and the checksummed archives
+      - name: Prepare one manifest and the checksummed release draft
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.qualify.outputs.tag }}
@@ -268,9 +268,8 @@ jobs:
               if ! sh scripts/assemble-release-manifest.sh --check-only \
                 "$repo" "$version" "$RELEASE_TAG" "$RELEASE_SHA" "$amd" "$arm" IMAGE-INSPECT
               then
-                sh scripts/finish-pinned-draft.sh \
-                  "$repo" "$version" "$RELEASE_TAG" "$RELEASE_SHA"
-                exit 0
+                echo "An existing draft names different build digests. Verify that draft before publishing." >&2
+                exit 1
               fi
               ;;
             *)
@@ -285,4 +284,4 @@ jobs:
             watchdog-linux-amd64.tar.gz watchdog-linux-arm64.tar.gz SHA256SUMS IMAGE-INSPECT
           sh scripts/assemble-release-manifest.sh --check-only \
             "$repo" "$version" "$RELEASE_TAG" "$RELEASE_SHA" "$amd" "$arm" IMAGE-INSPECT
-          sh scripts/publish-draft-release.sh "$RELEASE_TAG"
+          echo "Release draft $RELEASE_TAG is ready for publication."
