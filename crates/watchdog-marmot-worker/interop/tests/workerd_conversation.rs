@@ -3473,7 +3473,7 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
     let mut wrong = append("after-outage");
     wrong["message"]["eventId"] = json!("00".repeat(32));
     assert_eq!(http(&wrong).0, 400);
-    let ack = |id, outcome| json!({"op":"phase2a_receipt","operationId":"indexed-primary","message":{
+    let ack = |id: &str, outcome: &str| json!({"op":"phase2a_receipt","operationId":"indexed-primary","message":{
         "eventId":event,"outcome":outcome,"relay":relay,"attemptId":id,"role":"message"}});
     let mut append_latencies = Vec::new();
     let mut receipt_latencies = Vec::new();
