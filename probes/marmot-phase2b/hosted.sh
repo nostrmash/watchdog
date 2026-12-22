@@ -66,6 +66,11 @@ rm -f "$scratch/secrets.json"
 MARMOT_ISOLATED_QUALIFICATION_URL=$(sed -n "s|.*\(https://$name\.[a-zA-Z0-9.-]*\.workers.dev\).*|\1|p" "$out/deploy.log" | head -1)
 test -n "$MARMOT_ISOLATED_QUALIFICATION_URL"
 export MARMOT_ISOLATED_QUALIFICATION_URL
+case ${MARMOT_ISOLATED_WARMUP_SECONDS:-0} in
+  0) ;;
+  30|60) sleep "$MARMOT_ISOLATED_WARMUP_SECONDS" ;;
+  *) echo 'Qualification warmup must be 0, 30 or 60 seconds' >&2; exit 2 ;;
+esac
 # A cold route can resolve before its Durable Object responds consistently.
 # Require consecutive authenticated read-only outcomes before testing writes.
 attempt=0

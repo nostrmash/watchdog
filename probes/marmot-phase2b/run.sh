@@ -13,11 +13,11 @@ unset CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_KEY CLOUDFLARE_E
 unset MARMOT_INTEROP_HISTORY_FACTS MARMOT_INTEROP_MAX_LEGACY_HISTORY MARMOT_INTEROP_PRESSURE MARMOT_INTEROP_GRANULAR MARMOT_INTEROP_ADAPTIVE MARMOT_PHASE2A_ACTIVE MARMOT_PHASE2A_FIXTURE_BYTES
 unset MARMOT_INTEROP_COMBINED_LEGACY MARMOT_INTEROP_LAYOUT MARMOT_INTEROP_ROW_ENVELOPE MARMOT_ISOLATED_QUALIFICATION_URL MARMOT_ISOLATED_QUALIFICATION_TOKEN
 unset MARMOT_INTEROP_OVERSIZED_LEGACY_RECEIPT MARMOT_INTEROP_SEGMENTED_ROLLBACK
-unset MARMOT_INTEROP_INDEXED_LARGE MARMOT_INTEROP_INDEXED_COMBINED
+unset MARMOT_INTEROP_INDEXED_LARGE MARMOT_INTEROP_INDEXED_COMBINED MARMOT_INTEROP_INDEXED_AUTONOMOUS
 export WRANGLER_SEND_METRICS=false CLOUDFLARE_CF_FETCH_ENABLED=false CARGO_INCREMENTAL=0 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 workspace=crates/watchdog-marmot-worker
 mode=${1:-quick}
-case "$mode" in quick|scale|layout|rollback|rollback-segmented|max-legacy|combined|indexed-combined|row-envelope|indexed-large) ;; *) echo 'usage: run.sh [quick|scale|layout|rollback|rollback-segmented|max-legacy|combined|indexed-combined|row-envelope|indexed-large]' >&2; exit 2 ;; esac
+case "$mode" in quick|scale|layout|rollback|rollback-segmented|max-legacy|combined|indexed-combined|row-envelope|indexed-large|indexed-autonomous) ;; *) echo 'usage: run.sh [quick|scale|layout|rollback|rollback-segmented|max-legacy|combined|indexed-combined|row-envelope|indexed-large|indexed-autonomous]' >&2; exit 2 ;; esac
 if [ "$mode" = rollback-segmented ]; then
   phase2a=$floor
   floor=$segmented_floor
@@ -81,6 +81,10 @@ case "$mode" in
     ;;
   indexed-large)
     MARMOT_INTEROP_INDEXED_LARGE=1 qualify indexed_chat_attempts_append_and_settle_without_a_history_scan
+    ;;
+  indexed-autonomous)
+    MARMOT_INTEROP_GRANULAR=1 MARMOT_INTEROP_ADAPTIVE=1 MARMOT_INTEROP_INDEXED_AUTONOMOUS=1 \
+      qualify autonomous_delivery_discovers_tokens_and_publishes_the_trigger
     ;;
   rollback)
     bundle "$scratch/reader" "$floor"

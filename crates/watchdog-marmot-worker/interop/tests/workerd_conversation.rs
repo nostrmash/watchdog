@@ -902,6 +902,7 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
     }
 
     let adaptive = std::env::var_os("MARMOT_INTEROP_ADAPTIVE").is_some();
+    let indexed_receipts = adaptive && std::env::var_os("MARMOT_INTEROP_INDEXED_AUTONOMOUS").is_some();
     if adaptive {
         let history = |step: &str| json!({"op":"phase2a_history", "text":step});
         let history_status = |value: &Value| post_raw(
@@ -937,10 +938,14 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
         let failure = history_status(&json!({"op":"phase2a_history","text":"promote","fault":"after_promotion"}));
         assert_eq!(failure.0, 400, "{failure:?}");
         assert_eq!(post_to(sender, json!({"op":"status"}))["revision"], before["revision"]);
-        let converted = post_to(sender, history("promote"));
+        let converted = post_to(sender, json!({"op":"phase2a_history","text":"promote","message":{
+            "segmentedAttempts":indexed_receipts,"indexedAttempts":indexed_receipts}}));
         assert_eq!(converted["active"], true);
         assert_eq!(converted["history"]["facts"], stage["history"]["facts"]);
         let active = post_to(sender, json!({"op":"status"}));
+        if indexed_receipts {
+            assert_eq!(post_to(sender,json!({"op":"readiness"}))["storageFormat"], "granular_publications_v4_indexed_attempts");
+        }
         for fault in ["after_index_insert", "before_head", "lose_history_cas", "sqlite_full"] {
             let failure = history_status(&json!({
                 "op":"deliver","operationId":format!("history-fail-{fault}"),"text":"not committed","publish":true,"fault":fault
@@ -3424,6 +3429,28 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
     let group = welcome["groupIdHex"].as_str().unwrap();
     let group_id = group_from_hex(group);
     assert_eq!(peer.join_welcome(serde_json::from_value(welcome["welcomes"][0].clone()).unwrap()).await.unwrap(), group_id);
+    if std::env::var_os("MARMOT_INTEROP_INDEXED_PROTOCOL_LOAD").is_some() {
+        let mut size = 0;
+        let mut count = 0u32;
+        while size < 1_300_000 && count < 520 {
+            for _ in 0..4 {
+                count += 1;
+                let text = (0..24u32).map(|part| {
+                    hex::encode(sha2::Sha256::digest([count.to_le_bytes(), part.to_le_bytes()].concat()))
+                }).collect::<String>();
+                let message = peer.send_chat(&group_id, &text).await.unwrap();
+                assert_eq!(post_to(project, json!({"op":"ingest","message":message}))["chats"][0], text);
+            }
+            let capacity = post_to(project, json!({"op":"readiness"}))["storageCapacity"].clone();
+            size = capacity["sealedSnapshotBytes"]["used"].as_u64().unwrap();
+            if size >= 1_300_000 {
+                println!("phase2b-indexed-protocol {}", json!({
+                    "sealedBytes":size,"plainBytes":capacity["plainSnapshotBytes"]["used"],"incomingMessages":count
+                }));
+            }
+        }
+        assert!(size >= 1_300_000, "only reached {size} bytes");
+    }
     let prepare = |id| post_to(project,json!({"op":"send","operationId":id,"groupIdHex":group,"text":id}));
     let primary = prepare("indexed-primary");
     let unrelated = prepare("indexed-unrelated");
