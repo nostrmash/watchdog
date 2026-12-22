@@ -1,7 +1,7 @@
 #!/bin/sh
 # A draft is updated in place and is not published here. A missing release is
 # created as a draft. publish-draft-release.sh is the only command that
-# publishes, and the workflow calls it after the last manifest check.
+# publishes, and the protected workflow prepares a draft for an authorized publisher.
 # A published release is not passed --clobber.
 set -eu
 cd "$(dirname "$0")/.."
@@ -25,7 +25,10 @@ grep -q 'ref: refs/tags/${{ steps.tag.outputs.tag }}' .github/workflows/release.
 grep -q 'ref: ${{ needs.qualify.outputs.sha }}' .github/workflows/release.yml
 grep -q 'test "$(git rev-parse HEAD)" = "${{ needs.qualify.outputs.sha }}"' .github/workflows/release.yml
 grep -q 'sh scripts/publish-github-release.sh' .github/workflows/release.yml
-grep -q 'sh scripts/publish-draft-release.sh' .github/workflows/release.yml
+if grep -Eq 'scripts/(finish-pinned-draft|publish-draft-release)\.sh' .github/workflows/release.yml; then
+  echo "pushing a tag can publish a draft" >&2
+  exit 1
+fi
 grep -q 'sh scripts/assemble-release-manifest.sh' .github/workflows/release.yml
 grep -q 'sha256sum -c SHA256SUMS' .github/workflows/release.yml
 grep -q 'name: tagged-changelog' .github/workflows/release.yml
@@ -55,7 +58,6 @@ grep -q 'run${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}' .github/workflows/release.ym
 grep -q 'refusing to push a shared release tag' .github/workflows/release.yml
 grep -q 'scripts/release-guard.sh claim' .github/workflows/release.yml
 grep -q 'scripts/confirm-published-release.sh' .github/workflows/release.yml
-grep -q 'scripts/finish-pinned-draft.sh' .github/workflows/release.yml
 if grep -q ':${version}-${ARCH}"' .github/workflows/release.yml; then
   echo "the workflow pushes the shared architecture tag" >&2
   exit 1
@@ -80,9 +82,9 @@ fi
 awk '
   /sha256sum -c SHA256SUMS/ { checks = NR }
   /assemble-release-manifest.sh --check-only/ { last = NR }
-  /publish-draft-release.sh/ { publish = NR }
+  /Release draft .* is ready for publication/ { ready = NR }
   END {
-    if (checks == 0 || last == 0 || publish == 0 || checks > last || last > publish)
+    if (checks == 0 || last == 0 || ready == 0 || checks > last || last > ready)
       exit 1
   }
 ' .github/workflows/release.yml
