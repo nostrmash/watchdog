@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import {
+  FIXTURE_TOKEN,
   THEMES,
   fixtureState,
   openSigned,
@@ -188,6 +189,26 @@ test("service versions and updates are visible from Overview and Monitors", asyn
     "href",
     "https://github.com/btcpayserver/btcpayserver/releases/tag/v2.5.0",
   );
+});
+
+test.describe("touch sign-in", () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
+
+  test("the token field is readable at the default mobile zoom", async ({ page, request }) => {
+    await setFixture(request, "healthy");
+    await preparePage(page, { theme: "dark", signedIn: false });
+    await page.goto("/dashboard");
+
+    const token = page.getByLabel("Operator token or read token");
+    await expect(token).toHaveCSS("font-size", "16px");
+    await token.tap();
+    await expect(token).toBeFocused();
+    await token.fill(FIXTURE_TOKEN);
+    await page.getByRole("button", { name: "Sign in" }).tap();
+
+    await expect(page.locator("#section-heading")).toHaveText("Overview");
+    expect(await page.evaluate(() => window.visualViewport?.scale)).toBe(1);
+  });
 });
 
 test("compact mobile navigation", async ({ page, request }) => {
