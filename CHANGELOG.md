@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.5.1 - 2026-12-23
+
+- Prevent mobile Safari from zooming into the operator token field during sign-in.
+
 ## 0.5.0 - 2026-12-23
 
 - The operator dashboard shows the installed version and latest stable release for BTCPay Server and Alby Hub. Available updates appear in Overview, and Monitors marks stale release data.

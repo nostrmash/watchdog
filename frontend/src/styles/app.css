@@ -2046,6 +2046,13 @@ fieldset {
   min-height: 38px;
 }
 
+@media (max-width: 860px), (any-pointer: coarse) {
+  /* iOS zooms into focused fields with text smaller than 16px. */
+  .signin input[name="token"] {
+    font-size: max(16px, 1rem);
+  }
+}
+
 .skeleton {
   border-radius: var(--radius);
   background: var(--sunken);
