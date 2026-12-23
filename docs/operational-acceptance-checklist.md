@@ -1,6 +1,6 @@
 # v0.5.0 operational acceptance checklist
 
-This lists what must pass before tagging **v0.5.0**. It does not record secrets or private payloads. Physical delivery and paid third-party services stay owner-dependent; they are listed here so the release is not claimed without them.
+This checklist covers qualification before tagging **v0.5.0** and production verification after publication. Record operational evidence without secrets or private payloads. Physical delivery and paid third-party services retain their existing operator requirements.
 
 Published baseline stays **v0.4.0** at `67b7a1e` until a new tag is deliberately published from qualified `main`.
 
@@ -16,7 +16,8 @@ Published baseline stays **v0.4.0** at `67b7a1e` until a new tag is deliberately
 | Operator dashboard (native)     | `tests/runtime/dashboard-browser.sh` in `native-marmot`                                               | Yes                             |
 | Settings, notifications, widths | Dashboard browser walk of `#settings/alerts` route draft, plus no sideways scroll from 360 to 1920 px | Yes                             |
 | Setup page (Worker)             | `tests/runtime/setup-browser.sh worker` in `cloudflare-marmot`                                        | Yes                             |
-| Production deploy               | `Deploy production` after merge; `correctness: pass` on the live revision                             | Yes                             |
+| Production baseline             | Before tagging, confirm the healthy serving revision, schema, and compatible rollback version         | Yes                             |
+| Production deploy               | After publication, verify `correctness: pass` on the exact released revision                          | Yes                             |
 | Hosted Worker grants            | `tests/runtime/hosted-worker-grants.sh` in `workerd`                                                  | Yes                             |
 
 Do not relax a check to ship. A skipped deploy workflow run is not an upload.
@@ -44,7 +45,7 @@ Do not relax a check to ship. A skipped deploy workflow run is not an upload.
 
 ## Release steps (after gates)
 
-1. Confirm `main` matches the verified production upload SHA.
-2. Refresh [implementation-progress.md](implementation-progress.md) with that SHA and deploy id.
-3. Complete [CHANGELOG.md](../CHANGELOG.md) **Unreleased** for v0.5.0.
-4. Publish tag and artifacts through the existing release workflow (do not move `v0.4.0`).
+1. Record the healthy serving revision, deployment ID and rollback version. Complete the applicable pre-release tests and evidence checks above.
+2. Complete [CHANGELOG.md](../CHANGELOG.md) **Unreleased** for v0.5.0 and tag the exact qualified commit on `main`. Keep `v0.4.0` unchanged.
+3. Verify the prepared native images, checksums and draft through the [existing release workflow](deployment.md#build-and-deploy), then publish the release.
+4. Confirm the production workflow reaches `correctness: pass` on the released SHA. Record the active Worker version, scheduler progress and alert readiness in [implementation-progress.md](implementation-progress.md).
