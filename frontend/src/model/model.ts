@@ -751,7 +751,8 @@ const ATTENTION_RANK: Record<string, number> = {
   stale: 5,
   degraded: 6,
   security: 7,
-  warning: 8,
+  update: 8,
+  warning: 9,
 };
 
 const ATTENTION_LABEL: Record<string, string> = {
@@ -763,6 +764,7 @@ const ATTENTION_LABEL: Record<string, string> = {
   degraded: "Degraded",
   security: "Coverage",
   delivery: "Delivery",
+  update: "Update available",
 };
 
 export function attentionLabel(item: { bucket?: string } | null | undefined): string {
@@ -770,12 +772,12 @@ export function attentionLabel(item: { bucket?: string } | null | undefined): st
 }
 
 /* `monitorId` and `projectId` are the identity of the thing in trouble.
-     `topic` says which kind of trouble: availability, security, delivery or
-     system. `source` is "incident" for an incident row. */
+     `topic` distinguishes availability, security, updates, delivery and
+     system issues. `source` is "incident" for an incident row. */
 export function attentionItem(fields: AttentionFields): AttentionItem {
   return {
     key: fields.key,
-    rank: ATTENTION_RANK[fields.bucket] ?? 8,
+    rank: ATTENTION_RANK[fields.bucket] ?? 9,
     bucket: fields.bucket,
     kind: fields.kind,
     title: fields.title,

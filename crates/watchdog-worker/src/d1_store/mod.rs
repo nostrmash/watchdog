@@ -11,8 +11,8 @@ use watchdog_core::domain::{AlertDraft, Destination};
 use watchdog_core::status::{StatusSnapshot, VendorView};
 use watchdog_store::{
     CatalogFence, CheckCommit, CommitOutcome, Completion, DeliveryFinish, FailedAlert,
-    HeartbeatReport, HeartbeatStored, LoadedMemory, MarmotProjectRow, OperationalStore,
-    OutboxClaim, OutboxRow, StoreError, UpstreamRow, VendorCommit, VersionRow,
+    HeartbeatReport, HeartbeatStored, LoadedMemory, MarmotProjectRow, MonitorVersion,
+    OperationalStore, OutboxClaim, OutboxRow, StoreError, UpstreamRow, VendorCommit, VersionRow,
 };
 use worker::{D1Database, D1PreparedStatement};
 
@@ -419,6 +419,10 @@ impl OperationalStore for D1Store<'_> {
 
     async fn installed_version(&self, monitor_id: &str) -> Result<Option<String>, StoreError> {
         D1Store::installed_version(self, monitor_id).await
+    }
+
+    async fn monitor_versions(&self) -> Result<Vec<MonitorVersion>, StoreError> {
+        D1Store::monitor_versions(self).await
     }
 
     async fn read_version(&self, monitor_id: &str) -> Result<Option<VersionRow>, StoreError> {

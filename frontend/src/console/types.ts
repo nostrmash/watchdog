@@ -6,6 +6,7 @@ import type {
   SecurityEvidence,
 } from "../model/types";
 import type { JsonObject } from "../api/contracts";
+import type { MonitorVersion } from "../api/schemas";
 
 export type ThemePreference = "light" | "dark" | "system";
 
@@ -61,6 +62,7 @@ export type Monitor = MonitorEvidence & {
   uptime?: Record<string, number | null>;
   dailyUptime?: Array<number | null>;
   security?: SecurityEvidence | null;
+  version?: MonitorVersion;
   project?: string;
   url?: string;
   address?: string;

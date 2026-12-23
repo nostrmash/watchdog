@@ -133,6 +133,7 @@ export function attentionQueue(overview: Overview, monitors: Monitor[]) {
   const items: ReturnType<typeof L.attentionItem>[] = [];
   const now = overview.generatedAt;
   const running = runningOf(monitors);
+  const current = ev("overview") === "current";
   const add = (fields: Parameters<typeof L.attentionItem>[0]) =>
     items.push(L.attentionItem(fields));
   const monitorItem = (monitor: Monitor, fields: Parameters<typeof L.attentionItem>[0]) =>
@@ -224,6 +225,17 @@ export function attentionQueue(overview: Overview, monitors: Monitor[]) {
             ? " (" + monitor.errorClass + ")"
             : "") +
           ".",
+      });
+    }
+    const version = monitor.version;
+    if (current && version?.updateAvailable === true) {
+      monitorItem(monitor, {
+        key: "update:" + monitor.id,
+        bucket: "update",
+        kind: "warn",
+        topic: "update",
+        detail: "Installed " + version.installed + " · Latest stable " + version.latest,
+        age: "",
       });
     }
     if (advisoryGap(monitor)) {

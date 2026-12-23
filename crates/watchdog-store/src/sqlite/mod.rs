@@ -13,8 +13,8 @@ use watchdog_core::domain::Destination;
 use crate::model::{
     CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, DeadLetterExport,
     DeliveryEvidence, FailedAlert, HeartbeatStored, HeartbeatWrite, IncidentRecord, LoadedMemory,
-    MaintenanceWindow, MarmotProjectRow, MetricsSnapshot, MonitorGauge, OnboardReceipt, OutboxRow,
-    RetryMode, SchedulerReport, StoreError, UpstreamRow, VersionRow,
+    MaintenanceWindow, MarmotProjectRow, MetricsSnapshot, MonitorGauge, MonitorVersion,
+    OnboardReceipt, OutboxRow, RetryMode, SchedulerReport, StoreError, UpstreamRow, VersionRow,
 };
 use crate::request::{
     CatalogFence, CheckCommit, Completion, DeliveryFinish, HeartbeatReport, IncidentFilter,
@@ -430,6 +430,9 @@ impl OperationalStore for SqliteStore {
     }
     async fn installed_version(&self, monitor_id: &str) -> Result<Option<String>, StoreError> {
         SqliteStore::installed_version(self, monitor_id)
+    }
+    async fn monitor_versions(&self) -> Result<Vec<MonitorVersion>, StoreError> {
+        SqliteStore::monitor_versions(self)
     }
     async fn read_version(&self, monitor_id: &str) -> Result<Option<VersionRow>, StoreError> {
         SqliteStore::read_version(self, monitor_id)

@@ -10,8 +10,8 @@ use watchdog_core::status::{StatusSnapshot, VendorView};
 use crate::model::{
     CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, DeliveryEvidence,
     FailedAlert, HeartbeatStored, HeartbeatWrite, IncidentRecord, LoadedMemory, MaintenanceWindow,
-    MarmotProjectRow, MetricsSnapshot, MonitorGauge, OnboardReceipt, OutboxRow, RetryMode,
-    SchedulerReport, StoreError, UpstreamRow, VersionRow,
+    MarmotProjectRow, MetricsSnapshot, MonitorGauge, MonitorVersion, OnboardReceipt, OutboxRow,
+    RetryMode, SchedulerReport, StoreError, UpstreamRow, VersionRow,
 };
 use crate::request::{
     CheckCommit, Completion, DeliveryFinish, HeartbeatReport, IncidentFilter, OutboxClaim,
@@ -158,6 +158,7 @@ pub trait OperationalStore {
         project_id: &str,
     ) -> Result<Option<MarmotProjectRow>, StoreError>;
     async fn installed_version(&self, monitor_id: &str) -> Result<Option<String>, StoreError>;
+    async fn monitor_versions(&self) -> Result<Vec<MonitorVersion>, StoreError>;
     async fn read_version(&self, monitor_id: &str) -> Result<Option<VersionRow>, StoreError>;
     async fn write_version(
         &self,
