@@ -77,6 +77,17 @@ FROM vendor_checks WHERE monitor_id = ?4 AND generation = ?12 AND commit_token =
     /// The version row for one monitor.
     READ_VERSION = "SELECT installed_version, latest_version, latest_url, security_status, advisory_fingerprint, notice_fingerprint, security_reminded_at, generation FROM observed_versions WHERE monitor_id = ?1";
 
+    /// Reads the latest probe version, the stored release and its feed state together.
+    MONITOR_VERSIONS = "SELECT monitors.monitor_id, s.observed_version, v.latest_version, v.latest_url,
+       c.vendor, c.releases_checked_at, c.releases_stale
+FROM (
+    SELECT monitor_id FROM monitor_state WHERE observed_version IS NOT NULL
+    UNION SELECT monitor_id FROM observed_versions
+) AS monitors
+LEFT JOIN monitor_state s USING (monitor_id)
+LEFT JOIN observed_versions v USING (monitor_id)
+LEFT JOIN vendor_checks c USING (monitor_id)";
+
     /// Stores the version row for one monitor without a generation fence.
     WRITE_VERSION = "INSERT INTO observed_versions (
     monitor_id, installed_version, latest_version, latest_url, security_status,

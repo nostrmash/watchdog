@@ -245,6 +245,17 @@ pub struct VersionRow {
 }
 
 #[derive(Clone, Debug)]
+pub struct MonitorVersion {
+    pub monitor_id: String,
+    pub installed: Option<String>,
+    pub latest: Option<String>,
+    pub latest_url: Option<String>,
+    pub vendor: Option<String>,
+    pub releases_checked_at: Option<i64>,
+    pub releases_stale: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct UpstreamRow {
     pub etag: Option<String>,
     pub payload_json: Option<String>,

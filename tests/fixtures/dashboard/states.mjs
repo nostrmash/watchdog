@@ -479,6 +479,24 @@ function estateMonitors() {
 }
 
 export function fixture(name) {
+  if (name === "service-versions") {
+    const monitors = healthyMonitors();
+    monitors.find((row) => row.id === "sfs-alby-hub").version = {
+      installed: "1.2.0",
+      latest: "v1.2.0",
+      releaseUrl: "https://github.com/getAlby/hub/releases/tag/v1.2.0",
+      releaseStale: false,
+      updateAvailable: false,
+    };
+    monitors.find((row) => row.id === "sfs-btcpay").version = {
+      installed: "2.4.2",
+      latest: "v2.5.0",
+      releaseUrl: "https://github.com/btcpayserver/btcpayserver/releases/tag/v2.5.0",
+      releaseStale: false,
+      updateAvailable: true,
+    };
+    return baseBundle("service-versions", monitors, {});
+  }
   if (name === "healthy") {
     return baseBundle("healthy", healthyMonitors(), {
       closedIncidents: [closed("inc-closed-healthy", "nm-api", 2 * DAY, 180000)],
