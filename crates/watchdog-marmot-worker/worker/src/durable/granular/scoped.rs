@@ -1,0 +1,571 @@
+//! Revision-fenced protocol and receipt changes. A scoped transaction opens
+//! the protocol and selected receipt independently. Directory pointers outside
+//! the change set are carried forward by the authority head.
+
+use super::*;
+use marmot_worker_runtime::{
+    AttemptIdentity, AttemptStart, PublicationRecord, stage_message_receipt, stage_network_attempt,
+};
+
+pub(in crate::durable) struct ScopedAccount<'a> {
+    store: Store<'a>,
+    row: &'a Row,
+    key: [u8; 32],
+    project: &'a str,
+    head: Head,
+}
+
+struct ReceiptEdit {
+    slot: usize,
+    page: Page,
+    entry: Entry,
+    material: Map<String, Value>,
+    current: PreparedPublication,
+    acceptance: AttemptAcceptance,
+    prior: AttemptVersion,
+    change: PublicationRecord,
+    previous_logical_bytes: usize,
+    was_retirable: bool,
+    was_unresolved: bool,
+}
+
+enum AttemptVersion {
+    Inline {
+        records: Vec<Value>,
+        position: Option<usize>,
+    },
+    Indexed {
+        tree: attempts::Attempts,
+        located: Option<(u32, Vec<Value>)>,
+    },
+}
+
+impl AttemptVersion {
+    fn selected(&self) -> Option<&Value> {
+        match self {
+            Self::Inline { records, position } => position.map(|pos| &records[pos]),
+            Self::Indexed { located, .. } => located
+                .as_ref()
+                .map(|(pos, records)| &records[*pos as usize % attempts::WIDTH]),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { records, .. } => records.len(),
+            Self::Indexed { tree, .. } => tree.len() as usize,
+        }
+    }
+
+    fn persist(
+        self,
+        store: &mut Store<'_>,
+        owner: &str,
+        revision: u64,
+        change: Value,
+    ) -> Result<Option<attempts::Attempts>> {
+        match self {
+            Self::Inline {
+                mut records,
+                position,
+            } => {
+                if let Some(position) = position {
+                    records[position] = change;
+                } else {
+                    records.push(change);
+                }
+                attempts::Attempts::write(store, owner, revision, None, &[], &records, true)
+            }
+            Self::Indexed { mut tree, located } => {
+                if let Some((pos, records)) = located {
+                    tree.replace_indexed(store, owner, revision, pos, records, change)?;
+                } else {
+                    tree.append(store, owner, revision, change)?;
+                }
+                Ok(Some(tree))
+            }
+        }
+    }
+}
+
+impl<'a> ScopedAccount<'a> {
+    pub(in crate::durable) fn open(
+        sql: &'a AccountSql,
+        key: [u8; 32],
+        project: &'a str,
+        row: &'a Row,
+    ) -> Result<Option<Self>> {
+        if !row.sealed.starts_with(INDEXED_MAGIC) {
+            return Ok(None);
+        }
+        let mut store = Store::new(sql, &key, project, row)?;
+        let head = store.head(row)?;
+        Ok(Some(Self {
+            store,
+            row,
+            key,
+            project,
+            head,
+        }))
+    }
+
+    pub(in crate::durable) fn protocol(&mut self) -> Result<Session> {
+        self.store
+            .open_protocol(self.row, &self.head, &self.key, self.project, Vec::new())
+    }
+
+    pub(in crate::durable) fn commit_protocol(self, session: &Session) -> Result<Trace> {
+        self.commit_protocol_with_fault(session, None)
+    }
+
+    pub(in crate::durable) fn commit_protocol_with_fault(
+        self,
+        session: &Session,
+        fault: Option<&str>,
+    ) -> Result<Trace> {
+        self.commit(Some(session), None, fault)
+    }
+
+    pub(in crate::durable) fn onboarding(&mut self, session: &Session) -> Result<Value> {
+        let binding = session.binding().map_err(|error| error.to_string())?;
+        let group = binding.group_id_hex.as_deref().unwrap_or_default();
+        let evidence = self.publication_readiness(None)?;
+        session
+            .onboarding_with_welcome(
+                group,
+                evidence
+                    .welcomes
+                    .get(group)
+                    .map(|(operation, accepted)| (operation.as_str(), *accepted)),
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    fn entry_phase(&mut self, entry: &Entry) -> Result<bool> {
+        let receipt: Receipt =
+            self.store
+                .read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+        let phase = receipt
+            .fields
+            .get("message_phase")
+            .and_then(Value::as_str)
+            .ok_or_else(corrupt)?;
+        Ok(phase == "relay_accepted")
+    }
+
+    fn publication_readiness(
+        &mut self,
+        change: Option<&ReceiptEdit>,
+    ) -> Result<commands::ReadinessPublications> {
+        let directory = self.store.directory(&self.head)?;
+        let mut pages = Vec::with_capacity(PAGES);
+        for index in 0..PAGES {
+            pages.push(self.store.page(&self.head, index)?);
+        }
+        if pages
+            .iter()
+            .flatten()
+            .filter(|entry| entry.is_some())
+            .count()
+            != self.head.active
+        {
+            return Err(corrupt());
+        }
+        let key_package = self
+            .store
+            .cipher
+            .operation_key("key-package")
+            .map_err(|_| corrupt())?;
+        let mut summary = commands::ReadinessPublications::default();
+        let mut seen = std::collections::BTreeSet::new();
+        for key in directory.order {
+            if !seen.insert(key.clone()) {
+                return Err(corrupt());
+            }
+            let slot = usize::from(*directory.slots.get(&key).ok_or_else(corrupt)?);
+            let entry = pages
+                .get(slot / WIDTH)
+                .and_then(|page| page[slot % WIDTH].as_ref())
+                .filter(|entry| entry.key == key)
+                .ok_or_else(corrupt)?;
+            if key != key_package && entry.welcome_records == 0 {
+                continue;
+            }
+            let accepted = match change.filter(|change| change.entry.key == key) {
+                Some(change) => change.current.message_phase == "relay_accepted",
+                None => self.entry_phase(entry)?,
+            };
+            if key == key_package {
+                summary.key_package_ready = accepted;
+            }
+            if entry.welcome_records > 0 {
+                let preparation: Map<String, Value> =
+                    self.store
+                        .read("prepared", &key, &entry.prepared, RECORD_LIMIT)?;
+                preparation_schema(&preparation)?;
+                let operation = preparation["alert_id"].as_str().ok_or_else(corrupt)?;
+                if preparation["operation_kind"] != "welcome"
+                    || self
+                        .store
+                        .cipher
+                        .operation_key(operation)
+                        .map_err(|_| corrupt())?
+                        != key
+                {
+                    return Err(corrupt());
+                }
+                let group: cgka_traits::GroupId =
+                    serde_json::from_value(preparation["group_id"].clone())
+                        .map_err(|_| corrupt())?;
+                summary
+                    .welcomes
+                    .entry(hex::encode(group.as_slice()))
+                    .or_insert((operation.to_owned(), accepted));
+            }
+        }
+        Ok(summary)
+    }
+
+    fn commit(
+        mut self,
+        protocol: Option<&Session>,
+        edit: Option<ReceiptEdit>,
+        fault: Option<&str>,
+    ) -> Result<Trace> {
+        let next = if let Some(session) = protocol {
+            remember_consistent(session)?;
+            advance(session, Some(self.row.revision as u64))?
+        } else {
+            next_revision(self.row)?
+        };
+        if !(1..(1u64 << 53)).contains(&next) {
+            return Err("account revision exhausted".into());
+        }
+        let update = protocol
+            .map(|session| -> Result<_> {
+                if session
+                    .storage()
+                    .journal_len()
+                    .map_err(|error| error.to_string())?
+                    != 0
+                    || !session
+                        .storage()
+                        .take_pending_tombstones()
+                        .map_err(|error| error.to_string())?
+                        .is_empty()
+                {
+                    return Err("protocol-only change contains journal mutations".into());
+                }
+                let bytes = session
+                    .seal_protocol_state(&self.key, self.project)
+                    .map_err(|error| error.to_string())?;
+                if bytes.len() > PROTOCOL_LIMIT {
+                    return Err("granular protocol capacity exhausted".into());
+                }
+                self.store.trace.protocol_serializations += 1;
+                let sides = self.publication_readiness(edit.as_ref())?;
+                let readiness =
+                    self.store
+                        .compute_readiness(session, self.project, Some(&sides))?;
+                let floors = serde_json::to_string(&floor_map(session)?)
+                    .map_err(|error| error.to_string())?;
+                Ok((bytes, readiness, floors))
+            })
+            .transpose()?;
+        self.head.writer = writer_id()?;
+        self.head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
+        let sql = self.store.sql;
+        sql.transaction(|| {
+            // Prepare or transition before this point. Only SQLite mutations
+            // and the revision/writer fence run within this callback.
+            if fault == Some("before_index_insert") {
+                return Err("crash_injected:before_index_insert".into());
+            }
+            if let Some(edit) = edit {
+                edit.persist(&mut self.store, &mut self.head, next, fault)?;
+            }
+            let floors = if let Some((sealed, readiness, floors)) = update {
+                self.head.protocol = self.store.write_raw("protocol", ACCOUNT, next, sealed)?;
+                self.head.readiness =
+                    self.store
+                        .write("readiness", ACCOUNT, next, &readiness, RECORD_LIMIT)?;
+                self.head.floors_digest = digest(floors.as_bytes());
+                floors
+            } else {
+                self.row.floors.clone()
+            };
+            if fault == Some("before_head") {
+                return Err("crash_injected:before_head".into());
+            }
+            if fault == Some("sqlite_full") {
+                return Err("SQLITE_FULL: injected quota failure".into());
+            }
+            if fault == Some("lose_history_cas") {
+                return Err("revision_conflict".into());
+            }
+            self.store.set_head(self.row, next, &floors, &self.head)
+        })?;
+        if let Some(session) = protocol {
+            for hook in session.take_commit_hooks() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook));
+            }
+        }
+        Ok(self.store.trace)
+    }
+}
+
+impl ReceiptEdit {
+    fn persist(
+        mut self,
+        store: &mut Store<'_>,
+        head: &mut Head,
+        next: u64,
+        fault: Option<&str>,
+    ) -> Result<()> {
+        let (candidate, mut receipt) = split(&self.current)?;
+        if !unchanged_preparation(&self.material, &candidate, &mut receipt) {
+            return Err("immutable publication preparation changed".into());
+        }
+        let record = serde_json::to_value(self.change).map_err(|_| corrupt())?;
+        let record_bytes = serde_json::to_vec(&record).map_err(|_| corrupt())?.len();
+        let previous_bytes = self.prior.selected().map_or_else(
+            || Ok(0),
+            |value| {
+                serde_json::to_vec(value)
+                    .map(|v| v.len())
+                    .map_err(|_| corrupt())
+            },
+        )?;
+        let separator = usize::from(self.prior.selected().is_none() && self.prior.len() != 0);
+        let new_logical = serde_json::to_vec(&self.current)
+            .map_err(|_| corrupt())?
+            .len();
+        self.entry.logical_bytes = self
+            .entry
+            .logical_bytes
+            .checked_sub(self.previous_logical_bytes)
+            .and_then(|size| size.checked_sub(previous_bytes))
+            .ok_or_else(corrupt)?
+            + new_logical
+            + record_bytes
+            + separator;
+        receipt.fields.remove("publications").ok_or_else(corrupt)?;
+        receipt.attempts = self.prior.persist(store, &self.entry.key, next, record)?;
+        receipt.acceptance = Some(self.acceptance);
+        if fault == Some("after_index_insert") {
+            return Err("crash_injected:after_index_insert".into());
+        }
+        let limit = if fault == Some("capacity_candidate") {
+            1
+        } else {
+            RECORD_LIMIT
+        };
+        self.entry.receipt = store.write("receipt", &self.entry.key, next, &receipt, limit)?;
+        if fault == Some("after_receipt") {
+            return Err("crash_injected:after_receipt".into());
+        }
+        let unresolved = !self.current.settled();
+        self.entry.unresolved_since = unresolved.then_some(self.current.started_at_ms);
+        head.unresolved = head
+            .unresolved
+            .checked_sub(usize::from(self.was_unresolved))
+            .ok_or_else(corrupt)?
+            + usize::from(unresolved);
+        head.retirable = head
+            .retirable
+            .checked_sub(usize::from(self.was_retirable))
+            .ok_or_else(corrupt)?
+            + usize::from(retirable(&self.current));
+        self.page[self.slot % WIDTH] = Some(self.entry);
+        store.write_page(head, self.slot / WIDTH, next, &self.page)
+    }
+}
+
+pub(in crate::durable) async fn mutate_message(
+    sql: &AccountSql,
+    key: [u8; 32],
+    project: &str,
+    row: &Row,
+    operation: &str,
+    attempt: AttemptIdentity<'_>,
+    action: MessageMutation<'_>,
+    fault: Option<&str>,
+) -> Result<Option<(MessageMutationResult, Trace)>> {
+    let Some(mut account) = ScopedAccount::open(sql, key, project, row)? else {
+        return Ok(None);
+    };
+    let (selected, retired) = find_operation(
+        &mut account.store,
+        row,
+        &account.head,
+        project,
+        &key,
+        operation,
+    )?;
+    let Some((slot, page)) = selected else {
+        return Err(if retired.is_some() {
+            "publication is retired"
+        } else {
+            "publication is missing"
+        }
+        .into());
+    };
+    let entry = page[slot % WIDTH].clone().ok_or_else(corrupt)?;
+    account.store.attempt_owner = Some(entry.key.clone());
+    let material: Map<String, Value> =
+        account
+            .store
+            .read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+    let mut receipt: Receipt =
+        account
+            .store
+            .read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+    let inline = receipt.fields.insert("publications".into(), json!([]));
+    let (mut acceptance, prior) = match receipt.attempts.take() {
+        Some(tree) => {
+            if !tree.is_indexed() || inline.is_some() {
+                return Err(corrupt());
+            }
+            let acceptance = receipt.acceptance.take().ok_or_else(corrupt)?;
+            if acceptance.has_push {
+                return Ok(None);
+            }
+            let located = tree.indexed_page(&mut account.store, &entry.key, attempt.id)?;
+            (acceptance, AttemptVersion::Indexed { tree, located })
+        }
+        None => {
+            let Some(Value::Array(records)) = inline else {
+                return Err(corrupt());
+            };
+            attempts::Attempts::check_inline_scope(&mut account.store, &entry.key, attempt.id)?;
+            let acceptance = AttemptAcceptance::from_records(&records)?;
+            if receipt
+                .acceptance
+                .as_ref()
+                .is_some_and(|summary| *summary != acceptance)
+            {
+                return Err(corrupt());
+            }
+            if acceptance.has_push {
+                return Ok(None);
+            }
+            let mut matching = records
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row["attempt_id"] == attempt.id);
+            let position = matching.next().map(|(position, _)| position);
+            if matching.next().is_some() {
+                return Err(corrupt());
+            }
+            (acceptance, AttemptVersion::Inline { records, position })
+        }
+    };
+    let mut current = join(&material, &receipt)?;
+    if current.alert_id != operation || current.settled() == entry.unresolved_since.is_some() {
+        return Err(corrupt());
+    }
+    let previous_logical_bytes = serde_json::to_vec(&current).map_err(|_| corrupt())?.len();
+    let was_retirable = retirable(&current);
+    let was_unresolved = !current.settled();
+    let previous = prior
+        .selected()
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| corrupt())?;
+    let (result, change, confirm) = match action {
+        MessageMutation::Start => {
+            if !marmot_worker_runtime::event_matches_publication(&current, attempt.event) {
+                return Err("attempt does not match the prepared event".into());
+            }
+            let (result, change) = stage_network_attempt(
+                &mut current,
+                "message",
+                attempt,
+                previous.as_ref(),
+                acceptance.messages.contains(attempt.event),
+            );
+            match result {
+                AttemptStart::Accepted => {
+                    return Ok(Some((
+                        MessageMutationResult::Start(false),
+                        account.store.trace,
+                    )));
+                }
+                AttemptStart::AlreadyRecorded => {
+                    return Ok(Some((
+                        MessageMutationResult::Start(true),
+                        account.store.trace,
+                    )));
+                }
+                AttemptStart::Conflict => {
+                    return Err("attempt identity conflicts with the prepared event".into());
+                }
+                AttemptStart::Recorded => (
+                    MessageMutationResult::Start(true),
+                    change.ok_or_else(corrupt)?,
+                    false,
+                ),
+            }
+        }
+        MessageMutation::Receipt { outcome, reason } => {
+            let Some(change) = stage_message_receipt(
+                &mut current,
+                outcome,
+                attempt,
+                reason,
+                previous.as_ref(),
+                &acceptance.messages,
+            )
+            .map_err(|error| error.to_string())?
+            else {
+                return Ok(Some((
+                    MessageMutationResult::Receipt(current.message_phase),
+                    account.store.trace,
+                )));
+            };
+            if outcome == "relay_accepted" {
+                acceptance.messages.insert(attempt.event.to_owned());
+            }
+            (
+                MessageMutationResult::Receipt(current.message_phase.clone()),
+                change.record,
+                change.confirm,
+            )
+        }
+    };
+    // Canonical retirement of other journal entries must accompany this
+    // transition when an application operation trims under pressure.
+    if account.head.active > TARGET && account.head.retirable > usize::from(was_retirable) {
+        return Ok(None);
+    }
+    let needs_readiness = matches!(current.operation_kind.as_str(), "key_package" | "welcome");
+    let protocol = if confirm || needs_readiness {
+        Some(account.protocol()?)
+    } else {
+        None
+    };
+    if confirm {
+        protocol
+            .as_ref()
+            .ok_or_else(corrupt)?
+            .confirm_prepared(&mut current)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    let edit = ReceiptEdit {
+        slot,
+        page,
+        entry,
+        material,
+        current,
+        acceptance,
+        prior,
+        change,
+        previous_logical_bytes,
+        was_retirable,
+        was_unresolved,
+    };
+    let trace = account.commit(protocol.as_ref(), Some(edit), fault)?;
+    Ok(Some((result, trace)))
+}

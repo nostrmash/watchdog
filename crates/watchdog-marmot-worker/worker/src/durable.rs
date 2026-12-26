@@ -8,6 +8,7 @@ use marmot_worker_runtime::marmot_failure::{Admission, Code, Failure, Stage};
 use marmot_worker_runtime::publication::{self, revalidate_trigger_envelope};
 use marmot_worker_runtime::push::{capability_identity, notification_gift_wrap, CapabilityId, Platform, TokenRecord};
 use marmot_worker_runtime::{
+    AttemptIdentity,
     CapacityReading, ConversationConfig, ConversationMigration, HistoryManifest, MAX_DOCUMENT_BYTES, OperationTombstone, ServerRelays, Session, StoredWake,
     stamp_tombstone, verify_tombstone,
 };
@@ -595,10 +596,11 @@ async fn execute(
             return Ok(response_gate(granular::qualify_attempt_index(sql, storage_key, project, &row, operation, attempt, absent)?));
         }
         let event = payload["eventId"].as_str().ok_or("event ID is required")?;
-        let (granular::ChatResult::Start(started), trace) = granular::mutate_indexed_chat(
-            sql, storage_key, project, &row, operation, event, attempt, "ws://127.0.0.1:8556",
-            granular::ChatAttempt::Start, command.fault.as_deref(),
-        )?.ok_or("bounded attempt path is unavailable")? else { return Err("unexpected attempt result".into()); };
+        let (granular::MessageMutationResult::Start(started), trace) = granular::mutate_message(
+            sql, storage_key, project, &row, operation,
+            AttemptIdentity { event, id: attempt, destination: "ws://127.0.0.1:8556" },
+            granular::MessageMutation::Start, command.fault.as_deref(),
+        ).await?.ok_or("bounded attempt path is unavailable")? else { return Err("unexpected attempt result".into()); };
         return Ok(response_gate(json!({"started":started,"trace":trace})));
     }
     if matches!(command.op.as_str(), "phase2a_migration" | "phase2a_receipt" | "phase2a_integrity" | "phase2a_history") {
@@ -672,6 +674,28 @@ async fn execute(
             if let Some(body) = granular::readiness(sql, storage_key, project, row, &command)
                 .map_err(GateFailure::at(Stage::OpenAccount))? {
                 return Ok(response_gate(body));
+            }
+        }
+    }
+    if command.op == "ingest" && !command.publish && command.sender_secret_hex.is_none()
+        && command.operation_id.is_none() && command.operation_id_camel.is_none()
+    {
+        if let Some(row) = &loaded {
+            if let Some(mut scope) = granular::ScopedAccount::open(sql, storage_key, project, row)
+                .map_err(GateFailure::at(Stage::OpenAccount))? {
+                let session = scope.protocol().map_err(GateFailure::at(Stage::OpenAccount))?;
+                verify_configured_identity(&session, &command).map_err(GateFailure::at(Stage::AuthorizeConversation))?;
+                let result = dispatch(&session, project, allow_loopback, &command).await?;
+                if fault.as_deref() == Some("before_store") {
+                    return Err("crash_injected:before_store".into());
+                }
+                scope.commit_protocol_with_fault(&session, fault.as_deref())
+                    .map_err(GateFailure::at(Stage::PersistAdmission))?;
+                return Ok(if fault.as_deref() == Some("after_store") {
+                    Gate { response: json!({"ok":false}), publish: None, pull: None, hide: true, follow_push: false }
+                } else {
+                    response_gate(result)
+                });
             }
         }
     }
@@ -1022,6 +1046,11 @@ fn validate_target_profile(session: &Session, saved: &ConversationMigration, con
 }
 
 fn migration_target_ready(session: &Session, saved: &ConversationMigration, target: &GroupId) -> std::result::Result<bool, String> {
+    let onboarding = session.conversation_onboarding_view(&saved.target_group).map_err(|error| error.to_string())?;
+    migration_target_ready_with_onboarding(session, saved, target, &onboarding)
+}
+
+fn migration_target_ready_with_onboarding(session: &Session, saved: &ConversationMigration, target: &GroupId, onboarding: &Value) -> std::result::Result<bool, String> {
     let cursors = session.storage().sync_cursors().map_err(|error| error.to_string())?;
     if !["group-445", "group-gossip"].into_iter().all(|prefix| {
         let stream = format!("{prefix}:{}", saved.target_route);
@@ -1030,7 +1059,6 @@ fn migration_target_ready(session: &Session, saved: &ConversationMigration, targ
     }) {
         return Ok(false);
     }
-    let onboarding = session.conversation_onboarding_view(&saved.target_group).map_err(|error| error.to_string())?;
     let members = session.conversation_membership(target).map_err(|error| error.to_string())?;
     let tokens = session.select_push_tokens(target).map_err(|error| error.to_string())?;
     Ok(onboarding["conversationReady"] == true && members.is_some() && !tokens.is_empty())
@@ -1043,7 +1071,11 @@ fn sync_plan(
     project: &str,
     command: &Command,
 ) -> std::result::Result<Gate, String> {
-    let (session, _row) = open_account(sql, storage_key, project)?;
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    let session = match granular::ScopedAccount::open(sql, storage_key, project, &row)? {
+        Some(mut scope) => scope.protocol()?,
+        None => open_committed(sql, storage_key, project, &row)?,
+    };
     verify_configured_identity(&session, command)?;
     let binding = session.binding().map_err(|error| error.to_string())?;
     let relays = if allow_loopback && !command.relays.is_empty() {
@@ -1121,7 +1153,12 @@ async fn ingest_pulled(
     events: Vec<Value>,
     stream: &str,
 ) -> std::result::Result<Value, String> {
-    let (session, row) = open_account(sql, storage_key, project)?;
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
+    let session = match scoped.as_mut() {
+        Some(scope) => scope.protocol()?,
+        None => open_committed(sql, storage_key, project, &row)?,
+    };
     let mut chats = Vec::new();
     let mut processed = Vec::new();
     let mut failed = false;
@@ -1145,7 +1182,11 @@ async fn ingest_pulled(
     session
         .note_sync_page(stream, &processed, 20, !failed)
         .map_err(|error| error.to_string())?;
-    commit_account(sql, storage_key, project, &session, Some(row.revision as u64), None)?;
+    if let Some(scope) = scoped {
+        scope.commit_protocol(&session)?;
+    } else {
+        commit_account(sql, storage_key, project, &session, Some(row.revision as u64), None)?;
+    }
     Ok(json!({
         "stream": stream,
         "chats": chats,
@@ -1375,10 +1416,10 @@ async fn begin_attempt(
 ) -> std::result::Result<bool, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
     if kind != "push" {
-        if let Some((granular::ChatResult::Start(started), _)) = granular::mutate_indexed_chat(
-            sql, storage_key, project, &row, operation_id, event_id, attempt_id, destination,
-            granular::ChatAttempt::Start, None,
-        )? { return Ok(started); }
+        if let Some((granular::MessageMutationResult::Start(started), _)) = granular::mutate_message(
+            sql, storage_key, project, &row, operation_id, AttemptIdentity { event: event_id, id: attempt_id, destination },
+            granular::MessageMutation::Start, None,
+        ).await? { return Ok(started); }
         if let Some((started, _)) = granular::mutate(sql, storage_key, project, &row, operation_id, |record| {
             use marmot_worker_runtime::{apply_network_attempt, AttemptStart};
             use granular::Mutation;
@@ -1451,10 +1492,11 @@ async fn acknowledge_inner(
     };
     let reason = if kind == "push" && outcome == "unobservable" && !publication.retryable { "push_unobservable" } else { &publication.reason };
     if kind != "push" {
-        if let Some((granular::ChatResult::Receipt(phase), trace)) = granular::mutate_indexed_chat(
-            sql, storage_key, project, &row, operation_id, &publication.event_id, &publication.attempt_id,
-            &publication.relay, granular::ChatAttempt::Receipt { outcome, reason }, fault,
-        )? { return Ok((phase, Some(trace))); }
+        if let Some((granular::MessageMutationResult::Receipt(phase), trace)) = granular::mutate_message(
+            sql, storage_key, project, &row, operation_id,
+            AttemptIdentity { event: &publication.event_id, id: &publication.attempt_id, destination: &publication.relay },
+            granular::MessageMutation::Receipt { outcome, reason }, fault,
+        ).await? { return Ok((phase, Some(trace))); }
     }
     if kind != "push" && outcome == "relay_accepted" && fault.is_none() {
         if let Some((phase, trace)) = granular::settle_indexed_message(
@@ -1477,7 +1519,14 @@ async fn acknowledge_inner(
             Ok(match applied { None => Mutation::Unchanged(phase), Some(false) => Mutation::Receipt(phase), Some(true) => Mutation::Combined })
         }
     }, fault)? { return Ok((phase, Some(trace))); }
-    let session = open_committed(sql, storage_key, project, &row)?;
+    let (session, opened) = if granular::format(&row)? {
+        granular::open_traced(sql, storage_key, project, &row, operation_id)?
+    } else {
+        let session = open_committed(sql, storage_key, project, &row)?;
+        let mut trace = granular::Trace::default();
+        trace.snapshot_open(row.sealed.len());
+        (session, trace)
+    };
     let phase = if kind == "push" {
         let stored = session.storage().publication(operation_id).map_err(|error| error.to_string())?.ok_or("push publication is missing")?;
         let server = trigger_ack_server(&stored, &publication.event_id, &publication.attempt_id, outcome, granular::format(&row)?)?;
@@ -1490,7 +1539,7 @@ async fn acknowledge_inner(
             .map(|stored| stored.message_phase).unwrap_or_else(|| outcome.to_owned())
     };
     let mut trace = commit_account_traced(sql, storage_key, project, &session, Some(row.revision as u64), fault)?;
-    trace.snapshot_open(row.sealed.len());
+    trace.include_open(opened);
     Ok((phase, Some(trace)))
 }
 
@@ -2496,7 +2545,7 @@ fn outcome(
 }
 
 fn status(sql: &AccountSql, storage_key: [u8; 32], project: &str) -> std::result::Result<Value, String> {
-    if load(sql)?.is_none() {
+    let Some(row) = load(sql)? else {
         return Ok(json!({
             "ready": false,
             "revision": null,
@@ -2506,11 +2555,18 @@ fn status(sql: &AccountSql, storage_key: [u8; 32], project: &str) -> std::result
             "historicalOperations": 0,
             "historicalCapacityRemaining": 4096
         }));
-    }
-    let (session, row) = open_account(sql, storage_key, project)?;
+    };
+    let (session, onboarding) = if let Some(mut scope) = granular::ScopedAccount::open(sql, storage_key, project, &row)? {
+        let session = scope.protocol()?;
+        let onboarding = scope.onboarding(&session)?;
+        (session, onboarding)
+    } else {
+        let session = open_committed(sql, storage_key, project, &row)?;
+        let onboarding = session.onboarding_view().map_err(|error| error.to_string())?;
+        (session, onboarding)
+    };
     let groups = session.storage().list_groups().map_err(|error| error.to_string())?.len();
     let binding = session.binding().map_err(|error| error.to_string())?;
-    let onboarding = session.onboarding_view().map_err(|error| error.to_string())?;
     let (_used, remaining) = session.storage().tombstone_status().map_err(|error| error.to_string())?;
     let adaptive = granular::history_status(sql, &storage_key, project, &row)?;
     let historical = match &adaptive {

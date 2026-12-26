@@ -39,6 +39,12 @@ fn attempt_name(store: &Store<'_>, owner: &str, attempt: &str) -> Result<String>
 }
 
 impl Attempts {
+    pub(super) fn check_inline_scope(store: &mut Store<'_>, owner: &str, id: &str) -> Result<()> {
+        history::check_absent(store, FAMILY, &path(owner, 0, 0))?;
+        let name = attempt_name(store, owner, id)?;
+        history::check_absent(store, INDEX, &name)
+    }
+
     pub(super) fn restore(&self, store: &mut Store<'_>, key: &str) -> Result<Vec<Value>> {
         let pages = u64::from(self.len).div_ceil(WIDTH as u64);
         if self.height > MAX_HEIGHT
@@ -112,14 +118,19 @@ impl Attempts {
         current: &[Value],
         authenticated_index: bool,
     ) -> Result<Option<Self>> {
-        if current.is_empty() && old.is_none() {
-            return Ok(None);
-        }
         let len = u32::try_from(current.len()).map_err(|_| corrupt())?;
         if let Some(tree) = old {
             if tree.len as usize != previous.len() || len < tree.len {
                 return Err("would remove authoritative attempt evidence".into());
             }
+        }
+        if current.len() < previous.len() || previous.iter().zip(current)
+            .any(|(before, after)| before["attempt_id"] != after["attempt_id"])
+        {
+            return Err("would change authoritative attempt identity or ordering".into());
+        }
+        if current.is_empty() && old.is_none() {
+            return Ok(None);
         }
         if old.is_some_and(|tree| tree.index.is_some() != authenticated_index) {
             return Err(corrupt());

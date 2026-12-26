@@ -15,10 +15,11 @@ pub mod push;
 
 pub use mdk_do_storage::{
     CapacityReading, HistoryManifest, MAX_DOCUMENT_BYTES, PreparedPublication, RecordCipher, RecordScope, SealBinding, split_sealed, verify_split_protocol,
-    verify_tombstone, stamp_tombstone, ConversationMigration, OperationTombstone, ServerRelays, StoredWake,
+    verify_tombstone, stamp_tombstone, ConversationMigration, OperationTombstone, PublicationChanges, PublicationRecord, ServerRelays, StoredWake,
 };
 pub use watchdog_core::marmot_conversation::{ConversationConfig, MarmotConversationMode};
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use cgka_engine::account_identity_proof::{
@@ -40,7 +41,7 @@ use cgka_traits::{
 use k256::schnorr::SigningKey;
 use k256::schnorr::signature::hazmat::PrehashSigner;
 use mdk_do_storage::{
-    AccountBinding, MemoryMdkStorage, PersistError, PublicationRecord,
+    AccountBinding, MemoryMdkStorage, PersistError,
 };
 use nostr::key::{Keys, SecretKey};
 use sha2::{Digest, Sha256};
@@ -180,6 +181,13 @@ impl Session {
             storage_key, SealBinding { project_id, account_hex: &self.public_key_hex() }, &document,
         ).map_err(persist)?;
         Ok((sealed, journal))
+    }
+
+    pub fn seal_protocol_state(&self, storage_key: &[u8; 32], project_id: &str) -> Result<Vec<u8>, SessionError> {
+        let document = self.storage.to_protocol_document().map_err(persist)?;
+        mdk_do_storage::seal(
+            storage_key, SealBinding { project_id, account_hex: &self.public_key_hex() }, &document,
+        ).map_err(persist)
     }
 
     /// Observers queued by MDK. Run them only after the Durable Object
@@ -742,8 +750,18 @@ impl Session {
         let Some(mut existing) = self.storage.publication(operation_id).map_err(map_storage)? else {
             return Err(SessionError::MissingPublication(operation_id.to_owned()));
         };
+        if self.confirm_prepared(&mut existing).await? {
+            self.storage.put_publication(existing).map_err(map_storage)?;
+        }
+        Ok(())
+    }
+
+    /// Confirm only the MDK operation. The caller owns the publication receipt
+    /// and must commit it together with this session's protocol changes.
+    /// This transition uses the prepared message and pending reference only.
+    pub async fn confirm_prepared(&self, existing: &mut PreparedPublication) -> Result<bool, SessionError> {
         if existing.confirmed {
-            return Ok(());
+            return Ok(false);
         }
         let stored_pending = existing.pending_ref.ok_or_else(|| {
             SessionError::Engine("publication has no pending reference".into())
@@ -769,10 +787,9 @@ impl Session {
         }
         existing.message_phase = "relay_accepted".into();
         existing.updated_at_ms = clock::unix_ms();
-        self.storage.put_publication(existing).map_err(map_storage)?;
         self.note_epochs()?;
         let _ = self.storage.bump_revision().map_err(map_storage)?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn signed_key_package_event(
@@ -1286,17 +1303,22 @@ impl Session {
     }
 
     pub fn conversation_onboarding_view(&self, group_hex: &str) -> Result<serde_json::Value, SessionError> {
-        let binding = self.binding()?;
         let welcome = self.storage.welcome_publication_for_group(group_hex).map_err(map_storage)?;
+        self.onboarding_with_welcome(group_hex, welcome.as_ref().map(|row| {
+            (row.alert_id.as_str(), row.message_phase == "relay_accepted")
+        }))
+    }
+
+    /// The caller can supply the exact Welcome status from authenticated
+    /// publication metadata without loading any attempt history.
+    pub fn onboarding_with_welcome(&self, group_hex: &str, welcome: Option<(&str, bool)>) -> Result<serde_json::Value, SessionError> {
+        let binding = self.binding()?;
         let recipients = authorized_recipient_hexes(&binding);
         let observed = self.storage.observed_leaves().map_err(map_storage)?;
         let recipient_seen = !recipients.is_empty() && recipients.iter().all(|id| {
             observed.iter().any(|leaf| !leaf.removed && leaf.member_id_hex == *id && leaf.group_id_hex == group_hex)
         });
-        let welcome_accepted = welcome
-            .as_ref()
-            .map(|row| row.message_phase == "relay_accepted")
-            .unwrap_or(false);
+        let welcome_accepted = welcome.is_some_and(|(_, accepted)| accepted);
         let welcome_prepared = welcome.is_some();
         let group_persisted = !group_hex.is_empty();
         let ready = welcome_accepted && recipient_seen;
@@ -1320,7 +1342,7 @@ impl Session {
             "recipientParticipationObserved": recipient_seen,
             "conversationReady": ready,
             "completion": completion,
-            "welcomeOperationId": welcome.as_ref().map(|row| row.alert_id.clone()),
+            "welcomeOperationId": welcome.map(|(operation, _)| operation),
         }))
     }
 
@@ -1750,6 +1772,13 @@ pub enum AttemptStart {
     Conflict,
 }
 
+#[derive(Clone, Copy)]
+pub struct AttemptIdentity<'a> {
+    pub id: &'a str,
+    pub event: &'a str,
+    pub destination: &'a str,
+}
+
 pub fn apply_network_attempt(
     existing: &mut PreparedPublication,
     role: &str,
@@ -1760,28 +1789,35 @@ pub fn apply_network_attempt(
     let accepted = existing.publications.iter().any(|record| {
         record.event_id == event_id && record.phase == "relay_accepted"
     });
-    apply_network_attempt_with_acceptance(existing, role, attempt_id, event_id, destination, accepted)
+    let prior = existing.publications.iter().find(|record| record.attempt_id == attempt_id).cloned();
+    let id = AttemptIdentity { id: attempt_id, event: event_id, destination };
+    let (result, change) = stage_network_attempt(existing, role, id, prior.as_ref(), accepted);
+    if let Some(record) = change {
+        existing.publications.push(record);
+    }
+    result
 }
 
-/// Apply the same transition with acceptance supplied by authenticated point
-/// evidence. `existing.publications` must contain the selected attempt, if any.
-pub fn apply_network_attempt_with_acceptance(
+/// Attempt history is an explicit input. `previous` must be the verified
+/// attempt for this ID or verified absence. The caller persists the returned
+/// record together with the updated publication metadata.
+pub fn stage_network_attempt(
     existing: &mut PreparedPublication,
     role: &str,
-    attempt_id: &str,
-    event_id: &str,
-    destination: &str,
+    identity: AttemptIdentity<'_>,
+    previous: Option<&PublicationRecord>,
     accepted: bool,
-) -> AttemptStart {
+) -> (AttemptStart, Option<PublicationRecord>) {
     if accepted {
-        return AttemptStart::Accepted;
+        return (AttemptStart::Accepted, None);
     }
-    if let Some(previous) = existing.publications.iter().find(|record| record.attempt_id == attempt_id) {
-        return if previous.event_id == event_id && previous.role == role {
+    if let Some(previous) = previous {
+        let result = if previous.attempt_id == identity.id && previous.event_id == identity.event && previous.role == role {
             AttemptStart::AlreadyRecorded
         } else {
             AttemptStart::Conflict
         };
+        return (result, None);
     }
     let now = clock::unix_ms();
     if role == "push" {
@@ -1791,19 +1827,18 @@ pub fn apply_network_attempt_with_acceptance(
         existing.message_publication_attempts =
             existing.message_publication_attempts.saturating_add(1);
     }
-    existing.publications.push(PublicationRecord {
-        attempt_id: attempt_id.to_owned(),
-        event_id: event_id.to_owned(),
+    existing.updated_at_ms = now;
+    (AttemptStart::Recorded, Some(PublicationRecord {
+        attempt_id: identity.id.to_owned(),
+        event_id: identity.event.to_owned(),
         role: role.to_owned(),
-        destination: destination.to_owned(),
+        destination: identity.destination.to_owned(),
         phase: "publication_attempted".into(),
         server: String::new(),
         reason: String::new(),
         started_at_ms: now,
         finished_at_ms: 0,
-    });
-    existing.updated_at_ms = now;
-    AttemptStart::Recorded
+    }))
 }
 
 /// `None` represents an idempotent result. `Some(true)` requires the MDK
@@ -1816,33 +1851,47 @@ pub fn apply_message_receipt(
     attempt_id: &str,
     reason: &str,
 ) -> Result<Option<bool>, SessionError> {
-    let accepted = existing.publications.iter().any(|record| {
-        record.event_id == event_id && record.phase == "relay_accepted"
-    });
-    apply_message_receipt_with_acceptance(existing, outcome, event_id, destination, attempt_id, reason, accepted)
+    let accepted = existing.publications.iter().filter(|record| record.phase == "relay_accepted")
+        .map(|record| record.event_id.clone()).collect::<BTreeSet<_>>();
+    let position = existing.publications.iter().position(|record| record.attempt_id == attempt_id);
+    let prior = position.map(|pos| existing.publications[pos].clone());
+    let id = AttemptIdentity { id: attempt_id, event: event_id, destination };
+    let Some(change) = stage_message_receipt(existing, outcome, id, reason, prior.as_ref(), &accepted)? else {
+        return Ok(None);
+    };
+    if let Some(position) = position {
+        existing.publications[position] = change.record;
+    } else {
+        existing.publications.push(change.record);
+    }
+    Ok(Some(change.confirm))
 }
 
-/// Use authenticated acceptance and the selected attempt for a chat. Welcome
-/// callers must still supply evidence for all required Welcome events.
-pub fn apply_message_receipt_with_acceptance(
+pub struct MessageReceiptChange {
+    pub record: PublicationRecord,
+    pub confirm: bool,
+}
+
+/// Canonical metadata transition with explicit attempt evidence. The accepted
+/// set contains all accepted prepared message or Welcome events, and the
+/// previous record is the exact authenticated attempt, if present.
+pub fn stage_message_receipt(
     existing: &mut PreparedPublication,
     outcome: &str,
-    event_id: &str,
-    destination: &str,
-    attempt_id: &str,
+    identity: AttemptIdentity<'_>,
     reason: &str,
-    accepted: bool,
-) -> Result<Option<bool>, SessionError> {
-    if !event_matches_publication(existing, event_id) {
+    previous: Option<&PublicationRecord>,
+    accepted: &BTreeSet<String>,
+) -> Result<Option<MessageReceiptChange>, SessionError> {
+    if !event_matches_publication(existing, identity.event) {
         return Err(SessionError::Engine(
             "acknowledgement does not match the prepared event".into(),
         ));
     }
-    if accepted {
+    if accepted.contains(identity.event) {
         return Ok(None);
     }
-    if existing.publications.iter().any(|record| record.attempt_id == attempt_id
-        && (record.event_id != event_id || record.role == "push")) {
+    if previous.is_some_and(|record| record.attempt_id != identity.id || record.event_id != identity.event || record.role == "push") {
         return Err(SessionError::Engine("acknowledgement conflicts with the stored attempt".into()));
     }
     let now = clock::unix_ms();
@@ -1852,42 +1901,32 @@ pub fn apply_message_receipt_with_acceptance(
         "relay_rejected" => "relay_rejected",
         _ => "",
     };
-    if let Some(record) = existing
-        .publications
-        .iter_mut()
-        .find(|record| record.attempt_id == attempt_id)
-    {
+    let record = if let Some(mut record) = previous.cloned() {
         if record.phase == outcome {
             return Ok(None);
         }
         record.phase = outcome.to_owned();
-        record.destination = destination.to_owned();
+        record.destination = identity.destination.to_owned();
         record.reason = reason.to_owned();
         record.finished_at_ms = now;
+        record
     } else {
-        existing.publications.push(PublicationRecord {
-            attempt_id: attempt_id.to_owned(),
-            event_id: event_id.to_owned(),
+        PublicationRecord {
+            attempt_id: identity.id.to_owned(),
+            event_id: identity.event.to_owned(),
             role: existing.operation_kind.clone(),
-            destination: destination.to_owned(),
+            destination: identity.destination.to_owned(),
             phase: outcome.to_owned(),
             server: String::new(),
             reason: reason.to_owned(),
             started_at_ms: now,
             finished_at_ms: now,
-        });
-    }
-    let welcome_ids = existing
-        .welcomes
-        .iter()
-        .filter_map(transport_event_id)
-        .collect::<Vec<_>>();
+        }
+    };
+    let welcome_ids = existing.welcomes.iter().filter_map(transport_event_id).collect::<Vec<_>>();
     if existing.operation_kind == "welcome" && !welcome_ids.is_empty() {
         let all_accepted = welcome_ids.iter().all(|id| {
-            existing
-                .publications
-                .iter()
-                .any(|record| record.event_id == *id && record.phase == "relay_accepted")
+            accepted.contains(id) || (*id == identity.event && outcome == "relay_accepted")
         });
         if all_accepted && existing.message_phase != "relay_accepted" {
             existing.message_phase = "relay_accepted".into();
@@ -1918,8 +1957,11 @@ pub fn apply_message_receipt_with_acceptance(
             }
         }
     }
-    existing.updated_at_ms = clock::unix_ms();
-    Ok(Some(existing.needs_mdk_confirm && existing.message_phase == "relay_accepted"))
+    existing.updated_at_ms = now;
+    Ok(Some(MessageReceiptChange {
+        record,
+        confirm: existing.needs_mdk_confirm && existing.message_phase == "relay_accepted",
+    }))
 }
 
 pub fn event_matches_publication(row: &PreparedPublication, event_id: &str) -> bool {
@@ -2422,16 +2464,18 @@ mod tests {
                                   ("earlier", "relay_accepted"), ("later", "rejected"),
                                   ("missing", "completion_unknown")] {
                 let mut selected = original.clone();
-                let acceptance = original.publications.iter().any(|record| record.event_id == EVENT && record.phase == "relay_accepted");
-                selected.publications.retain(|record| record.attempt_id == id);
+                let acceptance = original.publications.iter().filter(|record| record.phase == "relay_accepted").map(|record| record.event_id.clone()).collect();
+                let previous = original.publications.iter().find(|record| record.attempt_id == id).cloned();
+                selected.publications.clear();
                 let canonical = apply_message_receipt(&mut original, outcome, EVENT, DESTINATION, id, "relay_disconnected").unwrap();
-                let point = apply_message_receipt_with_acceptance(&mut selected, outcome, EVENT, DESTINATION, id, "relay_disconnected", acceptance).unwrap();
-                assert_eq!(point, canonical);
+                let point = stage_message_receipt(&mut selected, outcome, AttemptIdentity { id, event: EVENT, destination: DESTINATION },
+                    "relay_disconnected", previous.as_ref(), &acceptance).unwrap();
+                assert_eq!(point.as_ref().map(|change| change.confirm), canonical);
                 assert_eq!(selected.message_phase, original.message_phase);
                 assert_eq!(selected.unknown_attempts, original.unknown_attempts);
                 assert_eq!(selected.message_reconcile_attempts, original.message_reconcile_attempts);
                 let expected = original.publications.iter().find(|record| record.attempt_id == id);
-                match (selected.publications.first(), expected) {
+                match (point.as_ref().map(|change| &change.record).or(previous.as_ref()), expected) {
                     (Some(actual), Some(expected)) => {
                         assert_eq!(actual.attempt_id, expected.attempt_id);
                         assert_eq!(actual.phase, expected.phase);

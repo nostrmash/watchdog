@@ -469,7 +469,22 @@ fn op_readiness(session: &Session, project: &str, command: &Command) -> std::res
 }
 
 pub(super) fn readiness_snapshot(session: &Session, project: &str, conversation: &ConversationConfig) -> std::result::Result<(Value, Option<ConversationConfig>), String> {
+    readiness_with_publications(session, project, conversation, None)
+}
+
+#[derive(Default)]
+pub(super) struct ReadinessPublications {
+    pub welcomes: BTreeMap<String, (String, bool)>,
+    pub key_package_ready: bool,
+}
+
+pub(super) fn readiness_with_publications(session: &Session, project: &str, conversation: &ConversationConfig, publications: Option<&ReadinessPublications>) -> std::result::Result<(Value, Option<ConversationConfig>), String> {
     let binding = session.binding().map_err(|error| error.to_string())?;
+    let onboarding_for = |group: &str| match publications {
+        Some(publications) => session.onboarding_with_welcome(group,
+            publications.welcomes.get(group).map(|(operation, accepted)| (operation.as_str(), *accepted))),
+        None => session.conversation_onboarding_view(group),
+    };
     let tokens = if let Some(group) = binding.group_id_hex.clone() {
         session
             .select_push_tokens(&decode_group(Some(group))?)
@@ -478,7 +493,8 @@ pub(super) fn readiness_snapshot(session: &Session, project: &str, conversation:
     } else {
         0
     };
-    let onboarding = session.onboarding_view().map_err(|error| error.to_string())?;
+    let onboarding = onboarding_for(binding.group_id_hex.as_deref().unwrap_or_default())
+        .map_err(|error| error.to_string())?;
     let (profile, devices) = if let Some(group) = binding.group_id_hex.clone() {
         let group = decode_group(Some(group))?;
         let profile = session.conversation_profile(&group).ok().flatten();
@@ -490,15 +506,19 @@ pub(super) fn readiness_snapshot(session: &Session, project: &str, conversation:
     let pending = binding.migrations.iter().find(|(_, saved)| saved.pending()).map(|(id, saved)| {
         let mut view = migration_view(id, saved);
         if let Ok(target) = decode_group(Some(saved.target_group.clone())) {
-            view["onboarding"] = session.conversation_onboarding_view(&saved.target_group).unwrap_or(Value::Null);
+            let onboarding = onboarding_for(&saved.target_group).unwrap_or(Value::Null);
             view["canonicalMembership"] = json!(session.conversation_membership(&target).ok().flatten().is_some());
             view["recipientTokenCount"] = json!(session.select_push_tokens(&target).map_or(0, |rows| rows.len()));
-            view["testReady"] = json!(migration_target_ready(session, saved, &target).unwrap_or(false));
+            view["testReady"] = json!(migration_target_ready_with_onboarding(session, saved, &target, &onboarding).unwrap_or(false));
+            view["onboarding"] = onboarding;
         }
         view
     });
-    let key_package_ready = session.storage().publication("key-package")
-        .map_err(|error| error.to_string())?.is_some_and(|row| row.message_phase == "relay_accepted");
+    let key_package_ready = match publications {
+        Some(publications) => publications.key_package_ready,
+        None => session.storage().publication("key-package")
+            .map_err(|error| error.to_string())?.is_some_and(|row| row.message_phase == "relay_accepted"),
+    };
     Ok((json!({
         "ok": true,
         "projectId": project,

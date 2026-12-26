@@ -705,6 +705,8 @@ jobs:
             --skip alternate_admission_routes_cannot_bypass_settlement_reserve --show-output
 
       - name: Execute the focused granular publication qualification
+        env:
+          MARMOT_INTEROP_INDEXED_WELCOMES: "1"
         run: |
           log="$RUNNER_TEMP/marmot-granular-focus.log"
           cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \

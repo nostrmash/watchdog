@@ -3432,7 +3432,7 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
     if std::env::var_os("MARMOT_INTEROP_INDEXED_PROTOCOL_LOAD").is_some() {
         let mut size = 0;
         let mut count = 0u32;
-        while size < 1_300_000 && count < 520 {
+        while size < 1_420_000 && count < 560 {
             for _ in 0..4 {
                 count += 1;
                 let text = (0..24u32).map(|part| {
@@ -3443,13 +3443,13 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
             }
             let capacity = post_to(project, json!({"op":"readiness"}))["storageCapacity"].clone();
             size = capacity["sealedSnapshotBytes"]["used"].as_u64().unwrap();
-            if size >= 1_300_000 {
+            if size >= 1_420_000 {
                 println!("phase2b-indexed-protocol {}", json!({
                     "sealedBytes":size,"plainBytes":capacity["plainSnapshotBytes"]["used"],"incomingMessages":count
                 }));
             }
         }
-        assert!(size >= 1_300_000, "only reached {size} bytes");
+        assert!(size >= 1_420_000, "only reached {size} bytes");
     }
     let prepare = |id| post_to(project,json!({"op":"send","operationId":id,"groupIdHex":group,"text":id}));
     let primary = prepare("indexed-primary");
@@ -3466,6 +3466,40 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
     assert_eq!(post_to(project,json!({"op":"phase2a_history","text":"promote","message":{
         "indexedAttempts":true,"segmentedAttempts":true}}))["active"], true);
     assert_eq!(post_to(project,json!({"op":"readiness"}))["storageFormat"], "granular_publications_v4_indexed_attempts");
+    async fn confirm_update(
+        project: &str, group: &str, group_id: &cgka_traits::GroupId, relay: &str,
+        peer: &OfficialRecipient, operation: &str, inject_failure: bool,
+    ) -> Value {
+        let epoch = peer.epoch(group_id).unwrap();
+        let update = post_to(project, json!({"op":"self_update","operationId":operation,"groupIdHex":group}));
+        let ack = json!({"op":"phase2a_receipt","operationId":operation,"message":{
+            "eventId": update["messageEventId"], "outcome":"relay_accepted", "relay":relay,
+            "attemptId":format!("attempt-{operation}"), "role":"message"}});
+        if inject_failure {
+            let before = post_to(project, json!({"op":"status"}))["revision"].clone();
+            let mut failed = ack.clone();
+            failed["fault"] = json!("before_head");
+            let (_, response) = post_raw(standalone_port(), project, &serde_json::to_vec(&failed).unwrap(), true);
+            assert!(response.contains("crash_injected:before_head"), "{response}");
+            assert_eq!(post_to(project, json!({"op":"status"}))["revision"], before);
+            assert_eq!(post_to(project, json!({"op":"publication","operationId":operation}))["message"], update["message"]);
+        }
+        let acknowledged = post_to(project, ack.clone());
+        assert_eq!(acknowledged["phase"], "relay_accepted");
+        let trace = &acknowledged["trace"];
+        assert_eq!(trace["unrelatedAttemptReads"], 0, "{trace}");
+        assert_eq!(trace["protocolHydrations"], 1, "{trace}");
+        assert_eq!(trace["readsByFamily"]["protocol"], 1, "{trace}");
+        assert_eq!(trace["protocolWrites"], 1, "{trace}");
+        assert_eq!(trace["preparedWrites"], 0, "{trace}");
+        assert!(trace["recordReads"].as_u64().unwrap() < 45, "{trace}");
+        assert_eq!(post_to(project, ack)["trace"]["recordsWritten"], 0);
+        peer.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
+        peer.settle(group_id).await.unwrap();
+        assert!(peer.epoch(group_id).unwrap() > epoch);
+        trace.clone()
+    }
+    let small_combined = confirm_update(project, group, &group_id, relay, &peer, "scoped-mls-empty", false).await;
     let seed = |id, event: &Value, first, amount| post_to(project,json!({"op":"phase2a_attempt_batch","operationId":id,
         "message":{"eventId":event,"first":first,"amount":amount}}));
     seed("indexed-primary", &primary["messageEventId"], 0, 64);
@@ -3477,9 +3511,13 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
     // Fixture ingestion may read the entire list. Each sampled mutation below
     // bypasses it and uses the same point path as live relay publication.
     let batches = if std::env::var_os("MARMOT_INTEROP_INDEXED_LARGE").is_some() { 64 } else { 10 };
+    let mut intermediate = None;
     for index in 1..batches {
         seed("indexed-primary", &primary["messageEventId"], index * 64, 64);
         seed("indexed-unrelated", &unrelated["messageEventId"], (index - 1) * 64, 64);
+        if index == 16 {
+            intermediate = Some(confirm_update(project, group, &group_id, relay, &peer, "scoped-mls-1024", false).await);
+        }
     }
     let capacity = || post_to(project, json!({"op":"readiness"}))["storageCapacity"].clone();
     let before = capacity();
@@ -3547,19 +3585,14 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
     let message: TransportMessage = serde_json::from_value(read["message"].clone()).unwrap();
     assert_eq!(read["message"], primary["message"]);
     assert_eq!(peer.ingest(message).await.unwrap(), ["indexed-primary"]);
-    let combined = if std::env::var_os("MARMOT_INTEROP_INDEXED_COMBINED_RECEIPT").is_some() {
-        let epoch = peer.epoch(&group_id).unwrap();
-        let update = post_to(project, json!({"op":"self_update","operationId":"indexed-mixed-mls","groupIdHex":group}));
-        let acknowledged = post_to(project, json!({"op":"phase2a_receipt","operationId":"indexed-mixed-mls","message":{
-            "eventId": update["messageEventId"], "outcome":"relay_accepted", "relay":relay,
-            "attemptId":"combined-mls-attempt", "role":"message"}}));
-        assert_eq!(acknowledged["phase"], "relay_accepted");
-        assert_eq!(acknowledged["trace"]["protocolWrites"], 1);
-        peer.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
-        peer.settle(&group_id).await.unwrap();
-        assert!(peer.epoch(&group_id).unwrap() > epoch);
-        acknowledged["trace"].clone()
-    } else { Value::Null };
+    let combined = confirm_update(project, group, &group_id, relay, &peer, "scoped-mls-large", !hosted).await;
+    for trace in [&small_combined, &combined].into_iter().chain(intermediate.as_ref()) {
+        let total = trace["payloadRead"].as_u64().unwrap();
+        let protocol = trace["readBytesByFamily"]["protocol"].as_u64().unwrap();
+        assert!(total - protocol < 128 * 1024, "{trace}");
+    }
+    let inbound = peer.send_chat(&group_id, "scoped inbound after confirmation").await.unwrap();
+    assert_eq!(post_to(project, json!({"op":"ingest","message":inbound}))["chats"][0], "scoped inbound after confirmation");
     println!("phase2b-indexed-chat {}", json!({
         "environment": if hosted { "isolated_hosted" } else { "local_workerd" },
         "primaryAttempts":batches*64 + 26, "unrelatedAttempts":(batches-1)*64,
@@ -3570,6 +3603,7 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
         "logicalPublicationsBefore":before["granularPublicationLogicalBytes"],
         "logicalPublicationsAfter":after["granularPublicationLogicalBytes"],
         "appendLatency":distribution(append_latencies),"unknownLatency":distribution(receipt_latencies),
+        "combinedMlsWithoutUnrelatedHistory":small_combined, "combinedMlsWith1024UnrelatedAttempts":intermediate,
         "combinedMlsWithUnrelatedHistory":combined,
     }));
     if let Some(server) = &mut server { stop_child(server); }
@@ -4027,17 +4061,34 @@ async fn qualify_granular_multi_welcome(worker_dir: &Path, persist: &Path, relay
     let stage = |action| post_to(project, json!({"op":"phase2a_migration", "text":action}));
     assert_eq!(stage("stage")["staged"], true);
     assert_eq!(stage("promote")["format"], "granular");
+    let indexed = std::env::var_os("MARMOT_INTEROP_INDEXED_WELCOMES").is_some();
+    if indexed {
+        let progress = || post_to(project, json!({"op":"phase2a_history","text":"stage"}));
+        assert!((0..96).any(|_| progress()["ready"] == true));
+        assert_eq!(post_to(project, json!({"op":"phase2a_history","text":"promote","message":{
+            "segmentedAttempts":true,"indexedAttempts":true}}))["active"], true);
+    }
     let receipt = |index: usize| {
         let event: TransportMessage = serde_json::from_value(original[index].clone()).unwrap();
         post_to(project, json!({"op":"phase2a_receipt", "operationId":"welcome-many", "message":{
             "eventId":marmot_worker_runtime::Session::message_id_hex(&event), "outcome":"relay_accepted", "relay":relay,
             "attemptId":format!("welcome-result-{index}"), "role":"message"}}))
     };
-    assert_ne!(receipt(0)["phase"], "relay_accepted");
-    assert_ne!(receipt(0)["phase"], "relay_accepted");
+    let partial = receipt(0);
+    assert_ne!(partial["phase"], "relay_accepted");
+    let duplicate = receipt(0);
+    assert_ne!(duplicate["phase"], "relay_accepted");
     let ready = || post_to(project, json!({"op":"readiness", "conversation":profile}));
     assert_eq!(ready()["onboarding"]["welcomeAccepted"], false);
-    assert_eq!(receipt(1)["phase"], "relay_accepted");
+    let settled = receipt(1);
+    assert_eq!(settled["phase"], "relay_accepted");
+    if indexed {
+        for result in [&partial, &duplicate, &settled] {
+            assert_eq!(result["trace"]["unrelatedAttemptReads"], 0, "{result}");
+            assert_eq!(result["trace"]["preparedWrites"], 0, "{result}");
+        }
+        assert_eq!(duplicate["trace"]["recordsWritten"], 0, "{duplicate}");
+    }
     assert_eq!(ready()["onboarding"]["welcomeAccepted"], true);
     let saved = post_to(project, json!({"op":"publication", "operationId":"welcome-many"}));
     assert_eq!(saved["message"], create["welcomes"][0]);

@@ -88,6 +88,10 @@ pub(crate) struct State {
     pub history_consulted: Vec<String>,
     /// Tombstones created in this process and not yet committed.
     pub pending_tombstones: Vec<OperationTombstone>,
+    /// Ephemeral attempt evidence handed to the indexed writer on retirement.
+    /// Keeping this in State makes it follow savepoint rollback with the fact.
+    pub pending_attempt_archives: Option<HashMap<String, Vec<PublicationRecord>>>,
+    pub edited_publications: Option<std::collections::BTreeSet<String>>,
     pub observed_leaves: Vec<ObservedLeaf>,
     pub sync_cursors: Vec<SyncCursor>,
     pub wakes: Vec<StoredWake>,
@@ -169,6 +173,8 @@ impl State {
             tombstones_indexed: false,
             history_consulted: Vec::new(),
             pending_tombstones: Vec::new(),
+            pending_attempt_archives: None,
+            edited_publications: None,
             observed_leaves: Vec::new(),
             sync_cursors: Vec::new(),
             wakes: Vec::new(),
@@ -444,7 +450,7 @@ impl State {
         Ok(())
     }
 
-    pub(crate) fn save(&self, mls: &[(Vec<u8>, Vec<u8>)]) -> Result<SavedState, PersistError> {
+    pub(crate) fn save(&self, mls: &[(Vec<u8>, Vec<u8>)], include_journal: bool) -> Result<SavedState, PersistError> {
         if mls.len() > MAX_MLS_ENTRIES {
             return Err(PersistError::Capacity);
         }
@@ -560,7 +566,7 @@ impl State {
             transport_fanouts: self.transport_fanouts.clone(),
             periodic: self.periodic,
             mls: encode_pairs(mls),
-            journal: self.journal.clone(),
+            journal: if include_journal { self.journal.clone() } else { Vec::new() },
             operation_tombstones: if self.tombstones_indexed {
                 Vec::new()
             } else {

@@ -9,6 +9,9 @@ use serde_json::Map;
 
 mod attempts;
 mod history;
+mod scoped;
+
+pub(super) use scoped::{mutate_message, ScopedAccount};
 
 const MAGIC: &[u8] = b"MWGP";
 const ADAPTIVE_MAGIC: &[u8] = b"MWG2";
@@ -200,12 +203,17 @@ pub(super) struct Trace {
     protocol_serializations: usize,
     protocol_writes: usize,
     authority_bytes: usize,
+    reads_by_family: BTreeMap<String, usize>,
+    read_bytes_by_family: BTreeMap<String, usize>,
+    writes_by_family: BTreeMap<String, usize>,
+    unrelated_attempt_reads: usize,
 }
 
 struct Store<'a> {
     sql: &'a AccountSql,
     cipher: RecordCipher,
     trace: Trace,
+    attempt_owner: Option<String>,
 }
 
 impl Trace {
@@ -222,6 +230,20 @@ impl Trace {
     pub(super) fn snapshot_open(&mut self, sealed_bytes: usize) {
         self.protocol_hydrations += 1;
         self.payload_read += sealed_bytes;
+    }
+
+    pub(super) fn include_open(&mut self, trace: Self) {
+        self.payload_read += trace.payload_read;
+        self.record_reads += trace.record_reads;
+        self.point_absence_checks += trace.point_absence_checks;
+        self.protocol_hydrations += trace.protocol_hydrations;
+        self.unrelated_attempt_reads += trace.unrelated_attempt_reads;
+        for (family, reads) in trace.reads_by_family {
+            *self.reads_by_family.entry(family).or_default() += reads;
+        }
+        for (family, bytes) in trace.read_bytes_by_family {
+            *self.read_bytes_by_family.entry(family).or_default() += bytes;
+        }
     }
 }
 
@@ -326,6 +348,7 @@ impl<'a> Store<'a> {
             sql,
             cipher,
             trace: Trace::default(),
+            attempt_owner: None,
         })
     }
 
@@ -361,6 +384,13 @@ impl<'a> Store<'a> {
             let bytes = sql_blob(&values[1]).map_err(|_| corrupt())?;
             self.trace.record_reads += 1;
             self.trace.payload_read += bytes.len();
+            *self.trace.reads_by_family.entry(family.into()).or_default() += 1;
+            *self.trace.read_bytes_by_family.entry(family.into()).or_default() += bytes.len();
+            if matches!(family, "attempt_page" | "attempt_index" | "attempt_index_node")
+                && name.split_once(':').map(|(owner, _)| owner) != self.attempt_owner.as_deref()
+            {
+                self.trace.unrelated_attempt_reads += 1;
+            }
             Ok((revision, bytes))
         })
         .transpose()
@@ -410,6 +440,7 @@ impl<'a> Store<'a> {
         };
         self.trace.payload_written += bytes.len();
         self.trace.records_written += 1;
+        *self.trace.writes_by_family.entry(family.into()).or_default() += 1;
         self.trace.prepared_writes += usize::from(family == "prepared");
         self.trace.protocol_writes += usize::from(family == "protocol");
         self.sql.exec(
@@ -450,6 +481,8 @@ impl<'a> Store<'a> {
         };
         let sealed = row.sealed.strip_prefix(marker).ok_or_else(corrupt)?;
         self.trace.record_reads += 1;
+        *self.trace.reads_by_family.entry("head".into()).or_default() += 1;
+        self.trace.read_bytes_by_family.insert("head".into(), row.sealed.len());
         self.trace.payload_read += row.sealed.len();
         self.trace.authority_bytes = row.sealed.len();
         let head: Head = self
@@ -610,6 +643,7 @@ impl<'a> Store<'a> {
         self.trace.authority_bytes = bytes.len();
         self.trace.payload_written += bytes.len();
         self.trace.records_written += 1;
+        *self.trace.writes_by_family.entry("head".into()).or_default() += 1;
         let rows = self
             .sql
             .exec(
@@ -816,7 +850,6 @@ impl Store<'_> {
         project: &str,
     ) -> Result<Session> {
         let directory = self.directory(head)?;
-        let history = self.history(head)?;
         let mut pages = Vec::with_capacity(PAGES);
         for index in 0..PAGES {
             pages.push(self.page(head, index)?);
@@ -843,6 +876,16 @@ impl Store<'_> {
         if journal.iter().filter(|row| retirable(row)).count() != head.retirable {
             return Err(corrupt());
         }
+        let session = self.open_protocol(row, head, key, project, journal)?;
+        if head.indexed_attempts {
+            session.storage().capture_retired_attempts().map_err(|error| error.to_string())?;
+            session.storage().track_publication_changes().map_err(|error| error.to_string())?;
+        }
+        Ok(session)
+    }
+
+    fn open_protocol(&mut self, row: &Row, head: &Head, key: &[u8; 32], project: &str, journal: Vec<PreparedPublication>) -> Result<Session> {
+        let history = self.history(head)?;
         let protocol = self.bytes("protocol", ACCOUNT, &head.protocol, PROTOCOL_LIMIT)?;
         self.trace.protocol_hydrations += 1;
         let session =
@@ -868,10 +911,10 @@ impl Store<'_> {
         &mut self,
         head: &mut Head,
         revision: u64,
-        rows: Vec<PreparedPublication>,
+        mut changes: marmot_worker_runtime::PublicationChanges,
         previous: Option<Directory>,
     ) -> Result<bool> {
-        if rows.len() > ACTIVE {
+        if changes.order.len() > ACTIVE {
             return Err("publication journal exceeded its bound".into());
         }
         let mut pages = Vec::with_capacity(PAGES);
@@ -880,14 +923,17 @@ impl Store<'_> {
         }
         let before = pages.clone();
         let mut directory = Directory::default();
-        let mut assigned = Vec::with_capacity(rows.len());
-        for row in rows {
+        let mut assigned = Vec::with_capacity(changes.order.len());
+        for operation in changes.order {
             let key = self
                 .cipher
-                .operation_key(&row.alert_id)
+                .operation_key(&operation)
                 .map_err(|_| corrupt())?;
             directory.order.push(key.clone());
-            assigned.push((key, row));
+            assigned.push((key, changes.edited.remove(&operation)));
+        }
+        if !changes.edited.is_empty() {
+            return Err(corrupt());
         }
         let mut occupied = [false; ACTIVE];
         if let Some(previous) = &previous {
@@ -924,14 +970,20 @@ impl Store<'_> {
         let new_elective = previous.as_ref().is_some_and(|prior| {
             assigned.iter().any(|(key, row)| {
                 !prior.slots.contains_key(key)
-                    && !(row.alert_id == "key-package" && row.operation_kind == "key_package")
+                    && !row.as_ref().is_some_and(|row| row.alert_id == "key-package" && row.operation_kind == "key_package")
             })
         });
         head.active = assigned.len();
-        head.retirable = assigned.iter().filter(|(_, row)| retirable(row)).count();
-        head.unresolved = assigned.iter().filter(|(_, row)| !row.settled()).count();
+        head.retirable = changes.retirable;
+        head.unresolved = changes.unresolved;
         for (key, publication) in assigned {
             let existing_slot = directory.slots.get(&key).copied().map(usize::from);
+            let Some(publication) = publication else {
+                if existing_slot.is_none() {
+                    return Err(corrupt());
+                }
+                continue;
+            };
             let slot = existing_slot
                 .or_else(|| occupied.iter().position(|used| !used))
                 .ok_or_else(corrupt)?;
@@ -1014,8 +1066,12 @@ impl Store<'_> {
         project: &str,
         revision: u64,
     ) -> Result<Pointer> {
-        let (body, profile) =
-            commands::readiness_snapshot(session, project, &ConversationConfig::default())?;
+        let readiness = self.compute_readiness(session, project, None)?;
+        self.write("readiness", ACCOUNT, revision, &readiness, RECORD_LIMIT)
+    }
+
+    fn compute_readiness(&self, session: &Session, project: &str, publications: Option<&commands::ReadinessPublications>) -> Result<Readiness> {
+        let (body, profile) = commands::readiness_with_publications(session, project, &ConversationConfig::default(), publications)?;
         let capacity = session
             .storage()
             .capacity_usage()
@@ -1023,17 +1079,7 @@ impl Store<'_> {
             .into_iter()
             .map(|(name, reading)| (name.to_owned(), json!(reading)))
             .collect();
-        self.write(
-            "readiness",
-            ACCOUNT,
-            revision,
-            &Readiness {
-                body,
-                profile,
-                capacity,
-            },
-            RECORD_LIMIT,
-        )
+        Ok(Readiness { body, profile, capacity })
     }
 
     fn save_snapshot(
@@ -1046,9 +1092,14 @@ impl Store<'_> {
         history: &HistoryManifest,
         previous: Option<Directory>,
     ) -> Result<bool> {
-        let (protocol, journal) = session
-            .seal_protocol(key, project)
-            .map_err(|error| error.to_string())?;
+        let (protocol, journal) = if head.indexed_attempts {
+            let journal = session.storage().publication_changes().map_err(|error| error.to_string())?.ok_or_else(corrupt)?;
+            let protocol = session.seal_protocol_state(key, project).map_err(|error| error.to_string())?;
+            (protocol, journal)
+        } else {
+            let (protocol, rows) = session.seal_protocol(key, project).map_err(|error| error.to_string())?;
+            (protocol, marmot_worker_runtime::PublicationChanges::all(rows))
+        };
         self.trace.protocol_serializations += 1;
         if protocol.len() > PROTOCOL_LIMIT {
             return Err("granular protocol capacity exhausted".into());
@@ -1066,6 +1117,14 @@ pub(super) fn open(sql: &AccountSql, key: [u8; 32], project: &str, row: &Row) ->
     let mut store = Store::new(sql, &key, project, row)?;
     let head = store.head(row)?;
     store.open_snapshot(row, &head, &key, project)
+}
+
+pub(super) fn open_traced(sql: &AccountSql, key: [u8; 32], project: &str, row: &Row, selected: &str) -> Result<(Session, Trace)> {
+    let mut store = Store::new(sql, &key, project, row)?;
+    store.attempt_owner = Some(store.cipher.operation_key(selected).map_err(|_| corrupt())?);
+    let head = store.head(row)?;
+    let session = store.open_snapshot(row, &head, &key, project)?;
+    Ok((session, store.trace))
 }
 
 pub(super) fn commit(
@@ -1220,29 +1279,39 @@ pub(super) fn commit_adaptive(
     let frozen_legacy_history = store.history(&head)?;
     let directory = store.directory(&head)?;
     let mut tree = head.adaptive.take().ok_or_else(corrupt)?;
+    let mut retired_attempts = session.storage().take_retired_attempts()
+        .map_err(|error| error.to_string())?;
     for fact in stamped {
         let archive = if head.indexed_attempts {
             let identity = store.cipher.operation_key(&fact.alert_id).map_err(|_| corrupt())?;
-            let (slot, page) = store.slot(&head, &directory, &identity)?.ok_or_else(corrupt)?;
-            let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
-            let receipt: Receipt = store.read("receipt", &identity, &entry.receipt, RECORD_LIMIT)?;
             history::check_absent(&mut store, "retired_receipt", &identity)?;
-            if let Some(attempts) = receipt.attempts {
-                Some(store.write("retired_receipt", &identity, next, &attempts, attempts::ARCHIVE_LIMIT)?)
-            } else if receipt.fields.get("publications").and_then(Value::as_array).is_some_and(|records| !records.is_empty()) {
-                // A receipt carried across MWGP can still be inline. Preserve
-                // its ordering and exact evidence before it leaves the directory.
-                let records = receipt.fields["publications"].as_array().ok_or_else(corrupt)?;
-                let evidence = attempts::Attempts::write(&mut store, &identity, next, None, &[], records, true)?
-                    .ok_or_else(corrupt)?;
-                Some(store.write("retired_receipt", &identity, next, &evidence, attempts::ARCHIVE_LIMIT)?)
-            } else {
-                None
+            let final_records = retired_attempts.remove(&fact.alert_id).ok_or_else(corrupt)?;
+            let final_records = match serde_json::to_value(final_records).map_err(|_| corrupt())? {
+                Value::Array(records) => records,
+                _ => return Err(corrupt()),
+            };
+            let mut prior = None;
+            let mut previous = Vec::new();
+            if let Some((slot, page)) = store.slot(&head, &directory, &identity)? {
+                let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
+                let receipt: Receipt = store.read("receipt", &identity, &entry.receipt, RECORD_LIMIT)?;
+                if let Some(attempts) = receipt.attempts {
+                    previous = attempts.restore(&mut store, &identity)?;
+                    prior = Some(attempts);
+                } else {
+                    previous = receipt.fields.get("publications").and_then(Value::as_array).cloned().ok_or_else(corrupt)?;
+                }
             }
+            attempts::Attempts::write(&mut store, &identity, next, prior.as_ref(), &previous, &final_records, true)?
+                .map(|evidence| store.write("retired_receipt", &identity, next, &evidence, attempts::ARCHIVE_LIMIT))
+                .transpose()?
         } else {
             None
         };
         tree.insert_with_archive(&mut store, next, fact, archive)?;
+    }
+    if !retired_attempts.is_empty() {
+        return Err(corrupt());
     }
     if fault == Some("after_index_insert") {
         return Err("crash_injected:after_index_insert".into());
@@ -1451,7 +1520,7 @@ pub(super) enum Mutation<T> {
     Receipt(T),
 }
 
-pub(super) enum ChatAttempt<'a> {
+pub(super) enum MessageMutation<'a> {
     Start,
     Receipt { outcome: &'a str, reason: &'a str },
 }
@@ -1470,100 +1539,9 @@ pub(super) fn qualify_attempt_index(
     receipt.attempts.ok_or_else(corrupt)?.qualify_index(&mut store, &entry.key, present, absent)
 }
 
-pub(super) enum ChatResult {
+pub(super) enum MessageMutationResult {
     Start(bool),
     Receipt(String),
-}
-
-/// Point processing for an ordinary chat without push evidence. Protocol and
-/// retirement transitions still use the existing combined transaction.
-pub(super) fn mutate_indexed_chat(
-    sql: &AccountSql, key: [u8; 32], project: &str, account: &Row, operation: &str,
-    event_id: &str, attempt_id: &str, destination: &str, action: ChatAttempt<'_>, fault: Option<&str>,
-) -> Result<Option<(ChatResult, Trace)>> {
-    use marmot_worker_runtime::{apply_network_attempt_with_acceptance, apply_message_receipt_with_acceptance, AttemptStart};
-    if !account.sealed.starts_with(INDEXED_MAGIC) { return Ok(None); }
-    let mut store = Store::new(sql, &key, project, account)?;
-    let mut head = store.head(account)?;
-    let (selected, _) = find_operation(&mut store, account, &head, project, &key, operation)?;
-    let Some((slot, mut page)) = selected else { return Ok(None); };
-    let mut entry = page[slot % WIDTH].clone().ok_or_else(corrupt)?;
-    let material: Map<String, Value> = store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
-    let mut receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
-    let Some(mut attempts) = receipt.attempts.take() else { return Ok(None); };
-    let mut acceptance = receipt.acceptance.take().ok_or_else(corrupt)?;
-    if !attempts.is_indexed() || receipt.fields.contains_key("publications") { return Err(corrupt()); }
-    if material.get("operation_kind").and_then(Value::as_str) != Some("chat")
-        || !material.get("push_trigger").is_some_and(Value::is_null) || acceptance.has_push {
-        return Ok(None);
-    }
-    let selected = attempts.indexed_page(&mut store, &entry.key, attempt_id)?;
-    let one = selected.as_ref().map(|(index, records)| records[*index as usize % attempts::WIDTH].clone());
-    receipt.fields.insert("publications".into(), json!(one.into_iter().collect::<Vec<_>>()));
-    let mut publication = join(&material, &receipt)?;
-    if publication.alert_id != operation || !publication.welcomes.is_empty() { return Err(corrupt()); }
-    let accepted = acceptance.messages.contains(event_id);
-    let was_retirable = usize::from(retirable(&publication));
-    let was_unresolved = usize::from(!publication.settled());
-    let previous_bytes = serde_json::to_vec(&publication).map_err(|_| corrupt())?.len();
-    let result = match action {
-        ChatAttempt::Start => {
-            if !marmot_worker_runtime::event_matches_publication(&publication, event_id) {
-                return Err("attempt does not match the prepared event".into());
-            }
-            match apply_network_attempt_with_acceptance(&mut publication, "message", attempt_id, event_id, destination, accepted) {
-                AttemptStart::Accepted => return Ok(Some((ChatResult::Start(false), store.trace))),
-                AttemptStart::AlreadyRecorded => return Ok(Some((ChatResult::Start(true), store.trace))),
-                AttemptStart::Conflict => return Err("attempt identity conflicts with the prepared event".into()),
-                AttemptStart::Recorded => ChatResult::Start(true),
-            }
-        }
-        ChatAttempt::Receipt { outcome, reason } => {
-            match apply_message_receipt_with_acceptance(&mut publication, outcome, event_id, destination, attempt_id, reason, accepted)
-                .map_err(|error| error.to_string())? {
-                None => return Ok(Some((ChatResult::Receipt(publication.message_phase), store.trace))),
-                Some(true) => return Ok(None),
-                Some(false) => {
-                    if outcome == "relay_accepted" { acceptance.messages.insert(event_id.to_owned()); }
-                    ChatResult::Receipt(publication.message_phase.clone())
-                }
-            }
-        }
-    };
-    let new_retirable = head.retirable.checked_sub(was_retirable).ok_or_else(corrupt)? + usize::from(retirable(&publication));
-    if head.active > TARGET && new_retirable != 0 { return Ok(None); }
-    head.retirable = new_retirable;
-    head.unresolved = head.unresolved.checked_sub(was_unresolved).ok_or_else(corrupt)? + usize::from(!publication.settled());
-    entry.unresolved_since = (!publication.settled()).then_some(publication.started_at_ms);
-    entry.logical_bytes = entry.logical_bytes.checked_sub(previous_bytes).ok_or_else(corrupt)?
-        + serde_json::to_vec(&publication).map_err(|_| corrupt())?.len()
-        + usize::from(selected.is_none() && attempts.len() != 0);
-    let (changed_preparation, mut updated) = split(&publication)?;
-    if !unchanged_preparation(&material, &changed_preparation, &mut updated) { return Err(corrupt()); }
-    let changed = updated.fields.remove("publications").and_then(|mut value| {
-        value.as_array_mut().filter(|items| items.len() == 1).and_then(Vec::pop)
-    }).ok_or_else(corrupt)?;
-    let next = next_revision(account)?;
-    head.writer = writer_id()?;
-    head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
-    sql.transaction(|| {
-        if let Some((index, records)) = selected {
-            attempts.replace_indexed(&mut store, &entry.key, next, index, records, changed)?;
-        } else {
-            attempts.append(&mut store, &entry.key, next, changed)?;
-        }
-        updated.attempts = Some(attempts);
-        updated.acceptance = Some(acceptance);
-        let limit = if fault == Some("capacity_candidate") { 1 } else { RECORD_LIMIT };
-        entry.receipt = store.write("receipt", &entry.key, next, &updated, limit)?;
-        if fault == Some("after_receipt") { return Err("crash_injected:after_receipt".into()); }
-        page[slot % WIDTH] = Some(entry);
-        store.write_page(&mut head, slot / WIDTH, next, &page)?;
-        if fault == Some("before_head") { return Err("crash_injected:before_head".into()); }
-        if fault == Some("sqlite_full") { return Err("SQLITE_FULL: injected quota failure".into()); }
-        store.set_head(account, next, &account.floors, &head)
-    })?;
-    Ok(Some((result, store.trace)))
 }
 
 /// One bounded receipt transition. The final transaction writes a single receipt,
@@ -1999,7 +1977,7 @@ pub(super) fn migrate(
             }
             head.history = store.write("history", ACCOUNT, next, &history, HISTORY_LIMIT)?;
             head.readiness = store.write_readiness(&session, project, next)?;
-            store.write_journal(&mut head, next, journal, None)?;
+            store.write_journal(&mut head, next, marmot_worker_runtime::PublicationChanges::all(journal), None)?;
             let plan = StagePlan {
                 source_digest: digest(&row.sealed),
                 source_writer: row.writer.clone(),
