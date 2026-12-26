@@ -1230,19 +1230,14 @@ pub struct PreparedPublication {
 
 impl PreparedPublication {
     pub fn expire_push(&mut self, now: u64) {
-        for attempt in self
-            .publications
-            .iter_mut()
-            .filter(|item| item.role == "push")
-        {
-            if !matches!(
-                attempt.phase.as_str(),
-                "relay_accepted" | "rejected" | "retired"
-            ) {
-                attempt.phase = "expired".into();
-                attempt.reason = "operation_expired".into();
-            }
+        for attempt in &mut self.publications {
+            attempt.expire_push();
         }
+        self.mark_push_expired(now);
+    }
+
+    /// The indexed writer commits the outcome cutoff alongside this metadata.
+    pub fn mark_push_expired(&mut self, now: u64) {
         self.push_trigger = None;
         self.push_phase = "expired".into();
         self.updated_at_ms = self.updated_at_ms.max(now);
@@ -1304,6 +1299,15 @@ pub struct PublicationRecord {
     pub started_at_ms: u64,
     #[serde(default)]
     pub finished_at_ms: u64,
+}
+
+impl PublicationRecord {
+    pub fn expire_push(&mut self) {
+        if self.role == "push" && !matches!(self.phase.as_str(), "relay_accepted" | "rejected" | "retired") {
+            self.phase = "expired".into();
+            self.reason = "operation_expired".into();
+        }
+    }
 }
 
 /// Compact identity kept after the ciphertext journal drops a terminal row.

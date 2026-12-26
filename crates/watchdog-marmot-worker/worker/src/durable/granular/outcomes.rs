@@ -23,6 +23,8 @@ pub(super) fn validate_inline_migration(records: &[Value]) -> Result<()> {
 pub(super) struct Outcomes {
     root: history::History,
     pub(super) summary: OutcomeSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    push_expired_at_revision: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,7 +160,7 @@ impl Outcomes {
             .lookup_pointer(store, IndexScope::PushOutcomes(owner), id)?
         {
             Some(pointer) => {
-                let event = Self::read_event(store, &name, &pointer, id, len)?;
+                let event = self.read_event(store, &name, &pointer, id, len)?;
                 Ok(Some(EventProof { pointer, event }))
             }
             None => {
@@ -168,14 +170,26 @@ impl Outcomes {
         }
     }
 
-    fn read_event(store: &mut Store<'_>, name: &str, pointer: &Pointer, id: &str, len: u32) -> Result<EventOutcome> {
-        let event: EventOutcome = store.read(FAMILY, name, pointer, LIMIT)?;
+    fn read_event(&self, store: &mut Store<'_>, name: &str, pointer: &Pointer, id: &str, len: u32) -> Result<EventOutcome> {
+        let mut event: EventOutcome = store.read(FAMILY, name, pointer, LIMIT)?;
         if event.record.value.event_id != id || event.record.value.role != "push" || event.position >= len
             || event.network_attempts > len || event.record.first_position.is_some_and(|first| first > event.position)
         {
             return Err(corrupt());
         }
+        if self.push_expired_at_revision.is_some_and(|revision| pointer.revision <= revision) {
+            event.record.value.expire_push();
+        }
         Ok(event)
+    }
+
+    pub(super) fn expiry_revision(&self) -> Option<u64> {
+        self.push_expired_at_revision
+    }
+
+    pub(super) fn expire_push(&mut self, revision: u64) {
+        self.push_expired_at_revision = Some(revision);
+        self.summary.tally.expire();
     }
 
     /// Keep diagnostic detail bounded independently of delivery status and
@@ -191,7 +205,7 @@ impl Outcomes {
         let mut records = Vec::with_capacity(pointers.len());
         for (id, pointer) in pointers {
             let name = name(store, owner, &id)?;
-            let event = Self::read_event(store, &name, &pointer, &id, len)?;
+            let event = self.read_event(store, &name, &pointer, &id, len)?;
             records.push((event.record.first_position.unwrap_or(event.position), event.record.value));
         }
         records.sort_by_key(|(position, _)| *position);

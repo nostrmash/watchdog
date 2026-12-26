@@ -911,6 +911,7 @@ pub(in crate::durable) fn convert(
             head.indexed_attempts =
                 qualification.is_some_and(|config| config["indexedAttempts"] == true);
             head.indexed_outcomes = qualification.is_some_and(|config| config["indexedOutcomes"] == true);
+            head.outcome_evidence = head.indexed_outcomes.then_some(OUTCOME_EVIDENCE_SCHEMA);
             if head.indexed_outcomes && !head.indexed_attempts {
                 return Err("indexed outcomes require indexed attempts".into());
             }

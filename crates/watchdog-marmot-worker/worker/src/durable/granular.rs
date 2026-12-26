@@ -21,6 +21,9 @@ const ADAPTIVE_MAGIC: &[u8] = b"MWG2";
 const SEGMENTED_MAGIC: &[u8] = b"MWG3";
 const INDEXED_MAGIC: &[u8] = b"MWG4";
 const OUTCOMES_MAGIC: &[u8] = b"MWG5";
+// Earlier MWG5 experiments never served an authoritative production account.
+// The authenticated head pins the supported attempt and expiry evidence shape.
+const OUTCOME_EVIDENCE_SCHEMA: u8 = 1;
 const GENERATION: u64 = 1;
 const ACTIVE: usize = 128;
 const TARGET: usize = 64;
@@ -106,6 +109,8 @@ struct Head {
     indexed_attempts: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     indexed_outcomes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outcome_evidence: Option<u8>,
     readiness: Pointer,
     directory: Pointer,
     pages: [Option<Pointer>; PAGES],
@@ -153,17 +158,29 @@ struct Entry {
 
 impl Entry {
     fn set_summary(&mut self, publication: &PreparedPublication) -> Result<()> {
+        self.set_summary_with_attempt_bytes(publication, None)
+    }
+
+    fn set_summary_with_attempt_bytes(&mut self, publication: &PreparedPublication, attempt_bytes: Option<usize>) -> Result<()> {
         self.unresolved_since = (!publication.settled()).then_some(publication.started_at_ms);
         self.welcome_records = if publication.operation_kind == "welcome" {
             publication.welcomes.len().max(1)
         } else {
             0
         };
-        self.logical_bytes = serde_json::to_vec(publication)
-            .map_err(|_| corrupt())?
-            .len();
+        self.logical_bytes = publication_bytes(publication, attempt_bytes)?;
         Ok(())
     }
+}
+
+/// Count the serialized publication plus retained raw attempt evidence.
+/// Expiry can change the effective view without rewriting old attempts.
+fn publication_bytes(row: &PreparedPublication, attempt_bytes: Option<usize>) -> Result<usize> {
+    let size = serde_json::to_vec(row).map_err(|_| corrupt())?.len();
+    let Some(attempt_bytes) = attempt_bytes else { return Ok(size); };
+    let encoded = serde_json::to_vec(&row.publications).map_err(|_| corrupt())?.len();
+    size.checked_sub(encoded.checked_sub(2).ok_or_else(corrupt)?)
+        .and_then(|bytes| bytes.checked_add(attempt_bytes)).ok_or_else(corrupt)
 }
 
 type Page = [Option<Entry>; WIDTH];
@@ -278,6 +295,10 @@ pub(super) fn is_granular(row: &Row) -> bool {
         || row.sealed.starts_with(ADAPTIVE_MAGIC)
         || row.sealed.starts_with(SEGMENTED_MAGIC)
         || row.sealed.starts_with(INDEXED_MAGIC) || row.sealed.starts_with(OUTCOMES_MAGIC)
+}
+
+pub(super) fn is_outcomes(row: &Row) -> bool {
+    row.sealed.starts_with(OUTCOMES_MAGIC)
 }
 
 fn is_adaptive_marker(bytes: &[u8]) -> bool {
@@ -511,6 +532,7 @@ impl<'a> Store<'a> {
             )
             .map_err(|_| corrupt())?;
         if outcomes != head.indexed_outcomes
+            || head.outcome_evidence != outcomes.then_some(OUTCOME_EVIDENCE_SCHEMA)
             || indexed != head.indexed_attempts
             || segmented != head.segmented
             || adaptive != head.adaptive.is_some()
@@ -579,7 +601,7 @@ impl<'a> Store<'a> {
         segmented: bool,
         indexed: bool,
         limit: usize,
-    ) -> Result<Pointer> {
+    ) -> Result<(Pointer, Option<usize>)> {
         if segmented {
             let records = receipt.fields.remove("publications").ok_or_else(corrupt)?;
             let records = records.as_array().ok_or_else(corrupt)?;
@@ -605,14 +627,30 @@ impl<'a> Store<'a> {
                     .insert("publications".into(), Value::Array(Vec::new()));
             }
         }
-        self.write("receipt", name, revision, &receipt, limit)
+        let attempt_bytes = if self.indexed_outcomes {
+            receipt.attempts.as_ref().map(attempts::Attempts::logical_array_bytes).transpose()?
+        } else {
+            None
+        };
+        let pointer = self.write("receipt", name, revision, &receipt, limit)
             .map_err(|error| {
                 if limit == RECORD_LIMIT && error == "storage capacity exhausted" {
                     "receipt exceeds the supported granular envelope".into()
                 } else {
                     error
                 }
-            })
+            })?;
+        Ok((pointer, attempt_bytes))
+    }
+
+    fn read_receipt(&mut self, entry: &Entry) -> Result<Receipt> {
+        let receipt: Receipt = self.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+        let attempts = receipt.attempts.as_ref().and_then(attempts::Attempts::expiry_revision);
+        let outcomes = receipt.outcomes.as_ref().and_then(outcomes::Outcomes::expiry_revision);
+        if attempts != outcomes || attempts.is_some_and(|revision| revision == 0 || revision > entry.receipt.revision) {
+            return Err(corrupt());
+        }
+        Ok(receipt)
     }
 
     fn journal_row(
@@ -621,7 +659,7 @@ impl<'a> Store<'a> {
     ) -> Result<(Map<String, Value>, Receipt, PreparedPublication)> {
         let material = self.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
         let receipt: Receipt =
-            self.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+            self.read_receipt(entry)?;
         self.complete_publication(entry, material, receipt)
     }
 
@@ -1135,7 +1173,7 @@ impl Store<'_> {
                 self.write("prepared", &key, revision, &material, RECORD_LIMIT)
                     .map_err(publication_envelope_error)?
             };
-            let receipt = self.write_receipt(
+            let (receipt, attempt_bytes) = self.write_receipt(
                 &key,
                 revision,
                 receipt,
@@ -1152,7 +1190,7 @@ impl Store<'_> {
                 welcome_records: 0,
                 logical_bytes: 0,
             };
-            entry.set_summary(&publication)?;
+            entry.set_summary_with_attempt_bytes(&publication, attempt_bytes)?;
             *cell = Some(entry);
         }
         if directory.slots.len() != directory.order.len() {
@@ -1509,7 +1547,7 @@ pub(super) fn reconcile_operation(
     let head = store.head(row).map_err(history_error)?;
     let (active, retired) = find_operation(&mut store, row, &head, project, &key, id).map_err(history_error)?;
     if let Some((slot, page)) = active {
-        if head.indexed_outcomes && command.op == "inspect_operation" && command.sender_secret_hex.is_none() {
+        if head.indexed_outcomes && command.op == "inspect_operation" {
             let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt).map_err(history_error)?;
             let (mut projection, group) = project_selected(&mut store, &head, entry, project, id)
                 .map_err(history_error)?;
@@ -1518,9 +1556,7 @@ pub(super) fn reconcile_operation(
             projection["checkedAt"] = json!(marmot_worker_runtime::clock::unix_ms());
             return Ok(Some(response_gate(projection)));
         }
-        if !head.indexed_outcomes || command.op != "reconcile" || command.fault.is_some()
-            || command.sender_secret_hex.is_some()
-        {
+        if !head.indexed_outcomes || command.op != "reconcile" || command.fault.is_some() {
             return Ok(None);
         }
         let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt).map_err(history_error)?;
@@ -1529,7 +1565,7 @@ pub(super) fn reconcile_operation(
         if material["alert_id"].as_str() != Some(id) {
             return Err(history_error(corrupt()));
         }
-        let receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT).map_err(history_error)?;
+        let receipt: Receipt = store.read_receipt(&entry).map_err(history_error)?;
         let field = |name| receipt.fields.get(name).ok_or_else(corrupt).map_err(history_error);
         let evidence = serde_json::from_value(json!({
             "message": material["message"],
@@ -1605,7 +1641,7 @@ fn project_selected(
         use marmot_worker_runtime::{LivePublicationEvidence, project_publication_evidence};
         store.attempt_owner = Some(entry.key.clone());
         let material = store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
-        let mut receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+        let mut receipt: Receipt = store.read_receipt(&entry)?;
         let Some(tree) = receipt.attempts.take() else {
             let publication = join(&material, &receipt)?;
             if publication.alert_id != operation || publication.settled() == entry.unresolved_since.is_some() {
@@ -1629,7 +1665,7 @@ fn project_selected(
         }
         let targets = outcomes.visible_records(store, &entry.key, tree.len())?;
         let body = project_publication_evidence(&publication, project, operation, LivePublicationEvidence {
-            attempts: tree.projection()?,
+            attempts: &tree.projection()?,
             targets: targets.as_deref(),
             has_accepted_push: outcomes.summary.first_accepted.is_some(),
             push_terminal: publication.push_targets_terminal(tally.targets, tally.all_terminal()),
@@ -1638,7 +1674,7 @@ fn project_selected(
     }
     let publication = if head.indexed_attempts {
         let material: Map<String, Value> = store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
-        let mut receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+        let mut receipt: Receipt = store.read_receipt(&entry)?;
         if receipt.fields.get("message_phase").and_then(Value::as_str) != Some("completion_unknown")
             && receipt.acceptance.as_ref().is_some_and(|summary| !summary.has_push)
             && receipt.attempts.as_ref().is_some_and(attempts::Attempts::is_indexed)
@@ -1688,7 +1724,7 @@ pub(super) fn settle_indexed_message(
     let mut entry = page[slot % WIDTH].clone().ok_or_else(corrupt)?;
     let material: Map<String, Value> =
         store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
-    let mut receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+    let mut receipt: Receipt = store.read_receipt(&entry)?;
     if material.get("operation_kind").and_then(Value::as_str) != Some("chat")
         || receipt.fields.get("message_phase").and_then(Value::as_str) == Some("relay_accepted")
         || receipt.fields.get("push_phase").and_then(Value::as_str) != Some("not_attempted")
@@ -1788,7 +1824,7 @@ pub(super) fn qualify_attempt_index(
     let (selected, _) = find_operation(&mut store, account, &head, project, &key, operation)?;
     let (slot, page) = selected.ok_or_else(corrupt)?;
     let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
-    let receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+    let receipt: Receipt = store.read_receipt(&entry)?;
     receipt.attempts.ok_or_else(corrupt)?.qualify_index(&mut store, &entry.key, present, absent)
 }
 
@@ -1802,7 +1838,7 @@ pub(super) fn qualify_push_index(
     let (selected, _) = find_operation(&mut store, account, &head, project, &key, operation)?;
     let (slot, page) = selected.ok_or_else(corrupt)?;
     let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
-    let receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+    let receipt: Receipt = store.read_receipt(&entry)?;
     let len = receipt.attempts.ok_or_else(corrupt)?.len();
     receipt.outcomes.ok_or_else(corrupt)?.qualify_index(&mut store, &entry.key, len, present, absent)
 }
@@ -1881,7 +1917,7 @@ pub(super) fn mutate<T>(
         } else {
             RECORD_LIMIT
         };
-        entry.receipt = store.write_receipt(
+        let (receipt, attempt_bytes) = store.write_receipt(
             &entry.key,
             next,
             receipt,
@@ -1893,6 +1929,8 @@ pub(super) fn mutate<T>(
         if fault == Some("after_receipt") {
             return Err("crash_injected:after_receipt".into());
         }
+        entry.receipt = receipt;
+        entry.logical_bytes = publication_bytes(&publication, attempt_bytes)?;
         page[slot % WIDTH] = Some(entry.clone());
         store.write_page(&mut head, slot / WIDTH, next, &page)?;
         if fault == Some("before_head") {
@@ -2218,6 +2256,7 @@ pub(super) fn migrate(
             segmented: false,
             indexed_attempts: false,
             indexed_outcomes: false,
+            outcome_evidence: None,
             readiness: placeholder.clone(),
             directory: placeholder,
             pages: std::array::from_fn(|_| None),

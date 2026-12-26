@@ -777,7 +777,19 @@ async fn execute(
     if fault.is_some() && !allow_loopback {
         return Err("fault injection is test-only".into());
     }
-    if command.op == "readiness" && command.sender_secret_hex.is_none() {
+    if let Some(row) = &loaded {
+        if granular::is_outcomes(row) {
+            if let Some(secret) = command.sender_secret_hex.as_deref() {
+                let imported = Session::import(parse_secret(secret)?).map_err(|error| error.to_string())?;
+                if imported.public_key_hex() != row.account_hex {
+                    return Err("sender_identity_mismatch".into());
+                }
+            }
+        }
+    }
+    let imports_existing = command.sender_secret_hex.is_none()
+        || loaded.as_ref().is_some_and(granular::is_outcomes);
+    if command.op == "readiness" && imports_existing {
         if let Some(row) = &loaded {
             if let Some(body) = granular::readiness(sql, storage_key, project, row, &command)
                 .map_err(GateFailure::at(Stage::OpenAccount))? {
@@ -785,13 +797,18 @@ async fn execute(
             }
         }
     }
-    if command.op == "ingest" && !command.publish && command.sender_secret_hex.is_none()
-        && command.operation_id.is_none() && command.operation_id_camel.is_none()
-    {
+    let incoming = command.op == "ingest" && !command.publish
+        && command.operation_id.is_none() && command.operation_id_camel.is_none();
+    let protocol_only = matches!(command.op.as_str(), "join_welcome" | "init" | "onboard") && !command.publish;
+    if (incoming || (protocol_only && loaded.as_ref().is_some_and(granular::is_outcomes)))
+        && imports_existing {
         if let Some(row) = &loaded {
             if let Some(mut scope) = granular::ScopedAccount::open(sql, storage_key, project, row)
                 .map_err(GateFailure::at(Stage::OpenAccount))? {
                 let session = scope.protocol().map_err(GateFailure::at(Stage::OpenAccount))?;
+                if let Some(operation) = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()) {
+                    consult_operation(sql, &session, project, &storage_key, operation).map_err(GateFailure::at(Stage::VerifyHistory))?;
+                }
                 verify_configured_identity(&session, &command).map_err(GateFailure::at(Stage::AuthorizeConversation))?;
                 let result = dispatch(&session, project, allow_loopback, &command).await?;
                 if fault.as_deref() == Some("before_store") {
@@ -815,16 +832,43 @@ async fn execute(
         }
     }
     if matches!(command.op.as_str(), "send" | "deliver" | "self_update" | "key_package" | "maintain")
-        && command.sender_secret_hex.is_none()
+        && imports_existing
     {
         if let Some(row) = &loaded {
-            if let Some(mut scope) = granular::ScopedAccount::open(sql, storage_key, project, row)
+            if let Some(scope) = granular::ScopedAccount::open(sql, storage_key, project, row)
                 .map_err(GateFailure::at(Stage::OpenAccount))? {
-                if scope.supports_scoped_publications(&command).map_err(GateFailure::at(Stage::OpenAccount))? {
+                if scope.supports_scoped_publications() {
                     return scope.prepare_publication(&command, allow_loopback).await;
                 }
             }
         }
+    }
+    let roster = matches!(command.op.as_str(), "roster_prepare" | "roster_test" | "roster_commit" | "roster_cancel");
+    let migration_control = matches!(command.op.as_str(), "migrate_test" | "migrate_commit" | "migrate_cancel");
+    let create_group = command.op == "create_group";
+    let stored_publication = command.op == "publication" && !allow_loopback;
+    if (roster || migration_control || create_group || stored_publication) && imports_existing {
+        if let Some(row) = &loaded {
+            if let Some(mut scope) = granular::ScopedAccount::open(sql, storage_key, project, row)
+                .map_err(GateFailure::at(Stage::OpenAccount))? {
+                if scope.supports_scoped_publications() {
+                    return if roster {
+                        scope.roster(&command, allow_loopback).await
+                    } else if migration_control {
+                        scope.migration_control(&command, allow_loopback).await
+                    } else if create_group {
+                        scope.create_group(&command, allow_loopback).await
+                    } else {
+                        scope.stored_publication(&command).map(response_gate).map_err(GateFailure::at(Stage::OpenAccount))
+                    };
+                }
+            }
+        }
+    }
+    // A final-format production request must have an explicit evidence path.
+    // The compatibility and isolated qualification routes retain the generic reader.
+    if !allow_loopback && loaded.as_ref().is_some_and(granular::is_outcomes) {
+        return Err("command has no scoped persistence path".into());
     }
     let session = open_session(sql, &loaded, storage_key, project, allow_loopback, &command)
         .map_err(GateFailure::at(Stage::OpenAccount))?;

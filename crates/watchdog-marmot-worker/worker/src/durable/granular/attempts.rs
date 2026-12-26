@@ -10,6 +10,7 @@ pub(super) const ARCHIVE_LIMIT: usize = 2048;
 const LEAF_LIMIT: usize = 256 * 1024;
 const BRANCH_LIMIT: usize = 4096;
 const MAX_HEIGHT: u8 = 7;
+const EDIT_REVISION: &str = "edit_revision";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,41 +20,75 @@ pub(super) struct Attempts {
     root: AttemptLink,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     index: Option<history::History>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    push_expired_at_revision: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct AttemptLink {
     #[serde(flatten)]
     point: Pointer,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "s", default, skip_serializing_if = "Option::is_none")]
     projection: Option<AttemptProjection>,
+    #[serde(rename = "b", default, skip_serializing_if = "Option::is_none")]
+    record_bytes: Option<usize>,
+}
+
+impl AttemptLink {
+    fn effective_projection(&self, expires: Option<u64>) -> Result<AttemptProjection> {
+        let mut projection = self.projection.clone().ok_or_else(corrupt)?;
+        if expires.is_some_and(|revision| self.point.revision <= revision) {
+            projection.expire_push();
+        }
+        Ok(projection)
+    }
 }
 
 type Branch = [Option<AttemptLink>; WIDTH];
 
-fn projection_for_records(records: &[Value]) -> Result<AttemptProjection> {
+fn projection_for_records(records: &[Value], expires: Option<u64>) -> Result<AttemptProjection> {
     let mut projection = AttemptProjection::default();
     for record in records {
-        let record: PublicationRecord = serde_json::from_value(record.clone()).map_err(|_| corrupt())?;
-        projection.record(&record);
+        projection.record(&effective_record(record, expires)?);
     }
     Ok(projection)
 }
 
+fn effective_record(record: &Value, expires: Option<u64>) -> Result<PublicationRecord> {
+    let mut effective: PublicationRecord = serde_json::from_value(record.clone()).map_err(|_| corrupt())?;
+    if expires.is_some_and(|revision| record[EDIT_REVISION].as_u64().unwrap_or(0) <= revision) {
+        effective.expire_push();
+    }
+    Ok(effective)
+}
+
+fn attempt_bytes(value: &Value) -> Result<usize> {
+    let mut record = value.as_object().cloned().ok_or_else(corrupt)?;
+    record.remove(EDIT_REVISION);
+    Ok(serde_json::to_vec(&record).map_err(|_| corrupt())?.len())
+}
+
+fn stamp(value: &mut Value, revision: u64) -> Result<()> {
+    value.as_object_mut().ok_or_else(corrupt)?.insert(EDIT_REVISION.into(), json!(revision));
+    Ok(())
+}
+
 fn write_branch(
-    store: &mut Store<'_>, name: &str, revision: u64, branch: &Branch,
+    store: &mut Store<'_>, name: &str, revision: u64, branch: &Branch, expires: Option<u64>,
 ) -> Result<AttemptLink> {
-    let projection = if store.indexed_outcomes {
+    let (projection, record_bytes) = if store.indexed_outcomes {
         let mut projection = AttemptProjection::default();
+        let mut record_bytes = 0usize;
         for link in branch.iter().flatten() {
-            projection.append(link.projection.as_ref().ok_or_else(corrupt)?);
+            projection.append(&link.effective_projection(expires)?);
+            record_bytes = record_bytes.checked_add(link.record_bytes.ok_or_else(corrupt)?).ok_or_else(corrupt)?;
         }
-        Some(projection)
+        (Some(projection), Some(record_bytes))
     } else {
-        None
+        (None, None)
     };
     let point = store.write(FAMILY, name, revision, branch, BRANCH_LIMIT)?;
-    Ok(AttemptLink { point, projection })
+    Ok(AttemptLink { point, projection, record_bytes })
 }
 
 pub(super) fn validate_inline_migration(records: &[Value]) -> Result<()> {
@@ -114,6 +149,16 @@ impl Attempts {
             self.len,
             &mut output,
         )?;
+        if self.push_expired_at_revision.is_some() {
+            output.iter_mut().try_for_each(|value| {
+                *value = serde_json::to_value(self.effective_record(value)?).map_err(|_| corrupt())?;
+                Ok::<_, String>(())
+            })?;
+        } else {
+            for value in &mut output {
+                value.as_object_mut().ok_or_else(corrupt)?.remove(EDIT_REVISION);
+            }
+        }
         Ok(output)
     }
 
@@ -204,6 +249,22 @@ impl Attempts {
                 continue;
             }
             let page = index as u64;
+            let expires = old.and_then(|tree| tree.push_expired_at_revision);
+            let mut records = records.to_vec();
+            if store.indexed_outcomes {
+                let prior = previous.chunks(WIDTH).nth(index).unwrap_or_default();
+                let raw = match old.filter(|_| !prior.is_empty()) {
+                    Some(tree) => tree.raw_page(store, key, page)?,
+                    None => Vec::new(),
+                };
+                for (offset, record) in records.iter_mut().enumerate() {
+                    if prior.get(offset) == Some(record) && offset < raw.len() {
+                        *record = raw[offset].clone();
+                    } else {
+                        stamp(record, revision)?;
+                    }
+                }
+            }
             let (mut height, mut root) = result
                 .take()
                 .map_or((0, None), |tree| (tree.height, Some(tree.root)));
@@ -214,15 +275,16 @@ impl Attempts {
                 }
                 let mut branch: Branch = Default::default();
                 branch[0] = root;
-                root = Some(write_branch(store, &path(key, height, 0), revision, &branch)?);
+                root = Some(write_branch(store, &path(key, height, 0), revision, &branch, expires)?);
             }
             let root =
-                Self::write_path(store, key, revision, height, page, root.as_ref(), records)?;
+                Self::write_path(store, key, revision, height, page, root.as_ref(), &records, expires)?;
             result = Some(Self {
                 len,
                 height,
                 root,
                 index: None,
+                push_expired_at_revision: expires,
             });
         }
         if let Some(tree) = &mut result {
@@ -262,7 +324,7 @@ impl Attempts {
             return Err(corrupt());
         }
         let page = u64::from(index) / WIDTH as u64;
-        let records = self.page(store, key, page)?;
+        let records = self.raw_page(store, key, page)?;
         if records
             .get(index as usize % WIDTH)
             .and_then(|record| record["attempt_id"].as_str())
@@ -273,8 +335,24 @@ impl Attempts {
         Ok(Some((index, records)))
     }
 
-    pub(super) fn projection(&self) -> Result<&AttemptProjection> {
-        self.root.projection.as_ref().ok_or_else(corrupt)
+    pub(super) fn projection(&self) -> Result<AttemptProjection> {
+        self.root.effective_projection(self.push_expired_at_revision)
+    }
+
+    pub(super) fn expiry_revision(&self) -> Option<u64> {
+        self.push_expired_at_revision
+    }
+
+    pub(super) fn expire_push(&mut self, revision: u64) {
+        self.push_expired_at_revision = Some(revision);
+    }
+
+    pub(super) fn effective_record(&self, record: &Value) -> Result<PublicationRecord> {
+        effective_record(record, self.push_expired_at_revision)
+    }
+
+    pub(super) fn logical_array_bytes(&self) -> Result<usize> {
+        self.root.record_bytes.ok_or_else(corrupt)?.checked_add(self.len.saturating_sub(1) as usize).ok_or_else(corrupt)
     }
 
     pub(super) fn len(&self) -> u32 {
@@ -335,6 +413,12 @@ impl Attempts {
     }
 
     pub(super) fn page(&self, store: &mut Store<'_>, key: &str, page: u64) -> Result<Vec<Value>> {
+        self.raw_page(store, key, page)?.iter().map(|record| {
+            serde_json::to_value(self.effective_record(record)?).map_err(|_| corrupt())
+        }).collect()
+    }
+
+    fn raw_page(&self, store: &mut Store<'_>, key: &str, page: u64) -> Result<Vec<Value>> {
         let count = u64::from(self.len).div_ceil(WIDTH as u64);
         if self.height > MAX_HEIGHT || page >= count || count > slots(self.height) {
             return Err(corrupt());
@@ -364,7 +448,7 @@ impl Attempts {
         store: &mut Store<'_>,
         owner: &str,
         revision: u64,
-        record: Value,
+        mut record: Value,
     ) -> Result<()> {
         let id = record["attempt_id"]
             .as_str()
@@ -379,8 +463,11 @@ impl Attempts {
         let mut records = if position as usize % WIDTH == 0 {
             Vec::new()
         } else {
-            self.page(store, owner, page)?
+            self.raw_page(store, owner, page)?
         };
+        if store.indexed_outcomes {
+            stamp(&mut record, revision)?;
+        }
         records.push(record);
         let mut height = self.height;
         let mut root = self.root.clone();
@@ -393,7 +480,7 @@ impl Attempts {
             branch[0] = Some(root);
             let name = path(owner, height, 0);
             history::check_absent(store, FAMILY, &name)?;
-            root = write_branch(store, &name, revision, &branch)?;
+            root = write_branch(store, &name, revision, &branch, self.push_expired_at_revision)?;
         }
         let name = attempt_name(store, owner, &id)?;
         let point = store.write(INDEX, &name, revision, &position, 32)?;
@@ -404,7 +491,7 @@ impl Attempts {
             &id,
             point,
         )?;
-        self.root = Self::write_path(store, owner, revision, height, page, Some(&root), &records)?;
+        self.root = Self::write_path(store, owner, revision, height, page, Some(&root), &records, self.push_expired_at_revision)?;
         self.height = height;
         self.len = length;
         Ok(())
@@ -417,11 +504,14 @@ impl Attempts {
         revision: u64,
         index: u32,
         mut records: Vec<Value>,
-        updated: Value,
+        mut updated: Value,
     ) -> Result<()> {
         let position = index as usize % WIDTH;
         if records[position]["attempt_id"] != updated["attempt_id"] {
             return Err(corrupt());
+        }
+        if store.indexed_outcomes {
+            stamp(&mut updated, revision)?;
         }
         records[position] = updated;
         self.root = Self::write_path(
@@ -432,6 +522,7 @@ impl Attempts {
             u64::from(index) / WIDTH as u64,
             Some(&self.root),
             &records,
+            self.push_expired_at_revision,
         )?;
         Ok(())
     }
@@ -444,15 +535,19 @@ impl Attempts {
         page: u64,
         point: Option<&AttemptLink>,
         records: &[Value],
+        expires: Option<u64>,
     ) -> Result<AttemptLink> {
         let name = path(key, height, page / slots(height));
         if point.is_none() {
             history::check_absent(store, FAMILY, &name)?;
         }
         if height == 0 {
-            let projection = store.indexed_outcomes.then(|| projection_for_records(records)).transpose()?;
+            let projection = store.indexed_outcomes.then(|| projection_for_records(records, expires)).transpose()?;
+            let record_bytes = store.indexed_outcomes.then(|| records.iter().try_fold(0usize, |total, record| {
+                total.checked_add(attempt_bytes(record)?).ok_or_else(corrupt)
+            })).transpose()?;
             let point = store.write(FAMILY, &name, revision, &records, LEAF_LIMIT)?;
-            return Ok(AttemptLink { point, projection });
+            return Ok(AttemptLink { point, projection, record_bytes });
         }
         let mut branch: Branch = point
             .map(|point| store.read(FAMILY, &name, &point.point, BRANCH_LIMIT))
@@ -467,7 +562,8 @@ impl Attempts {
             page,
             branch[digit].as_ref(),
             records,
+            expires,
         )?);
-        write_branch(store, &name, revision, &branch)
+        write_branch(store, &name, revision, &branch, expires)
     }
 }

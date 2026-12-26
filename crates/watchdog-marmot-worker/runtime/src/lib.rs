@@ -1722,10 +1722,18 @@ pub fn project_retired_publication(stone: &OperationTombstone, project_id: &str,
 /// the presence of older transport errors.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AttemptProjection {
+    #[serde(rename = "m")]
     last_unknown: [Option<bool>; 4],
+    #[serde(rename = "t")]
     push_timeout: bool,
+    #[serde(rename = "u")]
     push_unobservable: bool,
+    #[serde(rename = "d")]
     discovery_failed: bool,
+    #[serde(rename = "tt")]
+    terminal_timeout: bool,
+    #[serde(rename = "tu")]
+    terminal_unobservable: bool,
 }
 
 impl AttemptProjection {
@@ -1742,6 +1750,10 @@ impl AttemptProjection {
         if record.role == "push" && record.phase != "relay_accepted" {
             self.push_timeout |= record.reason == "publication_timeout";
             self.push_unobservable |= record.reason == "push_unobservable";
+            if matches!(record.phase.as_str(), "rejected" | "retired") {
+                self.terminal_timeout |= record.reason == "publication_timeout";
+                self.terminal_unobservable |= record.reason == "push_unobservable";
+            }
             self.discovery_failed |= record.event_id.starts_with("gap:")
                 && record.phase == "unobservable" && record.reason == "push_unobservable";
         }
@@ -1756,6 +1768,14 @@ impl AttemptProjection {
         self.push_timeout |= later.push_timeout;
         self.push_unobservable |= later.push_unobservable;
         self.discovery_failed |= later.discovery_failed;
+        self.terminal_timeout |= later.terminal_timeout;
+        self.terminal_unobservable |= later.terminal_unobservable;
+    }
+
+    pub fn expire_push(&mut self) {
+        self.push_timeout = self.terminal_timeout;
+        self.push_unobservable = self.terminal_unobservable;
+        self.discovery_failed = false;
     }
 
     fn push_error(&self) -> Option<&'static str> {
@@ -2373,6 +2393,12 @@ impl PushOutcomeTally {
             n if self.aggregate_terminal == n => "terminal_failure",
             _ => "publication_attempted",
         }
+    }
+
+    pub fn expire(&mut self) {
+        self.unobservable = 0;
+        self.aggregate_terminal = self.targets;
+        self.terminal = self.targets;
     }
 
     pub fn all_terminal(&self) -> bool {

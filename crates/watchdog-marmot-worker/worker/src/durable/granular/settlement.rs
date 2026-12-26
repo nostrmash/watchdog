@@ -31,12 +31,17 @@ impl CandidateBudget {
     }
 }
 
-struct RetirementCandidate {
-    slot: usize,
-    entry: Entry,
-    material: Map<String, Value>,
-    receipt: Receipt,
-    publication: PreparedPublication,
+pub(super) struct RetirementCandidate {
+    pub(super) slot: usize,
+    pub(super) entry: Entry,
+    pub(super) material: Map<String, Value>,
+    pub(super) receipt: Receipt,
+    pub(super) publication: PreparedPublication,
+}
+
+enum Due {
+    Chat(RetirementCandidate),
+    Push(RetirementCandidate),
 }
 
 fn elapsed(started: u64, now: u64) -> bool {
@@ -64,7 +69,7 @@ fn open_candidate(store: &mut Store<'_>, slot: usize, entry: Entry) -> Result<Re
     let material: Map<String, Value> =
         store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
     preparation_schema(&material)?;
-    let receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+    let receipt: Receipt = store.read_receipt(&entry)?;
     let mut fields = receipt.fields.clone();
     if receipt.attempts.is_some() && fields.insert("publications".into(), json!([])).is_some() {
         return Err(corrupt());
@@ -83,14 +88,36 @@ fn open_candidate(store: &mut Store<'_>, slot: usize, entry: Entry) -> Result<Re
     Ok(RetirementCandidate { slot, entry, material, receipt, publication })
 }
 
-fn expired(store: &mut Store<'_>, slot: usize, entry: Entry, now: u64) -> Result<Option<RetirementCandidate>> {
+fn due(store: &mut Store<'_>, slot: usize, entry: Entry, now: u64) -> Result<Option<Due>> {
     let candidate = open_candidate(store, slot, entry)?;
     let receipt = &candidate.receipt;
     let publication = &candidate.publication;
     if candidate.entry.unresolved_since != Some(publication.started_at_ms) {
         return Err(corrupt());
     }
-    if !window_elapsed(publication, now) || store.sql.publication_in_flight(&publication.alert_id) {
+    if store.sql.publication_in_flight(&publication.alert_id) {
+        return Ok(None);
+    }
+    if publication.operation_kind == "chat" && publication.message_phase == "relay_accepted"
+        && now.saturating_sub(publication.started_at_ms) >= MAX_PUSH_AGE_MS
+    {
+        if let Some(tree) = &receipt.attempts {
+            let acceptance = receipt.acceptance.as_ref().ok_or_else(corrupt)?;
+            let outcomes = receipt.outcomes.as_ref().ok_or_else(corrupt)?;
+            outcomes.validate()?;
+            if !tree.is_indexed() || acceptance.has_push != (outcomes.summary.tally.targets > 0)
+                || outcomes.summary.tally.settled(publication)
+            {
+                return Err(corrupt());
+            }
+        } else if publication.settled() {
+            return Err(corrupt());
+        }
+        // Keep the operation live after expiry. A delayed acknowledgement of
+        // its original trigger may still settle on an authenticated attempt.
+        return Ok(Some(Due::Push(candidate)));
+    }
+    if !window_elapsed(publication, now) {
         return Ok(None);
     }
     if let Some(tree) = &receipt.attempts {
@@ -115,7 +142,7 @@ fn expired(store: &mut Store<'_>, slot: usize, entry: Entry, now: u64) -> Result
             return Err(corrupt());
         }
     }
-    Ok(Some(candidate))
+    Ok(Some(Due::Chat(candidate)))
 }
 
 /// Preserve the original ordered archive root alongside the retirement fact
@@ -328,17 +355,18 @@ pub(in crate::durable) fn settle_due(
             break;
         }
         store.attempt_owner = Some(entry.key.clone());
-        if let Some(work) = expired(&mut store, slot, entry.clone(), now)? {
+        if let Some(work) = due(&mut store, slot, entry.clone(), now)? {
             selected.push(work);
         }
     }
 
-    let count = selected.len();
-    let settlement_changed = count != 0 || cursor != head.settlement_slot;
+    let count = selected.iter().filter(|work| matches!(work, Due::Chat(_))).count();
+    let push_expired = selected.len() - count;
+    let settlement_changed = !selected.is_empty() || cursor != head.settlement_slot;
     // A denied admission cannot publish a cursor or advance the authority.
     // The existing per-project scheduler can continue a pressure scan
     // independently when this invocation did not settle aged debt.
-    let pressure_due = count == 0 && head.active > TARGET && head.retirable > 0;
+    let pressure_due = selected.is_empty() && head.active > TARGET && head.retirable > 0;
     let mut pressure_retired = 0;
     if settlement_changed || pressure_due {
         head.settlement_slot = cursor;
@@ -349,6 +377,14 @@ pub(in crate::durable) fn settle_due(
         sql.transaction(|| {
             let mut changed_pages = std::collections::BTreeSet::new();
             for work in selected {
+                let work = match work {
+                    Due::Chat(work) => work,
+                    Due::Push(work) => {
+                        let index = work.slot / WIDTH;
+                        pages[index] = scoped::expire_selected_push(&mut store, &mut head, pages[index].clone(), work, next, now, fault)?;
+                        continue;
+                    }
+                };
                 let owner = work.entry.key.clone();
                 let slot = work.slot;
                 let mut fact = marmot_worker_runtime::publication_tombstone(&work.publication, project);
@@ -390,7 +426,7 @@ pub(in crate::durable) fn settle_due(
             Ok(())
         })?;
     }
-    Ok(json!({"ok":true,"settled":count,"moreDue":cursor.is_some(),
+    Ok(json!({"ok":true,"settled":count,"pushExpired":push_expired,"moreDue":cursor.is_some(),
         "pressureRetired":pressure_retired,"morePressure":head.pressure_slot.is_some(),"trace":store.trace}))
 }
 
