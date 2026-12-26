@@ -1090,15 +1090,28 @@ async fn establish_from(
     conversation: &ConversationConfig,
     migration_source: Option<&str>,
 ) -> std::result::Result<Value, String> {
-    let (session, row) = open_account(sql, storage_key, project)?;
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?
+        .filter(granular::ScopedAccount::supports_conversation_admission);
+    let session = match scoped.as_mut() {
+        Some(scope) => scope.protocol()?,
+        None => open_committed(sql, storage_key, project, &row)?,
+    };
     let mut binding = session.binding().map_err(|error| error.to_string())?;
+    let recover = |scope: Option<&mut granular::ScopedAccount<'_>>, group: &str, relays: &[String]| {
+        match scope {
+            Some(scope) => scope.recover_welcome(&session, operation_id, group, relays),
+            None => recovery_response(&session, operation_id, group, relays),
+        }
+    };
     if let Some(source) = migration_source {
         if let Some(saved) = binding.migrations.get(operation_id) {
             if !saved.pending() {
                 return Ok(migration_view(operation_id, saved));
             }
             validate_target_profile(&session, saved, conversation)?;
-            return recovery_response(&session, operation_id, &saved.target_group, &saved.welcome_relays);
+            let relays = if saved.welcome_relays.is_empty() { &binding.relays } else { &saved.welcome_relays };
+            return recover(scoped.as_mut(), &saved.target_group, relays);
         }
         if binding.group_id_hex.as_deref() != Some(source)
             || binding.migrations.values().any(ConversationMigration::pending)
@@ -1106,7 +1119,8 @@ async fn establish_from(
             return Err("conversation migration changed while discovering packages".into());
         }
     } else if let Some(group) = binding.group_id_hex.as_ref() {
-        return recovery_response(&session, operation_id, group, &binding.welcome_relays);
+        let relays = if binding.welcome_relays.is_empty() { &binding.relays } else { &binding.welcome_relays };
+        return recover(scoped.as_mut(), group, relays);
     }
     if let Some(group_id) = session.reusable_conversation(conversation, migration_source).map_err(|error| error.to_string())? {
         let group = hex::encode(group_id.as_slice());
@@ -1121,9 +1135,19 @@ async fn establish_from(
             binding.nostr_group_hex = Some(route);
             binding.welcome_relays = welcome_relays.clone();
         }
+        let response_relays = if welcome_relays.is_empty() { binding.relays.clone() } else { welcome_relays };
         session.storage().set_binding(binding, false).map_err(|error| error.to_string())?;
-        persist_session(sql, storage_key, project, &session, row.revision as u64)?;
-        return recovery_response(&session, operation_id, &group, &welcome_relays);
+        return match scoped {
+            Some(mut scope) => {
+                let response = scope.recover_welcome(&session, operation_id, &group, &response_relays)?;
+                scope.commit_protocol(&session)?;
+                Ok(response)
+            }
+            None => {
+                persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+                recovery_response(&session, operation_id, &group, &response_relays)
+            }
+        };
     }
 
     let mut packages = Vec::new();
@@ -1137,7 +1161,17 @@ async fn establish_from(
         packages.extend(found);
     }
     let welcome_operation = migration_source.map_or_else(|| operation_id.to_owned(), |_| format!("migration-welcome:{operation_id}"));
-    consult_operation(sql, &session, project, &storage_key, &welcome_operation)?;
+    match scoped.as_mut() {
+        Some(scope) => {
+            if let Some(group) = scope.consult_welcome_admission(&session, &welcome_operation)? {
+                if session.conversation_membership(&group).map_err(|error| error.to_string())?.is_none() {
+                    return Err("conversation member accounts do not match the authorized accounts".into());
+                }
+                return scope.recover_welcome(&session, operation_id, &hex::encode(group.as_slice()), &relays);
+            }
+        }
+        None => consult_operation(sql, &session, project, &storage_key, &welcome_operation)?,
+    }
     let (group_id, _) = session
         .create_conversation(&welcome_operation, &conversation.name, packages, relays.clone(),
             migration_source.map(|source| (operation_id, source)))
@@ -1146,8 +1180,18 @@ async fn establish_from(
     if session.conversation_membership(&group_id).map_err(|error| error.to_string())?.is_none() {
         return Err("conversation member accounts do not match the authorized accounts".into());
     }
-    persist_session(sql, storage_key, project, &session, row.revision as u64)?;
-    recovery_response(&session, operation_id, &hex::encode(group_id.as_slice()), &relays)
+    let group = hex::encode(group_id.as_slice());
+    match scoped {
+        Some(scope) => {
+            let response = recovery_response(&session, operation_id, &group, &relays)?;
+            scope.commit_welcome(&session, &welcome_operation)?;
+            Ok(response)
+        }
+        None => {
+            persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+            recovery_response(&session, operation_id, &group, &relays)
+        }
+    }
 }
 
 fn response_gate(response: Value) -> Gate {
@@ -2343,16 +2387,6 @@ async fn build_trigger_batches(
         }
     }
     Ok((jobs, envelope, discover, terminal))
-}
-
-fn open_account(
-    sql: &AccountSql,
-    storage_key: [u8; 32],
-    project: &str,
-) -> std::result::Result<(Session, Row), String> {
-    let row = load(sql)?.ok_or("account is not initialized")?;
-    let session = open_committed(sql, storage_key, project, &row)?;
-    Ok((session, row))
 }
 
 fn open_committed(

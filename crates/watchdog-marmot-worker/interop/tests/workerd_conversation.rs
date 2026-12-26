@@ -4042,6 +4042,26 @@ else:
         peer.settle(&group_id).await.unwrap();
         assert!(peer.epoch(&group_id).unwrap() > epoch);
 
+        let mut migration_relay = start_relay(&worker_dir);
+        let relay_guard = KillProcess(migration_relay.child.id());
+        publish_key_package(&worker_dir, &migration_relay.url, &persist.0, &peer).await;
+        let migration = json!({"op":"migrate_prepare","operationId":"scoped-migration-after-reopen",
+            "relays":[migration_relay.url],"conversation":{"mode":"group","name":"Scoped target group"}});
+        let target = post_to(project, migration.clone());
+        assert_eq!(target["operationId"], "migration-welcome:scoped-migration-after-reopen", "{target}");
+        assert_eq!(target["messagePhase"], "relay_accepted");
+        assert_ne!(target["groupIdHex"], group);
+        let welcome: TransportMessage = serde_json::from_value(target["welcomes"][0].clone()).unwrap();
+        let event = marmot_worker_runtime::Session::transport_json(&welcome).unwrap();
+        assert_eq!(query_relay(&worker_dir, &migration_relay.url, &json!({"ids":[event["id"]]})), vec![event]);
+        assert_eq!(peer.join_welcome(welcome).await.unwrap(), group_from_hex(target["groupIdHex"].as_str().unwrap()));
+        let resumed = post_to(project, migration);
+        assert_eq!(resumed["groupIdHex"], target["groupIdHex"]);
+        assert_eq!(resumed["messagePhase"], "relay_accepted");
+        assert!(resumed.get("welcomes").is_none());
+        stop_child(&mut migration_relay.child);
+        std::mem::forget(relay_guard);
+
         // For this publication the authenticated outcome index has no push
         // evidence. Token discovery may still advance its receipt without
         // restoring the selected publication's missing message attempt page.
@@ -4551,7 +4571,15 @@ async fn alternate_admission_routes_cannot_bypass_settlement_reserve() {
     let promote = |project, budget| {
         assert_eq!(post_to(project, json!({"op":"phase2a_migration","text":"stage"}))["staged"], true);
         assert_eq!(post_to(project, json!({"op":"phase2a_migration","text":"promote"}))["format"], "granular");
-        promote_adaptive_history(project, Some(budget));
+        for step in 0..96 {
+            let progress = post_to(project, json!({"op":"phase2a_history","text":"stage"}));
+            if progress["ready"] == true { break; }
+            assert!(step < 95, "{progress}");
+        }
+        let promoted = post_to(project,json!({"op":"phase2a_history","text":"promote","message":{
+            "indexedAttempts":true,"indexedOutcomes":true,"segmentedAttempts":true,"admissionBudgetBytes":budget}}));
+        assert_eq!(promoted["active"], true, "{promoted}");
+        assert_eq!(post_to(project, json!({"op":"readiness"}))["storageFormat"], "granular_publications_v5_outcomes");
     };
     let rejected = |project, command: Value| {
         let before = post_to(project, json!({"op":"status"}));

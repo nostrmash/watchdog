@@ -367,6 +367,49 @@ impl<'a> ScopedAccount<'a> {
         publication_gate(&session, command, response, allow_loopback)
     }
 
+    pub(in crate::durable) fn supports_conversation_admission(&self) -> bool {
+        self.head.indexed_outcomes
+    }
+
+    /// Check the exact Welcome identity before invoking the group engine.
+    /// A retry uses the original group and the existing preparation.
+    pub(in crate::durable) fn consult_welcome_admission(
+        &mut self,
+        session: &Session,
+        operation: &str,
+    ) -> Result<Option<cgka_traits::GroupId>> {
+        let (active, retired) = find_operation(
+            &mut self.store, self.row, &self.head, self.project, &self.key, operation,
+        )?;
+        if retired.is_some() {
+            return Err("operation is retired and cannot be encrypted again".into());
+        }
+        session.storage().consult_history(operation, None).map_err(|error| error.to_string())?;
+        let Some((slot, page)) = active else { return Ok(None); };
+        let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
+        let publication = self.preparation_and_receipt(entry, operation)?;
+        if publication.operation_kind != "welcome" {
+            return Err(format!("operation {operation} is already bound to another publication"));
+        }
+        Ok(Some(publication.group_id))
+    }
+
+    pub(in crate::durable) fn commit_welcome(
+        self,
+        session: &Session,
+        operation: &str,
+    ) -> Result<()> {
+        let mut journal = session.storage().publications().map_err(|error| error.to_string())?;
+        let welcome = journal.pop().filter(|row| row.alert_id == operation
+            && row.operation_kind == "welcome" && !row.welcomes.is_empty()
+            && row.publications.is_empty()).ok_or_else(corrupt)?;
+        if !journal.is_empty() {
+            return Err(corrupt());
+        }
+        self.commit(Some(session), Some(PublicationChange::Admit(welcome)), None)?;
+        Ok(())
+    }
+
     fn preparation_and_receipt(&mut self, entry: &Entry, operation: &str) -> Result<PreparedPublication> {
         let prepared = self.store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
         let mut receipt: Receipt = self.store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
@@ -685,7 +728,13 @@ impl<'a> ScopedAccount<'a> {
                     Some(PublicationChange::Receipt(edit)) => Some(edit),
                     _ => None,
                 };
-                let sides = self.publication_readiness(session, edit)?;
+                let mut sides = self.publication_readiness(session, edit)?;
+                if let Some(PublicationChange::Admit(publication)) = change.as_ref() {
+                    if publication.operation_kind == "welcome" {
+                        sides.welcomes.entry(hex::encode(publication.group_id.as_slice()))
+                            .or_insert_with(|| (publication.alert_id.clone(), publication.message_phase == "relay_accepted"));
+                    }
+                }
                 let readiness =
                     self.store
                         .compute_readiness(session, self.project, Some(&sides))?;
