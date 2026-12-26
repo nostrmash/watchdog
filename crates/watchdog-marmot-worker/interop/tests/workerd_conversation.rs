@@ -4230,7 +4230,7 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     for i in 1..64 {
         assert_eq!(prepare(&format!("pressure-filler-{i}"))["messagePhase"], "accepted_pending");
     }
-    {
+    let confirmed_update = {
         let event = flight["messageEventId"].as_str().unwrap();
         let mut delayed = start_relay_with(&worker, Some("audit-late-accept"));
         let delayed_guard = KillProcess(delayed.child.id());
@@ -4258,11 +4258,15 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
         let received = publish.join().unwrap();
         assert_eq!(received.0, 200, "{received:?}");
         assert_eq!(serde_json::from_str::<Value>(&received.1).unwrap()["messagePhase"], "relay_accepted");
+        let pending = post(json!({"op":"inspect_operation","operationId":"pressure-concurrent-update"}));
+        assert_eq!(pending["messagePhase"], "accepted_pending");
+        assert_ne!(pending["evidence"], "retired");
         let commit = settle("pressure-concurrent-update", &update, "settle-after-race");
         assert_eq!(post(commit)["phase"], "relay_accepted");
         stop_child(&mut delayed.child);
         std::mem::forget(delayed_guard);
-    }
+        update
+    };
     let capacity = || post(json!({"op":"readiness"}))["storageCapacity"].clone();
     for index in 0..64 {
         if capacity()["activeJournal"]["used"] == 127 {
@@ -4348,6 +4352,18 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     stop_child(&mut server);
     server = start_phase2a(&worker, &persist.0, false);
     guard.0 = server.id();
+    let inspect_update = json!({"op":"inspect_operation","operationId":"pressure-concurrent-update"});
+    for _ in 0..8 {
+        if post(inspect_update.clone())["evidence"] == "retired" { break; }
+        let step = post(sweep.clone());
+        assert_eq!(step["trace"]["readsByFamily"].get("attempt_page"), None, "{step}");
+    }
+    assert_eq!(post(inspect_update)["evidence"], "retired", "confirmed updates must release a journal slot");
+    let update_archive = post(json!({"op":"phase2a_history","text":"qualify_runtime_archive","message":{
+        "operation":"pressure-concurrent-update","index":0,
+    }}));
+    assert_eq!(update_archive["fact"]["message_event_id"], confirmed_update["messageEventId"]);
+    assert_eq!(update_archive["archive"]["records"][0]["phase"], "relay_accepted");
     let mut index = 0;
     for page in 0..16 {
         let archive = post(json!({"op":"phase2a_history","text":"qualify_runtime_archive","message":{
@@ -4622,6 +4638,21 @@ async fn alternate_admission_routes_cannot_bypass_settlement_reserve() {
     let id = marmot_worker_runtime::Session::message_id_hex(&event);
     let events = query_relay(&worker_dir, &relay.url, &json!({"ids":[id]}));
     assert_eq!(events.len(), 1, "the admitted Welcome was persisted then published");
+    let migrate = |id| json!({"op":"migrate_prepare","operationId":id,
+        "conversation":{"mode":"group","name":"Reusable local group"}});
+    let target = post_to(admitted, migrate("reuse-cancelled-target"));
+    assert_eq!(target["messagePhase"], "relay_accepted", "{target}");
+    assert_ne!(target["groupIdHex"], allowed["groupIdHex"]);
+    let cancelled = post_to(admitted, json!({"op":"migrate_cancel","operationId":"reuse-cancelled-target"}));
+    assert_eq!(cancelled["migrationStatus"], "cancelled");
+    let events_before = query_relay(&worker_dir, &relay.url, &json!({"limit":64}));
+    let reused = post_to(admitted, migrate("reuse-existing-target"));
+    assert_eq!(reused["groupIdHex"], target["groupIdHex"], "{reused}");
+    assert_eq!(reused["operationId"], target["operationId"]);
+    assert_eq!(reused["messagePhase"], "relay_accepted");
+    assert!(reused.get("welcomes").is_none());
+    assert_eq!(post_to(admitted, json!({"op":"status"}))["groups"], 2);
+    assert_eq!(query_relay(&worker_dir, &relay.url, &json!({"limit":64})), events_before);
     stop_child(&mut server);
     stop_child(&mut relay.child);
     std::mem::forget(server_guard);

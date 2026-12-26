@@ -1122,7 +1122,11 @@ async fn establish_from(
         let relays = if binding.welcome_relays.is_empty() { &binding.relays } else { &binding.welcome_relays };
         return recover(scoped.as_mut(), group, relays);
     }
-    if let Some(group_id) = session.reusable_conversation(conversation, migration_source).map_err(|error| error.to_string())? {
+    let reusable = match scoped.as_mut() {
+        Some(scope) => scope.reusable_conversation(&session, conversation, migration_source)?,
+        None => session.reusable_conversation(conversation, migration_source).map_err(|error| error.to_string())?,
+    };
+    if let Some(group_id) = reusable {
         let group = hex::encode(group_id.as_slice());
         let (route, welcome_relays) = session.conversation_route(&group_id).map_err(|error| error.to_string())?;
         if let Some(source) = migration_source {

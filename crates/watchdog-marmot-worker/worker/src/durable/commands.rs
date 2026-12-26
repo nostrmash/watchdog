@@ -504,9 +504,21 @@ pub(super) fn readiness_snapshot(session: &Session, project: &str, conversation:
     readiness_with_publications(session, project, conversation, None)
 }
 
+pub(super) struct WelcomeEvidence {
+    pub operation: String,
+    pub accepted: bool,
+    pub started_at_ms: u64,
+}
+
+impl WelcomeEvidence {
+    pub(super) fn admission(&self) -> (&str, bool) {
+        (&self.operation, self.accepted)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ReadinessPublications {
-    pub welcomes: BTreeMap<String, (String, bool)>,
+    pub welcomes: BTreeMap<String, WelcomeEvidence>,
     pub key_package_ready: bool,
     pub recovery_package_expires_at: Option<u64>,
 }
@@ -515,7 +527,7 @@ pub(super) fn readiness_with_publications(session: &Session, project: &str, conv
     let binding = session.binding().map_err(|error| error.to_string())?;
     let onboarding_for = |group: &str| match publications {
         Some(publications) => session.onboarding_with_welcome(group,
-            publications.welcomes.get(group).map(|(operation, accepted)| (operation.as_str(), *accepted))),
+            publications.welcomes.get(group).map(WelcomeEvidence::admission)),
         None => session.conversation_onboarding_view(group),
     };
     let tokens = if let Some(group) = binding.group_id_hex.clone() {

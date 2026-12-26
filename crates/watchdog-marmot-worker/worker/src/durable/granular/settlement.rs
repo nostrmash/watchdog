@@ -201,7 +201,7 @@ pub(super) fn retire_under_pressure(
         let work = open_candidate(store, slot, entry.clone())?;
         let publication = &work.publication;
         if matches!(publication.operation_kind.as_str(), "welcome" | "key_package")
-            || publication.pending_ref.is_some() || publication.needs_mdk_confirm
+            || (!publication.confirmed && (publication.pending_ref.is_some() || publication.needs_mdk_confirm))
             || store.sql.publication_in_flight(&publication.alert_id)
         {
             continue;

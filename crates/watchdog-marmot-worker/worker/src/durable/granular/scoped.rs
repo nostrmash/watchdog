@@ -442,6 +442,18 @@ impl<'a> ScopedAccount<'a> {
         self.commit(Some(session), None, fault)
     }
 
+    pub(in crate::durable) fn reusable_conversation(
+        &mut self,
+        session: &Session,
+        config: &ConversationConfig,
+        excluding: Option<&str>,
+    ) -> Result<Option<cgka_traits::GroupId>> {
+        let evidence = self.publication_readiness(session, None)?;
+        session.reusable_conversation_with_welcome(config, excluding, |group| {
+            Ok(evidence.welcomes.get(group).map(|welcome| welcome.started_at_ms))
+        }).map_err(|error| error.to_string())
+    }
+
     pub(in crate::durable) fn onboarding(&mut self, session: &Session) -> Result<Value> {
         let binding = session.binding().map_err(|error| error.to_string())?;
         let group = binding.group_id_hex.as_deref().unwrap_or_default();
@@ -452,7 +464,7 @@ impl<'a> ScopedAccount<'a> {
                 evidence
                     .welcomes
                     .get(group)
-                    .map(|(operation, accepted)| (operation.as_str(), *accepted)),
+                    .map(commands::WelcomeEvidence::admission),
             )
             .map_err(|error| error.to_string())
     }
@@ -466,11 +478,12 @@ impl<'a> ScopedAccount<'a> {
     ) -> Result<Value> {
         let evidence = self.publication_readiness(session, None)?;
         let welcome = evidence.welcomes.get(group);
-        let view = session.onboarding_with_welcome(group, welcome.map(|(id, accepted)| (id.as_str(), *accepted)))
+        let view = session.onboarding_with_welcome(group, welcome.map(commands::WelcomeEvidence::admission))
             .map_err(|error| error.to_string())?;
-        let Some((id, _)) = welcome else {
+        let Some(welcome) = welcome else {
             return Ok(recovery_response_view(requested_operation, group, relays, view, None));
         };
+        let id = welcome.operation.as_str();
         let (selected, _) = find_operation(
             &mut self.store, self.row, &self.head, self.project, &self.key, id,
         )?;
@@ -680,7 +693,11 @@ impl<'a> ScopedAccount<'a> {
                 summary
                     .welcomes
                     .entry(hex::encode(group.as_slice()))
-                    .or_insert((operation.to_owned(), accepted));
+                    .or_insert(commands::WelcomeEvidence {
+                        operation: operation.to_owned(),
+                        accepted,
+                        started_at_ms: preparation["started_at_ms"].as_u64().ok_or_else(corrupt)?,
+                    });
             }
         }
         Ok(summary)
@@ -732,7 +749,11 @@ impl<'a> ScopedAccount<'a> {
                 if let Some(PublicationChange::Admit(publication)) = change.as_ref() {
                     if publication.operation_kind == "welcome" {
                         sides.welcomes.entry(hex::encode(publication.group_id.as_slice()))
-                            .or_insert_with(|| (publication.alert_id.clone(), publication.message_phase == "relay_accepted"));
+                            .or_insert_with(|| commands::WelcomeEvidence {
+                                operation: publication.alert_id.clone(),
+                                accepted: publication.message_phase == "relay_accepted",
+                                started_at_ms: publication.started_at_ms,
+                            });
                     }
                 }
                 let readiness =

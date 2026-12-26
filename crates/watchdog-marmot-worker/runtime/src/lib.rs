@@ -436,6 +436,20 @@ impl Session {
     }
 
     pub fn reusable_conversation(&self, config: &ConversationConfig, excluding: Option<&str>) -> Result<Option<GroupId>, SessionError> {
+        self.reusable_conversation_with_welcome(config, excluding, |group| {
+            Ok(self.storage.welcome_publication_for_group(group).map_err(map_storage)?
+                .map(|welcome| welcome.started_at_ms))
+        })
+    }
+
+    /// The caller supplies the preparation time of the first retained Welcome
+    /// for each candidate group, or authenticated absence of local admission.
+    pub fn reusable_conversation_with_welcome(
+        &self,
+        config: &ConversationConfig,
+        excluding: Option<&str>,
+        mut welcome_started_at: impl FnMut(&str) -> Result<Option<u64>, SessionError>,
+    ) -> Result<Option<GroupId>, SessionError> {
         let mut candidates = Vec::new();
         for id in self.storage.list_groups().map_err(map_storage)? {
             let group = hex::encode(id.as_slice());
@@ -444,10 +458,10 @@ impl Session {
             }
             // A locally created conversation must retain its exact Welcome. A
             // separately joined group needs independent admission evidence.
-            let Some(welcome) = self.storage.welcome_publication_for_group(&group).map_err(map_storage)? else {
+            let Some(started_at) = welcome_started_at(&group)? else {
                 return Err(SessionError::Engine("existing conversation admission is unknown".into()));
             };
-            candidates.push((welcome.started_at_ms, group, id));
+            candidates.push((started_at, group, id));
         }
         // Prefer the most recently created matching local conversation.
         candidates.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
