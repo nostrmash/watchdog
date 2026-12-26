@@ -88,7 +88,7 @@ impl GateFailure {
                 | "sealed account capacity exhausted"
                 | "storage: backend failure: publication journal exceeded its bound" =>
                     (Code::StorageCapacityExhausted, false, Admission::Unknown),
-            granular::ELECTIVE_CAPACITY =>
+            granular::ELECTIVE_CAPACITY | granular::KEY_PACKAGE_SLOT_CAPACITY =>
                 (Code::StorageCapacityExhausted, true, Admission::NotAttempted),
             "group epoch is unsettled" => (Code::EpochUnsettled, true, Admission::NotAttempted),
             "group epoch changed before encryption" => (Code::EpochChanged, true, Admission::NotAttempted),
@@ -1836,7 +1836,9 @@ fn commit_account_traced(
 // Keep existing operator responses and admission semantics. This is diagnostic
 // classification after the transaction callback has rolled back.
 fn capacity_failure_kind(error: &str, candidate: Option<usize>) -> Option<(&'static str, &'static str)> {
-    if error == "granular elective admission capacity exhausted" {
+    if error == granular::KEY_PACKAGE_SLOT_CAPACITY {
+        Some(("elective_key_package_slot", "authoritative_transaction_check"))
+    } else if error == granular::ELECTIVE_CAPACITY {
         Some(("elective_admission_reserve", "authoritative_transaction_check"))
     } else if candidate.is_some_and(|bytes| bytes > MAX_SEALED_ACCOUNT_BYTES) {
         Some(("application_capacity", "verified_candidate_limit"))

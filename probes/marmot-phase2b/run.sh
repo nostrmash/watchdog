@@ -20,10 +20,14 @@ unset MARMOT_INTEROP_INDEXED_EXTENDED MARMOT_INTEROP_OUTCOME_COMBINED MARMOT_INT
 export WRANGLER_SEND_METRICS=false CLOUDFLARE_CF_FETCH_ENABLED=false CARGO_INCREMENTAL=0 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 workspace=crates/watchdog-marmot-worker
 mode=${1:-quick}
-case "$mode" in quick|scale|layout|rollback|rollback-segmented|rollback-indexed|max-legacy|combined|indexed-combined|outcome-combined|row-envelope|indexed-large|indexed-extended|indexed-autonomous) ;; *) echo 'usage: run.sh [quick|scale|layout|rollback|rollback-segmented|rollback-indexed|max-legacy|combined|indexed-combined|outcome-combined|row-envelope|indexed-large|indexed-extended|indexed-autonomous]' >&2; exit 2 ;; esac
+case "$mode" in quick|scale|layout|rollback|rollback-segmented|rollback-indexed|rollback-outcome|max-legacy|combined|indexed-combined|outcome-combined|row-envelope|indexed-large|indexed-extended|indexed-autonomous) ;; *) echo 'usage: run.sh [quick|scale|layout|rollback|rollback-segmented|rollback-indexed|rollback-outcome|max-legacy|combined|indexed-combined|outcome-combined|row-envelope|indexed-large|indexed-extended|indexed-autonomous]' >&2; exit 2 ;; esac
 if [ "$mode" = rollback-segmented ]; then
   phase2a=$floor
   floor=$segmented_floor
+fi
+if [ "$mode" = rollback-outcome ]; then
+  phase2a=b12f4d125c8bcc360a4f263a43c2f79c459617e0
+  floor=b3b78305ae7e653ea469c38dd1f320fd2f0438ef
 fi
 if [ "$mode" = rollback-indexed ]; then
   phase2a=b12f4d125c8bcc360a4f263a43c2f79c459617e0
@@ -114,6 +118,13 @@ case "$mode" in
     MARMOT_INTEROP_SEGMENTED_ROLLBACK=1 MARMOT_HISTORY_READER_WORKER="$scratch/reader/$workspace/worker" \
       MARMOT_PHASE2A_READER_WORKER="$scratch/older/$workspace/worker" \
       qualify granular_publications_migrate_and_commit_canonical_receipts
+    ;;
+  rollback-outcome)
+    bundle "$scratch/reader" "$floor"
+    bundle "$scratch/older" "$phase2a"
+    MARMOT_HISTORY_READER_WORKER="$scratch/reader/$workspace/worker" \
+      MARMOT_PHASE2A_READER_WORKER="$scratch/older/$workspace/worker" \
+      qualify outcome_format_preserves_multiple_settlements_under_admission_pressure
     ;;
   rollback-indexed)
     bundle "$scratch/reader" "$floor"

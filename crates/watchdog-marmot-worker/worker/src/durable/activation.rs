@@ -161,6 +161,8 @@ fn migration_error(error: &str) -> &'static str {
         "prepared_publication_too_large"
     } else if error.starts_with("receipt exceeds") {
         "publication_receipt_too_large"
+    } else if error == granular::KEY_PACKAGE_SLOT_CAPACITY {
+        "key_package_slot_unavailable"
     } else if error == "granular protocol capacity exhausted" {
         "protocol_snapshot_too_large"
     } else if error.contains("envelope") || error.contains("capacity") {

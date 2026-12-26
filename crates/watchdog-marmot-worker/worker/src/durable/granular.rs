@@ -936,6 +936,13 @@ impl Store<'_> {
         Ok(session)
     }
 
+    fn has_key_package_slot(&self, directory: &Directory) -> Result<bool> {
+        use marmot_worker_runtime::{KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY};
+        let canonical = self.cipher.operation_key(KEY_PACKAGE_OPERATION).map_err(|_| corrupt())?;
+        let recovery = self.cipher.operation_key(KEY_PACKAGE_RECOVERY).map_err(|_| corrupt())?;
+        Ok(directory.order.contains(&canonical) || directory.order.contains(&recovery))
+    }
+
     fn write_journal(
         &mut self,
         head: &mut Head,
@@ -1002,6 +1009,11 @@ impl Store<'_> {
                     && !row.as_ref().is_some_and(|row| matches!(row.alert_id.as_str(), marmot_worker_runtime::KEY_PACKAGE_OPERATION | marmot_worker_runtime::KEY_PACKAGE_RECOVERY) && row.operation_kind == "key_package")
             })
         });
+        if head.indexed_outcomes && new_elective && assigned.len() == ACTIVE
+            && !self.has_key_package_slot(&directory)?
+        {
+            return Err(KEY_PACKAGE_SLOT_CAPACITY.into());
+        }
         head.active = assigned.len();
         head.retirable = changes.retirable;
         head.unresolved = changes.unresolved;
@@ -1257,6 +1269,7 @@ pub(super) fn history_status(
 // Conservative local candidate bytes, anchored to the actual SQL size at
 // the transaction boundary. These reservations are not a physical quota.
 pub(super) const ELECTIVE_CAPACITY: &str = "granular elective admission capacity exhausted";
+pub(super) const KEY_PACKAGE_SLOT_CAPACITY: &str = "granular elective admission capacity exhausted: KeyPackage slot reserved";
 const SHARED_PROGRESS_BYTES: u64 = 2 * (PROTOCOL_LIMIT as u64 + HEAD_LIMIT as u64);
 const SETTLEMENT_BYTES_PER_DEBT: u64 =
     RECORD_LIMIT as u64 + PAGE_LIMIT as u64 + HEAD_LIMIT as u64 + history::MUTATION_ENVELOPE;
@@ -1838,6 +1851,12 @@ pub(super) fn activation_preflight(
     let mut store = Store::new(sql, &key, project, row)?;
     let (generation, debt, staging_estimate, staged_sealed, eligible, history_facts, protocol_bytes) = if format(row)? {
         let head = store.head(row)?;
+        if head.active == ACTIVE && head.retirable == 0 {
+            let directory = store.directory(&head)?;
+            if !store.has_key_package_slot(&directory)? {
+                return Err(KEY_PACKAGE_SLOT_CAPACITY.into());
+            }
+        }
         let (imported, staged_sealed) = history::staged_progress(&mut store, row, &head)?;
         (
             head.generation,
@@ -1858,6 +1877,11 @@ pub(super) fn activation_preflight(
         }
         if journal.len() > ACTIVE {
             return Err("publication journal exceeded the migration envelope".into());
+        }
+        if journal.len() == ACTIVE
+            && !journal.iter().any(|row| row.operation_kind == "key_package" || retirable(row))
+        {
+            return Err(KEY_PACKAGE_SLOT_CAPACITY.into());
         }
         let mut sealed = protocol.len() as u64;
         let mut debt = 0;

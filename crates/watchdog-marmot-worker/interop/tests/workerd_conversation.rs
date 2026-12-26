@@ -4248,6 +4248,66 @@ async fn key_package_maintenance_republishes_exact_event_after_pressure() {
 }
 
 #[tokio::test]
+#[ignore = "qualifies the reserved KeyPackage slot at the actual MWG5 journal ceiling"]
+async fn granular_admission_leaves_a_live_slot_for_key_package_maintenance() {
+    let _standalone = choose_standalone_port();
+    let worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    let persist = TestDirectory::new();
+    write_dev_vars(&worker);
+    let mut server = start_phase2a(&worker, &persist.0, false);
+    let guard = KillProcess(server.id());
+    let mut relay = start_relay(&worker);
+    let relay_guard = KillProcess(relay.child.id());
+    let project = "phase2b-key-package-slot";
+    let peer = OfficialRecipient::generate().unwrap();
+    let package = peer.fresh_key_package().await.unwrap();
+    let post = |command| post_to(project, command);
+    assert_eq!(post(json!({"op":"onboard","generateTestIdentity":true,"recipient":peer.public_key_hex(),
+        "operationId":"onboard","relays":[relay.url]}))["ok"], true);
+    let group = post(json!({"op":"create_group","operationId":"welcome","relays":[relay.url],
+        "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"2d".repeat(32)}]}));
+    assert!(group["groupIdHex"].is_string());
+    assert_eq!(post(json!({"op":"phase2a_migration","text":"stage"}))["staged"], true);
+    assert_eq!(post(json!({"op":"phase2a_migration","text":"promote"}))["format"], "granular");
+    for step in 0..96 {
+        if post(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true { break; }
+        assert!(step < 95);
+    }
+    assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
+        "admissionBudgetBytes":900_000_000,"segmentedAttempts":true,
+        "indexedAttempts":true,"indexedOutcomes":true
+    }}))["active"], true);
+    let capacity = || post(json!({"op":"readiness"}))["storageCapacity"].clone();
+    let active = capacity()["activeJournal"]["used"].as_u64().unwrap();
+    for index in active..127 {
+        let prepared = post(json!({"op":"send","operationId":format!("slot-{index}"),
+            "groupIdHex":group["groupIdHex"],"text":"unresolved slot fixture"}));
+        assert_eq!(prepared["messagePhase"], "accepted_pending");
+    }
+    let before = capacity();
+    assert_eq!(before["activeJournal"]["used"], 127);
+    assert_eq!(before["activeJournal"]["limit"], 128);
+    let (status, error) = post_raw(standalone_port(), project, &serde_json::to_vec(&json!({
+        "op":"send","operationId":"denied-slot","groupIdHex":group["groupIdHex"],
+        "text":"must preserve the KeyPackage slot","publish":true,
+    })).unwrap(), true);
+    assert_eq!(status, 400, "{error}");
+    assert!(error.contains("KeyPackage slot reserved"), "{error}");
+    assert_eq!(capacity()["committedRevision"], before["committedRevision"]);
+    assert_eq!(post(json!({"op":"inspect_operation","operationId":"denied-slot"}))["admission"], "absent");
+    assert_eq!(relay_stats(&relay.http)["counts"].get("445"), None);
+    let maintained = post(json!({"op":"maintain","publish":true,"relays":[relay.url]}));
+    assert_eq!(maintained["operationId"], "key-package");
+    assert_eq!(post(json!({"op":"readiness"}))["keyPackagePublished"], true);
+    assert_eq!(capacity()["activeJournal"]["used"], 128);
+    assert_eq!(query_relay(&worker, &relay.url, &json!({"kinds":[30443]})), [maintained["event"].clone()]);
+    stop_child(&mut server);
+    stop_child(&mut relay.child);
+    std::mem::forget(guard);
+    std::mem::forget(relay_guard);
+}
+
+#[tokio::test]
 #[ignore = "qualifies several already-admitted obligations under a positive granular budget"]
 async fn outcome_format_preserves_multiple_settlements_under_admission_pressure() {
     use marmot_worker_runtime::push::{Platform, encrypt_token};
@@ -4374,6 +4434,64 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
         "afterUpdate":snapshot(&after_update),"afterWelcome":snapshot(&after_welcome),"afterPush":snapshot(&final_state),
         "combinedWrite":update_result["trace"],"pushWrite":push_result["trace"],
     }));
+    if let Some(reader) = std::env::var_os("MARMOT_HISTORY_READER_WORKER").map(PathBuf::from) {
+        assert_ne!(reader.canonicalize().unwrap(), worker_dir.canonicalize().unwrap());
+        let prepare = |id| send(json!({"op":"send","operationId":id,"groupIdHex":group["groupIdHex"],"text":id}));
+        let retired = prepare("rollback-retired");
+        let retired_ack = settle("rollback-retired", &retired["messageEventId"], "retired-unknown", "message", "completion_unknown");
+        assert_eq!(send(retired_ack)["phase"], "completion_unknown");
+        let started = retired["startedAtMs"].as_u64().unwrap();
+        assert_eq!(send(json!({"op":"phase2a_settle_due","message":{"nowMs":started+900001}}))["settled"], 1);
+        assert_eq!(send(json!({"op":"phase2a_settlement_evidence","operationId":"rollback-retired"}))["message"],
+            retired["message"]);
+        let pending = prepare("rollback-reconcile");
+        let pending_ack = settle("rollback-reconcile", &pending["messageEventId"], "still-uncertain", "message", "completion_unknown");
+        assert_eq!(send(pending_ack)["phase"], "completion_unknown");
+        let push = send(json!({"op":"publication","operationId":"pressure-chat"}));
+        let current = send(json!({"op":"status"}));
+        stop_child(&mut server);
+        if let Some(old) = std::env::var_os("MARMOT_PHASE2A_READER_WORKER").map(PathBuf::from) {
+            write_dev_vars(&old);
+            let copy = TestDirectory::new();
+            copy_fixture(&persist.0, &copy.0);
+            let mut older = start_phase2a(&old, &copy.0, false);
+            let older_guard = KillProcess(older.id());
+            assert_eq!(raw(&json!({"op":"status"})).0, 400);
+            assert_eq!(raw(&json!({"op":"send","operationId":"incompatible-writer",
+                "groupIdHex":group["groupIdHex"],"text":"must be fenced"})).0, 400);
+            stop_child(&mut older);
+            std::mem::forget(older_guard);
+        }
+        write_dev_vars(&reader);
+        server = start_phase2a(&reader, &persist.0, true);
+        guard.0 = server.id();
+        let reopen = |command| {
+            let (status, response) = phase2a_https_for(project, command);
+            assert_eq!(status, 200, "{response}");
+            response
+        };
+        let observed = reopen(json!({"op":"status"}));
+        for field in ["revision", "pubkey", "groups", "historicalOperations"] {
+            assert_eq!(observed[field], current[field], "{field}");
+        }
+        let reopened = reopen(json!({"op":"readiness"}));
+        assert_eq!(reopened["storageFormat"], "granular_publications_v5_outcomes");
+        assert_eq!(reopened["groupIdHex"], group["groupIdHex"]);
+        let archived = reopen(json!({"op":"inspect_operation","operationId":"rollback-retired"}));
+        assert_eq!(archived["evidence"], "retired");
+        assert_eq!(archived["messageEventId"], retired["messageEventId"]);
+        let live = reopen(json!({"op":"inspect_operation","operationId":"rollback-reconcile"}));
+        assert_eq!(live["messageEventId"], pending["messageEventId"]);
+        assert_eq!(live["messagePhase"], "completion_unknown");
+        let reopened_push = reopen(json!({"op":"publication","operationId":"pressure-chat"}));
+        assert_eq!(reopened_push["messageEventId"], chat["messageEventId"]);
+        assert_eq!(reopened_push["pushPhase"], "relay_accepted");
+        assert_eq!(reopened_push["targets"], push["targets"]);
+        assert_eq!(phase2a_https_for(project, json!({"op":"phase2a_history","text":"stage"})).0, 403);
+        let incoming = peer.send_chat(&group_id, "peer after MWG5 application rollback").await.unwrap();
+        assert_eq!(reopen(json!({"op":"ingest","message":incoming}))["chats"][0], "peer after MWG5 application rollback");
+        assert!(reopen(json!({"op":"status"}))["revision"].as_u64().unwrap() > current["revision"].as_u64().unwrap());
+    }
     stop_child(&mut server);
     stop_child(&mut relay.child);
     std::mem::forget(guard);
@@ -4641,10 +4759,14 @@ fn start_phase2a(worker: &Path, persist: &Path, compatible_only: bool) -> Child 
 }
 
 fn phase2a_https(body: Value) -> (u16, Value) {
+    phase2a_https_for(SENDER, body)
+}
+
+fn phase2a_https_for(project: &str, body: Value) -> (u16, Value) {
     let output = Command::new("curl").args([
         "--silent", "--show-error", "--insecure", "--max-time", "10", "--write-out", "\n%{http_code}",
         "-H", &format!("Authorization: Bearer {TOKEN}"), "-H", "content-type: application/json", "--data-binary",
-        &body.to_string(), &format!("https://127.0.0.1:{}/marmot?sender={SENDER}", standalone_port()),
+        &body.to_string(), &format!("https://127.0.0.1:{}/marmot?sender={project}", standalone_port()),
     ]).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let text = std::str::from_utf8(&output.stdout).unwrap();
