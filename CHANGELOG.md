@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.5.4 - 2026-12-26
+
+- Add a compatible reader for Marmot’s authenticated publication and retirement format. Existing conversations stay on their current storage until an authorized account migration.
+- Keep delivery, retry and late acknowledgement work bounded as publication histories grow. Protect pending roster tests and preserve ordered evidence when a publication retires.
+- Add read-only migration eligibility and report remaining elective capacity and settlement-reserve deficits. Production migration requires a separate account-scoped write grant.
+
 ## 0.5.3 - 2026-12-26
 
 - Repair Marmot KeyPackage publication for legacy accounts with an authenticated canonical retirement. The existing account, conversations, historical tombstone and private bundles are preserved. Subsequent maintenance reuses the same signed recovery event while its private bundle is usable.

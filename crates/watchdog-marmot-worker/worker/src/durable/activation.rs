@@ -2,11 +2,13 @@
 //! independent loopback routes.
 use super::*;
 
-#[derive(Clone)]
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct Activation {
     pub(super) token: String,
     project: String,
     budget: u64,
+    #[serde(default)]
     may_stage_or_promote: bool,
 }
 
@@ -25,29 +27,10 @@ struct RequestBody {
 
 impl Activation {
     pub(super) fn load(env: &Env) -> Option<Self> {
-        let token = env
-            .secret("MARMOT_PERSISTENCE_ACTIVATION_TOKEN")
-            .ok()?
-            .to_string();
-        let project = env
-            .var("MARMOT_PERSISTENCE_ACTIVATION_PROJECT")
-            .ok()?
-            .to_string();
-        let budget = env
-            .var("MARMOT_PERSISTENCE_ACTIVATION_BUDGET_BYTES")
-            .ok()?
-            .to_string()
-            .parse::<u64>()
-            .ok()?;
-        let may_stage_or_promote = env.var("MARMOT_PERSISTENCE_ACTIVATION_WRITE")
-            .ok().is_some_and(|flag| flag.to_string() == "1");
-        (token.len() >= 32 && valid_name(&project) && (1..=2_000_000_000).contains(&budget))
-            .then_some(Self {
-                token,
-                project,
-                budget,
-                may_stage_or_promote,
-            })
+        let secret = env.secret("MARMOT_PERSISTENCE_ACTIVATION_GRANT").ok()?;
+        let grant = serde_json::from_str::<Self>(&secret.to_string()).ok()?;
+        (grant.token.len() >= 32 && valid_name(&grant.project) && (1..=2_000_000_000).contains(&grant.budget))
+            .then_some(grant)
     }
 
     pub(super) fn run(

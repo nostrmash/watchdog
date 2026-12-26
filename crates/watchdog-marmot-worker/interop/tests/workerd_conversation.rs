@@ -1183,10 +1183,13 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
             assert_eq!(current[field], terminal[field], "{field}");
         }
         assert_eq!(current["settled"], true, "{current}");
+        println!("phase2b-multi-target-expiry terminal=true staleAcknowledgementWrites=0");
         second_record.owner_ts += 1;
         second_record.removed = true;
+        second_record.encrypted_token.clear();
         second_record.owner_sig = push::sign_owner_proof(native.keys(), &second_record, true).unwrap();
-        publish_gossip(&worker_dir, &relay_url, &persist, &native, &group, 447, &send_gossip(&second_record)).await;
+        let removals = json!({"v":"marmot-push-v1","removals":[gossip_entry(&second_record)]}).to_string();
+        publish_gossip(&worker_dir, &relay_url, &persist, &native, &group, 449, &removals).await;
         wait_for_recipient_tokens(sender, &relay_url, 1);
     }
     let failed = post_to(
@@ -4639,12 +4642,8 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
     let configure = |budget, write| {
         write_dev_vars(&worker_dir);
         let mut devvars = std::fs::OpenOptions::new().append(true).open(worker_dir.join(".dev.vars")).unwrap();
-        writeln!(devvars, "MARMOT_PERSISTENCE_ACTIVATION_TOKEN={secret}").unwrap();
-        writeln!(devvars, "MARMOT_PERSISTENCE_ACTIVATION_PROJECT={SENDER}").unwrap();
-        writeln!(devvars, "MARMOT_PERSISTENCE_ACTIVATION_BUDGET_BYTES={budget}").unwrap();
-        if write {
-            writeln!(devvars, "MARMOT_PERSISTENCE_ACTIVATION_WRITE=1").unwrap();
-        }
+        let grant = json!({"token":secret,"project":SENDER,"budget":budget,"mayStageOrPromote":write});
+        writeln!(devvars, "MARMOT_PERSISTENCE_ACTIVATION_GRANT='{grant}'").unwrap();
     };
     configure(64_000_000, false);
     server = start_phase2a(&worker_dir, &persist.0, true);
@@ -4943,10 +4942,17 @@ async fn alternate_admission_routes_cannot_bypass_settlement_reserve() {
     let test = inspect();
     assert_eq!(test["admission"], "admitted", "{test}");
     let before = test["messageEventId"].clone();
-    let sweep = post_to(scoped, json!({"op":"phase2a_settle_due",
-        "message":{"nowMs":test["startedAtMs"].as_u64().unwrap() + 900_001}}));
-    assert_eq!(sweep["trace"]["readsByFamily"].get("attempt_page"), None, "{sweep}");
-    assert_eq!(sweep["trace"]["protocolHydrations"], 1, "{sweep}");
+    let mut checked_transition = false;
+    for _ in 0..8 {
+        let sweep = post_to(scoped, json!({"op":"phase2a_settle_due",
+            "message":{"nowMs":test["startedAtMs"].as_u64().unwrap() + 900_001}}));
+        assert_eq!(sweep["trace"]["readsByFamily"].get("attempt_page"), None, "{sweep}");
+        let hydrations = sweep["trace"]["protocolHydrations"].as_u64().unwrap();
+        assert!(hydrations <= 1, "{sweep}");
+        checked_transition |= hydrations == 1;
+        if sweep["moreDue"] == false { break; }
+    }
+    assert!(checked_transition, "scheduler did not reach the roster qualification");
     assert_eq!(inspect()["messageEventId"], before);
     assert_ne!(inspect()["evidence"], "retired");
     let committed = post_to(scoped, json!({"op":"roster_commit","operationId":"delayed-roster","fault":"trace"}));
