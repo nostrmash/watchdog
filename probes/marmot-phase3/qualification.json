@@ -967,5 +967,551 @@
         "identityAndConversationFingerprintsUnchanged": true
       }
     }
+  },
+  "phase3ABFollowup": {
+    "startingPrHead": "2e13340a8e21c63505f039d487d451e71e3386ff",
+    "mdkPin": "ca52a04718628f08ed76b777df9c444594074182",
+    "openMlsPin": "6100df3fb1d8c3eeab53e349fcbd621f98c44fe2",
+    "probeSourceSha256": [
+      {
+        "file": "cold-hydration.patch",
+        "sha256": "8e3ffa33e68f38162162bb9b763683c43596dd376d8a1b106f221ffe16641259"
+      },
+      {
+        "file": "epoch-key-test.rs",
+        "sha256": "fedb180163038bae07010eeea5ba684fd305166ec77eb795db306293c324b54a"
+      },
+      {
+        "file": "install-upstream-tests.py",
+        "sha256": "80b9353d408d81b8ac8e065fb03504086453656b8cf1fd4ad479e0d0a626736c"
+      },
+      {
+        "file": "install.py",
+        "sha256": "09819ee5beaac88a023bac699eb48c5b244c90e0573da49bbc6d35343726ed70"
+      },
+      {
+        "file": "output-page-test.rs",
+        "sha256": "bb787d3e82d673d54d2a79aec73d1f157b22096af58f922ea637dc2dd9b0f9d3"
+      },
+      {
+        "file": "provider_trace.rs",
+        "sha256": "aa84dc9b18ec05576d6ad0a2644b816ea3a340c223f23653f7973d40d25b4b08"
+      },
+      {
+        "file": "replay-proof.rs",
+        "sha256": "3b5a2fbc50ab32aa98891797885136a69c5cb8e145b4fe15db686ebbb6fdc587"
+      },
+      {
+        "file": "run.sh",
+        "sha256": "4c81ffc2bc38b06b07c6ce2eb9dc369c4f16e86e85b9e088351a6431995571e2"
+      },
+      {
+        "file": "semantic-queries.patch",
+        "sha256": "78ed6fef59650a2d8ef6686613755e35d1ce718466a7c26beaa01fed51feb911"
+      },
+      {
+        "file": "verify-experiment-lock.py",
+        "sha256": "753bf843294c314d48e69058418c7b7b683f3123e9c743f62a474ab2743649b9"
+      },
+      {
+        "file": "vertical.rs",
+        "sha256": "dae4f537619a587b2123e0bb5dc37b51a186bedc1f7745f1a3b397661b1907cf"
+      },
+      {
+        "file": "workerd-test.rs",
+        "sha256": "ca02ac1eebbc177f052fb8aa8bfc5be6033b2bf362beaac9c27a334c7befeaf4"
+      }
+    ],
+    "environment": {
+      "platform": "Darwin arm64",
+      "rust": "1.100.0",
+      "node": "24.9.0",
+      "workerBuild": "0.9.0",
+      "wrangler": "4.176.0",
+      "workerd": "1.20261216.1",
+      "python": "3.9.6"
+    },
+    "native": {
+      "backend": "Pinned SQLCipher provider and Watchdog SQLCipher compatibility shim",
+      "testOnlyAdditionalLockPackages": [
+        "tempfile 3.27.0",
+        "fastrand 2.5.0"
+      ],
+      "pinnedPassed": [
+        "phase3_legacy_epoch_keys_survive_native_reopen_savepoint_and_images",
+        "full_hydration_records_a_missing_committed_roster_and_repairs_a_wrong_one",
+        "selfremove_leaving_gate_survives_engine_rebuild",
+        "rebuilt_winner_applies_own_selfremove_commit_without_replaying_consumed_proposal",
+        "rejoin_reopens_refused_rows_and_catches_up_without_redelivery",
+        "a_replacement_welcome_for_a_copy_that_was_not_removed_leaves_failed_rows_alone",
+        "the_reopen_bound_is_not_spent_on_rows_it_cannot_reopen",
+        "rows_beyond_the_reopen_bound_are_released_for_redelivery",
+        "terminal_group_releases_its_account_byte_budget_across_restart",
+        "quarantined_group_does_not_charge_the_account_byte_budget",
+        "deferred_peel_restart_resumes_first_uncompleted_row_not_numeric_offset",
+        "invite_publish_failed_rolls_back_projected_member_set"
+      ],
+      "patchedPassed": [
+        "phase3_pending_output_pages_preserve_ack_and_older_eligibility",
+        "phase3_legacy_epoch_keys_survive_native_reopen_savepoint_and_images",
+        "full_hydration_records_a_missing_committed_roster_and_repairs_a_wrong_one",
+        "selfremove_leaving_gate_survives_engine_rebuild",
+        "rebuilt_winner_applies_own_selfremove_commit_without_replaying_consumed_proposal",
+        "rejoin_reopens_refused_rows_and_catches_up_without_redelivery",
+        "a_replacement_welcome_for_a_copy_that_was_not_removed_leaves_failed_rows_alone",
+        "the_reopen_bound_is_not_spent_on_rows_it_cannot_reopen",
+        "rows_beyond_the_reopen_bound_are_released_for_redelivery",
+        "terminal_group_releases_its_account_byte_budget_across_restart",
+        "quarantined_group_does_not_charge_the_account_byte_budget",
+        "deferred_peel_restart_resumes_first_uncompleted_row_not_numeric_offset",
+        "invite_publish_failed_rolls_back_projected_member_set"
+      ],
+      "limitations": "The native head page does not change application output startup. Refused-row and deferred-peel regressions use pinned continuation semantics, not a granular Worker provider.",
+      "bothScratchPatchesColdSendSamples": [
+        {
+          "coldSendUs": [
+            714,
+            724,
+            692,
+            696,
+            683,
+            678,
+            682,
+            689
+          ],
+          "completeLedgerQueryUs": [
+            17,
+            18,
+            22,
+            18,
+            18,
+            19,
+            22,
+            25
+          ],
+          "pointLookupUs": null,
+          "selectedFixtureRows": 0,
+          "selectedLedgerPayloadBytes": 22407,
+          "selectedLedgerRows": 18,
+          "unrelatedFixtureRows": 0,
+          "coldSendP50Us": 690.5,
+          "coldSendP95Us": 724
+        },
+        {
+          "coldSendUs": [
+            698,
+            772,
+            903,
+            925,
+            793,
+            788,
+            721,
+            698
+          ],
+          "completeLedgerQueryUs": [
+            74,
+            69,
+            68,
+            82,
+            68,
+            76,
+            60,
+            69
+          ],
+          "pointLookupUs": [
+            2,
+            1,
+            2,
+            3,
+            2,
+            1,
+            1,
+            1
+          ],
+          "selectedFixtureRows": 64,
+          "selectedLedgerPayloadBytes": 91219,
+          "selectedLedgerRows": 98,
+          "unrelatedFixtureRows": 0,
+          "coldSendP50Us": 780.0,
+          "coldSendP95Us": 925
+        },
+        {
+          "coldSendUs": [
+            1164,
+            925,
+            854,
+            766,
+            778,
+            721,
+            764,
+            738
+          ],
+          "completeLedgerQueryUs": [
+            765,
+            579,
+            563,
+            615,
+            538,
+            544,
+            574,
+            561
+          ],
+          "pointLookupUs": [
+            5,
+            3,
+            2,
+            2,
+            2,
+            1,
+            2,
+            2
+          ],
+          "selectedFixtureRows": 1024,
+          "selectedLedgerPayloadBytes": 879091,
+          "selectedLedgerRows": 1074,
+          "unrelatedFixtureRows": 0,
+          "coldSendP50Us": 772.0,
+          "coldSendP95Us": 1164
+        },
+        {
+          "coldSendUs": [
+            1262,
+            1104,
+            958,
+            1165,
+            932,
+            855,
+            910,
+            1276
+          ],
+          "completeLedgerQueryUs": [
+            3024,
+            2791,
+            2664,
+            2833,
+            2548,
+            2556,
+            2406,
+            2619
+          ],
+          "pointLookupUs": [
+            9,
+            6,
+            7,
+            8,
+            6,
+            4,
+            4,
+            13
+          ],
+          "selectedFixtureRows": 4096,
+          "selectedLedgerPayloadBytes": 3363611,
+          "selectedLedgerRows": 4162,
+          "unrelatedFixtureRows": 0,
+          "coldSendP50Us": 1031.0,
+          "coldSendP95Us": 1276
+        },
+        {
+          "coldSendUs": [
+            1242,
+            1196,
+            1297,
+            1256,
+            1196,
+            1312,
+            1083,
+            1253
+          ],
+          "completeLedgerQueryUs": [
+            14151,
+            13172,
+            12573,
+            12162,
+            11961,
+            12176,
+            12301,
+            12140
+          ],
+          "pointLookupUs": [
+            20,
+            19,
+            21,
+            23,
+            19,
+            20,
+            17,
+            22
+          ],
+          "selectedFixtureRows": 16384,
+          "selectedLedgerPayloadBytes": 13251665,
+          "selectedLedgerRows": 16466,
+          "unrelatedFixtureRows": 0,
+          "coldSendP50Us": 1247.5,
+          "coldSendP95Us": 1312
+        },
+        {
+          "coldSendUs": [
+            1219,
+            1194,
+            1324,
+            1250,
+            1345,
+            1329,
+            1359,
+            1257
+          ],
+          "completeLedgerQueryUs": [
+            12684,
+            12610,
+            12202,
+            12378,
+            12263,
+            12458,
+            12284,
+            12367
+          ],
+          "pointLookupUs": [
+            16,
+            22,
+            21,
+            19,
+            21,
+            24,
+            24,
+            21
+          ],
+          "selectedFixtureRows": 16384,
+          "selectedLedgerPayloadBytes": 13268445,
+          "selectedLedgerRows": 16482,
+          "unrelatedFixtureRows": 16384,
+          "coldSendP50Us": 1290.5,
+          "coldSendP95Us": 1359
+        }
+      ]
+    },
+    "workerd": {
+      "test": "granular_records_in_workerd_survive_restart_and_reject_corruption",
+      "testsPassed": 1,
+      "wasmBytes": 13921863,
+      "inputSource": "Five fresh inbound events from a native SQLCipher peer",
+      "refusedPageFaults": [
+        "missing",
+        "stale",
+        "stale-linked",
+        "wrong-scope",
+        "truncated",
+        "wrong-range",
+        "missing-next"
+      ],
+      "abortedTransition": {
+        "revision": 4,
+        "rolledBack": true
+      },
+      "transitions": [
+        {
+          "count": 2,
+          "cursor": 2,
+          "revision": 5,
+          "totals": {
+            "rowsRead": 22,
+            "rowsWritten": 8,
+            "sealedBytesRead": 139655,
+            "sealedBytesWritten": 77078
+          },
+          "probeInputPages": {
+            "rowsRead": 1,
+            "rowsWritten": 0,
+            "sealedBytesRead": 7100,
+            "sealedBytesWritten": 0
+          },
+          "protocol": {
+            "rowsRead": 17,
+            "rowsWritten": 5,
+            "sealedBytesRead": 89009,
+            "sealedBytesWritten": 74985
+          }
+        },
+        {
+          "cursor": 2,
+          "reopenedOutput": true,
+          "revision": 5,
+          "totals": {
+            "rowsRead": 3,
+            "rowsWritten": 0,
+            "sealedBytesRead": 2093,
+            "sealedBytesWritten": 0
+          },
+          "probeInputPages": {
+            "rowsRead": 0,
+            "rowsWritten": 0,
+            "sealedBytesRead": 0,
+            "sealedBytesWritten": 0
+          },
+          "protocol": {
+            "rowsRead": 0,
+            "rowsWritten": 0,
+            "sealedBytesRead": 0,
+            "sealedBytesWritten": 0
+          }
+        },
+        {
+          "count": 2,
+          "cursor": 4,
+          "revision": 7,
+          "totals": {
+            "rowsRead": 22,
+            "rowsWritten": 8,
+            "sealedBytesRead": 144342,
+            "sealedBytesWritten": 81096
+          },
+          "probeInputPages": {
+            "rowsRead": 1,
+            "rowsWritten": 0,
+            "sealedBytesRead": 7069,
+            "sealedBytesWritten": 0
+          },
+          "protocol": {
+            "rowsRead": 17,
+            "rowsWritten": 5,
+            "sealedBytesRead": 93723,
+            "sealedBytesWritten": 79001
+          }
+        },
+        {
+          "count": 1,
+          "cursor": 5,
+          "revision": 9,
+          "totals": {
+            "rowsRead": 22,
+            "rowsWritten": 8,
+            "sealedBytesRead": 144806,
+            "sealedBytesWritten": 82940
+          },
+          "probeInputPages": {
+            "rowsRead": 1,
+            "rowsWritten": 0,
+            "sealedBytesRead": 3515,
+            "sealedBytesWritten": 0
+          },
+          "protocol": {
+            "rowsRead": 17,
+            "rowsWritten": 5,
+            "sealedBytesRead": 97739,
+            "sealedBytesWritten": 80995
+          }
+        },
+        {
+          "complete": true,
+          "cursor": 5,
+          "revision": 10,
+          "totals": {
+            "rowsRead": 2,
+            "rowsWritten": 0,
+            "sealedBytesRead": 1749,
+            "sealedBytesWritten": 0
+          },
+          "probeInputPages": {
+            "rowsRead": 0,
+            "rowsWritten": 0,
+            "sealedBytesRead": 0,
+            "sealedBytesWritten": 0
+          },
+          "protocol": {
+            "rowsRead": 0,
+            "rowsWritten": 0,
+            "sealedBytesRead": 0,
+            "sealedBytesWritten": 0
+          }
+        }
+      ],
+      "limitations": "This fixture still rewrites hybrid protocol snapshots during ingress. The fixed input batch does not model MDK's mutable buffered-replay selection. Trace counters are application rows and sealed bytes, excluding SQL metadata reads, SQLite allocation, CPU and memory."
+    },
+    "productionReadOnly": {
+      "timestampUtc": "2026-12-26T22:27:38.375942+00:00",
+      "release": "v0.5.4",
+      "releaseId": 498822217,
+      "revision": "09cb6818f57367d7902c38e929687cafaeb6b5b0",
+      "workerVersion": "0e96b42f-0ed4-4fb0-b06e-46691671cf77",
+      "trafficPercent": 100,
+      "readiness": {
+        "ready": true,
+        "scheduler": "fresh",
+        "transports": {
+          "marmot": "ready",
+          "nip17": "ready",
+          "telegram": "intentionally_disabled"
+        },
+        "pendingRecovery": 0
+      },
+      "accounts": {
+        "nostrmash": {
+          "storageFormat": "granular_publications_v5_outcomes",
+          "activeGeneration": 1,
+          "committedRevision": 78713,
+          "groups": {
+            "limit": 64,
+            "used": 2
+          },
+          "granularProtocolSealedBytes": {
+            "limit": 1900000,
+            "used": 386109
+          },
+          "sqliteDatabaseBytes": 3354624,
+          "activeJournal": {
+            "limit": 128,
+            "used": 64
+          },
+          "unresolvedJournal": {
+            "limit": 128,
+            "used": 0
+          },
+          "retiredOperations": 69,
+          "welcomeRecords": 2,
+          "settlementReserveDeficitBytes": 0,
+          "lastSuccessfulSync": "2026-12-26T22:26:31.711Z",
+          "keyPackageReady": true,
+          "identityAndConversationMatchEarlierRead": true
+        },
+        "smartflowsocial": {
+          "storageFormat": "granular_publications_v5_outcomes",
+          "activeGeneration": 1,
+          "committedRevision": 78225,
+          "groups": {
+            "limit": 64,
+            "used": 2
+          },
+          "granularProtocolSealedBytes": {
+            "limit": 1900000,
+            "used": 221073
+          },
+          "sqliteDatabaseBytes": 2691072,
+          "activeJournal": {
+            "limit": 128,
+            "used": 59
+          },
+          "unresolvedJournal": {
+            "limit": 128,
+            "used": 0
+          },
+          "retiredOperations": 0,
+          "welcomeRecords": 2,
+          "settlementReserveDeficitBytes": 0,
+          "lastSuccessfulSync": "2026-12-26T22:26:31.667Z",
+          "keyPackageReady": true,
+          "identityAndConversationMatchEarlierRead": true
+        }
+      }
+    },
+    "review": {
+      "architectureApproved": false,
+      "approvedScope": "Continued isolated qualification of owned provider, scoped queries and continuations",
+      "blockingPaths": [
+        "Dynamic authenticated replay eligibility, progress and wakeup",
+        "Complete bounded atomic Welcome supersession and resumable refused-row repair",
+        "Exact-ID rediscovery through the existing host sync and receipt boundary",
+        "Authenticated scoped indexes, deferred accounting and output integration",
+        "Typed ownership and epoch-key migration of live state and retained images"
+      ]
+    }
   }
 }

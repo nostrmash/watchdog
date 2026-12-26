@@ -18,6 +18,8 @@ def insert(path, marker, replacement):
 worker = workspace / "worker"
 durable = worker / "src/durable.rs"
 shutil.copyfile(fixtures / "vertical.rs", worker / "src/durable/vertical.rs")
+(worker / "src/durable/vertical").mkdir()
+shutil.copyfile(fixtures / "replay-proof.rs", worker / "src/durable/vertical/replay.rs")
 insert(durable, "mod respond;", "mod respond;\nmod vertical;")
 insert(
     durable,

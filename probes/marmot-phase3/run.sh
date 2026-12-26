@@ -24,15 +24,23 @@ rustc -Vv
 python3 "$fixtures/install.py"
 workspace=crates/watchdog-marmot-worker
 mode=${1:-workerd}
-if [ "$mode" = native-query-experiment ]; then
+case "$mode" in
+  native-query-experiment|native-upstream|native-upstream-patched)
   mdk_pin=ca52a04718628f08ed76b777df9c444594074182
   mdk_source=${WATCHDOG_PHASE3_MDK_SOURCE:?Point to a local checkout of the exact pinned MDK revision}
   test "$(git -C "$mdk_source" rev-parse HEAD)" = "$mdk_pin"
   mkdir ../.phase3-mdk
   git -C "$mdk_source" archive "$mdk_pin" | tar -xf - -C ../.phase3-mdk
-  git -C ../.phase3-mdk apply "$fixtures/cold-hydration.patch"
-  cp "$workspace/Cargo.lock" "$workspace/Cargo.lock.baseline"
-  cat >> "$workspace/Cargo.toml" <<'PATCH'
+  if [ "$mode" != native-query-experiment ]; then
+    python3 "$fixtures/install-upstream-tests.py" "$workspace" ../.phase3-mdk
+    cp "$workspace/Cargo.lock" "$workspace/Cargo.lock.release"
+    cargo update --offline --manifest-path "$workspace/Cargo.toml" -p marmot-worker-interop
+    python3 "$fixtures/verify-experiment-lock.py" "$workspace/Cargo.lock.release" "$workspace/Cargo.lock" --upstream-tests
+  fi
+  if [ "$mode" != native-upstream ]; then
+    git -C ../.phase3-mdk apply "$fixtures/cold-hydration.patch" "$fixtures/semantic-queries.patch"
+    cp "$workspace/Cargo.lock" "$workspace/Cargo.lock.baseline"
+    cat >> "$workspace/Cargo.toml" <<'PATCH'
 
 # This source experiment is installed only in the temporary archive.
 [patch."https://github.com/marmot-protocol/mdk"]
@@ -44,11 +52,48 @@ media-store = { path = "../../../.phase3-mdk/crates/media-store" }
 storage-sqlite = { path = "../../../.phase3-mdk/crates/storage-sqlite" }
 transport-nostr-peeler = { path = "../../../.phase3-mdk/crates/transport-nostr-peeler" }
 PATCH
-  cargo update --offline --manifest-path "$workspace/Cargo.toml" -p cgka-engine
-  python3 "$fixtures/verify-experiment-lock.py" "$workspace/Cargo.lock.baseline" "$workspace/Cargo.lock"
-  mode=native
-fi
+    cargo update --offline --manifest-path "$workspace/Cargo.toml" -p cgka-engine
+    python3 "$fixtures/verify-experiment-lock.py" "$workspace/Cargo.lock.baseline" "$workspace/Cargo.lock"
+  fi
+  if [ "$mode" = native-query-experiment ]; then mode=native; fi
+  ;;
+esac
 case "$mode" in
+  native-upstream|native-upstream-patched)
+    test_features=test-policy-overrides
+    if [ "$mode" = native-upstream-patched ]; then test_features=$test_features,phase3-query-patch; fi
+    selected_test=${WATCHDOG_PHASE3_UPSTREAM_TEST:-}
+    selected_ran=false
+    native_test() {
+      if [ -n "$selected_test" ] && [ "$selected_test" != "$2" ]; then return 0; fi
+      selected_ran=true
+      if ! cargo test --manifest-path "$workspace/Cargo.toml" --locked --release \
+        -p marmot-worker-interop --features "$test_features" --test "$1" "$2" \
+        -- --exact --nocapture --test-threads=1 > "$scratch/test.log" 2>&1; then
+        cat "$scratch/test.log"
+        return 1
+      fi
+      cat "$scratch/test.log"
+      grep -q '^test result: ok\. 1 passed;' "$scratch/test.log"
+    }
+    if [ "$mode" = native-upstream-patched ]; then
+      native_test two_phase_hydration phase3_pending_output_pages_preserve_ack_and_older_eligibility
+    fi
+    native_test two_phase_hydration phase3_legacy_epoch_keys_survive_native_reopen_savepoint_and_images
+    native_test two_phase_hydration full_hydration_records_a_missing_committed_roster_and_repairs_a_wrong_one
+    native_test invite_leave selfremove_leaving_gate_survives_engine_rebuild
+    native_test update_group_data rebuilt_winner_applies_own_selfremove_commit_without_replaying_consumed_proposal
+    native_test publish_lifecycle invite_publish_failed_rolls_back_projected_member_set
+    native_test invite_leave rejoin_reopens_refused_rows_and_catches_up_without_redelivery
+    native_test invite_leave a_replacement_welcome_for_a_copy_that_was_not_removed_leaves_failed_rows_alone
+    native_test invite_leave the_reopen_bound_is_not_spent_on_rows_it_cannot_reopen
+    native_test invite_leave rows_beyond_the_reopen_bound_are_released_for_redelivery
+    native_test deferred_peel_lifecycle terminal_group_releases_its_account_byte_budget_across_restart
+    native_test deferred_peel_lifecycle quarantined_group_does_not_charge_the_account_byte_budget
+    native_test deferred_peel_lifecycle deferred_peel_restart_resumes_first_uncompleted_row_not_numeric_offset
+    if [ "$selected_ran" = false ]; then printf 'Unknown native test %s\n' "$selected_test" >&2; exit 2; fi
+    exit
+    ;;
   native)
     cargo test --manifest-path "$workspace/Cargo.toml" --locked --release \
       -p marmot-worker-interop --test workerd_conversation \
@@ -57,7 +102,7 @@ case "$mode" in
     exit
     ;;
   workerd) ;;
-  *) printf 'usage: %s [native|native-query-experiment|workerd]\n' "$0" >&2; exit 2 ;;
+  *) printf 'usage: %s [native|native-query-experiment|native-upstream|native-upstream-patched|workerd]\n' "$0" >&2; exit 2 ;;
 esac
 if [ -n "${WATCHDOG_PHASE3_NODE_MODULES:-}" ]; then
   ln -s "$WATCHDOG_PHASE3_NODE_MODULES" "$workspace/worker/node_modules"
@@ -66,7 +111,12 @@ else
 fi
 node -e 'const p=require("./crates/watchdog-marmot-worker/worker/package-lock.json"); for (const n of ["wrangler", "workerd"]) console.log(`${n}=${p.packages[`node_modules/${n}`].version}`)'
 sh "$workspace/worker/build-release.sh"
-cargo test --manifest-path "$workspace/Cargo.toml" --locked --release \
+if ! cargo test --manifest-path "$workspace/Cargo.toml" --locked --release \
   -p marmot-worker-interop --test workerd_conversation \
   granular_records_in_workerd_survive_restart_and_reject_corruption \
-  -- --ignored --exact --nocapture --test-threads=1
+  -- --ignored --exact --nocapture --test-threads=1 > "$scratch/workerd.log" 2>&1; then
+  cat "$scratch/workerd.log"
+  exit 1
+fi
+cat "$scratch/workerd.log"
+grep -q '^test result: ok\. 1 passed;' "$scratch/workerd.log"

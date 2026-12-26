@@ -1,4 +1,5 @@
 //! Installed only in a local archived checkout by run.sh.
+mod replay;
 use super::{sql_blob, sql_i64, AccountSql};
 use cgka_traits::storage::{MessageStorage, StorageProvider};
 use cgka_traits::{GroupId, KeyPackage, MessageId};
@@ -487,6 +488,9 @@ pub(super) async fn run(
         return Err("authority is stale".into());
     }
     let mut root: Authority = db.decode("authority", version, &sealed)?;
+    if let Some(replay_action) = action.strip_prefix("replay_") {
+        return replay::run(&mut db, &mut root, revision, replay_action, seed).await;
+    }
     if action == "ack" || action == "receipt" {
         let prepared: Value = db.read(&root, "prepared/alert")?;
         let previous: Value = db.read(&root, "receipt/alert")?;

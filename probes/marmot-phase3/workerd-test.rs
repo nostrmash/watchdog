@@ -110,6 +110,57 @@ async fn granular_records_in_workerd_survive_restart_and_reject_corruption() {
         .all(|family| family["rowsWritten"] == 0));
     assert_eq!(step("probe_read")["revision"], 3);
     assert!(native.project_chat(&group).is_ok());
+    let mut inputs = Vec::new();
+    for number in 0..5 {
+        inputs.push(
+            native
+                .send_chat(&group, &format!("replay {number}"))
+                .await
+                .unwrap(),
+        );
+    }
+    let planned =
+        post(json!({"op":"probe_replay_seed","text":serde_json::to_string(&inputs).unwrap()}));
+    assert_eq!(planned["count"], 5, "{planned}");
+    let refusal = step("probe_replay_faults");
+    let refused = refusal["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 7);
+    assert!(refused.iter().all(|case| case[1] == true));
+    let interrupted = step("probe_replay_abort");
+    assert_eq!(interrupted["rolledBack"], true);
+    assert_eq!(interrupted["revision"], planned["revision"]);
+    let batch1 = step("probe_replay_step");
+    assert_eq!(batch1["count"], 2);
+    assert_eq!(batch1["output"]["chats"], json!(["replay 0", "replay 1"]));
+    assert_eq!(batch1["trace"]["probe-replay-page"]["rowsRead"], 1);
+    // Lose the response authority and resume from a fresh process. The
+    // committed output must remain available until its exact token is acked.
+    stop_child(&mut server);
+    server = start_workerd(&worker_dir, &persist.0);
+    guard.0 = server.id();
+    let recovered_output = step("probe_replay_step");
+    assert_eq!(recovered_output["revision"], batch1["revision"]);
+    assert_eq!(recovered_output["output"], batch1["output"]);
+    assert_eq!(recovered_output["reopenedOutput"], true);
+    assert!(recovered_output["trace"].get("protocol-mls").is_none());
+    let stale = post(json!({"op":"probe_replay_ack","text":"stale-token"}));
+    assert_eq!(stale["error"], "stale replay acknowledgement");
+    let acknowledge = |batch: &Value| {
+        let response = post(json!({"op":"probe_replay_ack","text":batch["output"]["token"]}));
+        assert_eq!(response["cursor"], batch["cursor"], "{response}");
+    };
+    acknowledge(&batch1);
+    let batch2 = step("probe_replay_step");
+    assert_eq!(batch2["output"]["chats"], json!(["replay 2", "replay 3"]));
+    acknowledge(&batch2);
+    let batch3 = step("probe_replay_step");
+    assert_eq!(batch3["output"]["chats"], json!(["replay 4"]));
+    acknowledge(&batch3);
+    let reached_end = step("probe_replay_step");
+    assert_eq!(reached_end["complete"], true);
+    assert_eq!(reached_end["cursor"], 5);
+    assert!(reached_end["trace"].get("protocol-mls").is_none());
+
     let staged = step("probe_update_stage");
     assert_eq!(staged["epochBefore"], staged["epochAfter"]);
     assert_eq!(step("probe_update_abort")["rolledBack"], true);
