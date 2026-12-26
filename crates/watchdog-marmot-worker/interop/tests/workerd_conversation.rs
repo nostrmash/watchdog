@@ -4254,11 +4254,12 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     assert_eq!(capacity()["committedRevision"], previous);
     let mut resumed = false;
     let mut outcome = Value::Null;
-    for _ in 0..4 {
+    for _ in 0..8 {
         let step = post(sweep.clone());
         assert_eq!(step["settled"], 0, "{step}");
         assert_eq!(step["trace"]["unrelatedAttemptReads"], 0, "{step}");
         assert!(step["trace"]["readsByFamily"]["prepared"].as_u64().unwrap_or(0) <= 8, "{step}");
+        assert!(step["pressureRetired"].as_u64().unwrap() <= 2, "{step}");
         if resumed && step["pressureRetired"].as_u64().unwrap() != 0
             && post(json!({"op":"inspect_operation","operationId":"pressure-old"}))["evidence"] == "retired"
         {
@@ -4266,7 +4267,6 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
             break;
         }
         if !resumed && step["morePressure"] == true {
-            assert_eq!(step["pressureRetired"], 0, "{step}");
             stop_child(&mut server);
             server = start_phase2a(&worker, &persist.0, false);
             guard.0 = server.id();
@@ -4281,7 +4281,7 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     assert_eq!(post(settle("pressure-filler-0", &next_settlement, "next-settlement"))["phase"], "relay_accepted");
     assert_eq!(outcome["trace"]["unrelatedAttemptReads"], 0, "{outcome}");
     assert_eq!(outcome["trace"]["readsByFamily"].get("attempt_page"), None, "{outcome}");
-    assert_eq!(outcome["trace"]["writesByFamily"]["retired_receipt"], 1, "{outcome}");
+    assert!(outcome["trace"]["writesByFamily"]["retired_receipt"].as_u64().unwrap() >= 1, "{outcome}");
     stop_child(&mut server);
     server = start_phase2a(&worker, &persist.0, false);
     guard.0 = server.id();
@@ -4304,10 +4304,23 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     assert_eq!(post(json!({"op":"phase2a_settlement_evidence","operationId":"pressure-old"}))["message"],
         retiring["message"]);
     assert_eq!(post(json!({"op":"publication","operationId":"pressure-selected"}))["message"], selected["message"]);
-    for (operation, trigger) in blocked {
+    for (operation, trigger) in &blocked {
         let active = post(json!({"op":"inspect_operation","operationId":operation}));
-        assert_eq!(active["pushEventId"], trigger);
-        assert_ne!(active["evidence"], "retired");
+        assert_eq!(active["pushEventId"], *trigger);
+        assert_eq!(active["evidence"], "retired");
+        let archive = |event: &Value| post(json!({"op":"phase2a_history","text":"qualify_runtime_archive","message":{
+            "operation":operation,"terminalEvent":event,
+        }}));
+        let present = archive(trigger);
+        assert_eq!(present["terminalOutcome"], json!(["relay_accepted",""]), "{present}");
+        assert_eq!(present["archive"]["records"][1]["attempt_id"], "push-accepted");
+        assert_eq!(archive(&json!("no-trigger-with-this-id"))["terminalOutcome"], Value::Null);
+    }
+    let integrity = post(json!({"op":"phase2a_history","text":"qualify_terminal_archive","message":{
+        "operation":blocked[0].0,"present":blocked[0].1,"absent":"no-trigger-with-this-id"
+    }}));
+    for evidence in ["missing", "stale", "substitution", "orphan", "presenceRestored", "absenceRestored"] {
+        assert_eq!(integrity[evidence], true, "{integrity}");
     }
     println!("phase2b-pressure-archive {}", outcome["trace"]);
     stop_child(&mut server);

@@ -45,6 +45,14 @@ impl EventOutcome {
         self.record.phase == "relay_accepted"
     }
 
+    pub(super) fn terminal_state(self) -> Result<(String, String)> {
+        let record = self.record;
+        if !marmot_worker_runtime::is_terminal_push_target(&record.phase, &record.reason) {
+            return Err(corrupt());
+        }
+        Ok((record.phase, record.reason))
+    }
+
     pub(super) fn observe(
         prior: Option<Self>,
         position: u32,

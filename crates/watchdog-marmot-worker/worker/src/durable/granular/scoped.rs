@@ -707,7 +707,7 @@ impl<'a> ScopedAccount<'a> {
                     if self.head.indexed_outcomes {
                         settlement::retire_under_pressure(
                             &mut self.store, &mut self.head, self.row, self.project, &self.key,
-                            next, &protected, 0, fault,
+                            next, Some(&protected), 0, fault,
                         )?;
                     }
                 }
@@ -715,7 +715,7 @@ impl<'a> ScopedAccount<'a> {
                     let identity = self.store.cipher.operation_key(&publication.alert_id).map_err(|_| corrupt())?;
                     settlement::retire_under_pressure(
                         &mut self.store, &mut self.head, self.row, self.project, &self.key,
-                        next, &identity, 1, fault,
+                        next, Some(&identity), 1, fault,
                     )?;
                     let directory = self.store.directory(&self.head)?;
                     if directory.slots.contains_key(&identity) {

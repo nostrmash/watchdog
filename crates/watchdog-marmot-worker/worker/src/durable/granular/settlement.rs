@@ -141,7 +141,8 @@ fn archive_candidate(
         }
     };
     let archive = tree.map(|tree| store.write("retired_receipt", owner, next, &tree, attempts::ARCHIVE_LIMIT)).transpose()?;
-    history.insert_retirement(store, next, fact, archive, Some(prepared))?;
+    let terminal_outcomes = work.receipt.outcomes.filter(|index| index.summary.tally.targets != 0);
+    history.insert_retirement(store, next, fact, archive, Some(prepared), terminal_outcomes)?;
     if fault == Some("after_index_insert") {
         return Err("crash_injected:after_index_insert".into());
     }
@@ -162,7 +163,7 @@ pub(super) fn retire_under_pressure(
     project: &str,
     key: &[u8; 32],
     next: u64,
-    protected: &str,
+    protected: Option<&str>,
     incoming: usize,
     fault: Option<&str>,
 ) -> Result<()> {
@@ -184,7 +185,7 @@ pub(super) fn retire_under_pressure(
     let mut selected = Vec::new();
     let mut budget = CandidateBudget::default();
     for identity in directory.order.iter().skip(start) {
-        if identity == protected || identity == &canonical || identity == &recovery {
+        if Some(identity.as_str()) == protected || identity == &canonical || identity == &recovery {
             continue;
         }
         let slot = usize::from(*directory.slots.get(identity).ok_or_else(corrupt)?);
@@ -212,10 +213,9 @@ pub(super) fn retire_under_pressure(
             if !tree.is_indexed() || acceptance.has_push != (outcomes.summary.tally.targets > 0) {
                 return Err(corrupt());
             }
-            if acceptance.has_push {
-                // Canonical retirement includes the exact terminal phase and
-                // reason for every push target. Do not write an incomplete fact
-                // when only the indexed receipt aggregate is available.
+            if acceptance.has_push && protected.is_some() {
+                // Carry indexed terminal outcomes forward in the scheduled
+                // batch. Receipt and admission transactions stay scoped.
                 continue;
             }
             outcomes.summary.tally.settled(publication)
@@ -375,7 +375,7 @@ pub(in crate::durable) fn settle_due(
             if pressure_due {
                 let active = head.active;
                 retire_under_pressure(
-                    &mut store, &mut head, row, project, &key, next, "", 0, fault,
+                    &mut store, &mut head, row, project, &key, next, None, 0, fault,
                 )?;
                 pressure_retired = active.checked_sub(head.active).ok_or_else(corrupt)?;
             }

@@ -94,6 +94,10 @@ struct RetirementRecord {
     attempt_archive: Option<Pointer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prepared_archive: Option<Pointer>,
+    // This commitment serves exact per-event terminal evidence for indexed
+    // receipts. Older facts keep their authenticated inline terminal map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_outcomes: Option<outcomes::Outcomes>,
 }
 
 fn nibble(byte: u8) -> bool {
@@ -192,8 +196,13 @@ impl History {
         };
         if let Some(pointer) = retired.attempt_archive {
             let owner = store.cipher.operation_key(id).map_err(|_| corrupt())?;
-            let _: attempts::Attempts =
+            let archive: attempts::Attempts =
                 store.read("retired_receipt", &owner, &pointer, attempts::ARCHIVE_LIMIT)?;
+            if retired.terminal_outcomes.as_ref().is_some_and(|outcomes|
+                outcomes.summary.tally.targets > archive.len() as usize
+            ) {
+                return Err(corrupt());
+            }
         }
         Ok(Some(retired.fact))
     }
@@ -207,6 +216,14 @@ impl History {
             let retired: RetirementRecord = store.read(FACT, id, &expected, FACT_LIMIT)?;
             if retired.fact.alert_id != id {
                 return Err(corrupt());
+            }
+            if let Some(outcomes) = &retired.terminal_outcomes {
+                outcomes.validate()?;
+                if retired.attempt_archive.is_none() || !retired.fact.terminal_pushes.is_empty()
+                    || outcomes.summary.tally.targets == 0 || !outcomes.summary.tally.all_terminal()
+                {
+                    return Err(corrupt());
+                }
             }
             return Ok(Some(retired));
         }
@@ -245,6 +262,23 @@ impl History {
         let archive: attempts::Attempts =
             store.read("retired_receipt", &owner, &pointer, attempts::ARCHIVE_LIMIT)?;
         Ok(Some((archive.len(), archive.page(store, &owner, page)?)))
+    }
+
+    fn archived_push_outcome(
+        &self, store: &mut Store<'_>, id: &str, event: &str,
+    ) -> Result<Option<(String, String)>> {
+        let Some(retired) = self.retirement_record(store, id)? else {
+            return Ok(None);
+        };
+        let Some(index) = retired.terminal_outcomes else {
+            return Ok(retired.fact.terminal_pushes.get(event).cloned());
+        };
+        let owner = store.cipher.operation_key(id).map_err(|_| corrupt())?;
+        let pointer = retired.attempt_archive.ok_or_else(corrupt)?;
+        let archive: attempts::Attempts =
+            store.read("retired_receipt", &owner, &pointer, attempts::ARCHIVE_LIMIT)?;
+        index.event(store, &owner, event, archive.len())?
+            .map(|proof| proof.event.terminal_state()).transpose()
     }
 
     pub(super) fn lookup_pointer(
@@ -296,7 +330,7 @@ impl History {
         fact: &OperationTombstone,
         archive: Option<Pointer>,
     ) -> Result<()> {
-        self.insert_retirement(store, revision, fact, archive, None)
+        self.insert_retirement(store, revision, fact, archive, None, None)
     }
 
     pub(super) fn insert_retirement(
@@ -306,12 +340,13 @@ impl History {
         fact: &OperationTombstone,
         archive: Option<Pointer>,
         prepared: Option<Pointer>,
+        terminal_outcomes: Option<outcomes::Outcomes>,
     ) -> Result<()> {
         let id = &fact.alert_id;
         if self.lookup(store, id)?.is_some() {
             return Err("retired operation already recorded".into());
         }
-        let pointer = if archive.is_some() || prepared.is_some() {
+        let pointer = if archive.is_some() || prepared.is_some() || terminal_outcomes.is_some() {
             store.write(
                 FACT,
                 id,
@@ -320,6 +355,7 @@ impl History {
                     fact: fact.clone(),
                     attempt_archive: archive,
                     prepared_archive: prepared,
+                    terminal_outcomes,
                 },
                 FACT_LIMIT,
             )?
@@ -940,7 +976,23 @@ fn qualify(
             Some((count, records)) => json!({"count":count,"records":records}),
             None => Value::Null,
         };
-        return Ok(json!({"fact":fact,"archive":archive}));
+        let terminal = parameters.and_then(|config| config["terminalEvent"].as_str())
+            .map(|event| tree.archived_push_outcome(store, id, event))
+            .transpose()?.flatten();
+        return Ok(json!({"fact":fact,"archive":archive,"terminalOutcome":terminal}));
+    }
+    if action == "qualify_terminal_archive" {
+        let parameters = parameters.ok_or("terminal archive fixture is required")?;
+        let id = parameters["operation"].as_str().ok_or("operation is required")?;
+        let present = parameters["present"].as_str().ok_or("present event is required")?;
+        let absent = parameters["absent"].as_str().ok_or("absent event is required")?;
+        let retired = tree.retirement_record(store, id)?.ok_or_else(corrupt)?;
+        let owner = store.cipher.operation_key(id).map_err(|_| corrupt())?;
+        let descriptor = retired.attempt_archive.ok_or_else(corrupt)?;
+        let archive: attempts::Attempts =
+            store.read("retired_receipt", &owner, &descriptor, attempts::ARCHIVE_LIMIT)?;
+        let outcomes = retired.terminal_outcomes.ok_or_else(corrupt)?;
+        return outcomes.qualify_index(store, &owner, archive.len(), present, absent);
     }
     if action == "qualify_archive_integrity" {
         if !head.indexed_attempts {

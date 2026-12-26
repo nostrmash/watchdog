@@ -15,7 +15,7 @@ pub mod push;
 
 pub use mdk_do_storage::{
     CapacityReading, HistoryManifest, MAX_DOCUMENT_BYTES, PreparedPublication, RecordCipher, RecordScope, SealBinding, split_sealed, verify_split_protocol,
-    verify_tombstone, stamp_tombstone, publication_tombstone, ConversationMigration, OperationTombstone, PublicationChanges, PublicationRecord, ServerRelays, StoredWake,
+    verify_tombstone, stamp_tombstone, publication_tombstone, is_terminal_push_target, ConversationMigration, OperationTombstone, PublicationChanges, PublicationRecord, ServerRelays, StoredWake,
     KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY,
 };
 pub use watchdog_core::marmot_conversation::{ConversationConfig, MarmotConversationMode};
@@ -2258,8 +2258,12 @@ impl PushOutcomeTally {
         }
     }
 
+    pub fn all_terminal(&self) -> bool {
+        self.terminal == self.targets
+    }
+
     pub fn settled(&self, publication: &PreparedPublication) -> bool {
-        publication.settled_with_push_targets(self.targets, self.targets == self.terminal)
+        publication.settled_with_push_targets(self.targets, self.all_terminal())
     }
 
     pub fn valid(&self, first_accepted: bool) -> bool {
