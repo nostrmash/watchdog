@@ -1689,5 +1689,18 @@
     "limitations": [
       "This is a local rehearsal with historical code and no deployed adaptive-compatible Worker."
     ]
+  },
+  "nativeSqliteQuota": {
+    "revision": "b83d4fea1291f5236eb674c8e98cf4d41b968d9a",
+    "environment": "Native SQLite 3.54.0 in Python on a copy of the stopped synthetic workerd database",
+    "test": "outcome_format_preserves_multiple_settlements_under_admission_pressure",
+    "executed": 1,
+    "passed": 1,
+    "sqlitePageCount": 52,
+    "pageBytes": 4096,
+    "reusablePages": 1,
+    "rejectedPayloadBytes": 20480,
+    "verified": "An uncommitted revision change preceded the write that failed at the native max_page_count. On an independent reopened connection, the authority and every granular row matched the original copy.",
+    "limitations": "The native test executes real SQLite quota behavior against a copy. The actual workerd writer separately receives an injected SQLITE_FULL. Hosted physical quota exhaustion is not exercised."
   }
 }
