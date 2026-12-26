@@ -84,6 +84,18 @@ Protected release `v0.5.3` deployed `fd9fbb44a74d7e2ef8ec78b350f138dc9ee44177` a
 
 Read-only checks at 16:13 UTC on 26 December 2026 authenticated both MWDO snapshots and matched the account and group commitments observed before deployment. Both reported post-deploy synchronization, zero unresolved publications and ready NIP-17 fallback. NostrMash revision 77,850 had 1,222,825 sealed bytes and 67 retired operations. SmartFlowSocial revision 77,306 had 955,901 sealed bytes and no retired operations. NostrMash still awaited its ordinary maintenance cycle and SmartFlowSocial reported the existing canonical KeyPackage ready. The current NostrMash maintenance lease becomes eligible at 19:34:31 UTC. The offline recovery trial preserved the original private bundle bytes and stayed inside the existing 1,500,000-byte guardrail.
 
+The narrow legacy distinct-build rehearsal used `c286cf00a3546353cb7348a024c8a5e7a0aa0043` as writer and the v0.5.1 revision `b12f4d125c8bcc360a4f263a43c2f79c459617e0` as predecessor. The existing CI job skips the distinct-build fixture. Build optimized bundles at both revisions in separate checkouts using each checkout's pinned local Wrangler dependencies. From the writer checkout, run:
+
+```sh
+MARMOT_LEGACY_KEY_PACKAGE_WORKER=/absolute/path/to/v051/crates/watchdog-marmot-worker/worker \
+  cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
+  -p marmot-worker-interop --test workerd_conversation \
+  legacy_key_package_repairs_real_retirement_across_distinct_builds \
+  -- --exact --ignored --nocapture
+```
+
+The expected result is one executed test covering the original bundle, delayed Welcome, signed recovery reuse and current-state conversation reopening. The protected merge tree matched the reviewed writer, and the published release added only its changelog.
+
 The independent follow-up on `078c0ba` reproduced a pressure-scan stall at the journal ceiling, identified the overdue-push sweep that needed to remain scheduled, and found that recovery readiness could outlive its cached evidence. It verified that the deployed repair follows the canonical authority and exact retry contract. Phase 2B handling now includes the following work.
 
 | Finding | Evidence and status |
