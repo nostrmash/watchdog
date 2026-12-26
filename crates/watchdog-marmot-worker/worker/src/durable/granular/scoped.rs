@@ -306,7 +306,7 @@ impl<'a> ScopedAccount<'a> {
         Ok(true)
     }
 
-    /// The canonical chat and KeyPackage commands check existing identities
+    /// Chat, self-update and KeyPackage commands check existing identities
     /// against their preparation and receipt. Creating a publication uses
     /// protocol state and authenticated absence. Neither decision uses the
     /// selected or unrelated historical attempt arrays.
@@ -347,7 +347,11 @@ impl<'a> ScopedAccount<'a> {
         }
         if empty && response["retired"] != true {
             let mut journal = session.storage().publications().map_err(|error| error.to_string())?;
-            let kind = if key_package { "key_package" } else { "chat" };
+            let kind = match command.op.as_str() {
+                "key_package" | "maintain" => "key_package",
+                "self_update" => "self_update",
+                _ => "chat",
+            };
             let publication = journal.pop().filter(|row| ids.contains(&row.alert_id.as_str())
                 && response["operationId"] == row.alert_id
                 && row.operation_kind == kind && row.publications.is_empty()).ok_or_else(corrupt)?;

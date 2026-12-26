@@ -798,7 +798,7 @@ async fn execute(
             }
         }
     }
-    if matches!(command.op.as_str(), "send" | "deliver" | "key_package" | "maintain")
+    if matches!(command.op.as_str(), "send" | "deliver" | "self_update" | "key_package" | "maintain")
         && command.sender_secret_hex.is_none()
     {
         if let Some(row) = &loaded {
@@ -994,11 +994,7 @@ fn establish_plan(
         return Err("fault injection is test-only".into());
     }
     let row = load(sql)?.ok_or("account is not initialized")?;
-    let mut scoped = if command.op == "establish" {
-        granular::ScopedAccount::open(sql, storage_key, project, &row)?
-    } else {
-        None
-    };
+    let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
     let session = match scoped.as_mut() {
         Some(scope) => scope.protocol()?,
         None => open_committed(sql, storage_key, project, &row)?,
@@ -1013,9 +1009,12 @@ fn establish_plan(
                 return Ok(response_gate(migration_view(id, saved)));
             }
             validate_target_profile(&session, saved, &command.conversation)?;
-            return Ok(response_gate(recovery_response(
-                &session, id, &saved.target_group, &saved.welcome_relays,
-            )?));
+            let relays = if saved.welcome_relays.is_empty() { &binding.relays } else { &saved.welcome_relays };
+            let response = match scoped.as_mut() {
+                Some(scope) => scope.recover_welcome(&session, id, &saved.target_group, relays)?,
+                None => recovery_response(&session, id, &saved.target_group, relays)?,
+            };
+            return Ok(response_gate(response));
         }
         if binding.migrations.values().any(ConversationMigration::pending) {
             return Err("another conversation migration is pending".into());

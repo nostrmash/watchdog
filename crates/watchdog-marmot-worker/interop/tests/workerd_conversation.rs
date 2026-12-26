@@ -4022,6 +4022,26 @@ else:
         assert_eq!(retry["message"], admitted["message"]);
         assert_eq!(post_to(project, json!({"op":"readiness"}))["storageCapacity"]["committedRevision"], revision);
 
+        let update = json!({"op":"self_update","operationId":"scoped-update-after-reopen","groupIdHex":group});
+        let mut interrupted = update.clone();
+        interrupted["fault"] = json!("before_head");
+        let fault = http(&interrupted);
+        assert!(fault.1.contains("crash_injected:before_head"), "{fault:?}");
+        assert_eq!(post_to(project, json!({"op":"readiness"}))["storageCapacity"]["committedRevision"], revision);
+        assert_eq!(post_to(project, json!({"op":"inspect_operation","operationId":"scoped-update-after-reopen"}))["admission"], "absent");
+        let prepared_update = post_to(project, update.clone());
+        assert_eq!(prepared_update["messagePhase"], "accepted_pending");
+        assert_eq!(post_to(project, update)["message"], prepared_update["message"]);
+        let ack = post_to(project, json!({"op":"phase2a_receipt","operationId":"scoped-update-after-reopen","message":{
+            "eventId":prepared_update["messageEventId"], "outcome":"relay_accepted", "relay":relay,
+            "attemptId":"reopened-update-ack", "role":"message"}}));
+        assert_eq!(ack["phase"], "relay_accepted");
+        assert_eq!(ack["trace"]["unrelatedAttemptReads"], 0);
+        let epoch = peer.epoch(&group_id).unwrap();
+        peer.ingest(serde_json::from_value(prepared_update["message"].clone()).unwrap()).await.unwrap();
+        peer.settle(&group_id).await.unwrap();
+        assert!(peer.epoch(&group_id).unwrap() > epoch);
+
         // For this publication the authenticated outcome index has no push
         // evidence. Token discovery may still advance its receipt without
         // restoring the selected publication's missing message attempt page.
@@ -4207,8 +4227,8 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
         let mut rejected = settle("pressure-in-flight", &flight, "another-attempt");
         rejected["message"]["outcome"] = json!("rejected");
         assert_eq!(post(rejected)["phase"], "rejected");
-        // This protocol preparation still uses the generic journal writer.
-        // It must keep the settled row while the relay response is in flight.
+        // Preparing a commit under pressure must keep a settled row while
+        // its original relay response is still in flight.
         let update = post(json!({"op":"self_update","operationId":"pressure-concurrent-update",
             "groupIdHex":group["groupIdHex"]}));
         assert_eq!(update["messagePhase"], "accepted_pending");
