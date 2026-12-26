@@ -2060,6 +2060,7 @@ pub(super) fn activation_preflight(
     project: &str,
     row: &Row,
     budget: u64,
+    verify_small_history: bool,
 ) -> Result<Value> {
     let sqlite_size = sql.database_bytes()?;
     let mut store = Store::new(sql, &key, project, row)?;
@@ -2072,7 +2073,7 @@ pub(super) fn activation_preflight(
             }
         }
         let (imported, staged_sealed) = history::staged_progress(&mut store, row, &head)?;
-        let history_verified = head.retired <= 128;
+        let history_verified = verify_small_history && head.retired <= 128;
         if history_verified {
             let manifest = store.history(&head)?;
             let (facts, _) = verify_all_history(sql, &row.account_hex, project, &key, &manifest)?;
@@ -2126,7 +2127,7 @@ pub(super) fn activation_preflight(
             debt += usize::from(!publication.settled());
         }
         let retired = usize::try_from(count_operations(sql)?).map_err(|_| corrupt())?;
-        let history_verified = retired <= 128;
+        let history_verified = verify_small_history && retired <= 128;
         if history_verified {
             verify_all_history(sql, &row.account_hex, project, &key, &manifest)?;
         }
@@ -2723,6 +2724,9 @@ pub(super) fn readiness(
             "historyRecordsPerBucket".into(),
             json!(CapacityReading::new(head.history_peak, MAX_HISTORY_BUCKET)),
         );
+    }
+    if let Some(schema) = head.outcome_evidence {
+        capacity.insert("outcomeEvidenceSchema".into(), json!(schema));
     }
     capacity.insert("activeGeneration".into(), json!(head.generation));
     capacity.insert("committedRevision".into(), json!(row.revision));

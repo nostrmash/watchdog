@@ -5386,7 +5386,7 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
     let chat_ack = settle("pressure-chat", &chat["messageEventId"], "chat-accepted", "message", "relay_accepted");
     assert_eq!(send(chat_ack)["phase"], "relay_accepted");
     let notify = encrypt_token(Platform::Fcm, b"synthetic-reserve-token", &peer.public_key_hex()).unwrap();
-    let trigger = send(json!({"op":"stage_push","operationId":"pressure-chat","encryptedTokenHex":hex::encode(notify),
+    let trigger = send(json!({"op":"stage_push","operationId":"pressure-chat","encryptedTokenHex":hex::encode(&notify),
         "serverPubkeyHex":peer.public_key_hex()}));
     let unknown = settle("pressure-chat", &trigger["trigger"]["id"], "push-outcome", "push", "completion_unknown");
     assert_eq!(send(unknown)["phase"], "unobservable");
@@ -5475,6 +5475,20 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
         assert_eq!(send(json!({"op":"phase2a_settle_due","message":{"nowMs":started+900001}}))["settled"], 1);
         assert_eq!(send(json!({"op":"phase2a_settlement_evidence","operationId":"rollback-retired"}))["message"],
             retired["message"]);
+        let expiring = prepare("rollback-push-expiry");
+        let message = settle("rollback-push-expiry", &expiring["messageEventId"], "rollback-chat-accepted", "message", "relay_accepted");
+        assert_eq!(send(message)["phase"], "relay_accepted");
+        let expires = send(json!({"op":"stage_push","operationId":"rollback-push-expiry","encryptedTokenHex":hex::encode(notify),
+            "serverPubkeyHex":peer.public_key_hex()}));
+        let expired_trigger = &expires["trigger"]["id"];
+        let timeout = settle("rollback-push-expiry", expired_trigger, "rollback-push-ack", "push", "completion_unknown");
+        assert_eq!(send(timeout)["phase"], "unobservable");
+        let sweep = send(json!({"op":"phase2a_settle_due",
+            "message":{"nowMs":expiring["startedAtMs"].as_u64().unwrap() + 900_001}}));
+        assert_eq!(sweep["pushExpired"], 1, "{sweep}");
+        let late = settle("rollback-push-expiry", expired_trigger, "rollback-push-ack", "push", "relay_accepted");
+        assert_eq!(send(late)["phase"], "relay_accepted");
+        let expired_then_accepted = send(json!({"op":"inspect_operation","operationId":"rollback-push-expiry"}));
         let pending = prepare("rollback-reconcile");
         let pending_ack = settle("rollback-reconcile", &pending["messageEventId"], "still-uncertain", "message", "completion_unknown");
         assert_eq!(send(pending_ack)["phase"], "completion_unknown");
@@ -5483,12 +5497,15 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
         stop_child(&mut writer);
         let copy = TestDirectory::new();
         copy_fixture(&persist.0, &copy.0);
-        if let Some(old) = std::env::var_os("MARMOT_PHASE2A_READER_WORKER").map(PathBuf::from) {
+        let incoming = peer.send_chat(&group_id, "peer after MWG5 application rollback").await.unwrap();
+        for old in ["MARMOT_PHASE2A_READER_WORKER", "MARMOT_EXPERIMENTAL_MWG5_READER_WORKER"]
+            .into_iter().filter_map(std::env::var_os).map(PathBuf::from)
+        {
             write_dev_vars(&old);
             let mut older = start_phase2a(&old, &copy.0, false);
             let older_guard = KillProcess(older.id());
             for command in [json!({"op":"status"}), json!({"op":"send","operationId":"incompatible-writer",
-                "groupIdHex":group["groupIdHex"],"text":"must be fenced"})] {
+                "groupIdHex":group["groupIdHex"],"text":"must be fenced"}), json!({"op":"ingest","message":incoming})] {
                 let refused = raw(&command);
                 assert_eq!(refused.0, 400, "{refused:?}");
                 assert!(refused.1.contains("granular account integrity check failed"), "{refused:?}");
@@ -5523,7 +5540,11 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
         assert_eq!(reopened_push["pushPhase"], "relay_accepted");
         assert_eq!(reopened_push["targets"], push["targets"]);
         assert_eq!(phase2a_https_for(project, json!({"op":"phase2a_history","text":"stage"})).0, 403);
-        let incoming = peer.send_chat(&group_id, "peer after MWG5 application rollback").await.unwrap();
+        let replayed = reopen(json!({"op":"inspect_operation","operationId":"rollback-push-expiry"}));
+        for field in ["messageEventId", "pushPhase", "targets", "triggers", "pushAttempts", "settled"] {
+            assert_eq!(replayed[field], expired_then_accepted[field], "{field}");
+        }
+        assert_eq!(replayed["pushPhase"], "relay_accepted");
         assert_eq!(reopen(json!({"op":"ingest","message":incoming}))["chats"][0], "peer after MWG5 application rollback");
         assert!(reopen(json!({"op":"status"}))["revision"].as_u64().unwrap() > current["revision"].as_u64().unwrap());
         stop_child(&mut reader_server);

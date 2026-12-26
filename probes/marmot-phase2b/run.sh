@@ -9,25 +9,30 @@ segmented_floor=e80af21bd98bb7fa8a53f1340c144dbfde91dd63
 phase2a=9f746e1e162d3851a711b3b64612fd8afa2c45f5
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/watchdog-phase2b.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
-unset CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_KEY CLOUDFLARE_EMAIL CF_API_KEY CF_API_TOKEN MARMOT_STORAGE_KEY MARMOT_OPERATOR_TOKEN OPERATOR_TOKEN MARMOT_PHASE2A_LEGACY_WORKER MARMOT_PHASE2A_READER_WORKER MARMOT_HISTORY_READER_WORKER
+unset CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_KEY CLOUDFLARE_EMAIL CF_API_KEY CF_API_TOKEN MARMOT_STORAGE_KEY MARMOT_OPERATOR_TOKEN OPERATOR_TOKEN MARMOT_PHASE2A_LEGACY_WORKER MARMOT_PHASE2A_READER_WORKER MARMOT_HISTORY_READER_WORKER MARMOT_EXPERIMENTAL_MWG5_READER_WORKER
 unset MARMOT_INTEROP_HISTORY_FACTS MARMOT_INTEROP_MAX_LEGACY_HISTORY MARMOT_INTEROP_PRESSURE MARMOT_INTEROP_GRANULAR MARMOT_INTEROP_ADAPTIVE MARMOT_PHASE2A_ACTIVE MARMOT_PHASE2A_FIXTURE_BYTES
 unset MARMOT_INTEROP_COMBINED_LEGACY MARMOT_INTEROP_LAYOUT MARMOT_INTEROP_ROW_ENVELOPE MARMOT_ISOLATED_QUALIFICATION_URL MARMOT_ISOLATED_QUALIFICATION_TOKEN
 unset MARMOT_INTEROP_OVERSIZED_LEGACY_RECEIPT MARMOT_INTEROP_SEGMENTED_ROLLBACK
 unset MARMOT_INTEROP_INDEXED_LARGE MARMOT_INTEROP_INDEXED_COMBINED MARMOT_INTEROP_INDEXED_AUTONOMOUS
 unset MARMOT_INTEROP_INDEXED_COMBINED_RECEIPT MARMOT_INTEROP_INDEXED_PROTOCOL_LOAD
-unset MARMOT_INTEROP_INDEXED_WELCOMES
+unset MARMOT_INTEROP_INDEXED_WELCOMES MARMOT_INTEROP_M01_EXTENDED MARMOT_INTEROP_COMBINED_PRESSURE
 unset MARMOT_INTEROP_INDEXED_EXTENDED MARMOT_INTEROP_OUTCOME_COMBINED MARMOT_INTEROP_OUTCOME_AUTONOMOUS
 export WRANGLER_SEND_METRICS=false CLOUDFLARE_CF_FETCH_ENABLED=false CARGO_INCREMENTAL=0 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 workspace=crates/watchdog-marmot-worker
 mode=${1:-quick}
-case "$mode" in quick|scale|layout|rollback|rollback-segmented|rollback-indexed|rollback-outcome|max-legacy|combined|indexed-combined|outcome-combined|row-envelope|indexed-large|indexed-extended|indexed-autonomous) ;; *) echo 'usage: run.sh [quick|scale|layout|rollback|rollback-segmented|rollback-indexed|rollback-outcome|max-legacy|combined|indexed-combined|outcome-combined|row-envelope|indexed-large|indexed-extended|indexed-autonomous]' >&2; exit 2 ;; esac
+case "$mode" in quick|scale|layout|rollback|rollback-segmented|rollback-indexed|rollback-outcome|max-legacy|combined|indexed-combined|outcome-combined|row-envelope|indexed-large|indexed-extended|indexed-autonomous|push-lifecycle|combined-pressure) ;; *) echo 'usage: run.sh [quick|scale|layout|rollback|rollback-segmented|rollback-indexed|rollback-outcome|max-legacy|combined|indexed-combined|outcome-combined|row-envelope|indexed-large|indexed-extended|indexed-autonomous|push-lifecycle|combined-pressure]' >&2; exit 2 ;; esac
 if [ "$mode" = rollback-segmented ]; then
   phase2a=$floor
   floor=$segmented_floor
 fi
 if [ "$mode" = rollback-outcome ]; then
-  phase2a=b12f4d125c8bcc360a4f263a43c2f79c459617e0
-  floor=9e6bb212bf8a826e965a799e4bacf4fdf9c1829a
+  phase2a=fd9fbb44a74d7e2ef8ec78b350f138dc9ee44177
+  experimental=9e6bb212bf8a826e965a799e4bacf4fdf9c1829a
+  floor=${MARMOT_COMPATIBLE_READER_REVISION:-80f153243f833ff2f1e17d1d614c226bf844c78a}
+  if [ "$candidate" = "$floor" ]; then
+    echo 'The compatible rollback rehearsal requires a distinct reader revision.' >&2
+    exit 2
+  fi
 fi
 if [ "$mode" = rollback-indexed ]; then
   phase2a=b12f4d125c8bcc360a4f263a43c2f79c459617e0
@@ -104,6 +109,12 @@ case "$mode" in
     MARMOT_INTEROP_GRANULAR=1 MARMOT_INTEROP_ADAPTIVE=1 MARMOT_INTEROP_INDEXED_AUTONOMOUS=1 \
       qualify autonomous_delivery_discovers_tokens_and_publishes_the_trigger
     ;;
+  push-lifecycle)
+    MARMOT_INTEROP_GRANULAR=1 MARMOT_INTEROP_ADAPTIVE=1 MARMOT_INTEROP_OUTCOME_AUTONOMOUS=1 MARMOT_INTEROP_M01_EXTENDED=1 qualify autonomous_delivery_discovers_tokens_and_publishes_the_trigger
+    ;;
+  combined-pressure)
+    MARMOT_INTEROP_COMBINED_PRESSURE=1 qualify outcome_format_preserves_multiple_settlements_under_admission_pressure
+    ;;
   rollback)
     bundle "$scratch/reader" "$floor"
     bundle "$scratch/phase2a" "$phase2a"
@@ -122,8 +133,10 @@ case "$mode" in
   rollback-outcome)
     bundle "$scratch/reader" "$floor"
     bundle "$scratch/older" "$phase2a"
+    bundle "$scratch/experimental" "$experimental"
     MARMOT_HISTORY_READER_WORKER="$scratch/reader/$workspace/worker" \
       MARMOT_PHASE2A_READER_WORKER="$scratch/older/$workspace/worker" \
+      MARMOT_EXPERIMENTAL_MWG5_READER_WORKER="$scratch/experimental/$workspace/worker" \
       qualify outcome_format_preserves_multiple_settlements_under_admission_pressure
     MARMOT_HISTORY_READER_WORKER="$scratch/reader/$workspace/worker" \
       qualify journal_pressure_transfers_attempt_archive_without_hydrating_it

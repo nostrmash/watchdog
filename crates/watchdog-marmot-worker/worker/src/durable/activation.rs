@@ -97,7 +97,7 @@ impl Activation {
                     .map_err(|_| "source_unavailable")?
                     .ok_or("source_unavailable")?;
                 let preflight =
-                    granular::activation_preflight(sql, key, project, &row, self.budget)
+                    granular::activation_preflight(sql, key, project, &row, self.budget, action == "preflight")
                         .map_err(|error| migration_error(&error))?;
                 if action == "preflight" {
                     if !legacy {
