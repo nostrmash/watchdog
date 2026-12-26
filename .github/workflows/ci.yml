@@ -700,6 +700,7 @@ jobs:
             --skip bounded_legacy_history_conversion_resumes_in_workerd \
             --skip long_lived_attempts_settle_without_a_single_receipt_blob \
             --skip indexed_chat_attempts_append_and_settle_without_a_history_scan \
+            --skip outcome_format_preserves_multiple_settlements_under_admission_pressure \
             --skip indexed_attempt_archive_is_anchored_to_the_retired_fact \
             --skip persistence_activation_is_fenced_and_default_disabled \
             --skip alternate_admission_routes_cannot_bypass_settlement_reserve --show-output
@@ -744,6 +745,7 @@ jobs:
           qualify bounded_legacy_history_conversion_resumes_in_workerd
           qualify long_lived_attempts_settle_without_a_single_receipt_blob
           qualify indexed_chat_attempts_append_and_settle_without_a_history_scan
+          qualify outcome_format_preserves_multiple_settlements_under_admission_pressure
           qualify indexed_attempt_archive_is_anchored_to_the_retired_fact
           MARMOT_INTEROP_OVERSIZED_LEGACY_RECEIPT=1 qualify long_lived_attempts_settle_without_a_single_receipt_blob
           qualify persistence_activation_is_fenced_and_default_disabled

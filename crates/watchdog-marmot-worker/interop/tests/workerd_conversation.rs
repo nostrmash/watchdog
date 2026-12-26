@@ -2932,7 +2932,9 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     let status = || post(json!({"op":"status"}));
     let migration = |action| json!({"op":"phase2a_migration", "text":action});
     let combined = std::env::var_os("MARMOT_INTEROP_COMBINED_LEGACY").is_some();
-    let indexed_conversion = combined && std::env::var_os("MARMOT_INTEROP_INDEXED_COMBINED").is_some();
+    let outcome_conversion = combined && std::env::var_os("MARMOT_INTEROP_OUTCOME_COMBINED").is_some();
+    let indexed_conversion = outcome_conversion
+        || combined && std::env::var_os("MARMOT_INTEROP_INDEXED_COMBINED").is_some();
     let mut migration_metrics = serde_json::Map::new();
     if combined {
         assert!(target >= 1_220_000 && active >= 16);
@@ -3049,9 +3051,11 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
         }));
         let started = Instant::now();
         let converted = post(json!({"op":"phase2a_history","text":"promote",
-            "message":{"segmentedAttempts":true,"indexedAttempts":indexed_conversion}}));
+            "message":{"segmentedAttempts":true,"indexedAttempts":indexed_conversion,"indexedOutcomes":outcome_conversion}}));
         assert_eq!(converted["history"]["facts"], 65_536);
-        assert_eq!(post(json!({"op":"readiness"}))["storageFormat"], if indexed_conversion {
+        assert_eq!(post(json!({"op":"readiness"}))["storageFormat"], if outcome_conversion {
+            "granular_publications_v5_outcomes"
+        } else if indexed_conversion {
             "granular_publications_v4_indexed_attempts"
         } else { "granular_publications_v3_attempts" });
         migration_metrics.insert("adaptivePromotion".into(), json!({
@@ -3966,6 +3970,139 @@ async fn alternate_admission_routes_cannot_bypass_settlement_reserve() {
     stop_child(&mut server);
     stop_child(&mut relay.child);
     std::mem::forget(server_guard);
+    std::mem::forget(relay_guard);
+}
+
+#[tokio::test]
+#[ignore = "qualifies several already-admitted obligations under a positive granular budget"]
+async fn outcome_format_preserves_multiple_settlements_under_admission_pressure() {
+    use marmot_worker_runtime::push::{Platform, encrypt_token};
+
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    let persist = TestDirectory::new();
+    write_dev_vars(&worker_dir);
+    let mut server = start_phase2a(&worker_dir, &persist.0, false);
+    let mut guard = KillProcess(server.id());
+    let mut relay = start_relay(&worker_dir);
+    let relay_guard = KillProcess(relay.child.id());
+    let project = "phase2b-multi-settlement";
+    let peer = OfficialRecipient::generate().unwrap();
+    let second = OfficialRecipient::generate().unwrap();
+    let send = |command| post_to(project, command);
+    let raw = |command: &Value| post_raw(standalone_port(), project, &serde_json::to_vec(command).unwrap(), true);
+    let state = || send(json!({"op":"readiness"}))["storageCapacity"].clone();
+    assert_eq!(send(json!({"op":"onboard","generateTestIdentity":true,"recipient":peer.public_key_hex(),
+        "extraRecipients":[second.public_key_hex()],"conversation":{"mode":"group","name":"Reserve fixture"},
+        "operationId":"pressure-bootstrap","relays":[relay.url]}))["ok"], true);
+    let first_package = peer.fresh_key_package().await.unwrap();
+    let second_package = second.fresh_key_package().await.unwrap();
+    let group = send(json!({"op":"create_group","operationId":"pressure-welcome","relays":[relay.url],
+        "members":[{"bytesHex":hex::encode(first_package.bytes),"protocolProfile":"current","eventIdHex":"30".repeat(32)},
+            {"bytesHex":hex::encode(second_package.bytes),"protocolProfile":"current","eventIdHex":"31".repeat(32)}]}));
+    let group_id = group_from_hex(group["groupIdHex"].as_str().unwrap());
+    assert_eq!(group["welcomes"].as_array().unwrap().len(), 2);
+    let first_welcome: TransportMessage = serde_json::from_value(group["welcomes"][0].clone()).unwrap();
+    let second_welcome: TransportMessage = serde_json::from_value(group["welcomes"][1].clone()).unwrap();
+    assert_eq!(peer.join_welcome(first_welcome.clone()).await.unwrap(), group_id);
+    assert_eq!(second.join_welcome(second_welcome.clone()).await.unwrap(), group_id);
+    let first_welcome_id = json!(marmot_worker_runtime::Session::message_id_hex(&first_welcome));
+    let second_welcome_id = json!(marmot_worker_runtime::Session::message_id_hex(&second_welcome));
+    let settle = |op: &str, event: &Value, id: &str, role: &str, outcome: &str| json!({
+        "op":"phase2a_receipt","operationId":op,"message":{
+            "eventId":event,"attemptId":id,"role":role,"relay":relay.url,"outcome":outcome
+        }
+    });
+    let welcome_a = settle("pressure-welcome", &first_welcome_id, "accepted-welcome-a", "message", "relay_accepted");
+    assert_ne!(send(welcome_a)["phase"], "relay_accepted");
+    assert_eq!(send(json!({"op":"phase2a_migration","text":"stage"}))["staged"], true);
+    assert_eq!(send(json!({"op":"phase2a_migration","text":"promote"}))["format"], "granular");
+    for step in 0..96 {
+        if send(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true { break; }
+        assert!(step < 95);
+    }
+    const BUDGET: u64 = 21_000_000;
+    assert_eq!(send(json!({"op":"phase2a_history","text":"promote","message":{
+        "admissionBudgetBytes":BUDGET,"indexedAttempts":true,"indexedOutcomes":true,"segmentedAttempts":true
+    }}))["active"], true);
+    let initial = state();
+    assert_eq!(initial["unresolvedJournal"]["used"], 1, "{initial}");
+    let chat = send(json!({"op":"send","operationId":"pressure-chat","text":"reserve test",
+        "groupIdHex":group["groupIdHex"]}));
+    let update = send(json!({"op":"self_update","operationId":"pressure-update","groupIdHex":group["groupIdHex"]}));
+    let loaded = state();
+    assert_eq!(loaded["unresolvedJournal"]["used"], 3, "{loaded}");
+    let used = loaded["granularAdmissionBytes"]["used"].as_u64().unwrap();
+    let new_debt = (loaded["settlementReserveBytes"].as_u64().unwrap()
+        - initial["settlementReserveBytes"].as_u64().unwrap()) / 2;
+    assert!(used < BUDGET && used + new_debt > BUDGET, "{loaded}");
+
+    let before = send(json!({"op":"status"}));
+    publish_key_package(&worker_dir, &relay.url, &persist.0, &peer).await;
+    publish_key_package(&worker_dir, &relay.url, &persist.0, &second).await;
+    let before_events = query_relay(&worker_dir, &relay.url, &json!({"limit":64})).len();
+    let (status, error) = raw(&json!({"op":"migrate_prepare","operationId":"pressure-denied",
+        "conversation":{"mode":"group","name":"Denied elective conversation"},"relays":[relay.url]}));
+    assert_eq!(status, 400, "{error}");
+    assert!(error.contains("elective admission capacity"), "{error}");
+    let after = send(json!({"op":"status"}));
+    for field in ["revision", "pubkey", "groups", "historicalOperations"] {
+        assert_eq!(before[field], after[field], "{field}");
+    }
+    assert_eq!(query_relay(&worker_dir, &relay.url, &json!({"limit":64})).len(), before_events);
+
+    let chat_ack = settle("pressure-chat", &chat["messageEventId"], "chat-accepted", "message", "relay_accepted");
+    assert_eq!(send(chat_ack)["phase"], "relay_accepted");
+    let notify = encrypt_token(Platform::Fcm, b"synthetic-reserve-token", &peer.public_key_hex()).unwrap();
+    let trigger = send(json!({"op":"stage_push","operationId":"pressure-chat","encryptedTokenHex":hex::encode(notify),
+        "serverPubkeyHex":peer.public_key_hex()}));
+    let unknown = settle("pressure-chat", &trigger["trigger"]["id"], "push-outcome", "push", "completion_unknown");
+    assert_eq!(send(unknown)["phase"], "unobservable");
+    let update_ack = settle("pressure-update", &update["messageEventId"], "update-accepted", "message", "relay_accepted");
+    let mut full = update_ack.clone();
+    full["fault"] = json!("sqlite_full");
+    let before_full = send(json!({"op":"status"}))["revision"].clone();
+    assert!(raw(&full).1.contains("SQLITE_FULL"));
+    assert_eq!(send(json!({"op":"status"}))["revision"], before_full);
+
+    stop_child(&mut server);
+    server = start_phase2a(&worker_dir, &persist.0, false);
+    guard.0 = server.id();
+    assert_eq!(state()["settlementReserveBytes"], loaded["settlementReserveBytes"]);
+    assert_eq!(send(json!({"op":"publication","operationId":"pressure-update"}))["message"], update["message"]);
+    let update_result = send(update_ack);
+    assert_eq!(update_result["phase"], "relay_accepted");
+    let after_update = state();
+    assert_eq!(after_update["unresolvedJournal"]["used"], 2);
+    let welcome = settle("pressure-welcome", &second_welcome_id, "accepted-welcome-b", "message", "relay_accepted");
+    assert_eq!(send(welcome)["phase"], "relay_accepted");
+    let after_welcome = state();
+    assert_eq!(after_welcome["unresolvedJournal"]["used"], 1);
+    let push = settle("pressure-chat", &trigger["trigger"]["id"], "push-outcome", "push", "relay_accepted");
+    let push_result = send(push);
+    assert_eq!(push_result["phase"], "relay_accepted");
+    let final_state = state();
+    assert_eq!(final_state["unresolvedJournal"]["used"], 0);
+    assert!(final_state["settlementReserveBytes"].as_u64().unwrap() < after_welcome["settlementReserveBytes"].as_u64().unwrap());
+
+    let epoch = peer.epoch(&group_id).unwrap();
+    peer.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
+    peer.settle(&group_id).await.unwrap();
+    assert!(peer.epoch(&group_id).unwrap() > epoch);
+    let incoming = peer.send_chat(&group_id, "peer after reserve pressure").await.unwrap();
+    assert_eq!(send(json!({"op":"ingest","message":incoming}))["chats"][0], "peer after reserve pressure");
+    let snapshot = |phase: &Value| json!({
+        "sqliteBytes":phase["sqliteDatabaseBytes"],"reserveBytes":phase["settlementReserveBytes"],
+        "electiveCapacity":phase["granularAdmissionBytes"],"unresolved":phase["unresolvedJournal"]["used"],
+    });
+    println!("phase2b-multi-obligation {}", json!({
+        "confirmedAdmissionBudgetBytes":BUDGET,"initial":snapshot(&initial),"loaded":snapshot(&loaded),
+        "afterUpdate":snapshot(&after_update),"afterWelcome":snapshot(&after_welcome),"afterPush":snapshot(&final_state),
+        "combinedWrite":update_result["trace"],"pushWrite":push_result["trace"],
+    }));
+    stop_child(&mut server);
+    stop_child(&mut relay.child);
+    std::mem::forget(guard);
     std::mem::forget(relay_guard);
 }
 
