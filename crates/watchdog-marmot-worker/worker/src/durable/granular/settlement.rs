@@ -7,7 +7,7 @@ const CHAT_DELIVERY_WINDOW_MS: u64 = 900_000;
 const MAX_CANDIDATES: usize = 8;
 const MAX_RETIREMENTS: usize = 2;
 
-struct ExpiredChat {
+struct RetirementCandidate {
     slot: usize,
     entry: Entry,
     material: Map<String, Value>,
@@ -36,18 +36,10 @@ pub(super) fn window_elapsed(publication: &PreparedPublication, now: u64) -> boo
     elapsed(publication.started_at_ms, now) && independent_chat(publication)
 }
 
-fn expired(
-    store: &mut Store<'_>,
-    slot: usize,
-    entry: Entry,
-    now: u64,
-) -> Result<Option<ExpiredChat>> {
+fn open_candidate(store: &mut Store<'_>, slot: usize, entry: Entry) -> Result<RetirementCandidate> {
     let material: Map<String, Value> =
         store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
     preparation_schema(&material)?;
-    if material["operation_kind"] != "chat" {
-        return Ok(None);
-    }
     let receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
     let mut fields = receipt.fields.clone();
     if receipt.attempts.is_some() && fields.insert("publications".into(), json!([])).is_some() {
@@ -61,16 +53,20 @@ fn expired(
         outcomes: None,
     };
     let publication = join(&material, &projection)?;
-    if store
-        .cipher
-        .operation_key(&publication.alert_id)
-        .map_err(|_| corrupt())?
-        != entry.key
-        || entry.unresolved_since != Some(publication.started_at_ms)
-    {
+    if store.cipher.operation_key(&publication.alert_id).map_err(|_| corrupt())? != entry.key {
         return Err(corrupt());
     }
-    if !window_elapsed(&publication, now) || store.sql.publication_in_flight(&publication.alert_id) {
+    Ok(RetirementCandidate { slot, entry, material, receipt, publication })
+}
+
+fn expired(store: &mut Store<'_>, slot: usize, entry: Entry, now: u64) -> Result<Option<RetirementCandidate>> {
+    let candidate = open_candidate(store, slot, entry)?;
+    let receipt = &candidate.receipt;
+    let publication = &candidate.publication;
+    if candidate.entry.unresolved_since != Some(publication.started_at_ms) {
+        return Err(corrupt());
+    }
+    if !window_elapsed(publication, now) || store.sql.publication_in_flight(&publication.alert_id) {
         return Ok(None);
     }
     if let Some(tree) = &receipt.attempts {
@@ -95,13 +91,131 @@ fn expired(
             return Err(corrupt());
         }
     }
-    Ok(Some(ExpiredChat {
-        slot,
-        entry,
-        material,
-        receipt,
-        publication,
-    }))
+    Ok(Some(candidate))
+}
+
+/// Preserve the original ordered archive root. The retired fact carries
+/// terminal counters and identity. The authenticated archived attempts retain
+/// exact per-target evidence even when the compact fact omits redundant views.
+fn archive_candidate(
+    store: &mut Store<'_>,
+    history: &mut history::History,
+    work: RetirementCandidate,
+    fact: &OperationTombstone,
+    next: u64,
+    fault: Option<&str>,
+) -> Result<()> {
+    let owner = &work.entry.key;
+    history::check_absent(store, "retired_prepared", owner)?;
+    history::check_absent(store, "retired_receipt", owner)?;
+    let prepared = store.write("retired_prepared", owner, next, &work.material, RECORD_LIMIT)?;
+    let tree = match work.receipt.attempts {
+        Some(tree) => Some(tree),
+        None => {
+            let records = work.receipt.fields.get("publications").and_then(Value::as_array).ok_or_else(corrupt)?;
+            attempts::Attempts::write(store, owner, next, None, &[], records, true)?
+        }
+    };
+    let archive = tree.map(|tree| store.write("retired_receipt", owner, next, &tree, attempts::ARCHIVE_LIMIT)).transpose()?;
+    history.insert_retirement(store, next, fact, archive, Some(prepared))?;
+    if fault == Some("after_index_insert") {
+        return Err("crash_injected:after_index_insert".into());
+    }
+    let deleted = store.sql.exec(
+        "DELETE FROM marmot_granular WHERE generation=? AND name=? AND family IN ('prepared','receipt')",
+        vec![(GENERATION as i64).into(), owner.as_str().into()],
+    ).map_err(|error| error.to_string())?.rows_written();
+    if deleted != 2 {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+pub(super) fn retire_under_pressure(
+    store: &mut Store<'_>,
+    head: &mut Head,
+    row: &Row,
+    project: &str,
+    key: &[u8; 32],
+    next: u64,
+    protected: &str,
+    fault: Option<&str>,
+) -> Result<()> {
+    let limit = head.active.saturating_sub(TARGET).min(MAX_RETIREMENTS);
+    if limit == 0 || head.retirable == 0 {
+        return Ok(());
+    }
+    let mut directory = store.directory(head)?;
+    let mut pages = (0..PAGES).map(|index| store.page(head, index)).collect::<Result<Vec<_>>>()?;
+    let package_slots = [marmot_worker_runtime::KEY_PACKAGE_OPERATION, marmot_worker_runtime::KEY_PACKAGE_RECOVERY]
+        .map(|id| store.cipher.operation_key(id).map_err(|_| corrupt()));
+    let [canonical, recovery] = package_slots;
+    let (canonical, recovery) = (canonical?, recovery?);
+    let mut selected = Vec::new();
+    for identity in &directory.order {
+        if identity == protected || identity == &canonical || identity == &recovery {
+            continue;
+        }
+        let slot = usize::from(*directory.slots.get(identity).ok_or_else(corrupt)?);
+        let entry = pages.get(slot / WIDTH).and_then(|page| page[slot % WIDTH].as_ref())
+            .filter(|entry| &entry.key == identity).ok_or_else(corrupt)?;
+        if entry.unresolved_since.is_some() || entry.welcome_records != 0 {
+            continue;
+        }
+        let work = open_candidate(store, slot, entry.clone())?;
+        let publication = &work.publication;
+        if matches!(publication.operation_kind.as_str(), "welcome" | "key_package")
+            || publication.pending_ref.is_some() || publication.needs_mdk_confirm
+            || store.sql.publication_in_flight(&publication.alert_id)
+        {
+            continue;
+        }
+        let settled = if let Some(tree) = &work.receipt.attempts {
+            let outcomes = work.receipt.outcomes.as_ref().ok_or_else(corrupt)?;
+            outcomes.validate()?;
+            let acceptance = work.receipt.acceptance.as_ref().ok_or_else(corrupt)?;
+            if !tree.is_indexed() || acceptance.has_push != (outcomes.summary.tally.targets > 0) {
+                return Err(corrupt());
+            }
+            outcomes.summary.tally.settled(publication)
+        } else {
+            publication.settled()
+        };
+        if !settled {
+            return Err(corrupt());
+        }
+        selected.push(work);
+        if selected.len() == limit {
+            break;
+        }
+    }
+    if selected.is_empty() {
+        return Ok(());
+    }
+    let mut history = head.adaptive.take().ok_or_else(corrupt)?;
+    let mut changed_pages = std::collections::BTreeSet::new();
+    for work in selected {
+        let slot = work.slot;
+        let owner = work.entry.key.clone();
+        let fact = stamp_tombstone(
+            marmot_worker_runtime::publication_tombstone(&work.publication, project),
+            key, project, &row.account_hex, next, &head.writer,
+        ).map_err(|error| error.to_string())?;
+        archive_candidate(store, &mut history, work, &fact, next, fault)?;
+        directory.slots.remove(&owner).ok_or_else(corrupt)?;
+        directory.order.retain(|key| key != &owner);
+        pages[slot / WIDTH][slot % WIDTH] = None;
+        changed_pages.insert(slot / WIDTH);
+        head.active = head.active.checked_sub(1).ok_or_else(corrupt)?;
+        head.retirable = head.retirable.checked_sub(1).ok_or_else(corrupt)?;
+    }
+    for index in changed_pages {
+        store.write_page(head, index, next, &pages[index])?;
+    }
+    head.directory = store.write("directory", ACCOUNT, next, &directory, DIRECTORY_LIMIT)?;
+    head.retired = history.facts;
+    head.adaptive = Some(history);
+    Ok(())
 }
 
 /// Read the authenticated fixed-size directory and at most eight candidate
@@ -189,35 +303,19 @@ pub(in crate::durable) fn settle_due(
         sql.transaction(|| {
             let mut changed_pages = std::collections::BTreeSet::new();
             for work in selected {
-                let owner = &work.entry.key;
-                history::check_absent(&mut store, "retired_prepared", owner)?;
-                history::check_absent(&mut store, "retired_receipt", owner)?;
-                let prepared = store.write("retired_prepared", owner, next, &work.material, RECORD_LIMIT)?;
-                let tree = match work.receipt.attempts {
-                    Some(tree) => Some(tree),
-                    None => {
-                        let records = work.receipt.fields.get("publications").and_then(Value::as_array).ok_or_else(corrupt)?;
-                        attempts::Attempts::write(&mut store, owner, next, None, &[], records, true)?
-                    }
-                };
-                let archive = tree.map(|tree| store.write("retired_receipt", owner, next, &tree, attempts::ARCHIVE_LIMIT)).transpose()?;
+                let owner = work.entry.key.clone();
+                let slot = work.slot;
                 let mut fact = marmot_worker_runtime::publication_tombstone(&work.publication, project);
                 fact.message_phase = "completion_unknown".into();
                 fact.push_phase = "expired".into();
                 fact.updated_at_ms = fact.updated_at_ms.max(now);
                 let fact = stamp_tombstone(fact, &key, project, &row.account_hex, next, &head.writer)
                     .map_err(|error| error.to_string())?;
-                history.insert_retirement(&mut store, next, &fact, archive, Some(prepared))?;
-                if fault == Some("after_index_insert") {
-                    return Err("crash_injected:after_index_insert".into());
-                }
-                sql.exec("DELETE FROM marmot_granular WHERE generation=? AND name=? AND family IN ('prepared','receipt')",
-                    vec![(GENERATION as i64).into(), owner.as_str().into()]).map_err(|error| error.to_string())?;
-                directory.slots.remove(owner).ok_or_else(corrupt)?;
-                let index = directory.order.iter().position(|key| key == owner).ok_or_else(corrupt)?;
-                directory.order.remove(index);
-                changed_pages.insert(work.slot / WIDTH);
-                pages[work.slot / WIDTH][work.slot % WIDTH] = None;
+                archive_candidate(&mut store, &mut history, work, &fact, next, fault)?;
+                directory.slots.remove(&owner).ok_or_else(corrupt)?;
+                directory.order.retain(|key| key != &owner);
+                changed_pages.insert(slot / WIDTH);
+                pages[slot / WIDTH][slot % WIDTH] = None;
             }
             head.active = head.active.checked_sub(count).ok_or_else(corrupt)?;
             head.unresolved = head.unresolved.checked_sub(count).ok_or_else(corrupt)?;

@@ -3881,6 +3881,85 @@ async fn indexed_attempt_archive_is_anchored_to_the_retired_fact() {
 }
 
 #[tokio::test]
+#[ignore = "qualifies bounded pressure retirement of an indexed receipt"]
+async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
+    let _standalone = choose_standalone_port();
+    let worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    let persist = TestDirectory::new();
+    write_dev_vars(&worker);
+    let mut server = start_phase2a(&worker, &persist.0, false);
+    let mut guard = KillProcess(server.id());
+    let project = "phase2b-history-scale";
+    let peer = OfficialRecipient::generate().unwrap();
+    let package = peer.fresh_key_package().await.unwrap();
+    let post = |command| post_to(project, command);
+    let relay = "ws://127.0.0.1:8556";
+    assert_eq!(post(json!({"op":"onboard","generateTestIdentity":true,"recipient":peer.public_key_hex(),
+        "operationId":"onboard","relays":[relay]}))["ok"], true);
+    let group = post(json!({"op":"create_group","operationId":"welcome","relays":[relay],
+        "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"2d".repeat(32)}]}));
+    let prepare = |id: &str| post(json!({"op":"send","operationId":id,"groupIdHex":group["groupIdHex"],"text":id}));
+    let retiring = prepare("pressure-old");
+    let selected = prepare("pressure-selected");
+    assert_eq!(post(json!({"op":"phase2a_migration","text":"stage"}))["staged"], true);
+    assert_eq!(post(json!({"op":"phase2a_migration","text":"promote"}))["format"], "granular");
+    for step in 0..96 {
+        if post(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true { break; }
+        assert!(step < 95);
+    }
+    assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
+        "segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true
+    }}))["active"], true);
+    for i in 0..256 {
+        let written = post(json!({"op":"phase2a_receipt","operationId":"pressure-old","message":{
+            "eventId":retiring["messageEventId"],"attemptId":format!("attempt-{i:024}"),
+            "role":"message","outcome":"completion_unknown","relay":relay
+        }}));
+        assert_eq!(written["phase"], "completion_unknown");
+    }
+    for i in 0..64 {
+        assert_eq!(prepare(&format!("pressure-filler-{i}"))["messagePhase"], "accepted_pending");
+    }
+    let settle = |id: &str, prepared: &Value, attempt: &str| json!({"op":"phase2a_receipt","operationId":id,"message":{
+        "eventId":prepared["messageEventId"],"role":"message","attemptId":attempt,"relay":relay,"outcome":"relay_accepted"
+    }});
+    let mut settle_old = settle("pressure-old", &retiring, "attempt-000000000000000000000000");
+    settle_old["message"]["outcome"] = json!("rejected");
+    let first = post(settle_old);
+    assert_eq!(first["phase"], "rejected");
+    let previous = post(json!({"op":"status"}))["revision"].clone();
+    let mut pressure = settle("pressure-selected", &selected, "selected-attempt");
+    pressure["fault"] = json!("before_head");
+    let (status, error) = post_raw(standalone_port(), project, &serde_json::to_vec(&pressure).unwrap(), true);
+    assert_eq!(status, 400, "{error}");
+    assert!(error.contains("crash_injected:before_head"), "{error}");
+    assert_eq!(post(json!({"op":"status"}))["revision"], previous);
+    assert_eq!(post(json!({"op":"publication","operationId":"pressure-old"}))["message"], retiring["message"]);
+
+    pressure.as_object_mut().unwrap().remove("fault");
+    let outcome = post(pressure);
+    assert_eq!(outcome["phase"], "relay_accepted");
+    assert_eq!(outcome["trace"]["unrelatedAttemptReads"], 0, "{outcome}");
+    assert_eq!(outcome["trace"]["readsByFamily"].get("attempt_page"), None, "{outcome}");
+    assert_eq!(outcome["trace"]["writesByFamily"]["retired_receipt"], 1, "{outcome}");
+    stop_child(&mut server);
+    server = start_phase2a(&worker, &persist.0, false);
+    guard.0 = server.id();
+    let archive = post(json!({"op":"phase2a_history","text":"qualify_runtime_archive","message":{
+        "operation":"pressure-old"
+    }}));
+    assert_eq!(archive["fact"]["message_event_id"], retiring["messageEventId"]);
+    assert_eq!(archive["archive"]["count"], 256);
+    assert_eq!(archive["archive"]["records"][0]["phase"], "rejected");
+    assert_eq!(post(json!({"op":"phase2a_settlement_evidence","operationId":"pressure-old"}))["message"],
+        retiring["message"]);
+    assert_eq!(post(json!({"op":"publication","operationId":"pressure-selected"}))["message"], selected["message"]);
+    println!("phase2b-pressure-archive {}", outcome["trace"]);
+    stop_child(&mut server);
+    std::mem::forget(guard);
+}
+
+#[tokio::test]
 #[ignore = "qualifies purpose-bound activation on isolated local workerd storage"]
 async fn persistence_activation_is_fenced_and_default_disabled() {
     use std::io::Write as _;
@@ -3894,6 +3973,7 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
     let initialized = post(json!({"op":"onboard","generateTestIdentity":true,"operationId":"activation-fixture",
         "recipient":peer.public_key_hex()}));
     let account = initialized["pubkey"].as_str().unwrap();
+    assert_eq!(post(json!({"op":"key_package"}))["operationId"], "key-package");
     assert_eq!(post(json!({"op":"phase2a_history","text":"qualify_legacy",
         "message":{"bucket":0,"records":40}}))["facts"], 40);
     let revision = post(json!({"op":"status"}))["revision"].as_u64().unwrap();
@@ -3988,33 +4068,41 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
     }
     assert!(ready);
     assert_eq!(history_preflight()["estimatedRemainingStagingBytes"], 0);
-    {
-        stop_child(&mut server);
+    stop_child(&mut server);
+    for case in ["damaged-protocol", "missing-receipt", "damaged-preparation", "orphan-preparation"] {
         let damaged = TestDirectory::new();
         copy_fixture(&persist.0, &damaged.0);
         let script = r#"
 import pathlib, sqlite3, sys
+statements = {
+    'damaged-protocol': "UPDATE marmot_granular SET sealed=zeroblob(length(sealed)) WHERE family='protocol'",
+    'missing-receipt': "DELETE FROM marmot_granular WHERE family='receipt'",
+    'damaged-preparation': "UPDATE marmot_granular SET sealed=zeroblob(length(sealed)) WHERE family='prepared'",
+    'orphan-preparation': "INSERT INTO marmot_granular SELECT generation,family,'fixture-orphan',revision,sealed FROM marmot_granular WHERE family='prepared' LIMIT 1",
+}
 for path in pathlib.Path(sys.argv[1], 'v3', 'do').rglob('*.sqlite'):
     with sqlite3.connect(path) as db:
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='marmot_granular'").fetchone():
-            if db.execute("UPDATE marmot_granular SET sealed=zeroblob(length(sealed)) WHERE family='protocol'").rowcount:
+            if db.execute(statements[sys.argv[2]]).rowcount:
                 break
 else:
-    raise RuntimeError('fixture protocol record missing')
+    raise RuntimeError('fixture storage record missing')
 "#;
-        assert!(Command::new("python3").args(["-c", script, damaged.0.to_str().unwrap()]).status().unwrap().success());
+        assert!(Command::new("python3").args(["-c", script, damaged.0.to_str().unwrap(), case]).status().unwrap().success());
         server = start_phase2a(&worker_dir, &damaged.0, true);
         guard.0 = server.id();
-        assert_eq!(history_preflight()["error"], "integrity_or_storage_rejected");
-        assert_eq!(request(plan("MWGP", "MWG5", 1, next, "promote"), &secret).1["error"], "integrity_or_storage_rejected");
+        assert_eq!(history_preflight()["error"], "integrity_or_storage_rejected", "{case}");
+        let denied = request(plan("MWGP", "MWG5", 1, next, "promote"), &secret);
+        assert_eq!(denied.0, 409, "{case}");
+        assert_eq!(denied.1["error"], "integrity_or_storage_rejected", "{case}");
         let (status, projection) = phase2a_https(json!({"op":"readiness"}));
         assert_eq!(status, 200);
         assert_eq!(projection["storageCapacity"]["committedRevision"], next);
-        assert_ne!(projection["storageFormat"], "granular_publications_v5_outcomes");
+        assert_eq!(projection["storageFormat"], "granular_publications_v1");
         stop_child(&mut server);
-        server = start_phase2a(&worker_dir, &persist.0, true);
-        guard.0 = server.id();
     }
+    server = start_phase2a(&worker_dir, &persist.0, true);
+    guard.0 = server.id();
     assert_eq!(request(plan("MWGP", "MWG5", 1, next, "promote"), &secret).1["active"], true);
     let verified = phase2a_https(json!({"op":"readiness"}));
     assert_eq!(verified.0, 200);
@@ -4239,6 +4327,43 @@ async fn ambiguous_terminal_d1_delivery_releases_only_safe_do_debt() {
         assert_eq!(outcome["messageEventId"], event);
         assert_eq!(query_relay(&worker, &delayed.url, &json!({"ids":[event]})).len(), 1);
         stop_child(&mut delayed.child);
+    }
+    {
+        let prepared = post(json!({"op":"send","operationId":"abandoned-relay","groupIdHex":group,"text":"fixture"}));
+        let event = prepared["messageEventId"].as_str().unwrap();
+        let mut delayed = start_relay_with(&worker, Some("audit-late-accept"));
+        let delayed_guard = KillProcess(delayed.child.id());
+        let relay_url = delayed.url.clone();
+        let publish = std::thread::spawn(move || {
+            let body = json!({"op":"reconcile","operationId":"abandoned-relay","publish":true,"relays":[relay_url]});
+            post_raw(standalone_port(), project, &serde_json::to_vec(&body).unwrap(), true)
+        });
+        let started = Instant::now();
+        while relay_stats(&delayed.http)["attempts"][event].is_null() {
+            assert!(started.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(10));
+        }
+        stop_child(&mut server);
+        let interrupted = publish.join().unwrap();
+        assert_ne!(interrupted.0, 200, "{interrupted:?}");
+        server = start_phase2a(&worker, &persist.0, false);
+        guard.0 = server.id();
+        let prev = post(json!({"op":"inspect_operation","operationId":"abandoned-relay"}));
+        assert_eq!(prev["messageEventId"], event);
+        assert_ne!(prev["messagePhase"], "relay_accepted");
+        let later = prepared["startedAtMs"].as_u64().unwrap() + 910000;
+        let settled = post(json!({"op":"phase2a_settle_due","message":{"nowMs":later}}));
+        assert_eq!(settled["settled"], 1, "{settled}");
+        let archived = post(json!({"op":"phase2a_settlement_evidence","operationId":"abandoned-relay"}));
+        assert_eq!(archived["message"], prepared["message"]);
+        assert_eq!(archived["messagePhase"], "completion_unknown");
+        assert_eq!(relay_stats(&delayed.http)["attempts"][event], 1);
+        let replay = post(json!({"op":"reconcile","operationId":"abandoned-relay","publish":true,
+            "relays":[delayed.url]}));
+        assert_eq!(replay["retired"], true);
+        assert_eq!(relay_stats(&delayed.http)["attempts"][event], 1);
+        stop_child(&mut delayed.child);
+        std::mem::forget(delayed_guard);
     }
     stop_child(&mut server);
     stop_child(&mut relay.child);

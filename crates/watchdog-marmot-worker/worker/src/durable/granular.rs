@@ -944,7 +944,22 @@ impl Store<'_> {
         if order.len() != head.active || !directory.slots.keys().all(|key| order.contains(key)) {
             return Err(corrupt());
         }
+        // A bounded scan of the live record families rejects orphaned rows
+        // without walking the carried retirement archive or any index tree.
+        for family in ["prepared", "receipt"] {
+            let count = self.sql.exec(
+                "SELECT COUNT(*) FROM (
+                    SELECT 1 FROM marmot_granular WHERE generation=? AND family=? LIMIT ?
+                )",
+                vec![(GENERATION as i64).into(), family.into(), ((ACTIVE + 1) as i64).into()],
+            ).map_err(|error| error.to_string())?.raw().next().transpose()
+                .map_err(|error| error.to_string())?.ok_or_else(corrupt)?;
+            if sql_i64(count.first().ok_or_else(corrupt)?)? != head.active as i64 {
+                return Err(corrupt());
+            }
+        }
         let mut active = 0;
+        let mut unresolved = 0;
         for index in 0..PAGES {
             for (offset, cell) in self.page(head, index)?.iter().enumerate() {
                 let Some(entry) = cell else { continue };
@@ -960,12 +975,18 @@ impl Store<'_> {
                 {
                     return Err(corrupt());
                 }
+                let mut computed = entry.clone();
+                computed.set_summary(&publication)?;
+                if computed.logical_bytes != entry.logical_bytes || computed.welcome_records != entry.welcome_records {
+                    return Err(corrupt());
+                }
+                unresolved += usize::from(computed.unresolved_since.is_some());
                 let records = receipt.fields.get("publications").and_then(Value::as_array).ok_or_else(corrupt)?;
                 attempts::validate_inline_migration(records)?;
                 outcomes::validate_inline_migration(records)?;
             }
         }
-        if active != head.active {
+        if active != head.active || unresolved != head.unresolved {
             return Err(corrupt());
         }
         Ok(())

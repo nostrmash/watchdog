@@ -361,7 +361,7 @@ impl<'a> ScopedAccount<'a> {
         let entry = page[slot % WIDTH].clone().ok_or_else(corrupt)?;
         let was_unresolved = entry.unresolved_since.is_some();
         let was_retirable = !was_unresolved && entry.welcome_records == 0;
-        if self.head.active > TARGET && self.head.retirable > usize::from(was_retirable) {
+        if !self.head.indexed_outcomes && self.head.active > TARGET && self.head.retirable > usize::from(was_retirable) {
             return Ok(None);
         }
         self.store.attempt_owner = Some(entry.key.clone());
@@ -540,7 +540,14 @@ impl<'a> ScopedAccount<'a> {
                 return Err("crash_injected:before_index_insert".into());
             }
             if let Some(edit) = edit {
+                let protected = edit.entry.key.clone();
                 edit.persist(&mut self.store, &mut self.head, next, fault)?;
+                if self.head.indexed_outcomes {
+                    settlement::retire_under_pressure(
+                        &mut self.store, &mut self.head, self.row, self.project, &self.key,
+                        next, &protected, fault,
+                    )?;
+                }
             }
             let floors = if let Some((sealed, readiness, floors)) = update {
                 self.head.protocol = self.store.write_raw("protocol", ACCOUNT, next, sealed)?;
@@ -1132,7 +1139,7 @@ impl ScopedAccount<'_> {
         confirm: bool,
         fault: Option<&str>,
     ) -> Result<Option<(AttemptMutationResult, Trace)>> {
-        if self.head.active > TARGET && self.head.retirable > usize::from(edit.was_retirable) {
+        if !self.head.indexed_outcomes && self.head.active > TARGET && self.head.retirable > usize::from(edit.was_retirable) {
             return Ok(None);
         }
         let needs_readiness = matches!(

@@ -705,6 +705,7 @@ jobs:
             --skip key_package_maintenance_republishes_exact_event_after_pressure \
             --skip outcome_format_preserves_multiple_settlements_under_admission_pressure \
             --skip indexed_attempt_archive_is_anchored_to_the_retired_fact \
+            --skip journal_pressure_transfers_attempt_archive_without_hydrating_it \
             --skip persistence_activation_is_fenced_and_default_disabled \
             --skip alternate_admission_routes_cannot_bypass_settlement_reserve --show-output
 
@@ -753,6 +754,7 @@ jobs:
           qualify key_package_maintenance_republishes_exact_event_after_pressure
           qualify granular_admission_leaves_a_live_slot_for_key_package_maintenance
           qualify indexed_attempt_archive_is_anchored_to_the_retired_fact
+          qualify journal_pressure_transfers_attempt_archive_without_hydrating_it
           MARMOT_INTEROP_OVERSIZED_LEGACY_RECEIPT=1 qualify long_lived_attempts_settle_without_a_single_receipt_blob
           qualify persistence_activation_is_fenced_and_default_disabled
           qualify alternate_admission_routes_cannot_bypass_settlement_reserve
