@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use serde_json::json;
 use watchdog_core::clock::ManualClock;
 use watchdog_core::settings::load_settings;
-use watchdog_engine::{handle, ApiRequest, DeliveryOutcome, Engine, Notifier};
+use watchdog_engine::{handle, ApiRequest, ApiResponse, DeliveryOutcome, Engine, Notifier};
 use watchdog_store::{OutboxRow, SqliteStore};
 
 const NOW: i64 = 1_700_000_000_000;
@@ -32,8 +32,114 @@ fn get(key: &str) -> String {
     match key {
         "OPERATOR_TOKEN" => OPERATOR.into(),
         "STATUS_READ_TOKEN" => "reader-token-for-dashboard-evidence".into(),
+        "ENABLE_SFS_ALBY" | "ENABLE_SFS_BTCPAY" => "true".into(),
         _ => String::new(),
     }
+}
+
+#[tokio::test]
+async fn the_dashboard_compares_installed_versions_with_fresh_releases() {
+    let dir = std::env::temp_dir().join(format!("watchdog-versions-{}", uuid::Uuid::new_v4()));
+    let file = dir.join("test.sqlite");
+    let store = SqliteStore::open(&file).unwrap();
+    let sql = Connection::open(&file).unwrap();
+    sql.execute_batch(
+        "INSERT INTO monitor_state (monitor_id, project_id, status, observed_version, updated_at)
+         VALUES ('sfs-btcpay', 'smartflowsocial', 'healthy', '2.4.2', 0),
+                ('sfs-alby-hub', 'smartflowsocial', 'healthy', '1.2.0', 0);
+         INSERT INTO observed_versions (
+             monitor_id, installed_version, latest_version, latest_url, security_status, updated_at
+         ) VALUES
+             ('sfs-btcpay', '2.4.1', 'v2.5.0',
+              'https://github.com/btcpayserver/btcpayserver/releases/tag/v2.5.0', 'unknown', 0),
+             ('sfs-alby-hub', '1.2.0', 'v1.3.0', NULL, 'unknown', 0);",
+    )
+    .unwrap();
+    sql.execute(
+        "INSERT INTO vendor_checks (
+            monitor_id, vendor, releases_checked_at, releases_stale, releases_state, coverage, updated_at
+         ) VALUES
+            ('sfs-btcpay', 'btcpayserver/btcpayserver', ?1, 0, 'fresh', 'partial', ?1),
+            ('sfs-alby-hub', 'getAlby/hub', ?1, 1, 'cached', 'partial', ?1)",
+        [NOW - 60_000],
+    )
+    .unwrap();
+    let request = |now| {
+        let store = &store;
+        async move {
+            handle(
+                &Engine {
+                    store,
+                    settings: &load_settings(get),
+                    get: &get,
+                    notifier: &Quiet,
+                    clock: &ManualClock::new(now),
+                },
+                ApiRequest::MonitorsOverview {
+                    authorization: Some("Bearer reader-token-for-dashboard-evidence".into()),
+                    query: String::new(),
+                },
+                now,
+            )
+            .await
+        }
+    };
+    let response = request(NOW).await;
+    assert_eq!(response.status, 200);
+    let versions = |response: ApiResponse| {
+        response.body["monitors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["id"].as_str().unwrap().to_string(),
+                    row["version"].clone(),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let first = versions(response);
+    assert_eq!(first["sfs-web"], json!(null));
+    assert_eq!(
+        first["sfs-btcpay"],
+        json!({
+            "installed": "2.4.2",
+            "latest": "v2.5.0",
+            "releaseUrl": "https://github.com/btcpayserver/btcpayserver/releases/tag/v2.5.0",
+            "releaseStale": false,
+            "updateAvailable": true,
+        })
+    );
+    assert_eq!(first["sfs-alby-hub"]["installed"], "1.2.0");
+    assert_eq!(first["sfs-alby-hub"]["latest"], "v1.3.0");
+    assert_eq!(first["sfs-alby-hub"]["releaseStale"], true);
+    assert!(first["sfs-alby-hub"]["updateAvailable"].is_null());
+
+    sql.execute(
+        "UPDATE monitor_state SET observed_version = '2.5.0' WHERE monitor_id = 'sfs-btcpay'",
+        [],
+    )
+    .unwrap();
+    let upgraded = versions(request(NOW).await);
+    assert_eq!(upgraded["sfs-btcpay"]["updateAvailable"], false);
+    let expired = versions(request(NOW + 2 * 3_600_000).await);
+    assert_eq!(expired["sfs-btcpay"]["releaseStale"], true);
+    assert!(expired["sfs-btcpay"]["updateAvailable"].is_null());
+
+    sql.execute(
+        "DELETE FROM monitor_state WHERE monitor_id = 'sfs-btcpay'",
+        [],
+    )
+    .unwrap();
+    let unobserved = versions(request(NOW).await);
+    assert!(unobserved["sfs-btcpay"]["installed"].is_null());
+    assert_eq!(unobserved["sfs-btcpay"]["latest"], "v2.5.0");
+    assert!(unobserved["sfs-btcpay"]["updateAvailable"].is_null());
+
+    drop(sql);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn insert(sql: &Connection) {

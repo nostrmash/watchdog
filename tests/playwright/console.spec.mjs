@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import {
+  FIXTURE_TOKEN,
   THEMES,
   fixtureState,
   openSigned,
@@ -162,6 +163,52 @@ test("loading state is announced before evidence arrives", async ({ page, reques
   await expect(page.getByText("Loading dashboard…")).toBeVisible();
   await pending;
   await expect(page.locator("#section-heading")).toHaveText("Overview");
+});
+
+test("service versions and updates are visible from Overview and Monitors", async ({
+  page,
+  request,
+}) => {
+  await openSigned(page, request, { fixture: "service-versions" });
+  const update = page.locator('[data-key="attention:update:sfs-btcpay"]');
+  await expect(update).toContainText("Update available");
+  await expect(update).toContainText("Installed 2.4.2 · Latest stable v2.5.0");
+  await expect(page.locator('[data-key="attention:update:sfs-alby-hub"]')).toHaveCount(0);
+  await update.click();
+
+  const btcpay = page.locator('[data-key="row:sfs-btcpay"]');
+  await expect(btcpay).toContainText("Installed 2.4.2");
+  await expect(btcpay).toContainText("Update available");
+  const alby = page.locator('[data-key="row:sfs-alby-hub"]');
+  await expect(alby).toContainText("Installed 1.2.0");
+  await expect(alby).toContainText("Up to date");
+  const release = page
+    .locator('[data-key="detail:sfs-btcpay"]')
+    .getByRole("link", { name: "v2.5.0" });
+  await expect(release).toHaveAttribute(
+    "href",
+    "https://github.com/btcpayserver/btcpayserver/releases/tag/v2.5.0",
+  );
+});
+
+test.describe("touch sign-in", () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
+
+  test("the token field is readable at the default mobile zoom", async ({ page, request }) => {
+    await setFixture(request, "healthy");
+    await preparePage(page, { theme: "dark", signedIn: false });
+    await page.goto("/dashboard");
+
+    const token = page.getByLabel("Operator token or read token");
+    await expect(token).toHaveCSS("font-size", "16px");
+    await token.tap();
+    await expect(token).toBeFocused();
+    await token.fill(FIXTURE_TOKEN);
+    await page.getByRole("button", { name: "Sign in" }).tap();
+
+    await expect(page.locator("#section-heading")).toHaveText("Overview");
+    expect(await page.evaluate(() => window.visualViewport?.scale)).toBe(1);
+  });
 });
 
 test("compact mobile navigation", async ({ page, request }) => {

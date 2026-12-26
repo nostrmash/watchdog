@@ -245,6 +245,14 @@ export function coverageStatus(monitor: Monitor) {
   );
 }
 
+function updateStatus(version: NonNullable<Monitor["version"]>) {
+  if (ev("overview") !== "current")
+    return status("", "Update status unknown", "Dashboard data is stale");
+  if (version.updateAvailable === true) return status("warn", "Update available");
+  if (version.updateAvailable === false) return status("ok", "Up to date");
+  return status("", version.releaseStale ? "Release data is stale" : "Update status unknown");
+}
+
 export function recordedPercent(ratio: unknown, days: unknown) {
   const coverage = L.uptimeCoverage(days);
   if (!coverage.partial) return percent(ratio);
@@ -471,6 +479,7 @@ export function historyView(monitor: Monitor, now: number) {
 
 export function detailView(monitor: Monitor, now: number) {
   const coverage = monitor.security ? L.coverageOf(monitor.security) : null;
+  const version = monitor.version;
   return (
     <div className="detail-panel">
       <dl className="facts span">
@@ -490,6 +499,24 @@ export function detailView(monitor: Monitor, now: number) {
             <span className="muted">No vendor feed is monitored</span>
           ),
         )}
+        {version ? (
+          <>
+            {fact("Installed version", version.installed ?? "Unknown")}
+            {fact(
+              version.latest && (version.releaseStale || ev("overview") !== "current")
+                ? "Last known stable release"
+                : "Latest stable release",
+              version.releaseUrl ? (
+                <a href={version.releaseUrl} target="_blank" rel="noreferrer">
+                  {version.latest}
+                </a>
+              ) : (
+                (version.latest ?? "Unknown")
+              ),
+            )}
+            {fact("Update status", updateStatus(version))}
+          </>
+        ) : null}
         {fact(
           "Check",
           kindLabel(monitor.kind) + " every " + duration((monitor.intervalSeconds || 60) * 1000),
@@ -514,6 +541,7 @@ export function monitorRows(monitor: Monitor, now: number) {
   const uptime = daily.uptime || {};
   const open = Boolean(state.expanded[monitor.id]);
   const trouble = monitor.errorClass && monitor.status !== "healthy" ? monitor.errorClass : "";
+  const version = monitor.version;
   const rows = [
     <tr key={"row:" + monitor.id} className={open ? "open" : ""} data-key={"row:" + monitor.id}>
       {tableCells(MONITOR_COLUMNS, [
@@ -536,6 +564,13 @@ export function monitorRows(monitor: Monitor, now: number) {
                 ? " \u00b7 maintenance until " + clock(monitor.maintenance.endsAt)
                 : "")}
           </span>,
+          version ? (
+            <span className="sub">
+              {version.installed ? "Installed " + version.installed : "Installed version unknown"}
+              {" · "}
+              {updateStatus(version)}
+            </span>
+          ) : null,
           trouble ? <span className="sub bad mono">{trouble}</span> : null,
         ],
         availabilityStatus(monitor),

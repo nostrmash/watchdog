@@ -3,7 +3,7 @@
 use rusqlite::{params, OptionalExtension};
 use watchdog_core::status::VendorView;
 
-use crate::model::{CommitOutcome, StoreError, UpstreamRow, VersionRow};
+use crate::model::{CommitOutcome, MonitorVersion, StoreError, UpstreamRow, VersionRow};
 use crate::request::VendorCommit;
 use crate::sql;
 
@@ -20,6 +20,25 @@ impl SqliteStore {
             .optional()
             .map(|value| value.flatten())
             .map_err(StoreError::from)
+    }
+
+    pub fn monitor_versions(&self) -> Result<Vec<MonitorVersion>, StoreError> {
+        let rows = self
+            .lock()?
+            .prepare(sql::vendor::MONITOR_VERSIONS)?
+            .query_map([], |row| {
+                Ok(MonitorVersion {
+                    monitor_id: row.get(0)?,
+                    installed: row.get(1)?,
+                    latest: row.get(2)?,
+                    latest_url: row.get(3)?,
+                    vendor: row.get(4)?,
+                    releases_checked_at: row.get(5)?,
+                    releases_stale: row.get::<_, Option<i64>>(6)? != Some(0),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn read_version(&self, monitor_id: &str) -> Result<Option<VersionRow>, StoreError> {

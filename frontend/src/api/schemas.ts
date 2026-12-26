@@ -82,6 +82,16 @@ export const projectSchema = z
   })
   .passthrough();
 
+const monitorVersionSchema = z.object({
+  installed: z.string().nullable(),
+  latest: z.string().nullable(),
+  releaseUrl: z.url({ protocol: /^https$/, hostname: /^(www\.)?github\.com$/ }).nullable(),
+  releaseStale: z.boolean(),
+  updateAvailable: z.boolean().nullable(),
+});
+
+export type MonitorVersion = z.infer<typeof monitorVersionSchema>;
+
 export const monitorSchema = z
   .object({
     id,
@@ -114,6 +124,7 @@ export const monitorSchema = z
     consecutiveFailures: optionalCount,
     errorClass: z.string().nullable().optional(),
     security: securitySchema.nullable().optional(),
+    version: monitorVersionSchema.optional(),
     uptime: z.record(z.string(), z.number().finite().min(0).max(1).nullable()).optional(),
     dailyUptime: z.array(z.number().finite().min(0).max(1).nullable()).optional(),
     heartbeat: z

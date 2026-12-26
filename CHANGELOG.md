@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.5.1 - 2026-12-23
+
+- Prevent mobile Safari from zooming into the operator token field during sign-in.
+
+## 0.5.0 - 2026-12-23
+
+- The operator dashboard shows the installed version and latest stable release for BTCPay Server and Alby Hub. Available updates appear in Overview, and Monitors marks stale release data.
 - GitHub conditional vendor reads now treat a 304 response with an empty body as fresh coverage. The Worker HTTP client previously failed those reads because workers-rs maps a null Fetch body to an unreadable stream. After a token miss, an anonymous rate limit is reported as `rate_limited` and the last valid cache is kept without holding the token feed.
 - Catalog credentials now seal with a fresh platform nonce instead of a nonce derived from the credential id and secret. Existing sealed rows remain readable because opening still uses the stored nonce and the same `CATALOG_SEAL_KEY`. Synthetic fixtures generated from the revision immediately before the digest 0.11 upgrade confirm that old catalog, snapshot, hash, MAC, HKDF and push records still open.
 - Operator contract tests now require complete vendor coverage to keep fresh advisory and release feeds, and they record that a healthy or down service check can coexist with unavailable coverage.
@@ -29,10 +36,6 @@
 - Failed or stale refreshes mark Checks, infrastructure, and security coverage as stale instead of leaving a green all-clear. The incident timeline uses readable labels and lists each span. Notification rows show project, a real outcome, and expandable details. Missing history is labeled as no history rather than a recorded-day count.
 - The 90-day uptime strip stays segmented and visible in a narrow table cell. Notification outcomes use the same relay-acceptance wording as the rest of the delivery table.
 - A configured GitHub token is retried once when a vendor read returns no document. If that retry still returns no document, the public release or advisory list is read once unless the anonymous quota is blocked. A token rate limit is not retried anonymously, and an anonymous rate limit is not stored on the feed.
-
-## 0.5.0 - 2026-12-17
-
-Built from `main` through merge #143 (`ce5bbc61b36e56fab3fd7fc5da0f0e2fff69d2ba`). Publish the tag and images only after the gates in `docs/operational-acceptance-checklist.md` pass on the verified production upload SHA.
 
 - Report `0.5.0` from the product workspace.
 - `scripts/operational-acceptance.sh` bundles the local automatable v0.5.0 gate scripts; set `OPERATIONAL_ACCEPTANCE_HOSTED=1` to include `tests/runtime/hosted-lifecycle.sh`.

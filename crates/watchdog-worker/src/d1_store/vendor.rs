@@ -3,7 +3,9 @@
 use serde_json::Value;
 use watchdog_core::status::VendorView;
 use watchdog_store::sql;
-use watchdog_store::{CommitOutcome, StoreError, UpstreamRow, VendorCommit, VersionRow};
+use watchdog_store::{
+    CommitOutcome, MonitorVersion, StoreError, UpstreamRow, VendorCommit, VersionRow,
+};
 
 use super::{as_i64, as_opt_i64, as_text, number, optional_number, optional_text, text, D1Store};
 
@@ -16,6 +18,23 @@ impl D1Store<'_> {
             .first(sql::monitor::INSTALLED_VERSION, &[text(monitor_id)])
             .await?
             .and_then(|row| row["observed_version"].as_str().map(str::to_string)))
+    }
+
+    pub(crate) async fn monitor_versions(&self) -> Result<Vec<MonitorVersion>, StoreError> {
+        Ok(self
+            .all(sql::vendor::MONITOR_VERSIONS, &[])
+            .await?
+            .into_iter()
+            .map(|row| MonitorVersion {
+                monitor_id: as_text(&row["monitor_id"]),
+                installed: row["observed_version"].as_str().map(str::to_string),
+                latest: row["latest_version"].as_str().map(str::to_string),
+                latest_url: row["latest_url"].as_str().map(str::to_string),
+                vendor: row["vendor"].as_str().map(str::to_string),
+                releases_checked_at: as_opt_i64(&row["releases_checked_at"]),
+                releases_stale: as_opt_i64(&row["releases_stale"]) != Some(0),
+            })
+            .collect())
     }
 
     pub(crate) async fn read_version(

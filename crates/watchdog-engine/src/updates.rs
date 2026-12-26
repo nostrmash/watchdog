@@ -502,12 +502,17 @@ async fn check_vendor<S: OperationalStore, H: HttpClient, C: Clock>(
     if status != SecurityStatus::Affected {
         reminded = None;
     }
-    let latest_kept = latest
-        .map(|item| item.tag.clone())
-        .or_else(|| previous.as_ref().and_then(|row| row.latest.clone()));
-    let latest_url = latest
-        .map(|item| item.url.clone())
-        .or_else(|| previous.as_ref().and_then(|row| row.latest_url.clone()));
+    let (latest_kept, latest_url) = if release_fresh {
+        (
+            latest.map(|item| item.tag.clone()),
+            latest.map(|item| item.url.clone()),
+        )
+    } else {
+        (
+            previous.as_ref().and_then(|row| row.latest.clone()),
+            previous.as_ref().and_then(|row| row.latest_url.clone()),
+        )
+    };
     let version_generation = previous.as_ref().map(|row| row.generation).unwrap_or(0);
     let version = VersionRow {
         installed: installed.clone(),
@@ -657,7 +662,7 @@ fn source_failures(state: &str, rate_limited: bool, previous: i64) -> i64 {
     }
 }
 
-const FEED_FRESH_MS: i64 = 2 * 3_600_000;
+pub(crate) const FEED_FRESH_MS: i64 = 2 * 3_600_000;
 
 async fn vendor_stalest_feed_at<S: OperationalStore>(
     store: &S,
@@ -2446,6 +2451,7 @@ mod tests {
 
         struct FeedResponses {
             release: u16,
+            empty_release: bool,
             advisory: u16,
             requests: RefCell<Vec<ProbeRequest>>,
         }
@@ -2456,6 +2462,8 @@ mod tests {
                         self.advisory,
                         r#"[{"ghsa_id":"GHSA-fixture","html_url":"https://github.com/advisories/GHSA-fixture","vulnerabilities":[{"vulnerable_version_range":"< 2.0.0"}]}]"#,
                     )
+                } else if self.empty_release {
+                    (self.release, "[]")
                 } else {
                     (
                         self.release,
@@ -2518,9 +2526,12 @@ mod tests {
             (103000, 304, 304, 2, "complete", "affected"),
             (111000, 304, 304, 2, "complete", "affected"),
             (112000, 304, 304, 2, "complete", "affected"),
+            (113000, 200, 304, 2, "complete", "affected"),
         ] {
+            let empty_release = now == 113000;
             let http = FeedResponses {
                 release,
+                empty_release,
                 advisory,
                 requests: RefCell::default(),
             };
@@ -2547,7 +2558,10 @@ mod tests {
             assert_eq!(outcome.coverage, coverage, "at {now}");
             let version = outcome.version.as_ref().unwrap();
             assert_eq!(version.security_status, security, "at {now}");
-            assert_eq!(version.latest.as_deref(), Some("v2.0.0"));
+            assert_eq!(
+                version.latest.as_deref(),
+                (!empty_release).then_some("v2.0.0")
+            );
             assert_eq!(
                 outcome
                     .alerts

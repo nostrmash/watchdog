@@ -9,14 +9,18 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 use watchdog_core::catalog::{monitors, projects};
 use watchdog_core::crypto::{operator_authorized, sha256_base64};
-use watchdog_core::domain::{MonitorDefinition, MonitorStatus};
+use watchdog_core::domain::{MonitorDefinition, MonitorStatus, VendorId};
+use watchdog_core::redact::safe_version;
+use watchdog_core::security_feed::official_github_url;
+use watchdog_core::semver::update_available;
 use watchdog_core::settings::Settings;
 use watchdog_store::sql::history::day_of;
-use watchdog_store::{CheckTotals, DayTotals, MonitorGauge, OperationalStore};
+use watchdog_store::{CheckTotals, DayTotals, MonitorGauge, MonitorVersion, OperationalStore};
 
 use crate::history_api::{query_number, rounded_uptime, DAY_MS};
 use crate::http_api::{authorize, json_response, ApiResponse};
 use crate::maintenance_api::{window_json, MAX_LIVE_WINDOWS};
+use crate::updates::FEED_FRESH_MS;
 
 const STYLE: &str = include_str!("ui/app.css");
 const CORE: &str = concat!(
@@ -362,6 +366,38 @@ fn scheduler_json(
     })
 }
 
+fn version_json(row: Option<&MonitorVersion>, vendor: VendorId, now: i64) -> Value {
+    let installed = safe_version(row.and_then(|row| row.installed.as_deref()));
+    let release = row.filter(|row| row.vendor.as_deref().is_none_or(|id| id == vendor.as_str()));
+    let latest = safe_version(release.and_then(|row| row.latest.as_deref()));
+    let release_url = latest.as_ref().and_then(|_| {
+        release
+            .and_then(|row| row.latest_url.as_deref())
+            .and_then(official_github_url)
+    });
+    let current = release.is_some_and(|row| {
+        !row.releases_stale
+            && row
+                .releases_checked_at
+                .is_some_and(|at| now.saturating_sub(at) <= FEED_FRESH_MS)
+    });
+    let update = if current {
+        installed
+            .as_deref()
+            .zip(latest.as_deref())
+            .and_then(|(installed, latest)| update_available(installed, latest))
+    } else {
+        None
+    };
+    json!({
+        "installed": installed,
+        "latest": latest,
+        "releaseUrl": release_url,
+        "releaseStale": latest.is_some() && !current,
+        "updateAvailable": update,
+    })
+}
+
 /// Every monitor of the catalog with its stored state. `?days=90` adds the
 /// daily uptime, which costs one more read of up to ninety rows a monitor.
 pub(crate) async fn overview<S: OperationalStore>(
@@ -380,11 +416,12 @@ pub(crate) async fn overview<S: OperationalStore>(
         Ok(Some(DAILY_DAYS)) => true,
         _ => return json_response(400, json!({"error": "invalid_query"})),
     };
-    let (Ok(gauges), Ok(windows), Ok(scheduler), Ok(fence)) = (
+    let (Ok(gauges), Ok(windows), Ok(scheduler), Ok(fence), Ok(versions)) = (
         store.monitor_gauges().await,
         store.list_maintenance(now, MAX_LIVE_WINDOWS).await,
         store.scheduler_report().await,
         store.catalog_fence().await,
+        store.monitor_versions().await,
     ) else {
         return json_response(503, json!({"error": "monitors_unavailable"}));
     };
@@ -406,14 +443,15 @@ pub(crate) async fn overview<S: OperationalStore>(
     } else {
         None
     };
+    let definitions = monitors();
     let mut vendors = Vec::new();
-    for monitor in monitors() {
+    for monitor in &definitions {
         match store.read_vendor(monitor.id.as_ref()).await {
             Ok(row) => vendors.push(row),
             Err(_) => return json_response(503, json!({"error": "monitors_unavailable"})),
         }
     }
-    let monitors: Vec<Value> = monitors()
+    let monitors: Vec<Value> = definitions
         .iter()
         .map(|monitor| {
             let enabled = get(&monitor.enable_var) == "true";
@@ -462,6 +500,10 @@ pub(crate) async fn overview<S: OperationalStore>(
                     }))
                 }),
             });
+            if let Some(vendor) = monitor.version_vendor {
+                let version = versions.iter().find(|row| row.monitor_id == monitor.id);
+                value["version"] = version_json(version, vendor, now);
+            }
             if let Some(daily) = &daily {
                 value["uptime"] = daily.windows(&monitor.id);
                 value["dailyUptime"] = json!(daily.uptime_by_day(&monitor.id));
