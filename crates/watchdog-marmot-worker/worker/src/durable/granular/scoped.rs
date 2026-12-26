@@ -6,7 +6,7 @@ use super::*;
 use marmot_worker_runtime::{
     apply_message_receipt, apply_network_attempt, apply_trigger_receipt, set_push_outcome,
     stage_message_receipt, stage_network_attempt, stage_trigger_receipt, welcome_event_ids,
-    AttemptIdentity, AttemptStart, PublicationRecord,
+    AttemptIdentity, AttemptStart, PublicationRecord, KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY,
 };
 
 pub(in crate::durable) struct ScopedAccount<'a> {
@@ -390,11 +390,12 @@ impl<'a> ScopedAccount<'a> {
         {
             return Err(corrupt());
         }
-        let key_package = self
-            .store
-            .cipher
-            .operation_key("key-package")
-            .map_err(|_| corrupt())?;
+        let package_identities = [KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY].map(|id|
+            self.store.cipher.operation_key(id).map_err(|_| corrupt())
+        );
+        let [canonical, recovery] = package_identities;
+        let package_keys = [canonical?, recovery?];
+        let mut saw_key_package = false;
         let mut summary = commands::ReadinessPublications::default();
         let mut seen = std::collections::BTreeSet::new();
         for key in directory.order {
@@ -407,14 +408,16 @@ impl<'a> ScopedAccount<'a> {
                 .and_then(|page| page[slot % WIDTH].as_ref())
                 .filter(|entry| entry.key == key)
                 .ok_or_else(corrupt)?;
-            if key != key_package && entry.welcome_records == 0 {
+            let is_key_package = package_keys.contains(&key);
+            if is_key_package && std::mem::replace(&mut saw_key_package, true) { return Err(corrupt()); }
+            if !is_key_package && entry.welcome_records == 0 {
                 continue;
             }
             let accepted = match change.filter(|change| change.entry.key == key) {
                 Some(change) => change.current.message_phase == "relay_accepted",
                 None => self.entry_phase(entry)?,
             };
-            if key == key_package {
+            if is_key_package {
                 summary.key_package_ready = accepted;
             }
             if entry.welcome_records > 0 {
@@ -760,6 +763,11 @@ pub(in crate::durable) async fn mutate_attempt(
         }
     };
     let mut current = join(&material, &receipt)?;
+    if account.head.indexed_outcomes && !push && matches!(action, AttemptMutation::Start)
+        && settlement::window_elapsed(&current, marmot_worker_runtime::clock::unix_ms())
+    {
+        return Err("publication delivery window elapsed".into());
+    }
     let len = u32::try_from(prior.len()).map_err(|_| corrupt())?;
     let mut push_outcomes = if account.head.indexed_outcomes {
         Some(PointOutcomes::open(

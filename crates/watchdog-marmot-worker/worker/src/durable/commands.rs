@@ -87,14 +87,14 @@ fn op_onboard(session: &Session, project: &str, allow_loopback: bool, command: &
 
 /// Returns the stored key package event for publication.
 async fn op_key_package(session: &Session) -> std::result::Result<Value, String> {
-    let event = session
-        .ensure_key_package_event()
+    let (operation, event) = session
+        .ensure_key_package_publication()
         .await
         .map_err(|error| error.to_string())?;
     let bytes_hex = Session::encoded_package_hex(&event).map_err(|error| error.to_string())?;
     Ok(json!({
         "ok": true,
-        "operationId": "key-package",
+        "operationId": operation,
         "bytesHex": bytes_hex,
         "protocolProfile": "current",
         "pubkey": session.public_key_hex(),
@@ -279,6 +279,9 @@ async fn op_roster_test(
 /// Prepares a chat message: a direct send, a routed delivery, or a migration test.
 async fn op_send(session: &Session, project: &str, command: &Command, operation_id: Option<String>) -> std::result::Result<Value, String> {
     let operation = operation_id.ok_or("operationId is required")?;
+    if matches!(operation.as_str(), marmot_worker_runtime::KEY_PACKAGE_OPERATION | marmot_worker_runtime::KEY_PACKAGE_RECOVERY) {
+        return Err("operation id is reserved for KeyPackage maintenance".into());
+    }
     let (operation, group_id, text) = if command.op == "migrate_test" {
         let id = migration_id(command)?;
         let binding = session.binding().map_err(|error| error.to_string())?;
@@ -516,7 +519,7 @@ pub(super) fn readiness_with_publications(session: &Session, project: &str, conv
     });
     let key_package_ready = match publications {
         Some(publications) => publications.key_package_ready,
-        None => session.storage().publication("key-package")
+        None => session.active_key_package()
             .map_err(|error| error.to_string())?.is_some_and(|row| row.message_phase == "relay_accepted"),
     };
     Ok((json!({

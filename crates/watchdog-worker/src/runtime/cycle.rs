@@ -201,6 +201,9 @@ pub(super) async fn drive_marmot_lifecycle(
             "extraRecipients": extras.clone(), "publish": publish, "conversation": conversation,
         }).to_string(), remaining_timeout(deadline, notifier.timeout_ms))
         };
+        // A terminal D1 notification may still own DO delivery evidence.
+        // Offer independently bounded expiry work every project cycle.
+        let _ = call("settle_due", false).await;
         let _ = call("establish", false).await;
         let synced = call("sync", false).await;
         if let MarmotCall::Response(200, value) = synced {

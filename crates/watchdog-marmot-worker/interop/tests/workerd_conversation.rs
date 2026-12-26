@@ -3102,6 +3102,7 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     assert_eq!(stored("phase2a-chat")["message"], pending["message"]);
     assert_eq!(stored("phase2a-update")["message"], pending_protocol_update["message"]);
     let integrity = post(json!({"op":"phase2a_integrity", "operationId":"phase2a-chat"}));
+    assert_eq!(integrity["protocolCiphertextOutsideReadinessScope"], true, "{integrity}");
     assert!(integrity.as_object().unwrap().values().all(|value| *value == true), "{integrity}");
     assert_eq!(post_status(receipt("phase2a-chat", &json!("00".repeat(32)), "relay_accepted", "")).0, 400);
     let mut unrelated_push = receipt("phase2a-chat", &json!("23".repeat(32)), "relay_accepted", "");
@@ -3881,17 +3882,18 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
     let superseded = call("stage");
     assert_eq!(superseded.1["error"], "source_drift");
     let next = granular.1["revision"].as_u64().unwrap();
-    let history_preflight = || request(plan("MWGP", "MWG3", 1, next, "preflight"), &secret).1;
+    assert_eq!(request(plan("MWGP", "MWG3", 1, next, "promote"), &secret).1["error"], "unsupported_transition");
+    let history_preflight = || request(plan("MWGP", "MWG5", 1, next, "preflight"), &secret).1;
     let unstaged = history_preflight();
     assert_eq!(unstaged["estimatedRemainingStagingBytes"], 40 * 8192);
-    let first = request(plan("MWGP", "MWG3", 1, next, "stage"), &secret);
+    let first = request(plan("MWGP", "MWG5", 1, next, "stage"), &secret);
     assert_eq!(first.0, 200, "{first:?}");
     let progress = history_preflight();
     assert_eq!(progress["estimatedRemainingStagingBytes"], 8 * 8192);
     assert!(progress["inactiveStagedSealedBytes"].as_u64().unwrap() > 0);
     let mut ready = false;
     for _ in 0..96 {
-        let progress = request(plan("MWGP", "MWG3", 1, next, "stage"), &secret);
+        let progress = request(plan("MWGP", "MWG5", 1, next, "stage"), &secret);
         assert_eq!(progress.0, 200, "{progress:?}");
         if progress.1["ready"] == true {
             ready = true;
@@ -3900,10 +3902,10 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
     }
     assert!(ready);
     assert_eq!(history_preflight()["estimatedRemainingStagingBytes"], 0);
-    assert_eq!(request(plan("MWGP", "MWG3", 1, next, "promote"), &secret).1["active"], true);
+    assert_eq!(request(plan("MWGP", "MWG5", 1, next, "promote"), &secret).1["active"], true);
     let verified = phase2a_https(json!({"op":"readiness"}));
     assert_eq!(verified.0, 200);
-    assert_eq!(verified.1["storageFormat"], "granular_publications_v3_attempts");
+    assert_eq!(verified.1["storageFormat"], "granular_publications_v5_outcomes");
     assert_eq!(verified.1["storageCapacity"]["granularAdmissionBytes"]["limit"], 64_000_000);
     stop_child(&mut server);
     write_dev_vars(&worker_dir);
@@ -3975,6 +3977,182 @@ async fn alternate_admission_routes_cannot_bypass_settlement_reserve() {
     stop_child(&mut server);
     stop_child(&mut relay.child);
     std::mem::forget(server_guard);
+    std::mem::forget(relay_guard);
+}
+
+// Use the same settlement statements as D1Store without adding its full
+// operational dependency graph to the isolated Marmot workspace.
+macro_rules! statements {
+    ($( $(#[$meta:meta])* $name:ident = $sql:expr; )+) => {
+        $( $(#[$meta])* pub const $name: &str = $sql; )+
+    };
+}
+#[allow(dead_code)]
+#[path = "../../../watchdog-store/src/sql/outbox.rs"]
+mod d1_settlement_sql;
+
+fn exercise_d1_settlement(worker: &Path, directory: &Path, started: u64, event: &Value) {
+    use d1_settlement_sql::{SETTLE, SETTLEMENT_IDS};
+    let initial = include_str!("../../../../migrations/0001_init.sql")
+        .split("CREATE TABLE alert_outbox (").nth(1).unwrap()
+        .split_once(';').unwrap().0;
+    let changes = [
+        include_str!("../../../../migrations/0002_hardening.sql"),
+        include_str!("../../../../migrations/0006_marmot.sql"),
+        include_str!("../../../../migrations/0009_operations.sql"),
+        include_str!("../../../../migrations/0010_lifecycle.sql"),
+        include_str!("../../../../migrations/0011_delivery_fencing.sql"),
+        include_str!("../../../../migrations/0012_transport_evidence.sql"),
+    ].into_iter().flat_map(str::lines).filter(|line| line.starts_with("ALTER TABLE alert_outbox ")).collect::<Vec<_>>();
+    let input = json!({"create":format!("CREATE TABLE alert_outbox ({initial}"),"changes":changes,
+        "started":started,"event":event,"select":SETTLEMENT_IDS,"settle":SETTLE});
+    let mut child = Command::new("node").current_dir(worker)
+        .arg(worker.join("settlement-fixture.mjs")).arg(directory)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[tokio::test]
+#[ignore = "uses local D1, the Marmot Durable Object and a disposable relay"]
+async fn ambiguous_terminal_d1_delivery_releases_only_safe_do_debt() {
+    let _standalone = choose_standalone_port();
+    let worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    let persist = TestDirectory::new();
+    let d1 = TestDirectory::new();
+    write_dev_vars(&worker);
+    let mut server = start_phase2a(&worker, &persist.0, false);
+    let mut guard = KillProcess(server.id());
+    let mut relay = start_relay(&worker);
+    let mut relay_guard = KillProcess(relay.child.id());
+    let peer = OfficialRecipient::generate().unwrap();
+    let package = peer.fresh_key_package().await.unwrap();
+    let project = "phase2b-settlement";
+    let post = |command| post_to(project, command);
+    let capacity = || post(json!({"op":"readiness"}))["storageCapacity"].clone();
+    assert_eq!(post(json!({"op":"onboard","generateTestIdentity":true,"recipient":peer.public_key_hex(),
+        "operationId":"onboard","relays":[relay.url]}))["ok"], true);
+    let welcome = post(json!({"op":"create_group","operationId":"welcome","relays":[relay.url],
+        "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"2d".repeat(32)}]}));
+    let group = welcome["groupIdHex"].as_str().unwrap();
+    let group_id = peer.join_welcome(serde_json::from_value(welcome["welcomes"][0].clone()).unwrap()).await.unwrap();
+    let accept = |operation, event: &Value| json!({"op":"phase2a_receipt","operationId":operation,
+        "message":{"eventId":event,"attemptId":"accept","role":"message","outcome":"relay_accepted","relay":"wss://fixture.invalid"}});
+    assert_eq!(post(accept("welcome", &welcome["messageEventId"]))["phase"], "relay_accepted");
+    assert_eq!(post(json!({"op":"phase2a_migration","text":"stage"}))["staged"], true);
+    assert_eq!(post(json!({"op":"phase2a_migration","text":"promote"}))["format"], "granular");
+    for step in 0..96 {
+        if post(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true { break; }
+        assert!(step < 95);
+    }
+    assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
+        "admissionBudgetBytes":21000000,"segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true
+    }}))["active"], true);
+    let prepared = post(json!({"op":"send","operationId":"ambiguous","groupIdHex":group,"text":"fixture alert"}));
+    stop_child(&mut relay.child);
+    let uncertain = post(json!({"op":"reconcile","operationId":"ambiguous","publish":true,"relays":[relay.url]}));
+    assert_eq!(uncertain["messagePhase"], "completion_unknown");
+    assert_eq!(uncertain["messageEventId"], prepared["messageEventId"]);
+    let pending = post(json!({"op":"self_update","operationId":"pending-update","groupIdHex":group}));
+    let before = capacity();
+    assert_eq!(before["unresolvedJournal"]["used"], 2);
+
+    let started = uncertain["startedAtMs"].as_u64().unwrap();
+    exercise_d1_settlement(&worker, &d1.0, started, &prepared["messageEventId"]);
+    stop_child(&mut server);
+    server = start_phase2a(&worker, &persist.0, false);
+    guard.0 = server.id();
+    relay = start_relay(&worker);
+    relay_guard.0 = relay.child.id();
+    let mut expire = json!({"op":"phase2a_settle_due","message":{"nowMs":started+910000}});
+    expire["fault"] = json!("after_index_insert");
+    let (status, error) = post_raw(standalone_port(), project, &serde_json::to_vec(&expire).unwrap(), true);
+    assert_eq!(status, 400, "{error}");
+    assert!(error.contains("crash_injected:after_index_insert"), "{error}");
+    assert_eq!(capacity()["committedRevision"], before["committedRevision"]);
+    expire.as_object_mut().unwrap().remove("fault");
+    let result = post(expire.clone());
+    assert_eq!(result["settled"], 1, "{result}");
+    assert_eq!(result["trace"]["protocolHydrations"], 0);
+    assert_eq!(result["trace"]["unrelatedAttemptReads"], 0);
+    let after = capacity();
+    assert_eq!(after["unresolvedJournal"]["used"], 1);
+    assert_eq!(after["activeJournal"]["used"].as_u64().unwrap() + 1, before["activeJournal"]["used"]);
+    assert!(after["settlementReserveBytes"].as_u64().unwrap() < before["settlementReserveBytes"].as_u64().unwrap());
+    assert_eq!(post(expire)["settled"], 0);
+    let closed = post(json!({"op":"reconcile","operationId":"ambiguous","publish":true,"relays":[relay.url]}));
+    assert_eq!(closed["retired"], true);
+    assert_eq!(closed["messagePhase"], "completion_unknown");
+    assert_eq!(closed["messageEventId"], prepared["messageEventId"]);
+    assert_eq!(post(json!({"op":"phase2a_settlement_evidence","operationId":"ambiguous"}))["message"], prepared["message"]);
+    assert!(query_relay(&worker, &relay.url, &json!({"ids":[prepared["messageEventId"]]})).is_empty());
+    assert_eq!(post(accept("pending-update", &pending["messageEventId"]))["phase"], "relay_accepted");
+    peer.ingest(serde_json::from_value(pending["message"].clone()).unwrap()).await.unwrap();
+    peer.settle(&group_id).await.unwrap();
+    assert_eq!(capacity()["unresolvedJournal"]["used"], 0);
+    stop_child(&mut server);
+    stop_child(&mut relay.child);
+    std::mem::forget(guard);
+    std::mem::forget(relay_guard);
+}
+
+#[tokio::test]
+#[ignore = "exercises the authoritative KeyPackage across journal pressure and a cold reopen"]
+async fn key_package_maintenance_republishes_exact_event_after_pressure() {
+    let _standalone = choose_standalone_port();
+    let worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    let persist = TestDirectory::new();
+    write_dev_vars(&worker);
+    let mut server = start_phase2a(&worker, &persist.0, false);
+    let mut guard = KillProcess(server.id());
+    let mut relay = start_relay(&worker);
+    let mut relay_guard = KillProcess(relay.child.id());
+    let project = "phase2b-key-package";
+    let peer = OfficialRecipient::generate().unwrap();
+    let package = peer.fresh_key_package().await.unwrap();
+    let post = |command| post_to(project, command);
+    assert_eq!(post(json!({"op":"onboard","generateTestIdentity":true,"recipient":peer.public_key_hex(),
+        "operationId":"onboard","relays":[relay.url]}))["ok"], true);
+    let group = post(json!({"op":"create_group","operationId":"welcome","relays":[relay.url],
+        "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"2d".repeat(32)}]}));
+    assert!(group["groupIdHex"].is_string());
+    let first = post(json!({"op":"maintain","publish":true,"relays":[relay.url]}));
+    assert_eq!(first["operationId"], "key-package");
+    let event = &first["event"];
+    assert_eq!(query_relay(&worker, &relay.url, &json!({"ids":[event["id"]]})), vec![event.clone()]);
+    assert_eq!(post(json!({"op":"phase2a_migration","text":"stage"}))["staged"], true);
+    assert_eq!(post(json!({"op":"phase2a_migration","text":"promote"}))["format"], "granular");
+    for step in 0..96 {
+        if post(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true { break; }
+        assert!(step < 95);
+    }
+    assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
+        "segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true
+    }}))["active"], true);
+    for num in 0..64 {
+        let operation = format!("pressure-{num}");
+        let prepared = post(json!({"op":"send","operationId":operation,"groupIdHex":group["groupIdHex"],"text":"pressure fixture"}));
+        let result = post(json!({"op":"phase2a_receipt","operationId":operation,
+            "message":{"eventId":prepared["messageEventId"],"role":"message","attemptId":"rejected",
+                "relay":relay.url,"outcome":"rejected","reason":"relay_rejected"}}));
+        assert_eq!(result["phase"], "rejected");
+    }
+    assert!(post(json!({"op":"status"}))["historicalOperations"].as_u64().unwrap() > 0);
+    stop_child(&mut server);
+    server = start_phase2a(&worker, &persist.0, false);
+    guard.0 = server.id();
+    stop_child(&mut relay.child);
+    relay = start_relay(&worker);
+    relay_guard.0 = relay.child.id();
+    let second = post(json!({"op":"maintain","publish":true,"relays":[relay.url]}));
+    assert_eq!(second["operationId"], first["operationId"]);
+    assert_eq!(second["event"], *event);
+    assert_eq!(query_relay(&worker, &relay.url, &json!({"ids":[event["id"]]})), vec![event.clone()]);
+    assert_eq!(post(json!({"op":"readiness"}))["keyPackagePublished"], true);
+    stop_child(&mut server);
+    stop_child(&mut relay.child);
+    std::mem::forget(guard);
     std::mem::forget(relay_guard);
 }
 

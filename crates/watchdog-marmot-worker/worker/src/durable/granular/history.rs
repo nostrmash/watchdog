@@ -92,6 +92,8 @@ struct RetirementRecord {
     fact: OperationTombstone,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     attempt_archive: Option<Pointer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared_archive: Option<Pointer>,
 }
 
 fn nibble(byte: u8) -> bool {
@@ -212,6 +214,21 @@ impl History {
         Ok(None)
     }
 
+    pub(super) fn archived_preparation(
+        &self, store: &mut Store<'_>, id: &str,
+    ) -> Result<Option<Map<String, Value>>> {
+        let owner = store.cipher.operation_key(id).map_err(|_| corrupt())?;
+        let Some(pointer) = self.retirement_record(store, id)?.and_then(|retired| retired.prepared_archive) else {
+            check_absent(store, "retired_prepared", &owner)?;
+            return Ok(None);
+        };
+        let row: Map<String, Value> = store.read("retired_prepared", &owner, &pointer, RECORD_LIMIT)?;
+        if row.get("alert_id").and_then(Value::as_str) != Some(id) {
+            return Err(corrupt());
+        }
+        Ok(Some(row))
+    }
+
     fn archive_page(
         &self,
         store: &mut Store<'_>,
@@ -279,11 +296,22 @@ impl History {
         fact: &OperationTombstone,
         archive: Option<Pointer>,
     ) -> Result<()> {
+        self.insert_retirement(store, revision, fact, archive, None)
+    }
+
+    pub(super) fn insert_retirement(
+        &mut self,
+        store: &mut Store<'_>,
+        revision: u64,
+        fact: &OperationTombstone,
+        archive: Option<Pointer>,
+        prepared: Option<Pointer>,
+    ) -> Result<()> {
         let id = &fact.alert_id;
         if self.lookup(store, id)?.is_some() {
             return Err("retired operation already recorded".into());
         }
-        let pointer = if archive.is_some() {
+        let pointer = if archive.is_some() || prepared.is_some() {
             store.write(
                 FACT,
                 id,
@@ -291,6 +319,7 @@ impl History {
                 &RetirementRecord {
                     fact: fact.clone(),
                     attempt_archive: archive,
+                    prepared_archive: prepared,
                 },
                 FACT_LIMIT,
             )?

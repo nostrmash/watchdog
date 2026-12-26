@@ -11,6 +11,8 @@ mod attempts;
 mod history;
 mod scoped;
 mod outcomes;
+mod settlement;
+pub(super) use settlement::{settle_due, settled_preparation};
 
 pub(super) use scoped::{mutate_attempt, ScopedAccount};
 
@@ -113,6 +115,8 @@ struct Head {
     retired: usize,
     history_peak: usize,
     committed_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settlement_slot: Option<u8>,
     activation: Option<Pointer>,
     // Bound the protocol floor metadata without putting a per-group table in the head.
     floors_digest: String,
@@ -994,7 +998,7 @@ impl Store<'_> {
         let new_elective = previous.as_ref().is_some_and(|prior| {
             assigned.iter().any(|(key, row)| {
                 !prior.slots.contains_key(key)
-                    && !row.as_ref().is_some_and(|row| row.alert_id == "key-package" && row.operation_kind == "key_package")
+                    && !row.as_ref().is_some_and(|row| matches!(row.alert_id.as_str(), marmot_worker_runtime::KEY_PACKAGE_OPERATION | marmot_worker_runtime::KEY_PACKAGE_RECOVERY) && row.operation_kind == "key_package")
             })
         });
         head.active = assigned.len();
@@ -1386,6 +1390,46 @@ fn find_operation(
         return Err(corrupt());
     }
     Ok((selected, retired))
+}
+
+/// A missing or retired operation can be reconciled from the committed
+/// directory and history without opening the protocol or another live receipt.
+pub(super) fn reconcile_ended(
+    sql: &AccountSql,
+    key: [u8; 32],
+    project: &str,
+    row: &Row,
+    command: &Command,
+) -> Result<Option<Value>> {
+    if !format(row)? { return Ok(None); }
+    if command.sender_pubkey.as_ref().is_some_and(|sender| sender != &row.account_hex) {
+        return Err("sender identity mismatch".into());
+    }
+    let id = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
+    let mut store = Store::new(sql, &key, project, row)?;
+    let head = store.head(row)?;
+    let (active, retired) = find_operation(&mut store, row, &head, project, &key, id)?;
+    if active.is_some() { return Ok(None); }
+    let mut body = if let Some(fact) = &retired {
+        match command.op.as_str() {
+            "inspect_operation" => {
+                let mut value = marmot_worker_runtime::project_retired_publication(fact, project, id);
+                value["admission"] = json!("admitted");
+                value["conversationId"] = json!(hex::encode(fact.group_id.as_slice()));
+                value
+            }
+            _ => retired_outcome_fact(fact),
+        }
+    } else {
+        json!({"admission":"absent","disposition":"reconcile"})
+    };
+    body["ok"] = json!(true);
+    body["projectId"] = json!(project);
+    body["operationId"] = json!(id);
+    if command.op == "inspect_operation" {
+        body["checkedAt"] = json!(marmot_worker_runtime::clock::unix_ms());
+    }
+    Ok(Some(body))
 }
 
 pub(super) fn project(
@@ -1982,6 +2026,7 @@ pub(super) fn migrate(
             pages: std::array::from_fn(|_| None),
             active: 0,
             retirable: 0,
+            settlement_slot: None,
             unresolved: 0,
             retired: count_operations(sql)?.try_into().map_err(|_| corrupt())?,
             history_peak: history_peak(sql)?,
@@ -2242,6 +2287,22 @@ pub(super) fn qualify_corruption(
         "absenceAfterRollback".into(),
         json!(matches!(absent(&mut store), Ok((None, None)))),
     );
+    let mut scoped_integrity = false;
+    let rollback: Result<()> = sql.transaction(|| {
+        sql.exec(
+            "UPDATE marmot_granular SET sealed=zeroblob(length(sealed)) WHERE generation=? AND family='protocol' AND name=?",
+            vec![(GENERATION as i64).into(), ACCOUNT.into()],
+        ).map_err(|error| error.to_string())?;
+        let command: Command = serde_json::from_value(json!({"op":"readiness"})).map_err(|_| corrupt())?;
+        let projected = readiness(sql, key, project_id, &row, &command)?.ok_or_else(corrupt)?;
+        scoped_integrity = projected["storageIntegrity"] == "authenticated_projection"
+            && store.bytes("protocol", ACCOUNT, &head.protocol, PROTOCOL_LIMIT).err().as_deref() == Some(INTEGRITY);
+        Err("rollback protocol integrity qualification".into())
+    });
+    if rollback.err().as_deref() != Some("rollback protocol integrity qualification") {
+        return Err(corrupt());
+    }
+    results.insert("protocolCiphertextOutsideReadinessScope".into(), json!(scoped_integrity));
     let incompatible = Session::open(&key, project_id, &row.account_hex, &row.sealed).is_err();
     results.insert("legacyReaderRejected".into(), json!(incompatible));
     for (name, revision, writer) in [

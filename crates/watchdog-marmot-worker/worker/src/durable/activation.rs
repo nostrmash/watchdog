@@ -77,7 +77,7 @@ impl Activation {
             evidence.expected_generation,
         ) {
             ("MWDO", "MWGP", 0) => true,
-            ("MWGP", "MWG3", 1) => false,
+            ("MWGP", "MWG5", 1) => false,
             _ => return Err("unsupported_transition"),
         };
         let action = evidence.action.as_str();
@@ -125,7 +125,12 @@ impl Activation {
                 project,
                 action,
                 None,
-                Some(&json!({"admissionBudgetBytes": self.budget, "segmentedAttempts": true})),
+                Some(&json!({
+                    "admissionBudgetBytes": self.budget,
+                    "segmentedAttempts": true,
+                    "indexedAttempts": true,
+                    "indexedOutcomes": true,
+                })),
                 Some(self.budget),
             )
         };

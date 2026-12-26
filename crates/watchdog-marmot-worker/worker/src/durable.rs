@@ -608,6 +608,25 @@ async fn execute(
         ).await?.ok_or("bounded attempt path is unavailable")? else { return Err("unexpected attempt result".into()); };
         return Ok(response_gate(json!({"started":started,"trace":trace})));
     }
+    if matches!(command.op.as_str(), "settle_due" | "phase2a_settle_due" | "phase2a_settlement_evidence") {
+        let row = load(sql)?.ok_or("account is not initialized")?;
+        if command.op != "settle_due" && !allow_loopback {
+            return Err("diagnostic commands are test-only".into());
+        }
+        if command.op == "phase2a_settlement_evidence" {
+            let id = command.operation_id_camel.as_deref().ok_or("operationId is required")?;
+            return Ok(response_gate(granular::settled_preparation(sql, storage_key, project, &row, id)?));
+        }
+        let now = if command.op == "phase2a_settle_due" {
+            command.message.as_ref().and_then(|value| value["nowMs"].as_u64()).ok_or("synthetic time is required")?
+        } else {
+            if command.fault.is_some() {
+                return Err("fault injection is test-only".into());
+            }
+            marmot_worker_runtime::clock::unix_ms()
+        };
+        return Ok(response_gate(granular::settle_due(sql, storage_key, project, &row, &command, now, command.fault.as_deref())?));
+    }
     if command.op == "phase2a_retirement_commit" {
         if !allow_loopback || project != "phase2b-history-scale" {
             return Err("diagnostic commands are test-only".into());
@@ -730,6 +749,15 @@ async fn execute(
             }
         }
     }
+    if matches!(command.op.as_str(), "reconcile" | "inspect_operation") {
+        if let Some(row) = &loaded {
+            if let Some(body) = granular::reconcile_ended(sql, storage_key, project, row, &command)
+                .map_err(GateFailure::at(Stage::VerifyHistory))?
+            {
+                return Ok(response_gate(body));
+            }
+        }
+    }
     let session = open_session(sql, &loaded, storage_key, project, allow_loopback, &command)
         .map_err(GateFailure::at(Stage::OpenAccount))?;
     verify_configured_identity(&session, &command)
@@ -771,13 +799,15 @@ async fn execute(
             .map_err(GateFailure::at(Stage::VerifyHistory))?;
     }
     if matches!(command.op.as_str(), "key_package" | "maintain") {
-        consult_operation(
-            sql,
-            &session,
-            project,
-            &storage_key,
-            "key-package",
-        ).map_err(GateFailure::at(Stage::VerifyHistory))?;
+        use marmot_worker_runtime::{KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY};
+        consult_operation(sql, &session, project, &storage_key, KEY_PACKAGE_OPERATION)
+            .map_err(GateFailure::at(Stage::VerifyHistory))?;
+        if session.storage().tombstone(KEY_PACKAGE_OPERATION)
+            .map_err(|error| error.to_string())?.is_some()
+        {
+            consult_operation(sql, &session, project, &storage_key, KEY_PACKAGE_RECOVERY)
+                .map_err(GateFailure::at(Stage::VerifyHistory))?;
+        }
     }
     if matches!(command.op.as_str(), "deliver" | "send" | "reconcile" | "maintain" | "migrate_test" | "migrate_commit" | "migrate_cancel") {
         session.storage().expire_overdue_pushes(marmot_worker_runtime::clock::unix_ms(), MAX_PUSH_AGE_MS)
@@ -1306,7 +1336,7 @@ fn publish_job(
     body: &Value,
     allow_loopback: bool,
 ) -> std::result::Result<Option<Publish>, String> {
-    if !command.publish || (command.op == "migrate_test" && body["operationId"].is_null()) {
+    if !command.publish || body["retired"] == true || (command.op == "migrate_test" && body["operationId"].is_null()) {
         return Ok(None);
     }
     let publishing_trigger = command.op == "stage_push";
@@ -2540,16 +2570,20 @@ fn retired_outcome(session: &Session, operation: &str) -> std::result::Result<Va
         .tombstone(operation)
         .map_err(|error| error.to_string())?
         .ok_or("retired operation has no record")?;
-    Ok(outcome(
-        operation,
+    Ok(retired_outcome_fact(&stone))
+}
+
+fn retired_outcome_fact(stone: &OperationTombstone) -> Value {
+    outcome(
+        &stone.alert_id,
         &stone.message_phase,
-        Some(stone.message_event_id),
+        Some(stone.message_event_id.clone()),
         &stone.push_phase,
-        stone.push_event_id,
+        stone.push_event_id.clone(),
         "retired",
         true,
         json!({"retired": true, "resubmittable": false}),
-    ))
+    )
 }
 
 fn with_counters(extra: Value, message_attempts: u64, push_attempts: u64, started_at_ms: u64) -> Value {

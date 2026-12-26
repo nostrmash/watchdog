@@ -471,6 +471,15 @@ impl MemoryMdkStorage {
     }
 
     /// Record the result of one indexed lookup. `None` means the id is absent.
+    pub fn require_history_consulted(&self, operation: &str) -> StorageResult<()> {
+        let bag = self.lock()?;
+        let state = &bag.state;
+        if state.tombstones_indexed && !state.history_consulted.iter().any(|id| id == operation) {
+            return Err(StorageError::Backend("deduplication state was not consulted".into()));
+        }
+        Ok(())
+    }
+
     pub fn consult_history(
         &self,
         alert_id: &str,
@@ -2230,7 +2239,10 @@ fn trim_journal(state: &mut state::State, protected: &str) -> StorageResult<()> 
     let mut index = 0;
     while state.journal.len() > state::MAX_JOURNAL && index < state.journal.len() {
         let row = &state.journal[index];
-        if row.alert_id != protected && row.operation_kind != "welcome" && row.settled() {
+        if row.alert_id != protected
+            && !matches!(row.operation_kind.as_str(), "welcome" | "key_package")
+            && row.settled()
+        {
             let row = state.journal.remove(index);
             remember_tombstone(state, &row);
             if let Some(archives) = &mut state.pending_attempt_archives {
@@ -2312,8 +2324,8 @@ fn tombstone_mac(stone: &OperationTombstone, storage_key: &[u8; 32]) -> StorageR
     Ok(mac)
 }
 
-fn remember_tombstone(state: &mut state::State, row: &PreparedPublication) {
-    let tombstone = OperationTombstone {
+pub fn publication_tombstone(row: &PreparedPublication, project_id: &str) -> OperationTombstone {
+    OperationTombstone {
         alert_id: row.alert_id.clone(),
         operation_kind: row.operation_kind.clone(),
         payload_sha256: row.payload_sha256,
@@ -2332,7 +2344,7 @@ fn remember_tombstone(state: &mut state::State, row: &PreparedPublication) {
         push_publication_attempts: row.push_publication_attempts,
         unobservable_attempts: row.unobservable_attempts,
         push_attempts: row.push_attempts,
-        project_id: state.binding.project_id.clone(),
+        project_id: project_id.to_owned(),
         account_hex: String::new(),
         bound_revision: 0,
         bound_writer: String::new(),
@@ -2340,7 +2352,11 @@ fn remember_tombstone(state: &mut state::State, row: &PreparedPublication) {
         version: 0,
         recipient_hex: row.recipient_hex.clone(),
         terminal_pushes: row.terminal_push_records().unwrap_or_default(),
-    };
+    }
+}
+
+fn remember_tombstone(state: &mut state::State, row: &PreparedPublication) {
+    let tombstone = publication_tombstone(row, &state.binding.project_id);
     if state.tombstones_indexed {
         if let Some(existing) = state
             .pending_tombstones
