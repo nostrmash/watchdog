@@ -1229,7 +1229,7 @@ pub struct PreparedPublication {
 }
 
 impl PreparedPublication {
-    pub(crate) fn expire_push(&mut self, now: u64) {
+    pub fn expire_push(&mut self, now: u64) {
         for attempt in self
             .publications
             .iter_mut()
@@ -1264,7 +1264,7 @@ impl PreparedPublication {
             .then_some(targets)
     }
 
-    fn push_targets_terminal(&self, count: usize, all_terminal: bool) -> bool {
+    pub fn push_targets_terminal(&self, count: usize, all_terminal: bool) -> bool {
         all_terminal && match self.push_phase.as_str() {
             "relay_accepted" | "rejected" | "not_required" | "expired" | "terminal_failure" => true,
             "unobservable" if count != 0 => true,

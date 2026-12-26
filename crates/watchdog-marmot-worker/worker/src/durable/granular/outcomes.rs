@@ -36,17 +36,29 @@ pub(super) struct OutcomeSummary {
 #[serde(deny_unknown_fields)]
 pub(super) struct EventOutcome {
     position: u32,
-    record: PublicationRecord,
+    record: ScopedEventRecord,
     pub(super) network_attempts: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ScopedEventRecord {
+    #[serde(flatten)]
+    value: PublicationRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_position: Option<u32>,
 }
 
 impl EventOutcome {
     pub(super) fn accepted(&self) -> bool {
-        self.record.phase == "relay_accepted"
+        self.record.value.phase == "relay_accepted"
+    }
+
+    pub(super) fn phase(&self) -> &str {
+        &self.record.value.phase
     }
 
     pub(super) fn terminal_state(self) -> Result<(String, String)> {
-        let record = self.record;
+        let record = self.record.value;
         if !marmot_worker_runtime::is_terminal_push_target(&record.phase, &record.reason) {
             return Err(corrupt());
         }
@@ -69,7 +81,7 @@ impl EventOutcome {
             }
             return Ok(Self {
                 position,
-                record,
+                record: ScopedEventRecord { value: record, first_position: Some(position) },
                 network_attempts: count,
             });
         };
@@ -79,12 +91,12 @@ impl EventOutcome {
             .ok_or_else(corrupt)?;
         if push_outcome_precedes(
             u64::from(prior.position),
-            &prior.record.phase,
+            &prior.record.value.phase,
             u64::from(position),
             &record.phase,
         ) {
             prior.position = position;
-            prior.record = record;
+            prior.record.value = record;
         }
         Ok(prior)
     }
@@ -146,14 +158,7 @@ impl Outcomes {
             .lookup_pointer(store, IndexScope::PushOutcomes(owner), id)?
         {
             Some(pointer) => {
-                let event: EventOutcome = store.read(FAMILY, &name, &pointer, LIMIT)?;
-                if event.record.event_id != id
-                    || event.record.role != "push"
-                    || event.position >= len
-                    || event.network_attempts > len
-                {
-                    return Err(corrupt());
-                }
+                let event = Self::read_event(store, &name, &pointer, id, len)?;
                 Ok(Some(EventProof { pointer, event }))
             }
             None => {
@@ -161,6 +166,36 @@ impl Outcomes {
                 Ok(None)
             }
         }
+    }
+
+    fn read_event(store: &mut Store<'_>, name: &str, pointer: &Pointer, id: &str, len: u32) -> Result<EventOutcome> {
+        let event: EventOutcome = store.read(FAMILY, name, pointer, LIMIT)?;
+        if event.record.value.event_id != id || event.record.value.role != "push" || event.position >= len
+            || event.network_attempts > len || event.record.first_position.is_some_and(|first| first > event.position)
+        {
+            return Err(corrupt());
+        }
+        Ok(event)
+    }
+
+    /// Keep diagnostic detail bounded independently of delivery status and
+    /// historical attempts. Larger sets remain addressable through their
+    /// authenticated index and ordered archive.
+    pub(super) fn visible_records(
+        &self, store: &mut Store<'_>, owner: &str, len: u32,
+    ) -> Result<Option<Vec<PublicationRecord>>> {
+        const LIVE_TARGET_LIMIT: usize = 32;
+        let Some(pointers) = self.root.bounded_pointers(store, IndexScope::PushOutcomes(owner), LIVE_TARGET_LIMIT)? else {
+            return Ok(None);
+        };
+        let mut records = Vec::with_capacity(pointers.len());
+        for (id, pointer) in pointers {
+            let name = name(store, owner, &id)?;
+            let event = Self::read_event(store, &name, &pointer, &id, len)?;
+            records.push((event.record.first_position.unwrap_or(event.position), event.record.value));
+        }
+        records.sort_by_key(|(position, _)| *position);
+        Ok(Some(records.into_iter().map(|(_, record)| record).collect()))
     }
 
     pub(super) fn put(
@@ -171,7 +206,7 @@ impl Outcomes {
         previous: Option<EventProof>,
         next: EventOutcome,
     ) -> Result<()> {
-        let id = next.record.event_id.as_str();
+        let id = next.record.value.event_id.as_str();
         let name = name(store, owner, id)?;
         let scope = IndexScope::PushOutcomes(owner);
         if let Some(previous) = &previous {
@@ -228,12 +263,12 @@ impl Outcomes {
                     }
                     "substitution" => {
                         let mut wrong = expected.event.clone();
-                        wrong.record.destination.push_str("-substituted");
+                        wrong.record.value.destination.push_str("-substituted");
                         store.write(FAMILY, &identity, revision, &wrong, LIMIT)?;
                     }
                     "orphan" => {
                         let mut unexpected = expected.event.clone();
-                        unexpected.record.event_id = absent.into();
+                        unexpected.record.value.event_id = absent.into();
                         store.write(FAMILY, &orphan, revision, &unexpected, LIMIT)?;
                     }
                     _ => return Err(corrupt()),
@@ -312,16 +347,16 @@ impl OutcomeSummary {
         previous: Option<&EventOutcome>,
         next: &EventOutcome,
     ) -> Result<()> {
-        let id = &next.record.event_id;
+        let id = &next.record.value.event_id;
         if let Some(previous) = previous {
-            if previous.record.event_id != *id || (previous.accepted() && !next.accepted()) {
+            if previous.record.value.event_id != *id || (previous.accepted() && !next.accepted()) {
                 return Err(corrupt());
             }
             self.tally
-                .remove(&previous.record.phase, &previous.record.reason)
+                .remove(&previous.record.value.phase, &previous.record.value.reason)
                 .ok_or_else(corrupt)?;
         }
-        self.tally.add(&next.record.phase, &next.record.reason);
+        self.tally.add(&next.record.value.phase, &next.record.value.reason);
         if next.accepted()
             && self
                 .first_accepted

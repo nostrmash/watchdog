@@ -611,7 +611,9 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
     let relay_guard = KillProcess(relay.child.id());
     let mut workerd = start_workerd(&worker_dir, &persist);
     let mut workerd_guard = KillProcess(workerd.id());
-    let sender = "autonomous";
+    let outcome_receipts = std::env::var_os("MARMOT_INTEROP_ADAPTIVE").is_some()
+        && std::env::var_os("MARMOT_INTEROP_OUTCOME_AUTONOMOUS").is_some();
+    let sender = if outcome_receipts { "phase2b-attempts" } else { "autonomous" };
 
     let native = OfficialRecipient::generate().expect("recipient");
     let recipient = native.public_key_hex();
@@ -907,7 +909,6 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
     }
 
     let adaptive = std::env::var_os("MARMOT_INTEROP_ADAPTIVE").is_some();
-    let outcome_receipts = adaptive && std::env::var_os("MARMOT_INTEROP_OUTCOME_AUTONOMOUS").is_some();
     let indexed_receipts = outcome_receipts || adaptive && std::env::var_os("MARMOT_INTEROP_INDEXED_AUTONOMOUS").is_some();
     if adaptive {
         let history = |step: &str| json!({"op":"phase2a_history", "text":step});
@@ -1038,6 +1039,61 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
     )
     .await;
     wait_for_recipient_tokens(sender, &relay_url, 1);
+    if outcome_receipts {
+        let prepare = |id| post_to(sender, json!({"op":"send","operationId":id,"groupIdHex":group_hex,"text":id}));
+        let fill = |id, source: &Value, size| {
+            for first in (0..size).step_by(64) {
+                let appended = post_to(sender, json!({"op":"phase2a_attempt_batch","operationId":id,"message":{
+                    "eventId":source["messageEventId"], "first":first, "amount":64
+                }}));
+                assert_eq!(appended["evidence"]["attempts"], first + 64);
+            }
+        };
+        let attempt_count = if std::env::var_os("MARMOT_INTEROP_M01_EXTENDED").is_some() { 16_320 } else { 128 };
+        let unrelated = prepare("unrelated-push-history");
+        fill("unrelated-push-history", &unrelated, attempt_count);
+        for (id, count) in [("retry-short-history", 64), ("retry-long-history", attempt_count)] {
+            let chat = prepare(id);
+            fill(id, &chat, count);
+            assert_eq!(post_to(sender, json!({"op":"phase2a_receipt","operationId":id,"message":{
+                "role":"message", "outcome":"relay_accepted","eventId":chat["messageEventId"],
+                "attemptId":"accept-chat-before-push","relay":relay_url,
+            }}))["phase"], "relay_accepted");
+            let first = post_to(sender, json!({"op":"phase2a_push_preparation","operationId":id}));
+            assert_eq!(first["events"].as_array().unwrap().len(), 1, "{first}");
+            let event = &first["events"][0];
+            assert_eq!(post_to(sender, json!({"op":"phase2a_receipt","operationId":id,"message":{
+                "role":"push", "outcome":"completion_unknown","eventId":event["id"],
+                "attemptId":"synthetic-push-timeout","relay":relay_url,"reason":"publication_timeout",
+            }}))["phase"], "unobservable");
+            let live = || post_to(sender, json!({"op":"phase2a_live_projection","operationId":id}));
+            let before = live();
+            assert_eq!(before["projection"]["error"], "publication_timeout", "{before}");
+            assert_eq!(before["projection"]["triggers"][0]["eventId"], event["id"]);
+            assert_eq!(before["projection"]["pushPhase"], "unobservable");
+            assert!(before["trace"]["readsByFamily"].get("attempt_page").is_none(), "{before}");
+            assert_eq!(before["trace"]["protocolHydrations"], 0, "{before}");
+            let retry = post_to(sender, json!({"op":"phase2a_push_preparation","operationId":id,"text":"rediscovery"}));
+            assert_eq!(retry["events"], first["events"], "retry changed the signed trigger");
+            for sample in [&first["trace"], &retry["trace"]] {
+                assert_eq!(sample["unrelatedAttemptReads"], 0, "{sample}");
+                assert_eq!(sample["protocolHydrations"], 1, "{sample}");
+                assert_eq!(sample["protocolWrites"], 0, "{sample}");
+                assert!(sample["readsByFamily"]["attempt_page"].as_u64().unwrap_or(0) <= 8, "{sample}");
+                assert!(sample["recordReads"].as_u64().unwrap() < 65, "{sample}");
+            }
+            println!("phase2b-push-preparation {}", json!({"selectedAttempts":count,"unrelatedAttempts":attempt_count,
+                "prepare":first["trace"],"retry":retry["trace"],"projection":before["trace"]}));
+            assert_eq!(post_to(sender, json!({"op":"phase2a_receipt","operationId":id,"message":{
+                "role":"push","outcome":"relay_accepted","eventId":event["id"],
+                "attemptId":"synthetic-push-timeout","relay":relay_url,
+            }}))["phase"], "relay_accepted");
+            let settled = live();
+            assert_eq!(settled["projection"]["error"], Value::Null, "{settled}");
+            assert_eq!(settled["projection"]["settled"], true, "{settled}");
+            assert!(settled["trace"]["readsByFamily"].get("attempt_page").is_none(), "{settled}");
+        }
+    }
     let failed = post_to(
         sender,
         json!({

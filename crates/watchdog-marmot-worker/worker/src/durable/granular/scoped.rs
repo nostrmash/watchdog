@@ -40,7 +40,38 @@ pub(in crate::durable) struct ScopedPush<'a> {
 }
 
 impl ScopedPush<'_> {
-    pub(in crate::durable) fn commit(mut self, session: &Session) -> Result<()> {
+    pub(in crate::durable) fn settled(&self) -> bool {
+        self.edit.settled()
+    }
+
+    pub(in crate::durable) fn network_attempts(&mut self, event_id: &str) -> Result<Option<usize>> {
+        let ReceiptEvidence::IndexedPush { previous, .. } = &self.edit.evidence else { return Ok(None); };
+        let tree = previous.attempts.as_ref().ok_or_else(corrupt)?;
+        let outcomes = previous.outcomes.as_ref().ok_or_else(corrupt)?;
+        let proof = outcomes.event(&mut self.account.store, &self.edit.entry.key, event_id, tree.len())?;
+        Ok(Some(proof.map_or(0, |proof| proof.event.network_attempts as usize)))
+    }
+
+    pub(in crate::durable) fn stage_targets(&mut self, changes: &[PushTargetEdit]) -> bool {
+        if let ReceiptEvidence::IndexedPush { edits, .. } = &mut self.edit.evidence {
+            edits.extend_from_slice(changes);
+            return true;
+        }
+        false
+    }
+
+    pub(in crate::durable) fn expire(mut self, now: u64) -> Result<()> {
+        if matches!(self.edit.evidence, ReceiptEvidence::IndexedPush { .. }) {
+            let (_, previous, current) = self.account.store.journal_row(&self.edit.entry)?;
+            self.edit.current = current;
+            self.edit.evidence = ReceiptEvidence::CompleteSelected(previous);
+        }
+        self.edit.current.expire_push(now);
+        self.account.commit(None, Some(PublicationChange::Receipt(self.edit)), None)?;
+        Ok(())
+    }
+
+    pub(in crate::durable) fn commit(mut self, session: &Session) -> Result<Trace> {
         let mut rows = session
             .storage()
             .publications()
@@ -50,8 +81,7 @@ impl ScopedPush<'_> {
             return Err(corrupt());
         }
         self.edit.current = row;
-        self.account.commit(None, Some(PublicationChange::Receipt(self.edit)), None)?;
-        Ok(())
+        self.account.commit(None, Some(PublicationChange::Receipt(self.edit)), None)
     }
 }
 
@@ -63,8 +93,9 @@ enum ReceiptEvidence {
         push_outcomes: Option<PointOutcomes>,
         previous_logical_bytes: usize,
     },
-    FirstPush {
+    IndexedPush {
         previous: Receipt,
+        edits: Vec<PushTargetEdit>,
         previous_logical_bytes: usize,
     },
     CompleteSelected(Receipt),
@@ -526,18 +557,19 @@ impl<'a> ScopedAccount<'a> {
             return Ok(None);
         }
         self.store.attempt_owner = Some(entry.key.clone());
-        let first_push = if self.head.indexed_outcomes {
-            self.first_push_evidence(&entry)?
+        let indexed = if self.head.indexed_outcomes {
+            self.indexed_push_evidence(&entry)?
         } else {
             None
         };
-        let (material, evidence, current) = if let Some(first_push) = first_push {
-            first_push
+        let (material, evidence, current) = if let Some(indexed) = indexed {
+            indexed
         } else {
             let (material, prior, current) = self.store.journal_row(&entry)?;
             (material, ReceiptEvidence::CompleteSelected(prior), current)
         };
-        if current.alert_id != operation || current.settled() == was_unresolved {
+        let settled = receipt_settled(&current, &evidence);
+        if current.alert_id != operation || settled == was_unresolved {
             return Err(corrupt());
         }
         let session = self.store.open_protocol(
@@ -567,10 +599,9 @@ impl<'a> ScopedAccount<'a> {
         )))
     }
 
-    /// Initial push preparation needs complete push evidence only. If its
-    /// authenticated index proves there is none, keep the message attempt tree
-    /// outside the session. The scoped writer appends only the new push records.
-    fn first_push_evidence(
+    /// Indexed preparation opens metadata and the outcome root. The ordered
+    /// attempts stay closed until a selected target or gap needs a change.
+    fn indexed_push_evidence(
         &mut self,
         entry: &Entry,
     ) -> Result<Option<(Map<String, Value>, ReceiptEvidence, PreparedPublication)>> {
@@ -582,9 +613,6 @@ impl<'a> ScopedAccount<'a> {
         if !tree.is_indexed() || acceptance.has_push != (outcomes.summary.tally.targets > 0) {
             return Err(corrupt());
         }
-        if acceptance.has_push {
-            return Ok(None);
-        }
 
         let material = self.store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
         if previous.fields.insert("publications".into(), json!([])).is_some() {
@@ -593,7 +621,7 @@ impl<'a> ScopedAccount<'a> {
         let current = join(&material, &previous)?;
         previous.fields.remove("publications").ok_or_else(corrupt)?;
         let previous_logical_bytes = serde_json::to_vec(&current).map_err(|_| corrupt())?.len();
-        let evidence = ReceiptEvidence::FirstPush { previous, previous_logical_bytes };
+        let evidence = ReceiptEvidence::IndexedPush { previous, edits: Vec::new(), previous_logical_bytes };
         Ok(Some((material, evidence, current)))
     }
 
@@ -846,7 +874,120 @@ impl<'a> ScopedAccount<'a> {
     }
 }
 
+/// A preparation can touch a few current destinations and trigger IDs. Each
+/// edit uses the already authenticated receipt root and one exact attempt path.
+struct PushRecords<'a, 'store> {
+    store: &'a mut Store<'store>,
+    tree: &'a mut attempts::Attempts,
+    outcomes: &'a mut outcomes::Outcomes,
+    owner: &'a str,
+    revision: u64,
+    logical_bytes: &'a mut usize,
+}
+
+impl PushRecords<'_, '_> {
+    fn apply(&mut self, row: &mut PreparedPublication, edit: PushTargetEdit) -> Result<()> {
+        use marmot_worker_runtime::{
+            destination_gap_id, push_target_attempt_id, push_target_reason,
+            set_destination_gap_outcome, stage_destination_gap,
+        };
+        let (event, attempt) = match &edit {
+            PushTargetEdit::Gap { server, .. } => {
+                let id = destination_gap_id(server);
+                (id.clone(), id)
+            }
+            PushTargetEdit::Target { event, phase, .. } => (event.clone(), push_target_attempt_id(event, phase)),
+        };
+        let proof = self.outcomes.event(self.store, self.owner, &event, self.tree.len())?;
+        if proof.as_ref().is_some_and(|point| point.event.accepted()) {
+            return Ok(());
+        }
+        if let PushTargetEdit::Target { phase, .. } = &edit {
+            if proof.as_ref().is_some_and(|point| phase == "prepared" || point.event.phase() == *phase) {
+                return Ok(());
+            }
+        }
+        let located = self.tree.indexed_page(self.store, self.owner, &attempt)?;
+        let prior = located.as_ref().map(|(position, page)| {
+            let item = &page[*position as usize % attempts::WIDTH];
+            let record: PublicationRecord = serde_json::from_value(item.clone()).map_err(|_| corrupt())?;
+            if record.role != "push" || record.event_id != event || proof.is_none() {
+                return Err(corrupt());
+            }
+            Ok(record)
+        }).transpose()?;
+
+        match edit {
+            PushTargetEdit::Gap { server, resolved } => {
+                // Gap events are generated locally with a single deterministic
+                // attempt identity, distinct from relay and trigger target IDs.
+                if proof.is_some() != prior.is_some() {
+                    return Err(corrupt());
+                }
+                let now = marmot_worker_runtime::clock::unix_ms();
+                if let Some(record) = stage_destination_gap(&server, resolved, prior.as_ref(), now) {
+                    self.write(located, proof, record)?;
+                }
+                set_destination_gap_outcome(row, self.outcomes.summary.tally.phase(), now);
+            }
+            PushTargetEdit::Target { server, phase, .. } => {
+                if prior.as_ref().is_some_and(|record| record.phase == phase) {
+                    return Ok(());
+                }
+                let identity = AttemptIdentity { id: &attempt, event: &event, destination: "" };
+                if let Some(record) = stage_trigger_receipt(row, identity, &phase, push_target_reason(&phase), &server, prior.as_ref()) {
+                    self.write(located, proof, record)?;
+                }
+                let summary = &self.outcomes.summary;
+                set_push_outcome(row, summary.tally.phase(), summary.first_accepted.as_ref().map(|(_, id)| id.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    fn write(
+        &mut self,
+        located: Option<(u32, Vec<Value>)>,
+        proof: Option<outcomes::EventProof>,
+        record: PublicationRecord,
+    ) -> Result<()> {
+        let value = serde_json::to_value(&record).map_err(|_| corrupt())?;
+        let bytes = serde_json::to_vec(&value).map_err(|_| corrupt())?.len();
+        let appended = located.is_none();
+        let position = match located {
+            Some((position, page)) => {
+                let previous = serde_json::to_vec(&page[position as usize % attempts::WIDTH]).map_err(|_| corrupt())?.len();
+                *self.logical_bytes = self.logical_bytes.checked_sub(previous).ok_or_else(corrupt)?;
+                self.tree.replace_indexed(self.store, self.owner, self.revision, position, page, value)?;
+                position
+            }
+            None => {
+                let position = self.tree.len();
+                *self.logical_bytes = self.logical_bytes.checked_add(usize::from(position != 0)).ok_or_else(corrupt)?;
+                self.tree.append(self.store, self.owner, self.revision, value)?;
+                position
+            }
+        };
+        *self.logical_bytes = self.logical_bytes.checked_add(bytes).ok_or_else(corrupt)?;
+        let prior = proof.as_ref().map(|point| point.event.clone());
+        let next = outcomes::EventOutcome::observe(prior, position, record, appended)?;
+        self.outcomes.put(self.store, self.owner, self.revision, proof, next)
+    }
+}
+
+fn receipt_settled(current: &PreparedPublication, evidence: &ReceiptEvidence) -> bool {
+    match evidence {
+        ReceiptEvidence::IndexedPush { previous, .. } => previous.outcomes.as_ref()
+            .is_some_and(|outcomes| outcomes.summary.tally.settled(current)),
+        _ => current.settled(),
+    }
+}
+
 impl ReceiptEdit {
+    fn settled(&self) -> bool {
+        receipt_settled(&self.current, &self.evidence)
+    }
+
     fn persist(
         mut self,
         store: &mut Store<'_>,
@@ -854,6 +995,17 @@ impl ReceiptEdit {
         next: u64,
         fault: Option<&str>,
     ) -> Result<()> {
+        if let ReceiptEvidence::IndexedPush { previous, edits, .. } = &mut self.evidence {
+            let tree = previous.attempts.as_mut().ok_or_else(corrupt)?;
+            let outcomes = previous.outcomes.as_mut().ok_or_else(corrupt)?;
+            for edit in edits.drain(..) {
+                let mut records = PushRecords {
+                    store, tree, outcomes, owner: &self.entry.key, revision: next,
+                    logical_bytes: &mut self.entry.logical_bytes,
+                };
+                records.apply(&mut self.current, edit)?;
+            }
+        }
         let (candidate, mut receipt) = split(&self.current)?;
         if !unchanged_preparation(&self.material, &candidate, &mut receipt) {
             if !self.allow_trigger_change
@@ -926,31 +1078,19 @@ impl ReceiptEdit {
                 receipt.acceptance = Some(acceptance);
                 store.write("receipt", &self.entry.key, next, &receipt, limit)?
             }
-            ReceiptEvidence::FirstPush { mut previous, previous_logical_bytes } => {
-                let mut tree = previous.attempts.take().ok_or_else(corrupt)?;
-                let mut outcomes = previous.outcomes.take().ok_or_else(corrupt)?;
+            ReceiptEvidence::IndexedPush { mut previous, previous_logical_bytes, .. } => {
+                let outcomes = previous.outcomes.take().ok_or_else(corrupt)?;
                 let mut acceptance = previous.acceptance.take().ok_or_else(corrupt)?;
-                let owner = &self.entry.key;
-                let shared_separator = usize::from(tree.len() != 0 && !self.current.publications.is_empty());
+                let new_logical = serde_json::to_vec(&self.current).map_err(|_| corrupt())?.len();
                 self.entry.logical_bytes = self.entry.logical_bytes.checked_sub(previous_logical_bytes)
-                    .ok_or_else(corrupt)?
-                    + serde_json::to_vec(&self.current).map_err(|_| corrupt())?.len()
-                    + shared_separator;
-                for record in &self.current.publications {
-                    let position = tree.len();
-                    let proof = outcomes.event(store, owner, &record.event_id, position)?;
-                    let prior = proof.as_ref().map(|proof| proof.event.clone());
-                    let event = outcomes::EventOutcome::observe(prior, position, record.clone(), true)?;
-                    tree.append(store, owner, next, serde_json::to_value(record).map_err(|_| corrupt())?)?;
-                    outcomes.put(store, owner, next, proof, event)?;
-                }
+                    .and_then(|bytes| bytes.checked_add(new_logical)).ok_or_else(corrupt)?;
                 acceptance.has_push = outcomes.summary.tally.targets != 0;
                 settled = outcomes.summary.tally.settled(&self.current);
                 receipt.fields.remove("publications").ok_or_else(corrupt)?;
-                receipt.attempts = Some(tree);
+                receipt.attempts = previous.attempts.take();
                 receipt.acceptance = Some(acceptance);
                 receipt.outcomes = Some(outcomes);
-                store.write("receipt", owner, next, &receipt, limit)?
+                store.write("receipt", &self.entry.key, next, &receipt, limit)?
             }
             ReceiptEvidence::CompleteSelected(previous) => {
                 self.entry.set_summary(&self.current)?;

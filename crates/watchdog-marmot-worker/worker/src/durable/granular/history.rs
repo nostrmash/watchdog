@@ -314,6 +314,42 @@ impl History {
         Ok(None)
     }
 
+    pub(super) fn bounded_pointers(
+        &self, store: &mut Store<'_>, scope: IndexScope<'_>, maximum: usize,
+    ) -> Result<Option<BTreeMap<String, Pointer>>> {
+        if self.facts > maximum {
+            return Ok(None);
+        }
+        let mut pending = Vec::new();
+        if let Some(root) = &self.root {
+            pending.push((String::new(), root.clone()));
+        }
+        let mut remaining = self.facts.saturating_mul(2).saturating_sub(1);
+        let mut pointers = BTreeMap::new();
+        while let Some((path, point)) = pending.pop() {
+            remaining = remaining.checked_sub(1).ok_or_else(corrupt)?;
+            match read_index_node(store, scope, &path, &point)? {
+                Node::Leaf(records) => {
+                    for (id, pointer) in records {
+                        if !scope.route(store, &id)?.starts_with(&path)
+                            || pointers.len() == self.facts
+                            || pointers.insert(id, pointer).is_some()
+                        {
+                            return Err(corrupt());
+                        }
+                    }
+                }
+                Node::Branch { prefix, children } => {
+                    pending.extend(children.into_iter().map(|(digit, child)| (key(&prefix, digit), child)));
+                }
+            }
+        }
+        if pointers.len() != self.facts {
+            return Err(corrupt());
+        }
+        Ok(Some(pointers))
+    }
+
     pub(super) fn insert(
         &mut self,
         store: &mut Store<'_>,

@@ -479,7 +479,7 @@ fn project_stored(
     operation_id: &str,
 ) -> std::result::Result<Value, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
-    if let Some(view) = granular::project(sql, storage_key, project, &row, operation_id)? { return Ok(view); }
+    if let Some((view, _)) = granular::project(sql, storage_key, project, &row, operation_id)? { return Ok(view); }
     let session = open_committed(sql, storage_key, project, &row)?;
     consult_operation(sql, &session, project, &storage_key, operation_id)?;
     session
@@ -515,6 +515,7 @@ fn overlay_projection(response: &mut Value, projected: Value) {
         "projectId",
         "targets",
         "triggers",
+        "targetEvidenceOmitted",
         "messageAttempts",
         "messagePublicationAttempts",
         "messageReconcileAttempts",
@@ -577,6 +578,21 @@ async fn execute(
             "bytes":bytes, "accepted":result.err().as_deref() == Some("probe rollback"),
             "providerLimit":provider_limit, "authorityPreserved":preserved
         })));
+    }
+    if matches!(command.op.as_str(), "phase2a_push_preparation" | "phase2a_live_projection") {
+        if !allow_loopback || project != "phase2b-attempts" {
+            return Err("diagnostic commands are test-only".into());
+        }
+        let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
+        if command.op == "phase2a_live_projection" {
+            let row = load(sql)?.ok_or("account is not initialized")?;
+            let (projection, trace) = granular::project(sql, storage_key, project, &row, operation)?
+                .ok_or("granular projection is required")?;
+            return Ok(response_gate(json!({"projection":projection, "trace":trace})));
+        }
+        let work = prepare_push(sql, storage_key, project, operation, allow_loopback, command.text.as_deref() == Some("rediscovery")).await?;
+        return Ok(response_gate(json!({"events":work.jobs.into_iter().map(|(event, _)| event).collect::<Vec<_>>(),
+            "trace":work.trace, "phase":work.phase, "discover":work.discover})));
     }
     if command.op == "phase2a_attempt_batch" {
         if !allow_loopback || project != "phase2b-attempts" {
@@ -1964,6 +1980,7 @@ struct PushWork {
     discover: Vec<String>,
     discovery_relays: Vec<String>,
     phase: Option<String>,
+    trace: Option<granular::Trace>,
 }
 
 fn empty_push(phase: Option<String>) -> PushWork {
@@ -1972,6 +1989,7 @@ fn empty_push(phase: Option<String>) -> PushWork {
         discover: Vec::new(),
         discovery_relays: Vec::new(),
         phase,
+        trace: None,
     }
 }
 
@@ -1994,14 +2012,14 @@ async fn prepare_push(
     let row = load(sql)?.ok_or("account is not initialized")?;
     let scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?
         .map(|scope| scope.prepare_push(operation_id)).transpose()?.flatten();
-    let (session, scoped) = if let Some((session, scope)) = scoped {
+    let (session, mut scoped) = if let Some((session, scope)) = scoped {
         (session, Some(scope))
     } else {
         (open_committed(sql, storage_key, project, &row)?, None)
     };
-    let persist = |session: &Session| match scoped {
-        Some(scope) => scope.commit(session),
-        None => persist_session(sql, storage_key, project, session, row.revision as u64),
+    let persist = |session: &Session, scoped: Option<granular::ScopedPush<'_>>| match scoped {
+        Some(scope) => scope.commit(session).map(Some),
+        None => persist_session(sql, storage_key, project, session, row.revision as u64).map(|()| None),
     };
     let stored = session
         .storage()
@@ -2011,7 +2029,7 @@ async fn prepare_push(
     if stored.message_phase != "relay_accepted" {
         return Ok(empty_push(Some(stored.push_phase)));
     }
-    if stored.settled() {
+    if scoped.as_ref().map_or_else(|| stored.settled(), |scope| scope.settled()) {
         return Ok(empty_push(Some(stored.push_phase)));
     }
     let binding = session.binding().map_err(|error| error.to_string())?;
@@ -2022,9 +2040,13 @@ async fn prepare_push(
         if sql.publication_in_flight(operation_id) {
             return Ok(empty_push(Some(stored.push_phase)));
         }
-        session.storage().expire_operation_push(operation_id, marmot_worker_runtime::clock::unix_ms())
-            .map_err(|error| error.to_string())?;
-        persist(&session)?;
+        let now = marmot_worker_runtime::clock::unix_ms();
+        if let Some(scope) = scoped {
+            scope.expire(now)?;
+        } else {
+            session.storage().expire_operation_push(operation_id, now).map_err(|error| error.to_string())?;
+            persist(&session, None)?;
+        }
         return Ok(empty_push(Some("expired".into())));
     }
     let discovery_relays = binding.relays.clone();
@@ -2041,6 +2063,7 @@ async fn prepare_push(
             if envelope.get(0).and_then(|item| item.get("event")).is_some() {
                 return retry_stored_push(
                     persist,
+                    scoped,
                     operation_id,
                     allow_loopback,
                     rediscovery,
@@ -2059,8 +2082,8 @@ async fn prepare_push(
         session
             .note_token_wait(operation_id)
             .map_err(|error| error.to_string())?;
-        persist(&session)?;
-        return Ok(empty_push(Some("token_unavailable".into())));
+        let trace = persist(&session, scoped)?;
+        return Ok(PushWork { trace, ..empty_push(Some("token_unavailable".into())) });
     }
     let (jobs, envelope, discover, terminal) =
         build_trigger_batches(&tokens, &directories, allow_loopback, now, rediscovery).await?;
@@ -2070,16 +2093,19 @@ async fn prepare_push(
             .stage_push(operation_id, &bytes)
             .map_err(|error| error.to_string())?;
     }
-    record_push_targets(&session, operation_id, &envelope, &terminal)?;
+    record_push_targets(&session, scoped.as_mut(), operation_id, &envelope, &terminal)?;
     if !discover.is_empty() && !rediscovery {
-        if !envelope.is_empty() || !terminal.is_empty() {
-            persist(&session)?;
-        }
+        let trace = if !envelope.is_empty() || !terminal.is_empty() {
+            persist(&session, scoped)?
+        } else {
+            None
+        };
         return Ok(PushWork {
             jobs: Vec::new(),
             discover,
             discovery_relays,
             phase: None,
+            trace,
         });
     }
     if jobs.is_empty() {
@@ -2088,15 +2114,16 @@ async fn prepare_push(
                 .note_push(operation_id, "unobservable", None)
                 .map_err(|error| error.to_string())?;
         }
-        persist(&session)?;
-        return Ok(empty_push(Some("unobservable".into())));
+        let trace = persist(&session, scoped)?;
+        return Ok(PushWork { trace, ..empty_push(Some("unobservable".into())) });
     }
-    persist(&session)?;
+    let trace = persist(&session, scoped)?;
     Ok(PushWork {
         jobs,
         discover: Vec::new(),
         discovery_relays,
         phase: None,
+        trace,
     })
 }
 
@@ -2123,8 +2150,9 @@ fn cached_inbox(
     )
 }
 
-async fn retry_stored_push(
-    persist: impl FnOnce(&Session) -> std::result::Result<(), String>,
+async fn retry_stored_push<'a>(
+    persist: impl FnOnce(&Session, Option<granular::ScopedPush<'a>>) -> std::result::Result<Option<granular::Trace>, String>,
+    mut scoped: Option<granular::ScopedPush<'a>>,
     operation_id: &str,
     allow_loopback: bool,
     rediscovery: bool,
@@ -2160,8 +2188,9 @@ async fn retry_stored_push(
             let Some(event_id) = event["id"].as_str() else {
                 continue;
             };
-            let attempts = stored.publications.iter().filter(|record| record.role == "push"
-                && record.event_id == event_id && !record.attempt_id.starts_with("target:")).count();
+            let indexed_attempts = scoped.as_mut().map(|scope| scope.network_attempts(event_id)).transpose()?.flatten();
+            let attempts = indexed_attempts.unwrap_or_else(|| stored.publications.iter().filter(|record| record.role == "push"
+                && record.event_id == event_id && !record.attempt_id.starts_with("target:")).count());
             if attempts >= MAX_TRIGGER_ATTEMPTS {
                 item["phase"] = json!("expired");
                 continue;
@@ -2226,24 +2255,26 @@ async fn retry_stored_push(
     session
         .replace_push_envelope(operation_id, &bytes)
         .map_err(|error| error.to_string())?;
-    record_push_targets(&session, operation_id, updated.as_array().map(Vec::as_slice).unwrap_or(&[]), &terminal)?;
-    persist(&session)?;
+    record_push_targets(&session, scoped.as_mut(), operation_id, updated.as_array().map(Vec::as_slice).unwrap_or(&[]), &terminal)?;
+    let trace = persist(&session, scoped)?;
     if !discover.is_empty() && !rediscovery {
         return Ok(PushWork {
             jobs: Vec::new(),
             discover,
             discovery_relays: discovery_relays.to_vec(),
             phase: None,
+            trace,
         });
     }
     if publish.is_empty() && tokens.is_empty() {
-        return Ok(empty_push(Some("token_unavailable".into())));
+        return Ok(PushWork { trace, ..empty_push(Some("token_unavailable".into())) });
     }
     Ok(PushWork {
         jobs: publish,
         discover: Vec::new(),
         discovery_relays: discovery_relays.to_vec(),
         phase: None,
+        trace,
     })
 }
 
@@ -2290,26 +2321,40 @@ fn wake_capability(wake: &StoredWake) -> std::result::Result<CapabilityId, Strin
     })
 }
 
+#[derive(Clone)]
+enum PushTargetEdit {
+    Gap { server: String, resolved: bool },
+    Target { server: String, event: String, phase: String },
+}
+
 fn record_push_targets(
     session: &Session,
+    scoped: Option<&mut granular::ScopedPush<'_>>,
     operation_id: &str,
     envelope: &[Value],
     terminal: &[String],
 ) -> std::result::Result<(), String> {
+    let mut changes = Vec::new();
     for item in envelope {
-        if let (Some(server), Some(event_id), Some(phase)) =
+        if let (Some(server), Some(event), Some(phase)) =
             (item["server"].as_str(), item["event"]["id"].as_str(), item["phase"].as_str())
         {
-            session.retire_destination_gap(operation_id, server).map_err(|error| error.to_string())?;
+            changes.push(PushTargetEdit::Gap { server: server.into(), resolved: true });
             if matches!(phase, "prepared" | "retired" | "expired") {
-                session.record_trigger_target(operation_id, event_id, server, phase).map_err(|error| error.to_string())?;
+                changes.push(PushTargetEdit::Target { server: server.into(), event: event.into(), phase: phase.into() });
             }
         }
     }
-    for server in terminal {
-        session
-            .note_destination_gap(operation_id, server)
-            .map_err(|error| error.to_string())?;
+    changes.extend(terminal.iter().cloned().map(|server| PushTargetEdit::Gap { server, resolved: false }));
+    if scoped.is_some_and(|scope| scope.stage_targets(&changes)) {
+        return Ok(());
+    }
+    for change in changes {
+        match change {
+            PushTargetEdit::Gap { server, resolved: true } => session.retire_destination_gap(operation_id, &server),
+            PushTargetEdit::Gap { server, resolved: false } => session.note_destination_gap(operation_id, &server),
+            PushTargetEdit::Target { server, event, phase } => session.record_trigger_target(operation_id, &event, &server, &phase),
+        }.map_err(|error| error.to_string())?;
     }
     Ok(())
 }

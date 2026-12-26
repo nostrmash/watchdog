@@ -14,7 +14,7 @@ mod outcomes;
 mod settlement;
 pub(super) use settlement::{settle_due, settled_preparation};
 
-pub(super) use scoped::{mutate_attempt, ScopedAccount};
+pub(super) use scoped::{mutate_attempt, ScopedAccount, ScopedPush};
 
 const MAGIC: &[u8] = b"MWGP";
 const ADAPTIVE_MAGIC: &[u8] = b"MWG2";
@@ -1576,7 +1576,7 @@ pub(super) fn project(
     project: &str,
     account: &Row,
     operation: &str,
-) -> Result<Option<Value>> {
+) -> Result<Option<(Value, Trace)>> {
     if !format(account)? {
         return Ok(None);
     }
@@ -1585,13 +1585,13 @@ pub(super) fn project(
     let (selected, retired) = find_operation(&mut store, account, &head, project, &key, operation)?;
     if let Some((slot, page)) = selected {
         let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
-        return project_selected(&mut store, &head, entry, project, operation)
-            .map(|(projection, _)| Some(projection));
+        let (projection, _) = project_selected(&mut store, &head, entry, project, operation)?;
+        return Ok(Some((projection, store.trace)));
     }
     let retired = retired.ok_or("publication is missing")?;
-    Ok(Some(marmot_worker_runtime::project_retired_publication(
+    Ok(Some((marmot_worker_runtime::project_retired_publication(
         &retired, project, operation,
-    )))
+    ), store.trace)))
 }
 
 fn project_selected(
@@ -1601,6 +1601,41 @@ fn project_selected(
     project: &str,
     operation: &str,
 ) -> Result<(Value, cgka_traits::GroupId)> {
+    if head.indexed_outcomes {
+        use marmot_worker_runtime::{LivePublicationEvidence, project_publication_evidence};
+        store.attempt_owner = Some(entry.key.clone());
+        let material = store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+        let mut receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+        let Some(tree) = receipt.attempts.take() else {
+            let publication = join(&material, &receipt)?;
+            if publication.alert_id != operation || publication.settled() == entry.unresolved_since.is_some() {
+                return Err(corrupt());
+            }
+            return Ok((marmot_worker_runtime::project_live_publication(&publication, project, operation), publication.group_id));
+        };
+        let outcomes = receipt.outcomes.take().ok_or_else(corrupt)?;
+        let acceptance = receipt.acceptance.as_ref().ok_or_else(corrupt)?;
+        outcomes.validate()?;
+        if !tree.is_indexed() || acceptance.has_push != (outcomes.summary.tally.targets > 0)
+            || outcomes.summary.tally.targets > tree.len() as usize
+            || receipt.fields.insert("publications".into(), json!([])).is_some()
+        {
+            return Err(corrupt());
+        }
+        let publication = join(&material, &receipt)?;
+        let tally = &outcomes.summary.tally;
+        if publication.alert_id != operation || tally.settled(&publication) == entry.unresolved_since.is_some() {
+            return Err(corrupt());
+        }
+        let targets = outcomes.visible_records(store, &entry.key, tree.len())?;
+        let body = project_publication_evidence(&publication, project, operation, LivePublicationEvidence {
+            attempts: tree.projection()?,
+            targets: targets.as_deref(),
+            has_accepted_push: outcomes.summary.first_accepted.is_some(),
+            push_terminal: publication.push_targets_terminal(tally.targets, tally.all_terminal()),
+        });
+        return Ok((body, publication.group_id));
+    }
     let publication = if head.indexed_attempts {
         let material: Map<String, Value> = store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
         let mut receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;

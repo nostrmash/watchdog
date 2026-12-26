@@ -1,6 +1,7 @@
 //! Lossless authenticated attempt pages. A leaf retains insertion order so
 //! canonical runtime outcome precedence is the same after a reopen.
 use super::{history::IndexScope, *};
+use marmot_worker_runtime::{AttemptProjection, PublicationRecord};
 
 const FAMILY: &str = "attempt_page";
 const INDEX: &str = "attempt_index";
@@ -15,12 +16,45 @@ const MAX_HEIGHT: u8 = 7;
 pub(super) struct Attempts {
     len: u32,
     height: u8,
-    root: Pointer,
+    root: AttemptLink,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     index: Option<history::History>,
 }
 
-type Branch = [Option<Pointer>; WIDTH];
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AttemptLink {
+    #[serde(flatten)]
+    point: Pointer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    projection: Option<AttemptProjection>,
+}
+
+type Branch = [Option<AttemptLink>; WIDTH];
+
+fn projection_for_records(records: &[Value]) -> Result<AttemptProjection> {
+    let mut projection = AttemptProjection::default();
+    for record in records {
+        let record: PublicationRecord = serde_json::from_value(record.clone()).map_err(|_| corrupt())?;
+        projection.record(&record);
+    }
+    Ok(projection)
+}
+
+fn write_branch(
+    store: &mut Store<'_>, name: &str, revision: u64, branch: &Branch,
+) -> Result<AttemptLink> {
+    let projection = if store.indexed_outcomes {
+        let mut projection = AttemptProjection::default();
+        for link in branch.iter().flatten() {
+            projection.append(link.projection.as_ref().ok_or_else(corrupt)?);
+        }
+        Some(projection)
+    } else {
+        None
+    };
+    let point = store.write(FAMILY, name, revision, branch, BRANCH_LIMIT)?;
+    Ok(AttemptLink { point, projection })
+}
 
 pub(super) fn validate_inline_migration(records: &[Value]) -> Result<()> {
     let mut ids = std::collections::BTreeSet::new();
@@ -88,7 +122,7 @@ impl Attempts {
         key: &str,
         height: u8,
         position: u64,
-        point: &Pointer,
+        point: &AttemptLink,
         length: u32,
         output: &mut Vec<Value>,
     ) -> Result<()> {
@@ -96,14 +130,14 @@ impl Attempts {
         if height == 0 {
             let expected =
                 (u64::from(length).saturating_sub(position * WIDTH as u64)).min(WIDTH as u64);
-            let records: Vec<Value> = store.read(FAMILY, &name, point, LEAF_LIMIT)?;
+            let records: Vec<Value> = store.read(FAMILY, &name, &point.point, LEAF_LIMIT)?;
             if records.len() as u64 != expected || records.is_empty() {
                 return Err(corrupt());
             }
             output.extend(records);
             return Ok(());
         }
-        let children: Branch = store.read(FAMILY, &name, point, BRANCH_LIMIT)?;
+        let children: Branch = store.read(FAMILY, &name, &point.point, BRANCH_LIMIT)?;
         let pages = u64::from(length).div_ceil(WIDTH as u64);
         for (index, child) in children.iter().enumerate() {
             let child_position = position * WIDTH as u64 + index as u64;
@@ -180,13 +214,7 @@ impl Attempts {
                 }
                 let mut branch: Branch = Default::default();
                 branch[0] = root;
-                root = Some(store.write(
-                    FAMILY,
-                    &path(key, height, 0),
-                    revision,
-                    &branch,
-                    BRANCH_LIMIT,
-                )?);
+                root = Some(write_branch(store, &path(key, height, 0), revision, &branch)?);
             }
             let root =
                 Self::write_path(store, key, revision, height, page, root.as_ref(), records)?;
@@ -243,6 +271,10 @@ impl Attempts {
             return Err(corrupt());
         }
         Ok(Some((index, records)))
+    }
+
+    pub(super) fn projection(&self) -> Result<&AttemptProjection> {
+        self.root.projection.as_ref().ok_or_else(corrupt)
     }
 
     pub(super) fn len(&self) -> u32 {
@@ -312,13 +344,13 @@ impl Attempts {
             let node: Branch = store.read(
                 FAMILY,
                 &path(key, height, page / slots(height)),
-                &point,
+                &point.point,
                 BRANCH_LIMIT,
             )?;
             let digit = (page / slots(height - 1) % WIDTH as u64) as usize;
             point = node[digit].clone().ok_or_else(corrupt)?;
         }
-        let records: Vec<Value> = store.read(FAMILY, &path(key, 0, page), &point, LEAF_LIMIT)?;
+        let records: Vec<Value> = store.read(FAMILY, &path(key, 0, page), &point.point, LEAF_LIMIT)?;
         if records.len() != ((self.len as usize - page as usize * WIDTH).min(WIDTH)) {
             return Err(corrupt());
         }
@@ -361,7 +393,7 @@ impl Attempts {
             branch[0] = Some(root);
             let name = path(owner, height, 0);
             history::check_absent(store, FAMILY, &name)?;
-            root = store.write(FAMILY, &name, revision, &branch, BRANCH_LIMIT)?;
+            root = write_branch(store, &name, revision, &branch)?;
         }
         let name = attempt_name(store, owner, &id)?;
         let point = store.write(INDEX, &name, revision, &position, 32)?;
@@ -410,18 +442,20 @@ impl Attempts {
         revision: u64,
         height: u8,
         page: u64,
-        point: Option<&Pointer>,
+        point: Option<&AttemptLink>,
         records: &[Value],
-    ) -> Result<Pointer> {
+    ) -> Result<AttemptLink> {
         let name = path(key, height, page / slots(height));
         if point.is_none() {
             history::check_absent(store, FAMILY, &name)?;
         }
         if height == 0 {
-            return store.write(FAMILY, &name, revision, &records, LEAF_LIMIT);
+            let projection = store.indexed_outcomes.then(|| projection_for_records(records)).transpose()?;
+            let point = store.write(FAMILY, &name, revision, &records, LEAF_LIMIT)?;
+            return Ok(AttemptLink { point, projection });
         }
         let mut branch: Branch = point
-            .map(|point| store.read(FAMILY, &name, point, BRANCH_LIMIT))
+            .map(|point| store.read(FAMILY, &name, &point.point, BRANCH_LIMIT))
             .transpose()?
             .unwrap_or_default();
         let digit = ((page / slots(height - 1)) % WIDTH as u64) as usize;
@@ -434,6 +468,6 @@ impl Attempts {
             branch[digit].as_ref(),
             records,
         )?);
-        store.write(FAMILY, &name, revision, &branch, BRANCH_LIMIT)
+        write_branch(store, &name, revision, &branch)
     }
 }
