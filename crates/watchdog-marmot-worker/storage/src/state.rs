@@ -92,6 +92,8 @@ pub(crate) struct State {
     /// Keeping this in State makes it follow savepoint rollback with the fact.
     pub pending_attempt_archives: Option<HashMap<String, Vec<PublicationRecord>>>,
     pub edited_publications: Option<std::collections::BTreeSet<String>>,
+    /// Current isolate relay work. This set is never included in SavedState.
+    pub in_flight_publications: std::collections::BTreeSet<String>,
     pub observed_leaves: Vec<ObservedLeaf>,
     pub sync_cursors: Vec<SyncCursor>,
     pub wakes: Vec<StoredWake>,
@@ -175,6 +177,7 @@ impl State {
             pending_tombstones: Vec::new(),
             pending_attempt_archives: None,
             edited_publications: None,
+            in_flight_publications: Default::default(),
             observed_leaves: Vec::new(),
             sync_cursors: Vec::new(),
             wakes: Vec::new(),

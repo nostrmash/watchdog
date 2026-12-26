@@ -4072,6 +4072,7 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     let group = post(json!({"op":"create_group","operationId":"welcome","relays":[relay],
         "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"2d".repeat(32)}]}));
     let prepare = |id: &str| post(json!({"op":"send","operationId":id,"groupIdHex":group["groupIdHex"],"text":id}));
+    let flight = prepare("pressure-in-flight");
     let retiring = prepare("pressure-old");
     let selected = prepare("pressure-selected");
     assert_eq!(post(json!({"op":"phase2a_migration","text":"stage"}))["staged"], true);
@@ -4096,6 +4097,35 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     let settle = |id: &str, prepared: &Value, attempt: &str| json!({"op":"phase2a_receipt","operationId":id,"message":{
         "eventId":prepared["messageEventId"],"role":"message","attemptId":attempt,"relay":relay,"outcome":"relay_accepted"
     }});
+    {
+        let event = flight["messageEventId"].as_str().unwrap();
+        let mut delayed = start_relay_with(&worker, Some("audit-late-accept"));
+        let delayed_guard = KillProcess(delayed.child.id());
+        let relay_url = delayed.url.clone();
+        let publish = std::thread::spawn(move || {
+            let body = json!({"op":"reconcile","operationId":"pressure-in-flight","publish":true,"relays":[relay_url]});
+            post_raw(standalone_port(), project, &serde_json::to_vec(&body).unwrap(), true)
+        });
+        let started = Instant::now();
+        while relay_stats(&delayed.http)["attempts"][event].is_null() {
+            assert!(started.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut rejected = settle("pressure-in-flight", &flight, "another-attempt");
+        rejected["message"]["outcome"] = json!("rejected");
+        assert_eq!(post(rejected)["phase"], "rejected");
+        // Fresh admission still uses the generic journal writer. It must not
+        // discard the settled row while the real relay response is in flight.
+        assert_eq!(prepare("pressure-concurrent-admission")["messagePhase"], "accepted_pending");
+        let retained = post(json!({"op":"inspect_operation","operationId":"pressure-in-flight"}));
+        assert_eq!(retained["admission"], "admitted");
+        assert_ne!(retained["evidence"], "retired");
+        let received = publish.join().unwrap();
+        assert_eq!(received.0, 200, "{received:?}");
+        assert_eq!(serde_json::from_str::<Value>(&received.1).unwrap()["messagePhase"], "relay_accepted");
+        stop_child(&mut delayed.child);
+        std::mem::forget(delayed_guard);
+    }
     let mut settle_old = settle("pressure-old", &retiring, "attempt-000000000000000000000000");
     settle_old["message"]["outcome"] = json!("rejected");
     let first = post(settle_old);

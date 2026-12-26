@@ -933,6 +933,7 @@ impl Store<'_> {
             return Err(corrupt());
         }
         hydrate(&session)?;
+        self.sql.protect_in_flight_publications(&session)?;
         Ok(session)
     }
 

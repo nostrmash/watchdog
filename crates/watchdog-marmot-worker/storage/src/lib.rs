@@ -529,12 +529,24 @@ impl MemoryMdkStorage {
         })
     }
 
+    /// Import the transport's current in-flight operations into this session.
+    /// The caller holds the account gate for the lifetime of the mutation.
+    pub fn protect_in_flight_publications(
+        &self, operations: impl IntoIterator<Item = String>,
+    ) -> StorageResult<()> {
+        self.mutate(|state| {
+            state.in_flight_publications = operations.into_iter().collect();
+            Ok(())
+        })
+    }
+
     pub fn expire_overdue_pushes(&self, now: u64, max_age_ms: u64) -> StorageResult<()> {
         self.mutate(|state| {
             for row in &mut state.journal {
                 if row.operation_kind == "chat"
                     && row.message_phase == "relay_accepted"
                     && now.saturating_sub(row.started_at_ms) >= max_age_ms
+                    && !state.in_flight_publications.contains(&row.alert_id)
                     && !row.settled()
                 {
                     row.expire_push(now);
@@ -2252,6 +2264,7 @@ fn trim_journal(state: &mut state::State, protected: &str) -> StorageResult<()> 
     while state.journal.len() > state::MAX_JOURNAL && index < state.journal.len() {
         let row = &state.journal[index];
         if row.alert_id != protected
+            && !state.in_flight_publications.contains(&row.alert_id)
             && !matches!(row.operation_kind.as_str(), "welcome" | "key_package")
             && row.settled()
         {
@@ -2595,6 +2608,26 @@ mod tests {
         }
         assert!(verify_tombstone(&stone, &[18; 32], "project", "aa", &manifest).is_err());
         assert!(verify_tombstone(&stone, &key, "other", "aa", &manifest).is_err());
+    }
+
+    #[test]
+    fn in_flight_relay_work_survives_generic_journal_pressure() {
+        let storage = MemoryMdkStorage::empty();
+        let original = sample_publication(1);
+        storage.put_publication(original.clone()).unwrap();
+        storage.protect_in_flight_publications([original.alert_id.clone()]).unwrap();
+        for id in 2..=state::MAX_JOURNAL as u32 + 1 {
+            storage.put_publication(wide_publication(id)).unwrap();
+        }
+        let retained = storage.publication(&original.alert_id).unwrap().unwrap();
+        assert_eq!(retained.message, original.message);
+        assert!(storage.tombstone(&original.alert_id).unwrap().is_none());
+        assert!(storage.tombstone("alert-2").unwrap().is_some());
+
+        storage.protect_in_flight_publications([]).unwrap();
+        storage.put_publication(wide_publication(10_000)).unwrap();
+        assert!(storage.publication(&original.alert_id).unwrap().is_none());
+        assert!(storage.tombstone(&original.alert_id).unwrap().is_some());
     }
 
     #[test]

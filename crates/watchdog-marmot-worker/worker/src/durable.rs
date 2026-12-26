@@ -268,6 +268,12 @@ impl AccountSql {
         self.in_flight_publications.borrow().contains_key(operation)
     }
 
+    fn protect_in_flight_publications(&self, session: &Session) -> std::result::Result<(), String> {
+        session.storage().protect_in_flight_publications(
+            self.in_flight_publications.borrow().keys().cloned(),
+        ).map_err(|error| error.to_string())
+    }
+
     fn database_bytes(&self) -> std::result::Result<u64, String> {
         // workers-rs converts databaseSize to usize, which saturates at 4 GiB
         // in WASM. The platform SQLite quota can exceed that envelope.
@@ -1949,6 +1955,9 @@ async fn prepare_push(
         || binding.recipient_hex != stored.recipient_hex
         || marmot_worker_runtime::clock::unix_ms().saturating_sub(stored.started_at_ms) >= MAX_PUSH_AGE_MS
     {
+        if sql.publication_in_flight(operation_id) {
+            return Ok(empty_push(Some(stored.push_phase)));
+        }
         session.storage().expire_operation_push(operation_id, marmot_worker_runtime::clock::unix_ms())
             .map_err(|error| error.to_string())?;
         persist(&session)?;
@@ -2351,6 +2360,7 @@ fn open_committed(
         return Err("epoch floor metadata is corrupt".into());
     }
     hydrate(&session)?;
+    sql.protect_in_flight_publications(&session)?;
     Ok(session)
 }
 
