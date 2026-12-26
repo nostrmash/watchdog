@@ -24,6 +24,7 @@ const OUTCOMES_MAGIC: &[u8] = b"MWG5";
 // Earlier MWG5 experiments never served an authoritative production account.
 // The authenticated head pins the supported attempt and expiry evidence shape.
 const OUTCOME_EVIDENCE_SCHEMA: u8 = 1;
+const OUTCOME_HEAD_SCOPE: &str = "head_outcome_evidence_v1";
 const GENERATION: u64 = 1;
 const ACTIVE: usize = 128;
 const TARGET: usize = 64;
@@ -526,7 +527,7 @@ impl<'a> Store<'a> {
         let head: Head = self
             .cipher
             .open(
-                Self::scope("head", ACCOUNT, row.revision as u64),
+                Self::scope(if outcomes { OUTCOME_HEAD_SCOPE } else { "head" }, ACCOUNT, row.revision as u64),
                 sealed,
                 HEAD_LIMIT,
             )
@@ -706,7 +707,7 @@ impl<'a> Store<'a> {
         .to_vec();
         bytes.extend(
             self.cipher
-                .seal(Self::scope("head", ACCOUNT, next), head, HEAD_LIMIT)
+                .seal(Self::scope(if head.indexed_outcomes { OUTCOME_HEAD_SCOPE } else { "head" }, ACCOUNT, next), head, HEAD_LIMIT)
                 .map_err(|error| error.to_string())?,
         );
         self.trace.authority_bytes = bytes.len();
@@ -2013,6 +2014,10 @@ const PROMOTION_ALLOWANCE: u64 = 128 * 1024;
 const STAGE_FIXED_ALLOWANCE: u64 = 512 * 1024;
 const ESTIMATED_HISTORY_BYTES_PER_FACT: u64 = 8_192;
 
+fn estimated_history_staging(facts: usize) -> u64 {
+    (facts as u64).saturating_mul(ESTIMATED_HISTORY_BYTES_PER_FACT)
+}
+
 fn staged_publication_bytes(store: &mut Store<'_>, plan: &StagePlan) -> Result<u64> {
     let head = &plan.head;
     let mut total = (head.protocol.sealed_bytes
@@ -2058,7 +2063,7 @@ pub(super) fn activation_preflight(
 ) -> Result<Value> {
     let sqlite_size = sql.database_bytes()?;
     let mut store = Store::new(sql, &key, project, row)?;
-    let (generation, debt, staging_estimate, staged_sealed, eligible, history_facts, protocol_bytes) = if format(row)? {
+    let (generation, debt, publication_stage, history_stage, staged_sealed, eligible, history_facts, protocol_bytes, history_verified) = if format(row)? {
         let head = store.head(row)?;
         if head.active == ACTIVE && head.retirable == 0 {
             let directory = store.directory(&head)?;
@@ -2067,20 +2072,33 @@ pub(super) fn activation_preflight(
             }
         }
         let (imported, staged_sealed) = history::staged_progress(&mut store, row, &head)?;
+        let history_verified = head.retired <= 128;
+        if history_verified {
+            let manifest = store.history(&head)?;
+            let (facts, _) = verify_all_history(sql, &row.account_hex, project, &key, &manifest)?;
+            if facts != head.retired {
+                return Err(corrupt());
+            }
+        }
         (
             head.generation,
             head.unresolved,
-            (head.retired - imported) as u64 * ESTIMATED_HISTORY_BYTES_PER_FACT,
+            0,
+            estimated_history_staging(head.retired.checked_sub(imported).ok_or_else(corrupt)?),
             staged_sealed,
             head.active,
             head.retired,
             head.protocol.sealed_bytes,
+            history_verified,
         )
     } else {
         legacy_guard(sql)?;
         verify_history_hold(sql)?;
         let binding = SealBinding { project_id: project, account_hex: &row.account_hex };
-        let (protocol, journal) = split_sealed(&key, binding, &row.sealed).map_err(|error| error.to_string())?;
+        let (protocol, journal, manifest) = split_sealed(&key, binding, &row.sealed).map_err(|error| error.to_string())?;
+        if manifest.revision != row.revision as u64 || manifest.writer != row.writer {
+            return Err(corrupt());
+        }
         if protocol.len() > PROTOCOL_LIMIT {
             return Err("granular protocol capacity exhausted".into());
         }
@@ -2108,6 +2126,10 @@ pub(super) fn activation_preflight(
             debt += usize::from(!publication.settled());
         }
         let retired = usize::try_from(count_operations(sql)?).map_err(|_| corrupt())?;
+        let history_verified = retired <= 128;
+        if history_verified {
+            verify_all_history(sql, &row.account_hex, project, &key, &manifest)?;
+        }
         let (remaining, staged) = if has_staging(sql)? {
             let plan = staged_plan(&mut store, row, next_revision(row)?)?;
             if plan.source_digest != digest(&row.sealed) {
@@ -2118,8 +2140,9 @@ pub(super) fn activation_preflight(
         } else {
             (sealed.saturating_mul(2).saturating_add(STAGE_FIXED_ALLOWANCE), 0)
         };
-        (0, debt, remaining, staged, journal.len(), retired, protocol.len())
+        (0, debt, remaining, estimated_history_staging(retired), staged, journal.len(), retired, protocol.len(), history_verified)
     };
+    let staging_estimate = publication_stage.saturating_add(history_stage);
     let reserve = settlement_allowance(debt);
     let fits = sqlite_size
         .saturating_add(reserve)
@@ -2131,6 +2154,9 @@ pub(super) fn activation_preflight(
         "estimatedSettlementBytes":reserve, "estimatedRemainingStagingBytes":staging_estimate,
         "estimatedPromotionBytes":PROMOTION_ALLOWANCE, "inactiveStagedSealedBytes":staged_sealed,
         "eligiblePublications":eligible, "historyFacts":history_facts,
+        "historyVerification":if history_verified { "authenticated" } else { "bounded_staging_required" },
+        "estimatedRemainingPublicationStagingBytes":publication_stage,
+        "estimatedRemainingHistoryStagingBytes":history_stage,
         "protocolSealedBytes":protocol_bytes, "protocolLimitBytes":PROTOCOL_LIMIT,
         "approvedBudgetBytes":budget, "withinBudget":fits,
     }))
@@ -2198,7 +2224,8 @@ fn validate_legacy_history_step(sql: &AccountSql, key: [u8; 32], project: &str, 
         let validated = progress.facts;
         let done = progress.done();
         store.write("stage", ACCOUNT, next, &plan, HEAD_LIMIT + 512)?;
-        migration_room(sql, budget, plan.head.unresolved, PROMOTION_ALLOWANCE)?;
+        migration_room(sql, budget, plan.head.unresolved,
+            PROMOTION_ALLOWANCE + estimated_history_staging(plan.head.retired))?;
         Ok(json!({
             "validatedFacts": validated, "historyReady": done, "protocolBytesRead": 0,
             "trace": store.trace
@@ -2288,7 +2315,7 @@ pub(super) fn migrate(
                 project_id: project,
                 account_hex: &row.account_hex,
             };
-            let (protocol, journal) =
+            let (protocol, journal, _) =
                 split_sealed(&key, binding, &row.sealed).map_err(|error| error.to_string())?;
             if protocol.len() > PROTOCOL_LIMIT {
                 return Err("granular protocol capacity exhausted".into());
@@ -2307,7 +2334,8 @@ pub(super) fn migrate(
                 history_validation: None,
             };
             store.write("stage", ACCOUNT, next, &plan, HEAD_LIMIT + 512)?;
-            migration_room(sql, budget, head.unresolved, PROMOTION_ALLOWANCE)?;
+            migration_room(sql, budget, head.unresolved,
+                PROMOTION_ALLOWANCE + estimated_history_staging(head.retired))?;
             Ok(())
         })?;
         return Ok(
@@ -2373,7 +2401,8 @@ pub(super) fn migrate(
             vec![(GENERATION as i64).into()],
         )
         .map_err(|error| error.to_string())?;
-        migration_room(sql, budget, plan.head.unresolved, 0)?;
+        migration_room(sql, budget, plan.head.unresolved,
+            PROMOTION_ALLOWANCE + estimated_history_staging(plan.head.retired))?;
         Ok(())
     })?;
     Ok(json!({"format": "granular", "revision": next, "trace": store.trace}))

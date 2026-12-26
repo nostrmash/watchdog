@@ -65,6 +65,37 @@ pub(super) fn window_elapsed(publication: &PreparedPublication, now: u64) -> boo
     elapsed(publication.started_at_ms, now) && independent_chat(publication)
 }
 
+/// A pending conversation transition owns its test publication. Open the
+/// protocol snapshot only if a scan encounters one of these derived IDs.
+pub(super) struct TransitionEvidence<'a> {
+    row: &'a Row,
+    project: &'a str,
+    key: &'a [u8; 32],
+    operations: Option<std::collections::BTreeSet<String>>,
+}
+
+impl<'a> TransitionEvidence<'a> {
+    pub(super) fn new(row: &'a Row, project: &'a str, key: &'a [u8; 32]) -> Self {
+        Self { row, project, key, operations: None }
+    }
+
+    pub(super) fn owns(&mut self, store: &mut Store<'_>, head: &Head, operation: &str) -> Result<bool> {
+        if !operation.starts_with("roster-test:") && !operation.starts_with("migration-test:") {
+            return Ok(false);
+        }
+        if self.operations.is_none() {
+            let session = store.open_protocol(self.row, head, self.key, self.project, Vec::new())?;
+            let binding = session.binding().map_err(|error| error.to_string())?;
+            let roster = binding.roster_transitions.iter().filter(|(_, row)| row.pending())
+                .map(|(id, _)| marmot_worker_runtime::roster_test_id(id));
+            let migrations = binding.migrations.iter().filter(|(_, row)| row.pending())
+                .map(|(id, _)| migration_test_id(id));
+            self.operations = Some(roster.chain(migrations).collect());
+        }
+        Ok(self.operations.as_ref().is_some_and(|ids| ids.contains(operation)))
+    }
+}
+
 fn open_candidate(store: &mut Store<'_>, slot: usize, entry: Entry) -> Result<RetirementCandidate> {
     let material: Map<String, Value> =
         store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
@@ -88,7 +119,10 @@ fn open_candidate(store: &mut Store<'_>, slot: usize, entry: Entry) -> Result<Re
     Ok(RetirementCandidate { slot, entry, material, receipt, publication })
 }
 
-fn due(store: &mut Store<'_>, slot: usize, entry: Entry, now: u64) -> Result<Option<Due>> {
+fn due(
+    store: &mut Store<'_>, head: &Head, transitions: &mut TransitionEvidence<'_>,
+    slot: usize, entry: Entry, now: u64,
+) -> Result<Option<Due>> {
     let candidate = open_candidate(store, slot, entry)?;
     let receipt = &candidate.receipt;
     let publication = &candidate.publication;
@@ -117,7 +151,7 @@ fn due(store: &mut Store<'_>, slot: usize, entry: Entry, now: u64) -> Result<Opt
         // its original trigger may still settle on an authenticated attempt.
         return Ok(Some(Due::Push(candidate)));
     }
-    if !window_elapsed(publication, now) {
+    if !window_elapsed(publication, now) || transitions.owns(store, head, &publication.alert_id)? {
         return Ok(None);
     }
     if let Some(tree) = &receipt.attempts {
@@ -211,6 +245,7 @@ pub(super) fn retire_under_pressure(
     let mut next_slot = None;
     let mut selected = Vec::new();
     let mut budget = CandidateBudget::default();
+    let mut transitions = TransitionEvidence::new(row, project, key);
     for identity in directory.order.iter().skip(start) {
         if Some(identity.as_str()) == protected || identity == &canonical || identity == &recovery {
             continue;
@@ -230,6 +265,7 @@ pub(super) fn retire_under_pressure(
         if matches!(publication.operation_kind.as_str(), "welcome" | "key_package")
             || (!publication.confirmed && (publication.pending_ref.is_some() || publication.needs_mdk_confirm))
             || store.sql.publication_in_flight(&publication.alert_id)
+            || transitions.owns(store, head, &publication.alert_id)?
         {
             continue;
         }
@@ -336,6 +372,7 @@ pub(in crate::durable) fn settle_due(
     let mut selected = Vec::new();
     let mut budget = CandidateBudget::default();
     let mut cursor = None;
+    let mut transitions = TransitionEvidence::new(row, project, &key);
     for offset in 0..ACTIVE {
         let slot = (start + offset) % ACTIVE;
         let Some(entry) = &pages[slot / WIDTH][slot % WIDTH] else {
@@ -355,7 +392,7 @@ pub(in crate::durable) fn settle_due(
             break;
         }
         store.attempt_owner = Some(entry.key.clone());
-        if let Some(work) = due(&mut store, slot, entry.clone(), now)? {
+        if let Some(work) = due(&mut store, &head, &mut transitions, slot, entry.clone(), now)? {
             selected.push(work);
         }
     }

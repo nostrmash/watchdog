@@ -1709,21 +1709,29 @@ fn validate_push_attempt_with_evidence(
     session: &Session, operation_id: &str,
     publication: &marmot_worker_runtime::PreparedPublication, event_id: &str, accepted: bool,
 ) -> std::result::Result<(), String> {
-    if let Some(bytes) = publication.push_trigger.as_ref() {
-        if let Ok(envelope @ Value::Array(_)) = serde_json::from_slice::<Value>(bytes) {
-            let binding = session.binding().map_err(|error| error.to_string())?;
-            if binding.recipient_hex != publication.recipient_hex
-                || !push_conversation_allowed(&session, operation_id, &publication.group_id)?
-            {
-                return Err("push conversation changed".into());
-            }
-            let authorized = session.select_push_tokens(&publication.group_id).map_err(|error| error.to_string())?
-                .iter().map(wake_capability).collect::<std::result::Result<Vec<_>, _>>()?;
-            let (_, jobs, _) = revalidate_trigger_envelope(&envelope, &authorized);
-            if !accepted && !jobs.iter().any(|job| job.event["id"].as_str() == Some(event_id)) {
-                return Err("push capability changed before publication".into());
-            }
+    if accepted {
+        return Ok(());
+    }
+    if marmot_worker_runtime::clock::unix_ms().saturating_sub(publication.started_at_ms) >= MAX_PUSH_AGE_MS {
+        return Err("push trigger is no longer prepared".into());
+    }
+    let bytes = publication.push_trigger.as_deref().ok_or("push trigger is no longer prepared")?;
+    let envelope: Value = serde_json::from_slice(bytes).map_err(|_| "push trigger is malformed")?;
+    if envelope.is_array() {
+        let binding = session.binding().map_err(|error| error.to_string())?;
+        if binding.recipient_hex != publication.recipient_hex
+            || !push_conversation_allowed(session, operation_id, &publication.group_id)?
+        {
+            return Err("push conversation changed".into());
         }
+        let authorized = session.select_push_tokens(&publication.group_id).map_err(|error| error.to_string())?
+            .iter().map(wake_capability).collect::<std::result::Result<Vec<_>, _>>()?;
+        let (_, jobs, _) = revalidate_trigger_envelope(&envelope, &authorized);
+        if !jobs.iter().any(|job| job.event["id"].as_str() == Some(event_id)) {
+            return Err("push capability changed before publication".into());
+        }
+    } else if envelope["id"].as_str() != Some(event_id) {
+        return Err("push attempt does not match the prepared trigger".into());
     }
     Ok(())
 }

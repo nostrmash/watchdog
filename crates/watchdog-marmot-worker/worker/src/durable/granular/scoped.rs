@@ -1464,6 +1464,8 @@ pub(in crate::durable) async fn mutate_attempt(
     let mut current = join(&material, &receipt)?;
     if account.head.indexed_outcomes && !push && matches!(action, AttemptMutation::Start)
         && settlement::window_elapsed(&current, marmot_worker_runtime::clock::unix_ms())
+        && !settlement::TransitionEvidence::new(row, project, &key)
+            .owns(&mut account.store, &account.head, &current.alert_id)?
     {
         return Err("publication delivery window elapsed".into());
     }
@@ -1595,6 +1597,12 @@ pub(in crate::durable) async fn mutate_attempt(
                     .phase();
                 return Ok(Some((
                     AttemptMutationResult::Receipt(phase.into()),
+                    account.store.trace,
+                )));
+            }
+            if marmot_worker_runtime::ignore_expired_push_receipt(&current, outcome, previous.as_ref()) {
+                return Ok(Some((
+                    AttemptMutationResult::Receipt(current.push_phase),
                     account.store.trace,
                 )));
             }

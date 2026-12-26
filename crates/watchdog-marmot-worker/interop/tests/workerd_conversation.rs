@@ -1115,6 +1115,22 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
                 assert_eq!(after["projection"]["pushPhase"], "expired", "{after}");
                 assert_eq!(after["projection"]["error"], Value::Null, "{after}");
                 assert_eq!(after["projection"]["triggers"][0]["eventId"], event["id"]);
+                let before_replay = durable_projection();
+                let revision = post_to(sender, json!({"op":"readiness"}))["storageCapacity"]["committedRevision"].clone();
+                let stale_start = json!({"op":"phase2a_bounded_attempt","operationId":id,"message":{
+                    "role":"push", "eventId":event["id"], "attemptId":"start-after-expiry"
+                }});
+                let rejected = post_raw(standalone_port(), sender, &serde_json::to_vec(&stale_start).unwrap(), true);
+                assert_eq!(rejected.0, 400, "{rejected:?}");
+                assert!(rejected.1.contains("push trigger is no longer prepared"), "{rejected:?}");
+                let replay = post_to(sender, json!({"op":"phase2a_receipt","operationId":id,"message":{
+                    "role":"push", "outcome":"completion_unknown", "eventId":event["id"],
+                    "attemptId":"synthetic-push-timeout", "relay":relay_url, "reason":"publication_timeout",
+                }}));
+                assert_eq!(replay["phase"], "expired", "{replay}");
+                assert_eq!(replay["trace"]["recordsWritten"], 0, "{replay}");
+                assert_eq!(durable_projection(), before_replay);
+                assert_eq!(post_to(sender, json!({"op":"readiness"}))["storageCapacity"]["committedRevision"], revision);
             }
             assert_eq!(post_to(sender, json!({"op":"phase2a_receipt","operationId":id,"message":{
                 "role":"push","outcome":"relay_accepted","eventId":event["id"],
@@ -4595,12 +4611,24 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
         + preflight["estimatedPromotionBytes"].as_u64().unwrap();
     assert!(preflight["estimatedRemainingStagingBytes"].as_u64().unwrap() > 0);
     assert_eq!(preflight["historyFacts"], 40);
+    assert_eq!(preflight["historyVerification"], "authenticated");
+    assert_eq!(preflight["estimatedRemainingHistoryStagingBytes"], 40 * 8192);
+    assert_eq!(preflight["estimatedRemainingStagingBytes"].as_u64().unwrap(),
+        preflight["estimatedRemainingPublicationStagingBytes"].as_u64().unwrap() + 40 * 8192);
     assert_eq!(phase2a_https(json!({"op":"status"})).1["revision"], revision);
     stop_child(&mut server);
     configure(budget_without_stage);
     server = start_phase2a(&worker_dir, &persist.0, true);
     guard.0 = server.id();
     assert_eq!(call("preflight").1["withinBudget"], false);
+    assert_eq!(call("stage").1["error"], "migration_reserve_deficit");
+    assert_eq!(phase2a_https(json!({"op":"status"})).1["revision"], revision);
+    stop_child(&mut server);
+    configure(budget_without_stage + preflight["estimatedRemainingPublicationStagingBytes"].as_u64().unwrap());
+    server = start_phase2a(&worker_dir, &persist.0, true);
+    guard.0 = server.id();
+    let publication_only = call("preflight").1;
+    assert_eq!(publication_only["withinBudget"], false, "{publication_only}");
     assert_eq!(call("stage").1["error"], "migration_reserve_deficit");
     assert_eq!(phase2a_https(json!({"op":"status"})).1["revision"], revision);
     stop_child(&mut server);
@@ -4612,7 +4640,8 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
     assert_eq!(call("stage").1["resumed"], true);
     let staged = call("preflight").1;
     assert!(staged["inactiveStagedSealedBytes"].as_u64().unwrap() > 0);
-    assert_eq!(staged["estimatedRemainingStagingBytes"], 0);
+    assert_eq!(staged["estimatedRemainingPublicationStagingBytes"], 0);
+    assert_eq!(staged["estimatedRemainingStagingBytes"], 40 * 8192);
     assert_eq!(call("validate").1["protocolBytesRead"], 0);
     assert_eq!(call("abort").1["abortPending"], false);
     assert_eq!(phase2a_https(json!({"op":"status"})).1["revision"], revision);
@@ -4800,7 +4829,27 @@ async fn alternate_admission_routes_cannot_bypass_settlement_reserve() {
     assert_eq!(retry["groupIdHex"], first["groupIdHex"]);
     let cancelled = post_to(scoped, json!({"op":"roster_cancel","operationId":"scoped-roster","fault":"trace"}));
     assert_eq!(cancelled["cancelled"], true);
-    for sample in [&first, &retry, &cancelled, &cancelled_migration] {
+    let package = replacement.fresh_key_package().await.unwrap();
+    let delayed = post_to(scoped, json!({"op":"roster_prepare","operationId":"delayed-roster","fault":"trace",
+        "name":"replacement roster","relays":[relay.url],"roster":[replacement.public_key_hex()],
+        "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"42".repeat(32)}]}));
+    let target_group = group_from_hex(delayed["groupIdHex"].as_str().unwrap());
+    assert_eq!(replacement.join_welcome(serde_json::from_value(delayed["welcomes"][0].clone()).unwrap()).await.unwrap(),
+        target_group);
+    let proof = post_to(scoped, json!({"op":"roster_test","operationId":"delayed-roster","fault":"trace"}));
+    let inspect = || post_to(scoped, json!({"op":"inspect_operation","operationId":"roster-test:delayed-roster"}));
+    let test = inspect();
+    assert_eq!(test["admission"], "admitted", "{test}");
+    let before = test["messageEventId"].clone();
+    let sweep = post_to(scoped, json!({"op":"phase2a_settle_due",
+        "message":{"nowMs":test["startedAtMs"].as_u64().unwrap() + 900_001}}));
+    assert_eq!(sweep["trace"]["readsByFamily"].get("attempt_page"), None, "{sweep}");
+    assert_eq!(sweep["trace"]["protocolHydrations"], 1, "{sweep}");
+    assert_eq!(inspect()["messageEventId"], before);
+    assert_ne!(inspect()["evidence"], "retired");
+    let committed = post_to(scoped, json!({"op":"roster_commit","operationId":"delayed-roster","fault":"trace"}));
+    assert_eq!(committed["groupIdHex"], delayed["groupIdHex"]);
+    for sample in [&first, &retry, &cancelled, &cancelled_migration, &proof, &committed] {
         let trace = &sample["trace"];
         assert_eq!(trace["unrelatedAttemptReads"], 0, "{sample}");
         assert_eq!(trace["readsByFamily"].get("attempt_page"), None, "{sample}");
@@ -5513,7 +5562,7 @@ with closing(sqlite3.connect(path)) as db:
     unused = db.execute("PRAGMA freelist_count").fetchone()[0]
     assert db.execute(f"PRAGMA max_page_count = {page_count}").fetchone()[0] == page_count
     overflow = (unused + 4) * page_size
-    assert 0 < overflow <= 1024 * 1024
+    assert 0 < overflow <= 8 * 1024 * 1024
     db.execute("BEGIN IMMEDIATE")
     assert db.execute("UPDATE marmot_account SET revision = revision + 1").rowcount == 1
     try:

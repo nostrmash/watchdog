@@ -1930,6 +1930,9 @@ pub fn apply_trigger_receipt(
     }
     let position = existing.publications.iter().position(|record| record.attempt_id == attempt_id);
     let prior = position.map(|pos| existing.publications[pos].clone());
+    if ignore_expired_push_receipt(existing, outcome, prior.as_ref()) {
+        return (existing.push_phase.clone(), false);
+    }
     let target = AttemptIdentity { id: attempt_id, event: event_id, destination };
     if let Some(record) = stage_trigger_receipt(existing, target, outcome, reason, server, prior.as_ref()) {
         if let Some(position) = position {
@@ -1944,6 +1947,18 @@ pub fn apply_trigger_receipt(
     ).map(|record| record.event_id.clone());
     set_push_outcome(existing, &phase, first);
     (phase, true)
+}
+
+/// An expired trigger cannot become retryable again from an old failure.
+/// A late acceptance still requires the original durable attempt.
+pub fn ignore_expired_push_receipt(
+    publication: &PreparedPublication, outcome: &str, previous: Option<&PublicationRecord>,
+) -> bool {
+    if outcome == "relay_accepted" {
+        publication.push_phase == "expired" && previous.is_none()
+    } else {
+        publication.push_phase == "expired" || previous.is_some_and(|record| record.phase == "expired")
+    }
 }
 
 /// The caller checks sticky event acceptance and the identity of the selected
