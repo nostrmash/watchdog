@@ -1706,7 +1706,10 @@ async fn legacy_key_package_repairs_real_retirement_across_distinct_builds() {
         assert_eq!(&again["event"], recovered_event);
         assert_eq!(query_relay(&worker_dir, &granular_relay.url, &json!({"kinds":[30443]})), [recovered_event.clone()]);
         assert_eq!(canonical_fact(), retired);
-        assert_eq!(post(json!({"op":"readiness"}))["keyPackagePublished"], true);
+        let ready = post(json!({"op":"readiness"}));
+        assert_eq!(ready["keyPackagePublished"], true);
+        let expiry = ready["recoveryKeyPackageExpiresAt"].as_u64().unwrap();
+        assert!(expiry > marmot_worker_runtime::clock::unix_secs());
     }
     drop(guard);
     let _ = workerd.wait();

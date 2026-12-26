@@ -2551,6 +2551,21 @@ pub(super) fn readiness(
     {
         return Err("recipient identity mismatch".into());
     }
+    if body["keyPackagePublished"] == true {
+        if body.get("recoveryKeyPackageExpiresAt").is_none() {
+            // Earlier readers cached a boolean. Suppress stale recovery
+            // readiness until the next protocol write records its deadline.
+            let directory = store.directory(&head)?;
+            let recovery = store.cipher.operation_key(KEY_PACKAGE_RECOVERY).map_err(|_| corrupt())?;
+            if directory.slots.contains_key(&recovery) {
+                body["keyPackagePublished"] = json!(false);
+            }
+        } else if body["recoveryKeyPackageExpiresAt"].as_u64()
+            .is_some_and(|expiry| marmot_worker_runtime::clock::unix_secs() >= expiry)
+        {
+            body["keyPackagePublished"] = json!(false);
+        }
+    }
     body["configuredConversationMode"] = json!(command.conversation.mode);
     body["migrationRequired"] = json!(profile
         .as_ref()

@@ -508,6 +508,7 @@ pub(super) fn readiness_snapshot(session: &Session, project: &str, conversation:
 pub(super) struct ReadinessPublications {
     pub welcomes: BTreeMap<String, (String, bool)>,
     pub key_package_ready: bool,
+    pub recovery_package_expires_at: Option<u64>,
 }
 
 pub(super) fn readiness_with_publications(session: &Session, project: &str, conversation: &ConversationConfig, publications: Option<&ReadinessPublications>) -> std::result::Result<(Value, Option<ConversationConfig>), String> {
@@ -546,9 +547,9 @@ pub(super) fn readiness_with_publications(session: &Session, project: &str, conv
         }
         view
     });
-    let key_package_ready = match publications {
-        Some(publications) => publications.key_package_ready,
-        None => session.key_package_ready().map_err(|error| error.to_string())?,
+    let (key_package_ready, recovery_package_expires_at) = match publications {
+        Some(publications) => (publications.key_package_ready, publications.recovery_package_expires_at),
+        None => session.key_package_readiness().map_err(|error| error.to_string())?,
     };
     Ok((json!({
         "ok": true,
@@ -573,6 +574,7 @@ pub(super) fn readiness_with_publications(session: &Session, project: &str, conv
         "recipientAccounts": u8::from(devices.is_some()),
         "recipientDevices": devices,
         "keyPackagePublished": key_package_ready,
+        "recoveryKeyPackageExpiresAt": recovery_package_expires_at,
         "storageIntegrity": "checked",
         "phoneDelivery": false
     }), profile))

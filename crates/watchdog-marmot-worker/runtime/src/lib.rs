@@ -1373,46 +1373,53 @@ impl Session {
     }
 
     pub fn key_package_ready(&self) -> Result<bool, SessionError> {
+        self.key_package_readiness().map(|(ready, _)| ready)
+    }
+
+    pub fn key_package_readiness(&self) -> Result<(bool, Option<u64>), SessionError> {
         let Some(row) = self.active_key_package()? else {
-            return Ok(false);
+            return Ok((false, None));
         };
-        self.key_package_evidence_ready(&row.alert_id, &row.message_phase, &row.message.payload)
+        self.key_package_evidence_readiness(&row.alert_id, &row.message_phase, &row.message.payload)
     }
 
     /// Check readiness from the selected authenticated preparation and receipt.
-    pub fn key_package_evidence_ready(
+    /// A recovery also returns the verified expiry for cached projections.
+    pub fn key_package_evidence_readiness(
         &self, identity: &str, phase: &str, payload: &[u8],
-    ) -> Result<bool, SessionError> {
+    ) -> Result<(bool, Option<u64>), SessionError> {
         if phase != "relay_accepted" {
-            return Ok(false);
+            return Ok((false, None));
         }
         if identity == KEY_PACKAGE_OPERATION {
-            return Ok(true);
+            return Ok((true, None));
         }
         if identity != KEY_PACKAGE_RECOVERY {
             return Err(SessionError::Engine("invalid active KeyPackage publication".into()));
         }
         let Ok(event) = serde_json::from_slice(payload) else {
-            return Ok(false);
+            return Ok((false, None));
         };
-        self.owns_usable_recovery_package(&event)
+        let expiry = self.recovery_package_expiry(&event)?;
+        Ok((expiry.is_some(), expiry))
     }
 
-    fn owns_usable_recovery_package(&self, event: &serde_json::Value) -> Result<bool, SessionError> {
+    fn recovery_package_expiry(&self, event: &serde_json::Value) -> Result<Option<u64>, SessionError> {
         use cgka_engine::key_package::{durably_owned_key_packages, key_package_metadata};
 
         let account = self.public_key_hex();
         let Ok(package) = Self::key_package_from_relay_event(event, &account) else {
-            return Ok(false);
+            return Ok(None);
         };
         let now = unix_now();
-        if !key_package_metadata(&package).is_ok_and(|metadata| {
-            metadata.credential_identity_hex == account && metadata.not_before <= now && now < metadata.not_after
-        }) {
-            return Ok(false);
+        let Ok(metadata) = key_package_metadata(&package) else {
+            return Ok(None);
+        };
+        if metadata.credential_identity_hex != account || metadata.not_before > now || now >= metadata.not_after {
+            return Ok(None);
         }
         let owned = durably_owned_key_packages(&self.storage, ProtocolProfile::Current).map_err(map_engine)?;
-        Ok(owned.iter().any(|candidate| candidate.bytes == package.bytes))
+        Ok(owned.iter().any(|candidate| candidate.bytes == package.bytes).then_some(metadata.not_after))
     }
 
     pub async fn ensure_key_package_event(&self) -> Result<serde_json::Value, SessionError> {
@@ -1435,7 +1442,7 @@ impl Session {
                 if self.storage.tombstone(KEY_PACKAGE_RECOVERY).map_err(map_storage)?.is_some() {
                     return Err(SessionError::Engine("KeyPackage publication conflicts with history".into()));
                 }
-                if !self.owns_usable_recovery_package(&event)? {
+                if self.recovery_package_expiry(&event)?.is_none() {
                     return Err(SessionError::Engine("recovered KeyPackage is no longer usable".into()));
                 }
             }
@@ -2963,11 +2970,12 @@ mod tests {
         let secret = [27; 32];
         let session = Session::import(secret).unwrap();
         let event = session.ensure_key_package_event().await.unwrap();
-        assert!(session.owns_usable_recovery_package(&event).unwrap());
+        let expiry = session.recovery_package_expiry(&event).unwrap().unwrap();
+        assert!(expiry > unix_now());
 
         let missing_bundle = Session::import(secret).unwrap();
         assert_eq!(session.public_key_hex(), missing_bundle.public_key_hex());
-        assert!(!missing_bundle.owns_usable_recovery_package(&event).unwrap());
+        assert_eq!(missing_bundle.recovery_package_expiry(&event).unwrap(), None);
     }
 
     #[tokio::test]

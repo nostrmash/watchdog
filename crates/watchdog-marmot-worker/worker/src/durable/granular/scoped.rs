@@ -596,18 +596,20 @@ impl<'a> ScopedAccount<'a> {
                 None => self.entry_phase(entry)?,
             };
             if is_key_package && accepted {
-                summary.key_package_ready = if key == package_keys[1] {
+                let (ready, expiry) = if key == package_keys[1] {
                     let preparation: Map<String, Value> = self.store.read("prepared", &key, &entry.prepared, RECORD_LIMIT)?;
                     preparation_schema(&preparation)?;
                     if preparation["alert_id"] != KEY_PACKAGE_RECOVERY || preparation["operation_kind"] != "key_package" {
                         return Err(corrupt());
                     }
                     let message: TransportMessage = serde_json::from_value(preparation["message"].clone()).map_err(|_| corrupt())?;
-                    session.key_package_evidence_ready(KEY_PACKAGE_RECOVERY, "relay_accepted", &message.payload)
+                    session.key_package_evidence_readiness(KEY_PACKAGE_RECOVERY, "relay_accepted", &message.payload)
                         .map_err(|error| error.to_string())?
                 } else {
-                    true
+                    (true, None)
                 };
+                summary.key_package_ready = ready;
+                summary.recovery_package_expires_at = expiry;
             }
             if entry.welcome_records > 0 {
                 let preparation: Map<String, Value> =
