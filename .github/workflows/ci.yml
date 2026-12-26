@@ -695,6 +695,7 @@ jobs:
           cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
             -p marmot-worker-interop --test workerd_conversation -- --ignored --test-threads=1 \
             --skip public --skip browser_setup_sends_one_test_alert_through_the_operator_page \
+            --skip legacy_key_package_repairs_real_retirement_across_distinct_builds \
             --skip granular_publications_migrate_and_commit_canonical_receipts \
             --skip adaptive_history_scales_and_fails_closed_in_workerd \
             --skip bounded_legacy_history_conversion_resumes_in_workerd \
@@ -702,7 +703,7 @@ jobs:
             --skip indexed_chat_attempts_append_and_settle_without_a_history_scan \
             --skip granular_admission_leaves_a_live_slot_for_key_package_maintenance \
             --skip ambiguous_terminal_d1_delivery_releases_only_safe_do_debt \
-            --skip key_package_maintenance_republishes_exact_event_after_pressure \
+            --skip accepted_canonical_key_package_is_reused_without_reannouncement \
             --skip outcome_format_preserves_multiple_settlements_under_admission_pressure \
             --skip indexed_attempt_archive_is_anchored_to_the_retired_fact \
             --skip journal_pressure_transfers_attempt_archive_without_hydrating_it \
@@ -751,7 +752,7 @@ jobs:
           qualify indexed_chat_attempts_append_and_settle_without_a_history_scan
           qualify outcome_format_preserves_multiple_settlements_under_admission_pressure
           qualify ambiguous_terminal_d1_delivery_releases_only_safe_do_debt
-          qualify key_package_maintenance_republishes_exact_event_after_pressure
+          qualify accepted_canonical_key_package_is_reused_without_reannouncement
           qualify granular_admission_leaves_a_live_slot_for_key_package_maintenance
           qualify indexed_attempt_archive_is_anchored_to_the_retired_fact
           qualify journal_pressure_transfers_attempt_archive_without_hydrating_it

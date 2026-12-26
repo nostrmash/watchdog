@@ -297,7 +297,7 @@ impl<'a> ScopedAccount<'a> {
     pub(in crate::durable) fn onboarding(&mut self, session: &Session) -> Result<Value> {
         let binding = session.binding().map_err(|error| error.to_string())?;
         let group = binding.group_id_hex.as_deref().unwrap_or_default();
-        let evidence = self.publication_readiness(None)?;
+        let evidence = self.publication_readiness(session, None)?;
         session
             .onboarding_with_welcome(
                 group,
@@ -316,7 +316,7 @@ impl<'a> ScopedAccount<'a> {
         group: &str,
         relays: &[String],
     ) -> Result<Value> {
-        let evidence = self.publication_readiness(None)?;
+        let evidence = self.publication_readiness(session, None)?;
         let welcome = evidence.welcomes.get(group);
         let view = session.onboarding_with_welcome(group, welcome.map(|(id, accepted)| (id.as_str(), *accepted)))
             .map_err(|error| error.to_string())?;
@@ -410,6 +410,7 @@ impl<'a> ScopedAccount<'a> {
 
     fn publication_readiness(
         &mut self,
+        session: &Session,
         change: Option<&ReceiptEdit>,
     ) -> Result<commands::ReadinessPublications> {
         let directory = self.store.directory(&self.head)?;
@@ -453,8 +454,19 @@ impl<'a> ScopedAccount<'a> {
                 Some(change) => change.current.message_phase == "relay_accepted",
                 None => self.entry_phase(entry)?,
             };
-            if is_key_package {
-                summary.key_package_ready = accepted;
+            if is_key_package && accepted {
+                summary.key_package_ready = if key == package_keys[1] {
+                    let preparation: Map<String, Value> = self.store.read("prepared", &key, &entry.prepared, RECORD_LIMIT)?;
+                    preparation_schema(&preparation)?;
+                    if preparation["alert_id"] != KEY_PACKAGE_RECOVERY || preparation["operation_kind"] != "key_package" {
+                        return Err(corrupt());
+                    }
+                    let message: TransportMessage = serde_json::from_value(preparation["message"].clone()).map_err(|_| corrupt())?;
+                    session.key_package_evidence_ready(KEY_PACKAGE_RECOVERY, "relay_accepted", &message.payload)
+                        .map_err(|error| error.to_string())?
+                } else {
+                    true
+                };
             }
             if entry.welcome_records > 0 {
                 let preparation: Map<String, Value> =
@@ -521,7 +533,7 @@ impl<'a> ScopedAccount<'a> {
                     return Err("granular protocol capacity exhausted".into());
                 }
                 self.store.trace.protocol_serializations += 1;
-                let sides = self.publication_readiness(edit.as_ref())?;
+                let sides = self.publication_readiness(session, edit.as_ref())?;
                 let readiness =
                     self.store
                         .compute_readiness(session, self.project, Some(&sides))?;

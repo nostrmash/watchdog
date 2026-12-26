@@ -10,7 +10,7 @@ use marmot_worker_runtime::marmot_failure::{Admission, Code, Failure, Stage};
 use marmot_worker_runtime::publication::{self, revalidate_trigger_envelope};
 use marmot_worker_runtime::push::{capability_identity, notification_gift_wrap, CapabilityId, Platform, TokenRecord};
 use marmot_worker_runtime::{
-    AttemptIdentity,
+    AttemptIdentity, KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY,
     CapacityReading, ConversationConfig, ConversationMigration, HistoryManifest, MAX_DOCUMENT_BYTES, OperationTombstone, ServerRelays, Session, StoredWake,
     stamp_tombstone, verify_tombstone,
 };
@@ -833,7 +833,6 @@ async fn execute(
             .map_err(GateFailure::at(Stage::VerifyHistory))?;
     }
     if matches!(command.op.as_str(), "key_package" | "maintain") {
-        use marmot_worker_runtime::{KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY};
         consult_operation(sql, &session, project, &storage_key, KEY_PACKAGE_OPERATION)
             .map_err(GateFailure::at(Stage::VerifyHistory))?;
         if session.storage().tombstone(KEY_PACKAGE_OPERATION)

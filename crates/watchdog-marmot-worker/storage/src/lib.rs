@@ -48,9 +48,6 @@ use zeroize::Zeroizing;
 
 pub use persist::{Document, RecordCipher, RecordScope, MAX_DOCUMENT_BYTES, PersistError, SealBinding, open_sealed, open_sealed_with_size, seal, split_sealed, verify_split_protocol};
 
-pub const KEY_PACKAGE_OPERATION: &str = "key-package";
-pub const KEY_PACKAGE_RECOVERY: &str = "key-package:recovery";
-
 use state::{
     Forgotten, GroupImage, SnapKey, State, export_mls, import_mls, is_key_package_storage_key,
 };
@@ -60,6 +57,9 @@ pub use state::{
     AccountBinding, ConversationMigration, MembershipIntent, ObservedLeaf, OperationTombstone, PreparedPublication, PublicationRecord, is_terminal_push_target,
     RosterTransition, ServerRelays, StoredWake, SyncCursor,
 };
+
+pub const KEY_PACKAGE_OPERATION: &str = "key-package";
+pub const KEY_PACKAGE_RECOVERY: &str = "key-package:recovery";
 
 const KEY_PACKAGE_LABEL: &[u8] = b"KeyPackage";
 
@@ -359,7 +359,9 @@ impl MemoryMdkStorage {
                 && matches!(publication.alert_id.as_str(), KEY_PACKAGE_OPERATION | KEY_PACKAGE_RECOVERY)
                 && publication.operation_kind != "key_package"
             {
-                return Err(StorageError::Backend("operation id is reserved for KeyPackage maintenance".into()));
+                return Err(StorageError::Backend(
+                    "operation id is reserved for KeyPackage maintenance".into(),
+                ));
             }
             let consulted = state
                 .history_consulted
@@ -479,7 +481,7 @@ impl MemoryMdkStorage {
         })
     }
 
-    /// Record the result of one indexed lookup. `None` means the id is absent.
+    /// Require an authenticated indexed lookup before preparing a new operation.
     pub fn require_history_consulted(&self, operation: &str) -> StorageResult<()> {
         let bag = self.lock()?;
         let state = &bag.state;
@@ -489,6 +491,7 @@ impl MemoryMdkStorage {
         Ok(())
     }
 
+    /// Record the result of one indexed lookup. `None` means the id is absent.
     pub fn consult_history(
         &self,
         alert_id: &str,
