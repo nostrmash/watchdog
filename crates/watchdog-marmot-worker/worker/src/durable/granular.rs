@@ -1475,24 +1475,57 @@ fn find_operation(
     Ok((selected, retired))
 }
 
-/// A missing or retired operation can be reconciled from the committed
-/// directory and history without opening the protocol or another live receipt.
-pub(super) fn reconcile_ended(
+/// Resolve the operation from the authenticated directory and history. For
+/// MWG5 reconciliation, load only the live preparation and receipt. The
+/// acknowledgement and push-preparation stages own any subsequent mutation.
+pub(super) fn reconcile_operation(
     sql: &AccountSql,
     key: [u8; 32],
     project: &str,
     row: &Row,
     command: &Command,
-) -> Result<Option<Value>> {
-    if !format(row)? { return Ok(None); }
+    allow_loopback: bool,
+) -> std::result::Result<Option<Gate>, GateFailure> {
+    if !format(row).map_err(GateFailure::at(Stage::VerifyHistory))? { return Ok(None); }
     if command.sender_pubkey.as_ref().is_some_and(|sender| sender != &row.account_hex) {
         return Err("sender identity mismatch".into());
     }
     let id = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
-    let mut store = Store::new(sql, &key, project, row)?;
-    let head = store.head(row)?;
-    let (active, retired) = find_operation(&mut store, row, &head, project, &key, id)?;
-    if active.is_some() { return Ok(None); }
+    let history_error = |detail| GateFailure { stage: Stage::VerifyHistory, detail };
+    let mut store = Store::new(sql, &key, project, row).map_err(history_error)?;
+    let head = store.head(row).map_err(history_error)?;
+    let (active, retired) = find_operation(&mut store, row, &head, project, &key, id).map_err(history_error)?;
+    if let Some((slot, page)) = active {
+        if !head.indexed_outcomes || command.op != "reconcile" || command.fault.is_some()
+            || command.sender_secret_hex.is_some()
+        {
+            return Ok(None);
+        }
+        let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt).map_err(history_error)?;
+        let material: Map<String, Value> = store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT).map_err(history_error)?;
+        preparation_schema(&material).map_err(history_error)?;
+        if material["alert_id"].as_str() != Some(id) {
+            return Err(history_error(corrupt()));
+        }
+        let receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT).map_err(history_error)?;
+        let field = |name| receipt.fields.get(name).ok_or_else(corrupt).map_err(history_error);
+        let evidence = serde_json::from_value(json!({
+            "message": material["message"],
+            "started_at_ms": material["started_at_ms"],
+            "message_phase": field("message_phase")?,
+            "push_phase": field("push_phase")?,
+            "push_event_id": field("push_event_id")?,
+            "message_attempts": field("message_attempts")?,
+            "push_attempts": field("push_attempts")?,
+        })).map_err(|_| history_error(corrupt()))?;
+        let mut response = commands::reconciliation_outcome(id, evidence);
+        let publish = publish_job(|| {
+            let session = store.open_protocol(row, &head, &key, project, Vec::new())?;
+            session.binding().map_err(|error| error.to_string()).map(|binding| binding.relays)
+        }, command, &response, allow_loopback).map_err(GateFailure::at(Stage::PublishMessage))?;
+        response.as_object_mut().ok_or_else(corrupt).map_err(history_error)?.remove("message");
+        return Ok(Some(Gate { response, publish, pull: None, hide: false, follow_push: true }));
+    }
     let mut body = if let Some(fact) = &retired {
         match command.op.as_str() {
             "inspect_operation" => {
@@ -1512,7 +1545,7 @@ pub(super) fn reconcile_ended(
     if command.op == "inspect_operation" {
         body["checkedAt"] = json!(marmot_worker_runtime::clock::unix_ms());
     }
-    Ok(Some(body))
+    Ok(Some(response_gate(body)))
 }
 
 pub(super) fn project(

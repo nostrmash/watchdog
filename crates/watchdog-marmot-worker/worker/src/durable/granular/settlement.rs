@@ -94,9 +94,9 @@ fn expired(store: &mut Store<'_>, slot: usize, entry: Entry, now: u64) -> Result
     Ok(Some(candidate))
 }
 
-/// Preserve the original ordered archive root. The retired fact carries
-/// terminal counters and identity. The authenticated archived attempts retain
-/// exact per-target evidence even when the compact fact omits redundant views.
+/// Preserve the original ordered archive root alongside the retirement fact
+/// and the exact preparation. The caller must supply the complete terminal
+/// evidence expected by the canonical retirement fact.
 fn archive_candidate(
     store: &mut Store<'_>,
     history: &mut history::History,
@@ -152,6 +152,7 @@ pub(super) fn retire_under_pressure(
     let [canonical, recovery] = package_slots;
     let (canonical, recovery) = (canonical?, recovery?);
     let mut selected = Vec::new();
+    let mut examined = 0;
     for identity in &directory.order {
         if identity == protected || identity == &canonical || identity == &recovery {
             continue;
@@ -162,6 +163,10 @@ pub(super) fn retire_under_pressure(
         if entry.unresolved_since.is_some() || entry.welcome_records != 0 {
             continue;
         }
+        if examined == MAX_CANDIDATES {
+            break;
+        }
+        examined += 1;
         let work = open_candidate(store, slot, entry.clone())?;
         let publication = &work.publication;
         if matches!(publication.operation_kind.as_str(), "welcome" | "key_package")
@@ -176,6 +181,12 @@ pub(super) fn retire_under_pressure(
             let acceptance = work.receipt.acceptance.as_ref().ok_or_else(corrupt)?;
             if !tree.is_indexed() || acceptance.has_push != (outcomes.summary.tally.targets > 0) {
                 return Err(corrupt());
+            }
+            if acceptance.has_push {
+                // Canonical retirement includes the exact terminal phase and
+                // reason for every push target. Do not write an incomplete fact
+                // when only the indexed receipt aggregate is available.
+                continue;
             }
             outcomes.summary.tally.settled(publication)
         } else {

@@ -936,7 +936,7 @@ fn qualify(
     if action == "qualify_runtime_archive" {
         let id = parameters.and_then(|config| config["operation"].as_str()).ok_or("missing operation")?;
         let fact = retired_fact(store, row, &head, project, master, id)?;
-        let archive = match tree.archive_page(store, id, 0)? {
+        let archive = match tree.archive_page(store, id, index as u64)? {
             Some((count, records)) => json!({"count":count,"records":records}),
             None => Value::Null,
         };

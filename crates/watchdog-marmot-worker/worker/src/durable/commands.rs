@@ -434,25 +434,15 @@ fn op_reconcile(session: &Session, project: &str, operation_id: Option<String>) 
         .publication(&operation)
         .map_err(|error| error.to_string())?
     {
-        return Ok(outcome(
-            &operation,
-            &stored.message_phase,
-            Some(Session::message_id_hex(&stored.message)),
-            &stored.push_phase,
-            stored.push_event_id.clone(),
-            "reconcile",
-            stored.message_phase == "relay_accepted"
-                && matches!(
-                    stored.push_phase.as_str(),
-                    "relay_accepted" | "rejected" | "not_required" | "terminal_failure" | "expired"
-                ),
-            with_counters(
-                json!({"message": stored.message}),
-                stored.message_attempts,
-                stored.push_attempts,
-                stored.started_at_ms,
-            ),
-        ));
+        return Ok(reconciliation_outcome(&operation, ReconciliationEvidence {
+            message: stored.message,
+            message_phase: stored.message_phase,
+            push_phase: stored.push_phase,
+            push_event_id: stored.push_event_id,
+            message_attempts: stored.message_attempts,
+            push_attempts: stored.push_attempts,
+            started_at_ms: stored.started_at_ms,
+        }));
     }
     if session.storage().tombstone(&operation).map_err(|error| error.to_string())?.is_some() {
         return retired_outcome(session, &operation);
@@ -464,6 +454,40 @@ fn op_reconcile(session: &Session, project: &str, operation_id: Option<String>) 
         "admission": "absent",
         "disposition": "reconcile"
     }))
+}
+
+/// The committed preparation and receipt fields needed to reconcile one
+/// publication. Historical attempts are consulted by the subsequent mutation.
+#[derive(Deserialize)]
+pub(super) struct ReconciliationEvidence {
+    pub message: TransportMessage,
+    pub message_phase: String,
+    pub push_phase: String,
+    pub push_event_id: Option<String>,
+    pub message_attempts: u64,
+    pub push_attempts: u64,
+    pub started_at_ms: u64,
+}
+
+pub(super) fn reconciliation_outcome(operation: &str, evidence: ReconciliationEvidence) -> Value {
+    outcome(
+        operation,
+        &evidence.message_phase,
+        Some(Session::message_id_hex(&evidence.message)),
+        &evidence.push_phase,
+        evidence.push_event_id,
+        "reconcile",
+        evidence.message_phase == "relay_accepted" && matches!(
+            evidence.push_phase.as_str(),
+            "relay_accepted" | "rejected" | "not_required" | "terminal_failure" | "expired"
+        ),
+        with_counters(
+            json!({"message": evidence.message}),
+            evidence.message_attempts,
+            evidence.push_attempts,
+            evidence.started_at_ms,
+        ),
+    )
 }
 
 /// Reports account, conversation, migration and push readiness.

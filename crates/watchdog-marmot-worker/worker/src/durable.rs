@@ -787,10 +787,8 @@ async fn execute(
     }
     if matches!(command.op.as_str(), "reconcile" | "inspect_operation") {
         if let Some(row) = &loaded {
-            if let Some(body) = granular::reconcile_ended(sql, storage_key, project, row, &command)
-                .map_err(GateFailure::at(Stage::VerifyHistory))?
-            {
-                return Ok(response_gate(body));
+            if let Some(gate) = granular::reconcile_operation(sql, storage_key, project, row, &command, allow_loopback)? {
+                return Ok(gate);
             }
         }
     }
@@ -875,8 +873,10 @@ async fn execute(
             follow_push: false,
         });
     }
-    let publish = publish_job(&session, &command, &body, allow_loopback)
-        .map_err(GateFailure::at(Stage::PublishMessage))?;
+    let publish = publish_job(
+        || session.binding().map_err(|error| error.to_string()).map(|binding| binding.relays),
+        &command, &body, allow_loopback,
+    ).map_err(GateFailure::at(Stage::PublishMessage))?;
     let follow_push = matches!(command.op.as_str(), "deliver" | "reconcile" | "migrate_test") && body["retired"] != true && body["operationId"].is_string();
     let mut body = body;
     if matches!(command.op.as_str(), "deliver" | "reconcile" | "migrate_test") {
@@ -1383,7 +1383,7 @@ fn open_session(
 }
 
 fn publish_job(
-    session: &Session,
+    configured_relays: impl FnOnce() -> std::result::Result<Vec<String>, String>,
     command: &Command,
     body: &Value,
     allow_loopback: bool,
@@ -1399,7 +1399,7 @@ fn publish_job(
     let relays = if allow_loopback && !command.relays.is_empty() {
         command.relays.clone()
     } else {
-        session.binding().map_err(|error| error.to_string())?.relays
+        configured_relays()?
     };
     relay::validate_relays(&relays, allow_loopback)?;
     let operation_id = body

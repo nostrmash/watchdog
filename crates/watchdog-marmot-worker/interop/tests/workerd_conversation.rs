@@ -3508,6 +3508,7 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
     let prepare = |id| post_to(project,json!({"op":"send","operationId":id,"groupIdHex":group,"text":id}));
     let primary = prepare("indexed-primary");
     let unrelated = prepare("indexed-unrelated");
+    let reconcile_target = (!hosted).then(|| prepare("indexed-reconcile"));
     let event = primary["messageEventId"].as_str().unwrap();
     let migration = |step| post_to(project,json!({"op":"phase2a_migration","text":step}));
     assert_eq!(migration("stage")["staged"], true);
@@ -3787,6 +3788,22 @@ else:
         assert_eq!(after["operationId"], before["operationId"]);
         assert_eq!(after["onboarding"], before["onboarding"]);
         assert_eq!(after["messagePhase"], before["messagePhase"]);
+
+        let prepared = reconcile_target.as_ref().unwrap();
+        let mut reconciliation_relay = start_relay(&worker_dir);
+        let relay_guard = KillProcess(reconciliation_relay.child.id());
+        let reply = post_to(project, json!({
+            "op":"reconcile", "operationId":"indexed-reconcile",
+            "publish":true, "relays":[reconciliation_relay.url],
+        }));
+        assert_eq!(reply["messagePhase"], "relay_accepted", "{reply}");
+        assert_eq!(reply["messageEventId"], prepared["messageEventId"]);
+        let actual = query_relay(&worker_dir, &reconciliation_relay.url, &json!({"ids":[prepared["messageEventId"]]}));
+        let original: TransportMessage = serde_json::from_value(prepared["message"].clone()).unwrap();
+        assert_eq!(actual, vec![marmot_worker_runtime::Session::transport_json(&original).unwrap()]);
+        stop_child(&mut reconciliation_relay.child);
+        std::mem::forget(relay_guard);
+
         let lost = http(&json!({"op":"publication","operationId":"indexed-unrelated"}));
         assert_eq!(lost.0, 400, "{lost:?}");
         assert!(lost.1.contains("integrity check failed"), "{lost:?}");
@@ -3945,12 +3962,22 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     stop_child(&mut server);
     server = start_phase2a(&worker, &persist.0, false);
     guard.0 = server.id();
-    let archive = post(json!({"op":"phase2a_history","text":"qualify_runtime_archive","message":{
-        "operation":"pressure-old"
-    }}));
-    assert_eq!(archive["fact"]["message_event_id"], retiring["messageEventId"]);
-    assert_eq!(archive["archive"]["count"], 256);
-    assert_eq!(archive["archive"]["records"][0]["phase"], "rejected");
+    let mut index = 0;
+    for page in 0..16 {
+        let archive = post(json!({"op":"phase2a_history","text":"qualify_runtime_archive","message":{
+            "operation":"pressure-old", "index":page,
+        }}));
+        assert_eq!(archive["fact"]["message_event_id"], retiring["messageEventId"]);
+        assert_eq!(archive["archive"]["count"], 256);
+        let records = archive["archive"]["records"].as_array().unwrap();
+        assert_eq!(records.len(), 16);
+        for record in records {
+            assert_eq!(record["attempt_id"], format!("attempt-{index:024}"));
+            assert_eq!(record["phase"], if index == 0 { "rejected" } else { "completion_unknown" });
+            index += 1;
+        }
+    }
+    assert_eq!(index, 256);
     assert_eq!(post(json!({"op":"phase2a_settlement_evidence","operationId":"pressure-old"}))["message"],
         retiring["message"]);
     assert_eq!(post(json!({"op":"publication","operationId":"pressure-selected"}))["message"], selected["message"]);
