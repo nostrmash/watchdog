@@ -3957,6 +3957,10 @@ else:
         let actual = query_relay(&worker_dir, &reconciliation_relay.url, &json!({"ids":[prepared["messageEventId"]]}));
         let original: TransportMessage = serde_json::from_value(prepared["message"].clone()).unwrap();
         assert_eq!(actual, vec![marmot_worker_runtime::Session::transport_json(&original).unwrap()]);
+        let inspected = post_to(project, json!({"op":"inspect_operation","operationId":"indexed-reconcile"}));
+        assert_eq!(inspected["admission"], "admitted");
+        assert_eq!(inspected["conversationId"], group);
+        assert_eq!(inspected["messageEventId"], prepared["messageEventId"]);
         stop_child(&mut reconciliation_relay.child);
         std::mem::forget(relay_guard);
 

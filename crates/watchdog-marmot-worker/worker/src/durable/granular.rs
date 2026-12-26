@@ -1497,6 +1497,15 @@ pub(super) fn reconcile_operation(
     let head = store.head(row).map_err(history_error)?;
     let (active, retired) = find_operation(&mut store, row, &head, project, &key, id).map_err(history_error)?;
     if let Some((slot, page)) = active {
+        if head.indexed_outcomes && command.op == "inspect_operation" && command.sender_secret_hex.is_none() {
+            let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt).map_err(history_error)?;
+            let (mut projection, group) = project_selected(&mut store, &head, entry, project, id)
+                .map_err(history_error)?;
+            projection["admission"] = json!("admitted");
+            projection["conversationId"] = json!(hex::encode(group.as_slice()));
+            projection["checkedAt"] = json!(marmot_worker_runtime::clock::unix_ms());
+            return Ok(Some(response_gate(projection)));
+        }
         if !head.indexed_outcomes || command.op != "reconcile" || command.fault.is_some()
             || command.sender_secret_hex.is_some()
         {
@@ -1564,32 +1573,46 @@ pub(super) fn project(
     let (selected, retired) = find_operation(&mut store, account, &head, project, &key, operation)?;
     if let Some((slot, page)) = selected {
         let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
-        if head.indexed_attempts {
-            let material: Map<String, Value> = store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
-            let mut receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
-            if receipt.fields.get("message_phase").and_then(Value::as_str) != Some("completion_unknown")
-                && receipt.acceptance.as_ref().is_some_and(|summary| !summary.has_push)
-                && receipt.attempts.as_ref().is_some_and(attempts::Attempts::is_indexed)
-            {
-                // This projection needs attempt rows only for push evidence
-                // and completion-unknown timeout classification.
-                if receipt.fields.insert("publications".into(), json!([])).is_some() {
-                    return Err(corrupt());
-                }
-                let publication = join(&material, &receipt)?;
-                if publication.alert_id != operation { return Err(corrupt()); }
-                return Ok(Some(marmot_worker_runtime::project_live_publication(&publication, project, operation)));
-            }
-        }
-        let (_, _, row) = store.journal_row(entry)?;
-        return Ok(Some(marmot_worker_runtime::project_live_publication(
-            &row, project, operation,
-        )));
+        return project_selected(&mut store, &head, entry, project, operation)
+            .map(|(projection, _)| Some(projection));
     }
     let retired = retired.ok_or("publication is missing")?;
     Ok(Some(marmot_worker_runtime::project_retired_publication(
         &retired, project, operation,
     )))
+}
+
+fn project_selected(
+    store: &mut Store<'_>,
+    head: &Head,
+    entry: &Entry,
+    project: &str,
+    operation: &str,
+) -> Result<(Value, cgka_traits::GroupId)> {
+    let publication = if head.indexed_attempts {
+        let material: Map<String, Value> = store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+        let mut receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+        if receipt.fields.get("message_phase").and_then(Value::as_str) != Some("completion_unknown")
+            && receipt.acceptance.as_ref().is_some_and(|summary| !summary.has_push)
+            && receipt.attempts.as_ref().is_some_and(attempts::Attempts::is_indexed)
+        {
+            // This projection only needs attempts for push evidence and
+            // completion-unknown timeout classification.
+            if receipt.fields.insert("publications".into(), json!([])).is_some() {
+                return Err(corrupt());
+            }
+            join(&material, &receipt)?
+        } else {
+            store.journal_row(entry)?.2
+        }
+    } else {
+        store.journal_row(entry)?.2
+    };
+    if publication.alert_id != operation {
+        return Err(corrupt());
+    }
+    let body = marmot_worker_runtime::project_live_publication(&publication, project, operation);
+    Ok((body, publication.group_id))
 }
 
 // A known ordinary message attempt needs just its authenticated page. The
