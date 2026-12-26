@@ -11,7 +11,7 @@ mod attempts;
 mod history;
 mod scoped;
 
-pub(super) use scoped::{mutate_message, ScopedAccount};
+pub(super) use scoped::{mutate_attempt, ScopedAccount};
 
 const MAGIC: &[u8] = b"MWGP";
 const ADAPTIVE_MAGIC: &[u8] = b"MWG2";
@@ -596,8 +596,12 @@ impl<'a> Store<'a> {
         entry: &Entry,
     ) -> Result<(Map<String, Value>, Receipt, PreparedPublication)> {
         let material = self.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
-        let mut receipt: Receipt =
+        let receipt: Receipt =
             self.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+        self.complete_publication(entry, material, receipt)
+    }
+
+    fn complete_publication(&mut self, entry: &Entry, material: Map<String, Value>, mut receipt: Receipt) -> Result<(Map<String, Value>, Receipt, PreparedPublication)> {
         if let Some(attempts) = &receipt.attempts {
             if receipt.fields.contains_key("publications") {
                 return Err(corrupt());
@@ -1520,7 +1524,7 @@ pub(super) enum Mutation<T> {
     Receipt(T),
 }
 
-pub(super) enum MessageMutation<'a> {
+pub(super) enum AttemptMutation<'a> {
     Start,
     Receipt { outcome: &'a str, reason: &'a str },
 }
@@ -1539,7 +1543,7 @@ pub(super) fn qualify_attempt_index(
     receipt.attempts.ok_or_else(corrupt)?.qualify_index(&mut store, &entry.key, present, absent)
 }
 
-pub(super) enum MessageMutationResult {
+pub(super) enum AttemptMutationResult {
     Start(bool),
     Receipt(String),
 }

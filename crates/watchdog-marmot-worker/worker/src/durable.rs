@@ -544,7 +544,7 @@ async fn execute(
         let payload = command.message.as_ref().ok_or("receipt is required")?;
         let first = payload["first"].as_u64().ok_or("invalid attempt range")?;
         let amount = payload["amount"].as_u64().ok_or("invalid attempt range")?;
-        if !(1..=64).contains(&amount) || first > 10_000 {
+        if !(1..=64).contains(&amount) || first.saturating_add(amount) > 16_384 {
             return Err("invalid attempt range".into());
         }
         let event = payload["eventId"].as_str().ok_or("event ID is required")?;
@@ -596,12 +596,38 @@ async fn execute(
             return Ok(response_gate(granular::qualify_attempt_index(sql, storage_key, project, &row, operation, attempt, absent)?));
         }
         let event = payload["eventId"].as_str().ok_or("event ID is required")?;
-        let (granular::MessageMutationResult::Start(started), trace) = granular::mutate_message(
+        let (granular::AttemptMutationResult::Start(started), trace) = granular::mutate_attempt(
             sql, storage_key, project, &row, operation,
             AttemptIdentity { event, id: attempt, destination: "ws://127.0.0.1:8556" },
-            granular::MessageMutation::Start, command.fault.as_deref(),
+            granular::AttemptMutation::Start, false, command.fault.as_deref(),
         ).await?.ok_or("bounded attempt path is unavailable")? else { return Err("unexpected attempt result".into()); };
         return Ok(response_gate(json!({"started":started,"trace":trace})));
+    }
+    if command.op == "phase2a_retirement_commit" {
+        if !allow_loopback || project != "phase2b-history-scale" {
+            return Err("diagnostic commands are test-only".into());
+        }
+        let input = command.message.as_ref().ok_or("retirement fixture is required")?;
+        let field = |key| input.get(key).and_then(Value::as_str).ok_or("retirement fixture field is required");
+        let operation = field("operation")?;
+        let row = load(sql)?.ok_or("account is not initialized")?;
+        if !row.sealed.starts_with(b"MWG4") {
+            return Err("indexed history qualification is required".into());
+        }
+        let session = open_committed(sql, storage_key, project, &row)?;
+        for (outcome, id) in [("rejected", "prior-attempt"), ("relay_accepted", "final-attempt")] {
+            session.note_message_outcome(operation, outcome, field("event")?, "fixture-relay", id, "relay_rejected")
+                .await.map_err(|error| error.to_string())?;
+        }
+        session.storage().expire_operation_push(operation, marmot_worker_runtime::clock::unix_ms())
+            .map_err(|error| error.to_string())?;
+        session.begin_network_attempt(field("protected")?, "message", &format!("later-{operation}"), field("protectedEvent")?, "fixture-relay")
+            .map_err(|error| error.to_string())?;
+        if session.storage().tombstone(operation).map_err(|error| error.to_string())?.is_none() {
+            return Err("fixture did not retire the settled publication".into());
+        }
+        let trace = commit_account_traced(sql, storage_key, project, &session, Some(row.revision as u64), command.fault.as_deref())?;
+        return Ok(response_gate(json!({"trace":trace})));
     }
     if matches!(command.op.as_str(), "phase2a_migration" | "phase2a_receipt" | "phase2a_integrity" | "phase2a_history") {
         if !allow_loopback { return Err("diagnostic commands are test-only".into()); }
@@ -1415,11 +1441,11 @@ async fn begin_attempt(
     destination: &str,
 ) -> std::result::Result<bool, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
+    if let Some((granular::AttemptMutationResult::Start(started), _)) = granular::mutate_attempt(
+        sql, storage_key, project, &row, operation_id, AttemptIdentity { event: event_id, id: attempt_id, destination },
+        granular::AttemptMutation::Start, kind == "push", None,
+    ).await? { return Ok(started); }
     if kind != "push" {
-        if let Some((granular::MessageMutationResult::Start(started), _)) = granular::mutate_message(
-            sql, storage_key, project, &row, operation_id, AttemptIdentity { event: event_id, id: attempt_id, destination },
-            granular::MessageMutation::Start, None,
-        ).await? { return Ok(started); }
         if let Some((started, _)) = granular::mutate(sql, storage_key, project, &row, operation_id, |record| {
             use marmot_worker_runtime::{apply_network_attempt, AttemptStart};
             use granular::Mutation;
@@ -1438,23 +1464,7 @@ async fn begin_attempt(
     if kind == "push" {
         let publication = session.storage().publication(operation_id).map_err(|error| error.to_string())?
             .ok_or("push publication is missing")?;
-        if let Some(bytes) = publication.push_trigger.as_ref() {
-            if let Ok(envelope @ Value::Array(_)) = serde_json::from_slice::<Value>(bytes) {
-                let binding = session.binding().map_err(|error| error.to_string())?;
-                if binding.recipient_hex != publication.recipient_hex
-                    || !push_conversation_allowed(&session, operation_id, &publication.group_id)?
-                {
-                    return Err("push conversation changed".into());
-                }
-                let authorized = session.select_push_tokens(&publication.group_id).map_err(|error| error.to_string())?
-                    .iter().map(wake_capability).collect::<std::result::Result<Vec<_>, _>>()?;
-                let (_, jobs, _) = revalidate_trigger_envelope(&envelope, &authorized);
-                let accepted = publication.publications.iter().any(|record| record.role == "push" && record.event_id == event_id && record.phase == "relay_accepted");
-                if !accepted && !jobs.iter().any(|job| job.event["id"].as_str() == Some(event_id)) {
-                    return Err("push capability changed before publication".into());
-                }
-            }
-        }
+        validate_push_attempt(&session, operation_id, &publication, event_id)?;
     }
     let role = if kind == "push" { "push" } else { "message" };
     let started = session
@@ -1464,6 +1474,30 @@ async fn begin_attempt(
         persist_session(sql, storage_key, project, &session, row.revision as u64)?;
     }
     Ok(started)
+}
+
+fn validate_push_attempt(
+    session: &Session, operation_id: &str,
+    publication: &marmot_worker_runtime::PreparedPublication, event_id: &str,
+) -> std::result::Result<(), String> {
+    if let Some(bytes) = publication.push_trigger.as_ref() {
+        if let Ok(envelope @ Value::Array(_)) = serde_json::from_slice::<Value>(bytes) {
+            let binding = session.binding().map_err(|error| error.to_string())?;
+            if binding.recipient_hex != publication.recipient_hex
+                || !push_conversation_allowed(&session, operation_id, &publication.group_id)?
+            {
+                return Err("push conversation changed".into());
+            }
+            let authorized = session.select_push_tokens(&publication.group_id).map_err(|error| error.to_string())?
+                .iter().map(wake_capability).collect::<std::result::Result<Vec<_>, _>>()?;
+            let (_, jobs, _) = revalidate_trigger_envelope(&envelope, &authorized);
+            let accepted = publication.publications.iter().any(|record| record.role == "push" && record.event_id == event_id && record.phase == "relay_accepted");
+            if !accepted && !jobs.iter().any(|job| job.event["id"].as_str() == Some(event_id)) {
+                return Err("push capability changed before publication".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn acknowledge(
@@ -1491,13 +1525,11 @@ async fn acknowledge_inner(
         _ => "completion_unknown",
     };
     let reason = if kind == "push" && outcome == "unobservable" && !publication.retryable { "push_unobservable" } else { &publication.reason };
-    if kind != "push" {
-        if let Some((granular::MessageMutationResult::Receipt(phase), trace)) = granular::mutate_message(
-            sql, storage_key, project, &row, operation_id,
-            AttemptIdentity { event: &publication.event_id, id: &publication.attempt_id, destination: &publication.relay },
-            granular::MessageMutation::Receipt { outcome, reason }, fault,
-        ).await? { return Ok((phase, Some(trace))); }
-    }
+    if let Some((granular::AttemptMutationResult::Receipt(phase), trace)) = granular::mutate_attempt(
+        sql, storage_key, project, &row, operation_id,
+        AttemptIdentity { event: &publication.event_id, id: &publication.attempt_id, destination: &publication.relay },
+        granular::AttemptMutation::Receipt { outcome, reason }, kind == "push", fault,
+    ).await? { return Ok((phase, Some(trace))); }
     if kind != "push" && outcome == "relay_accepted" && fault.is_none() {
         if let Some((phase, trace)) = granular::settle_indexed_message(
             sql, storage_key, project, &row, operation_id, &publication.event_id,
@@ -1773,7 +1805,18 @@ async fn prepare_push(
     allow_loopback: bool,
     rediscovery: bool,
 ) -> std::result::Result<PushWork, String> {
-    let (session, row) = open_account(sql, storage_key, project)?;
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    let scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?
+        .map(|scope| scope.prepare_push(operation_id)).transpose()?.flatten();
+    let (session, scoped) = if let Some((session, scope)) = scoped {
+        (session, Some(scope))
+    } else {
+        (open_committed(sql, storage_key, project, &row)?, None)
+    };
+    let persist = |session: &Session| match scoped {
+        Some(scope) => scope.commit(session),
+        None => persist_session(sql, storage_key, project, session, row.revision as u64),
+    };
     let stored = session
         .storage()
         .publication(operation_id)
@@ -1792,7 +1835,7 @@ async fn prepare_push(
     {
         session.storage().expire_operation_push(operation_id, marmot_worker_runtime::clock::unix_ms())
             .map_err(|error| error.to_string())?;
-        persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+        persist(&session)?;
         return Ok(empty_push(Some("expired".into())));
     }
     let discovery_relays = binding.relays.clone();
@@ -1808,14 +1851,11 @@ async fn prepare_push(
         if let Ok(envelope) = serde_json::from_slice::<Value>(bytes) {
             if envelope.get(0).and_then(|item| item.get("event")).is_some() {
                 return retry_stored_push(
-                    sql,
-                    storage_key,
-                    project,
+                    persist,
                     operation_id,
                     allow_loopback,
                     rediscovery,
                     session,
-                    row.revision as u64,
                     &tokens,
                     &directories,
                     &discovery_relays,
@@ -1830,7 +1870,7 @@ async fn prepare_push(
         session
             .note_token_wait(operation_id)
             .map_err(|error| error.to_string())?;
-        persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+        persist(&session)?;
         return Ok(empty_push(Some("token_unavailable".into())));
     }
     let (jobs, envelope, discover, terminal) =
@@ -1844,7 +1884,7 @@ async fn prepare_push(
     record_push_targets(&session, operation_id, &envelope, &terminal)?;
     if !discover.is_empty() && !rediscovery {
         if !envelope.is_empty() || !terminal.is_empty() {
-            persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+            persist(&session)?;
         }
         return Ok(PushWork {
             jobs: Vec::new(),
@@ -1859,10 +1899,10 @@ async fn prepare_push(
                 .note_push(operation_id, "unobservable", None)
                 .map_err(|error| error.to_string())?;
         }
-        persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+        persist(&session)?;
         return Ok(empty_push(Some("unobservable".into())));
     }
-    persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+    persist(&session)?;
     Ok(PushWork {
         jobs,
         discover: Vec::new(),
@@ -1895,14 +1935,11 @@ fn cached_inbox(
 }
 
 async fn retry_stored_push(
-    sql: &AccountSql,
-    storage_key: [u8; 32],
-    project: &str,
+    persist: impl FnOnce(&Session) -> std::result::Result<(), String>,
     operation_id: &str,
     allow_loopback: bool,
     rediscovery: bool,
     session: Session,
-    revision: u64,
     tokens: &[marmot_worker_runtime::StoredWake],
     directories: &[ServerRelays],
     discovery_relays: &[String],
@@ -2001,7 +2038,7 @@ async fn retry_stored_push(
         .replace_push_envelope(operation_id, &bytes)
         .map_err(|error| error.to_string())?;
     record_push_targets(&session, operation_id, updated.as_array().map(Vec::as_slice).unwrap_or(&[]), &terminal)?;
-    persist_session(sql, storage_key, project, &session, revision)?;
+    persist(&session)?;
     if !discover.is_empty() && !rediscovery {
         return Ok(PushWork {
             jobs: Vec::new(),

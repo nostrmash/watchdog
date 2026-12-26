@@ -7,6 +7,7 @@ const operations = new Set([
   "onboard",
   "create_group",
   "send",
+  "self_update",
   "ingest",
   "publication",
   "readiness",

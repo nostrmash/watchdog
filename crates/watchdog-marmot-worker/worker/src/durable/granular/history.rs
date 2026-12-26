@@ -861,6 +861,15 @@ fn qualify(
         let fact = retired_fact(store, row, &head, project, master, &fixture_id(index))?;
         return Ok(json!({"present": fact.is_some(), "trace": store.trace}));
     }
+    if action == "qualify_runtime_archive" {
+        let id = parameters.and_then(|config| config["operation"].as_str()).ok_or("missing operation")?;
+        let fact = retired_fact(store, row, &head, project, master, id)?;
+        let archive = match tree.archive_page(store, id, 0)? {
+            Some((count, records)) => json!({"count":count,"records":records}),
+            None => Value::Null,
+        };
+        return Ok(json!({"fact":fact,"archive":archive}));
+    }
     if action == "qualify_archive_integrity" {
         if !head.indexed_attempts {
             return Err("indexed history qualification is required".into());

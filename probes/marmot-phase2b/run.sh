@@ -16,10 +16,11 @@ unset MARMOT_INTEROP_OVERSIZED_LEGACY_RECEIPT MARMOT_INTEROP_SEGMENTED_ROLLBACK
 unset MARMOT_INTEROP_INDEXED_LARGE MARMOT_INTEROP_INDEXED_COMBINED MARMOT_INTEROP_INDEXED_AUTONOMOUS
 unset MARMOT_INTEROP_INDEXED_COMBINED_RECEIPT MARMOT_INTEROP_INDEXED_PROTOCOL_LOAD
 unset MARMOT_INTEROP_INDEXED_WELCOMES
+unset MARMOT_INTEROP_INDEXED_EXTENDED
 export WRANGLER_SEND_METRICS=false CLOUDFLARE_CF_FETCH_ENABLED=false CARGO_INCREMENTAL=0 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 workspace=crates/watchdog-marmot-worker
 mode=${1:-quick}
-case "$mode" in quick|scale|layout|rollback|rollback-segmented|max-legacy|combined|indexed-combined|row-envelope|indexed-large|indexed-autonomous) ;; *) echo 'usage: run.sh [quick|scale|layout|rollback|rollback-segmented|max-legacy|combined|indexed-combined|row-envelope|indexed-large|indexed-autonomous]' >&2; exit 2 ;; esac
+case "$mode" in quick|scale|layout|rollback|rollback-segmented|max-legacy|combined|indexed-combined|row-envelope|indexed-large|indexed-extended|indexed-autonomous) ;; *) echo 'usage: run.sh [quick|scale|layout|rollback|rollback-segmented|max-legacy|combined|indexed-combined|row-envelope|indexed-large|indexed-extended|indexed-autonomous]' >&2; exit 2 ;; esac
 if [ "$mode" = rollback-segmented ]; then
   phase2a=$floor
   floor=$segmented_floor
@@ -83,6 +84,10 @@ case "$mode" in
     ;;
   indexed-large)
     MARMOT_INTEROP_INDEXED_LARGE=1 \
+      qualify indexed_chat_attempts_append_and_settle_without_a_history_scan
+    ;;
+  indexed-extended)
+    MARMOT_INTEROP_INDEXED_EXTENDED=1 \
       qualify indexed_chat_attempts_append_and_settle_without_a_history_scan
     ;;
   indexed-autonomous)

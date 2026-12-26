@@ -3510,13 +3510,23 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
     let small = sampled("sample-after-64");
     // Fixture ingestion may read the entire list. Each sampled mutation below
     // bypasses it and uses the same point path as live relay publication.
-    let batches = if std::env::var_os("MARMOT_INTEROP_INDEXED_LARGE").is_some() { 64 } else { 10 };
+    let batches = if std::env::var_os("MARMOT_INTEROP_INDEXED_EXTENDED").is_some() {
+        256
+    } else if std::env::var_os("MARMOT_INTEROP_INDEXED_LARGE").is_some() {
+        64
+    } else {
+        10
+    };
     let mut intermediate = None;
+    let mut at_four_thousand = None;
     for index in 1..batches {
         seed("indexed-primary", &primary["messageEventId"], index * 64, 64);
         seed("indexed-unrelated", &unrelated["messageEventId"], (index - 1) * 64, 64);
         if index == 16 {
             intermediate = Some(confirm_update(project, group, &group_id, relay, &peer, "scoped-mls-1024", false).await);
+        }
+        if index == 64 {
+            at_four_thousand = Some(confirm_update(project, group, &group_id, relay, &peer, "scoped-mls-4096", false).await);
         }
     }
     let capacity = || post_to(project, json!({"op":"readiness"}))["storageCapacity"].clone();
@@ -3586,13 +3596,35 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
     assert_eq!(read["message"], primary["message"]);
     assert_eq!(peer.ingest(message).await.unwrap(), ["indexed-primary"]);
     let combined = confirm_update(project, group, &group_id, relay, &peer, "scoped-mls-large", !hosted).await;
-    for trace in [&small_combined, &combined].into_iter().chain(intermediate.as_ref()) {
+    for trace in [&small_combined, &combined].into_iter().chain(intermediate.as_ref()).chain(at_four_thousand.as_ref()) {
         let total = trace["payloadRead"].as_u64().unwrap();
         let protocol = trace["readBytesByFamily"]["protocol"].as_u64().unwrap();
         assert!(total - protocol < 128 * 1024, "{trace}");
     }
     let inbound = peer.send_chat(&group_id, "scoped inbound after confirmation").await.unwrap();
     assert_eq!(post_to(project, json!({"op":"ingest","message":inbound}))["chats"][0], "scoped inbound after confirmation");
+    let selected_push = if batches == 64 && !hosted {
+        use marmot_worker_runtime::push::{Platform, encrypt_token};
+        let server = peer.public_key_hex();
+        let token = encrypt_token(Platform::Fcm, b"scoped-integration-token", &server).unwrap();
+        let trigger = post_to(project, json!({"op":"stage_push","operationId":"indexed-primary",
+            "encryptedTokenHex":hex::encode(token), "serverPubkeyHex":server}));
+        let event = trigger["trigger"]["id"].as_str().expect("prepared synthetic push event");
+        let receipt = |outcome| json!({"op":"phase2a_receipt","operationId":"indexed-primary","message":{
+            "eventId":event, "outcome":outcome, "relay":relay, "attemptId":"scoped-push-late-success", "role":"push"}});
+        let uncertain = post_to(project, receipt("completion_unknown"));
+        assert_eq!(uncertain["phase"], "unobservable");
+        let accepted = post_to(project, receipt("relay_accepted"));
+        assert_eq!(accepted["phase"], "relay_accepted");
+        for sample in [&uncertain, &accepted] {
+            let trace = &sample["trace"];
+            assert_eq!(trace["unrelatedAttemptReads"], 0, "{trace}");
+            assert_eq!(trace["preparedWrites"], 0, "{trace}");
+            assert_eq!(trace["protocolHydrations"], 0, "{trace}");
+        }
+        assert_eq!(post_to(project,json!({"op":"publication","operationId":"indexed-primary"}))["message"], primary["message"]);
+        json!({"ambiguous":uncertain["trace"],"accepted":accepted["trace"]})
+    } else { Value::Null };
     println!("phase2b-indexed-chat {}", json!({
         "environment": if hosted { "isolated_hosted" } else { "local_workerd" },
         "primaryAttempts":batches*64 + 26, "unrelatedAttempts":(batches-1)*64,
@@ -3604,7 +3636,9 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
         "logicalPublicationsAfter":after["granularPublicationLogicalBytes"],
         "appendLatency":distribution(append_latencies),"unknownLatency":distribution(receipt_latencies),
         "combinedMlsWithoutUnrelatedHistory":small_combined, "combinedMlsWith1024UnrelatedAttempts":intermediate,
+        "combinedMlsWith4096UnrelatedAttempts":at_four_thousand,
         "combinedMlsWithUnrelatedHistory":combined,
+        "pushWithLongSelectedHistory":selected_push,
     }));
     if let Some(server) = &mut server { stop_child(server); }
     std::mem::forget(guard);
@@ -3622,8 +3656,20 @@ async fn indexed_attempt_archive_is_anchored_to_the_retired_fact() {
     let project = "phase2b-history-scale";
     let peer = OfficialRecipient::generate().unwrap();
     let post = |body| post_to(project, body);
+    let relay = "ws://127.0.0.1:8556";
     assert_eq!(post(json!({"op":"onboard","generateTestIdentity":true,"operationId":"archive-proof",
-        "recipient":peer.public_key_hex()}))["ok"], true);
+        "recipient":peer.public_key_hex(),"relays":[relay]}))["ok"], true);
+    let package = peer.fresh_key_package().await.unwrap();
+    let welcome = post(json!({"op":"create_group","operationId":"archive-welcome","relays":[relay],
+        "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"91".repeat(32)}]}));
+    let group = welcome["groupIdHex"].as_str().unwrap();
+    let prepare = |id: &str| post(json!({"op":"send","operationId":id,"groupIdHex":group,"text":id}));
+    let inline = prepare("archive-inline");
+    let indexed = prepare("archive-indexed");
+    let protected = prepare("archive-protected");
+    let unknown = |operation, event: &Value| post(json!({"op":"phase2a_receipt","operationId":operation,"message":{
+        "eventId":event, "outcome":"completion_unknown", "relay":relay,"attemptId":"prior-attempt","role":"message"}}));
+    assert_eq!(unknown("archive-inline", &inline["messageEventId"])["phase"], "completion_unknown");
     assert_eq!(post(json!({"op":"phase2a_migration","text":"stage"}))["staged"], true);
     assert_eq!(post(json!({"op":"phase2a_migration","text":"promote"}))["format"], "granular");
     for step in 0..96 {
@@ -3633,6 +3679,33 @@ async fn indexed_attempt_archive_is_anchored_to_the_retired_fact() {
     }
     assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
         "segmentedAttempts":true,"indexedAttempts":true}}))["active"], true);
+    assert_eq!(unknown("archive-indexed", &indexed["messageEventId"])["phase"], "completion_unknown");
+    for index in 0..62 {
+        assert!(prepare(&format!("archive-filler-{index}"))["messageEventId"].is_string());
+    }
+    let runtime_archive = |operation| post(json!({"op":"phase2a_history","text":"qualify_runtime_archive","message":{
+        "operation":operation}}));
+    for (operation, record) in [("archive-inline", &inline), ("archive-indexed", &indexed)] {
+        let mut settle = json!({"op":"phase2a_retirement_commit","message":{"operation":operation,"event":record["messageEventId"],
+            "protected":"archive-protected","protectedEvent":protected["messageEventId"]}});
+        let revision = post(json!({"op":"status"}))["revision"].clone();
+        settle["fault"] = json!("after_index_insert");
+        let (_, error) = post_raw(standalone_port(), project, &serde_json::to_vec(&settle).unwrap(), true);
+        assert!(error.contains("crash_injected:after_index_insert"), "{error}");
+        assert_eq!(runtime_archive(operation)["fact"], Value::Null);
+        assert_eq!(post(json!({"op":"status"}))["revision"], revision);
+        assert_eq!(post(json!({"op":"publication","operationId":operation}))["message"], record["message"]);
+        settle.as_object_mut().unwrap().remove("fault");
+        assert!(post(settle)["trace"]["writesByFamily"]["history_fact"].is_number());
+        let retired = runtime_archive(operation);
+        assert_eq!(retired["fact"]["message_phase"], "relay_accepted", "{retired}");
+        assert_eq!(retired["fact"]["message_event_id"], record["messageEventId"]);
+        assert_eq!(retired["archive"]["count"], 2, "{retired}");
+        assert_eq!(retired["archive"]["records"][0]["attempt_id"], "prior-attempt");
+        assert_eq!(retired["archive"]["records"][0]["phase"], "rejected");
+        assert_eq!(retired["archive"]["records"][1]["attempt_id"], "final-attempt");
+        assert_eq!(retired["archive"]["records"][1]["phase"], "relay_accepted");
+    }
     let work = |action| json!({"op":"phase2a_history","text":action,"message":{
         "index":0,"records":1,"archive":true}});
     let mut interrupted = work("qualify_insert");
@@ -3641,11 +3714,13 @@ async fn indexed_attempt_archive_is_anchored_to_the_retired_fact() {
     assert_eq!(status, 400);
     assert!(err.contains("crash_injected:after_history_pages"));
     assert_eq!(post(work("qualify_lookup"))["present"], false);
-    assert_eq!(post(work("qualify_insert"))["history"]["facts"], 1);
+    assert_eq!(post(work("qualify_insert"))["history"]["facts"], 3);
     stop_child(&mut server);
     server = start_phase2a(&worker_dir, &persist.0, false);
     guard.0 = server.id();
     assert_eq!(post(work("qualify_lookup"))["present"], true);
+    assert_eq!(runtime_archive("archive-inline")["archive"]["records"][1]["phase"], "relay_accepted");
+    assert_eq!(runtime_archive("archive-indexed")["archive"]["records"][1]["phase"], "relay_accepted");
     let integrity = post(work("qualify_archive_integrity"));
     for check in ["missingArchive", "staleArchive", "substitutedArchive", "missingArchivePage", "archiveRestored"] {
         assert_eq!(integrity[check], true, "{integrity}");
