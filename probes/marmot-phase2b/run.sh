@@ -27,7 +27,7 @@ if [ "$mode" = rollback-segmented ]; then
 fi
 if [ "$mode" = rollback-outcome ]; then
   phase2a=b12f4d125c8bcc360a4f263a43c2f79c459617e0
-  floor=b3b78305ae7e653ea469c38dd1f320fd2f0438ef
+  floor=9e6bb212bf8a826e965a799e4bacf4fdf9c1829a
 fi
 if [ "$mode" = rollback-indexed ]; then
   phase2a=b12f4d125c8bcc360a4f263a43c2f79c459617e0
@@ -125,6 +125,8 @@ case "$mode" in
     MARMOT_HISTORY_READER_WORKER="$scratch/reader/$workspace/worker" \
       MARMOT_PHASE2A_READER_WORKER="$scratch/older/$workspace/worker" \
       qualify outcome_format_preserves_multiple_settlements_under_admission_pressure
+    MARMOT_HISTORY_READER_WORKER="$scratch/reader/$workspace/worker" \
+      qualify journal_pressure_transfers_attempt_archive_without_hydrating_it
     ;;
   rollback-indexed)
     bundle "$scratch/reader" "$floor"

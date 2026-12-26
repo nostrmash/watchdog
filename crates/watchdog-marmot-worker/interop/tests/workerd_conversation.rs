@@ -4410,6 +4410,34 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     }
     println!("phase2b-mixed-scheduler-bound {}", mixed["trace"]);
     println!("phase2b-pressure-archive {}", outcome["trace"]);
+    if let Some(reader) = std::env::var_os("MARMOT_HISTORY_READER_WORKER").map(PathBuf::from) {
+        assert_ne!(reader.canonicalize().unwrap(), worker.canonicalize().unwrap());
+        let group_id = group_from_hex(group["groupIdHex"].as_str().unwrap());
+        let joined = peer.join_welcome(serde_json::from_value(group["welcomes"][0].clone()).unwrap()).await.unwrap();
+        assert_eq!(joined, group_id);
+        let epoch = peer.epoch(&group_id).unwrap();
+        peer.ingest(serde_json::from_value(confirmed_update["message"].clone()).unwrap()).await.unwrap();
+        peer.settle(&group_id).await.unwrap();
+        assert!(peer.epoch(&group_id).unwrap() > epoch);
+
+        let current = post(json!({"op":"status"}));
+        stop_child(&mut server);
+        write_dev_vars(&reader);
+        server = start_phase2a(&reader, &persist.0, false);
+        guard.0 = server.id();
+        let recovered = post(json!({"op":"status"}));
+        for field in ["revision", "pubkey", "groups", "historicalOperations"] {
+            assert_eq!(recovered[field], current[field], "{field}");
+        }
+        let terminal = |event: &Value| post(json!({"op":"phase2a_history","text":"qualify_runtime_archive","message":{
+            "operation":blocked[0].0,"terminalEvent":event,
+        }}));
+        assert_eq!(terminal(&blocked[0].1)["terminalOutcome"], json!(["relay_accepted",""]));
+        assert_eq!(terminal(&json!("no-trigger-with-this-id"))["terminalOutcome"], Value::Null);
+        let incoming = peer.send_chat(&group_id, "peer after terminal archive rollback").await.unwrap();
+        assert_eq!(post(json!({"op":"ingest","message":incoming}))["chats"][0], "peer after terminal archive rollback");
+        assert!(post(json!({"op":"status"}))["revision"].as_u64().unwrap() > current["revision"].as_u64().unwrap());
+    }
     stop_child(&mut server);
     std::mem::forget(guard);
 }
