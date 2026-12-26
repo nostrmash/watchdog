@@ -2714,10 +2714,10 @@ pub(super) fn readiness(
         let (used, reserve) = resources(sql, &head)?;
         capacity.insert("settlementReserveBytes".into(), json!(reserve));
         if let Some(budget) = head.admission_budget {
-            capacity.insert(
-                "granularAdmissionBytes".into(),
-                json!({"used": used.saturating_add(reserve), "limit": budget}),
-            );
+            let committed = used.saturating_add(reserve);
+            capacity.insert("granularAdmissionBytes".into(), json!({"used": committed, "limit": budget}));
+            capacity.insert("remainingElectiveBytes".into(), json!(budget.saturating_sub(committed)));
+            capacity.insert("settlementReserveDeficitBytes".into(), json!(committed.saturating_sub(budget)));
         }
     } else {
         capacity.insert(
@@ -2800,17 +2800,20 @@ pub(super) fn readiness(
         "unresolvedBytes": unresolved_bytes, "oldestUnresolvedAgeMs": oldest,
         "welcomeRecords": welcome_records, "welcomeOperations": welcome_operations, "welcomeOperationBytes": welcome_bytes,
     }));
-    capacity.insert(
-        "warnings".into(),
-        json!(capacity
-            .iter()
-            .filter_map(|(name, value)| {
-                let used = value["used"].as_u64()?;
-                let limit = value["limit"].as_u64()?;
-                (used.saturating_mul(5) >= limit.saturating_mul(4)).then_some(name)
-            })
-            .collect::<Vec<_>>()),
-    );
+    let mut warnings = capacity.iter()
+        .filter_map(|(name, value)| {
+            let used = value["used"].as_u64()?;
+            let limit = value["limit"].as_u64()?;
+            (used.saturating_mul(5) >= limit.saturating_mul(4)).then_some(name.as_str())
+        }).collect::<Vec<_>>();
+    if capacity.get("settlementReserveDeficitBytes").and_then(Value::as_u64).is_some_and(|bytes| bytes > 0) {
+        warnings.push("settlementReserveDeficitBytes");
+    }
+    if oldest.is_some_and(|age| age >= MAX_PUSH_AGE_MS) {
+        warnings.push("oldestUnresolvedAgeMs");
+    }
+    let warnings = json!(warnings);
+    capacity.insert("warnings".into(), warnings);
     body["storageFormat"] = json!(if head.indexed_outcomes {
         "granular_publications_v5_outcomes"
     } else if head.indexed_attempts {

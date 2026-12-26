@@ -47,7 +47,10 @@ bundle() {
   mkdir "$destination"
   git -C "$repo" archive "$revision" | tar -xf - -C "$destination"
   npm ci --no-audit --no-fund --prefix "$destination/$workspace/worker"
-  sh "$destination/$workspace/worker/build-release.sh"
+  # Separate target directories prevent Cargo from reusing a path dependency
+  # compiled from a different revision with the same package version.
+  CARGO_TARGET_DIR="$destination/.qualification-target" sh "$destination/$workspace/worker/build-release.sh"
+  rm -rf -- "$destination/.qualification-target"
 }
 qualify() {
   log="$scratch/$1.log"

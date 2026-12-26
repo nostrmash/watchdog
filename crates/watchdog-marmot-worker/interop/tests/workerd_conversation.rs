@@ -4829,10 +4829,14 @@ async fn alternate_admission_routes_cannot_bypass_settlement_reserve() {
     assert_eq!(retry["groupIdHex"], first["groupIdHex"]);
     let cancelled = post_to(scoped, json!({"op":"roster_cancel","operationId":"scoped-roster","fault":"trace"}));
     assert_eq!(cancelled["cancelled"], true);
-    let package = replacement.fresh_key_package().await.unwrap();
-    let delayed = post_to(scoped, json!({"op":"roster_prepare","operationId":"delayed-roster","fault":"trace",
-        "name":"replacement roster","relays":[relay.url],"roster":[replacement.public_key_hex()],
-        "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"42".repeat(32)}]}));
+    publish_key_package(&worker_dir, &relay.url, &persist.0, &replacement).await;
+    let host_request = json!({"op":"roster_prepare","operationId":"delayed-roster","fault":"trace",
+        "name":"replacement roster","relays":[relay.url],"roster":[replacement.public_key_hex()]});
+    let delayed = post_to(scoped, host_request.clone());
+    assert_eq!(delayed["messagePhase"], "relay_accepted", "{delayed}");
+    let recovered = post_to(scoped, host_request);
+    assert_eq!(recovered["welcomes"], delayed["welcomes"]);
+    assert_eq!(recovered["messagePhase"], "relay_accepted", "{recovered}");
     let target_group = group_from_hex(delayed["groupIdHex"].as_str().unwrap());
     assert_eq!(replacement.join_welcome(serde_json::from_value(delayed["welcomes"][0].clone()).unwrap()).await.unwrap(),
         target_group);
@@ -5280,6 +5284,17 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
     assert_ne!(send(welcome_a)["phase"], "relay_accepted");
     let mut incoming_count = 0u32;
     if combined {
+        // Put canonical terminal preparations in the same authority before
+        // filling the protocol envelope. The positive-budget test then
+        // exercises journal retirement and settlement on one near-capacity DO.
+        for index in 0..62 {
+            let operation = format!("pressure-settled-{index}");
+            let prepared = send(json!({"op":"send","operationId":operation,
+                "text":"small synthetic pressure entry","groupIdHex":group["groupIdHex"]}));
+            let rejected = settle(&operation, &prepared["messageEventId"], "setup-rejected", "message", "rejected");
+            assert_eq!(send(rejected)["phase"], "rejected");
+        }
+        assert!(state()["activeJournal"]["used"].as_u64().unwrap() >= 60);
         fill_scoped_protocol(&peer, &group_id, project, &mut incoming_count, "sealedSnapshotBytes", 1_445_000, 560).await;
     }
     assert_eq!(send(json!({"op":"phase2a_migration","text":"stage"}))["staged"], true);
@@ -5358,6 +5373,12 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
     println!("phase2b-pressure-setup {}", json!({"protocol":protocol_fixture, "attemptsPerChat":attempts,
         "usedBytes":used,"budgetBytes":budget,"reservePerOperation":new_debt,"storageBytes":loaded["sqliteDatabaseBytes"]}));
     assert!(used < budget && used + new_debt > budget, "{loaded}");
+    assert_eq!(loaded["remainingElectiveBytes"], budget - used);
+    assert_eq!(loaded["settlementReserveDeficitBytes"], 0);
+    if combined {
+        assert!(loaded["activeJournal"]["used"].as_u64().unwrap() >= 60, "{loaded}");
+        assert!(loaded["retiredOperations"].as_u64().unwrap() > 0, "{loaded}");
+    }
     assert_eq!(send(request)["message"], chat["message"]);
     assert_eq!(state()["committedRevision"], loaded["committedRevision"]);
 

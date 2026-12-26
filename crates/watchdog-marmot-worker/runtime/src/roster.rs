@@ -189,6 +189,21 @@ impl Session {
         })
     }
 
+    /// Resolve package discovery targets for a new transition. An existing
+    /// preparation can retry without reading the relay directory again.
+    pub fn roster_package_recipients(&self, operation: &str, roster: &[String]) -> Result<Vec<String>, SessionError> {
+        if !transition_id_ok(operation) {
+            return Err(SessionError::Roster("roster_transition_id_invalid"));
+        }
+        let target = watchdog_core::group_auth::canonical_roster(roster).map_err(SessionError::Roster)?;
+        let binding = self.binding()?;
+        if binding.roster_transitions.contains_key(operation) {
+            Ok(Vec::new())
+        } else {
+            Ok(target)
+        }
+    }
+
     /// Opens a new explicit conversation for `roster` and leaves the current
     /// one, including its ciphertext, unchanged.
     pub async fn prepare_roster_transition(
@@ -232,9 +247,6 @@ impl Session {
         let (_, target) =
             authorize_roster_transition(direct, &self.public_key_hex(), &source, roster)
                 .map_err(SessionError::Roster)?;
-        if packages.len() != target.len() {
-            return Err(SessionError::Roster("recipient_device_absent"));
-        }
         if let Some(existing) = binding.roster_transitions.get(operation_id) {
             if existing.cancelled {
                 return Err(SessionError::Roster("roster_transition_cancelled"));
@@ -258,6 +270,9 @@ impl Session {
         }
         if binding.roster_transitions.values().any(|row| row.pending()) {
             return Err(SessionError::Roster("another_roster_transition_is_pending"));
+        }
+        if packages.len() != target.len() {
+            return Err(SessionError::Roster("recipient_device_absent"));
         }
         let (group, welcomes) = self
             .create_conversation(

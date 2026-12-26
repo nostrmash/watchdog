@@ -534,12 +534,6 @@ impl<'a> ScopedAccount<'a> {
             return Err(corrupt().into());
         };
 
-        // The API keeps the caller's roster transition ID. Relay processing
-        // must use the derived admitted Welcome ID for its attempt and receipt.
-        let mut publish_body = response.clone();
-        if command.op == "roster_prepare" {
-            publish_body["operationId"] = json!(admissible);
-        }
         if command.fault.as_deref() == Some("before_store") {
             return Err("crash_injected:before_store".into());
         }
@@ -549,8 +543,7 @@ impl<'a> ScopedAccount<'a> {
         if command.fault.as_deref() == Some("after_store") {
             return Ok(Gate { response: json!({"ok":false}), publish: None, pull: None, hide: true, follow_push: false });
         }
-        let mut gate = publication_gate(session, command, publish_body, allow_loopback)?;
-        gate.response = response;
+        let mut gate = publication_gate(session, command, response, allow_loopback)?;
         if trace_request {
             gate.response["trace"] = json!(trace);
         }

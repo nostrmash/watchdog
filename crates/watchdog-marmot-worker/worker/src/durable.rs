@@ -463,6 +463,7 @@ async fn apply_projection(
     }
     if let Some(map) = response.as_object_mut() {
         map.remove("publicationRelays");
+        map.remove("publicationOperationId");
         if !allow_loopback {
             map.remove("welcomes");
             map.remove("message");
@@ -956,6 +957,19 @@ async fn execute(
 fn publication_gate(
     session: &Session, command: &Command, mut body: Value, allow_loopback: bool,
 ) -> std::result::Result<Gate, GateFailure> {
+    if command.op == "roster_prepare" && command.publish {
+        let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref())
+            .ok_or("operationId is required")?;
+        let relays = if allow_loopback && !command.relays.is_empty() {
+            command.relays.clone()
+        } else {
+            session.binding().map_err(|error| error.to_string())?.relays
+        };
+        relay::validate_relays(&relays, allow_loopback)?;
+        body["publicationOperationId"] = json!(marmot_worker_runtime::roster_welcome_id(operation));
+        body["publicationRelays"] = json!(relays);
+        return Ok(response_gate(body));
+    }
     let publish = publish_job(
         || session.binding().map_err(|error| error.to_string()).map(|binding| binding.relays),
         command, &body, allow_loopback,

@@ -6,13 +6,24 @@ use super::*;
 impl MarmotSender {
     /// Runs the command inside the gate, then performs the relay work its
     /// result asks for and returns the projected response.
-    pub(super) async fn process_command(&self, project: &str, storage_key: [u8; 32], command: Command, legacy_fixture: bool) -> Result<Response> {
+    pub(super) async fn process_command(&self, project: &str, storage_key: [u8; 32], mut command: Command, legacy_fixture: bool) -> Result<Response> {
         let sql = self.sql.clone();
         let allow_loopback = self.allow_loopback;
         let project = project.to_owned();
         let project_for_gate = project.clone();
         let operation = command.operation_id.clone().or_else(|| command.operation_id_camel.clone());
         let inspection = command.op == "inspect_operation";
+        if command.op == "roster_prepare" && command.members.is_empty()
+            && (command.fault.is_none() || legacy_fixture)
+        {
+            if let Err(detail) = self.discover_roster_packages(&project, storage_key, &mut command).await {
+                if legacy_fixture {
+                    return Response::error(sanitize(&detail), 400);
+                }
+                let failure = GateFailure::at(Stage::AuthorizeConversation)(detail).classified();
+                return failure_response(&project, operation.as_deref(), 400, failure);
+            }
+        }
         let gate = self
             .state
             .block_concurrency_while(async move {
@@ -55,6 +66,53 @@ impl MarmotSender {
             }
         }
         self.respond(storage_key, &project, response).await
+    }
+
+    async fn discover_roster_packages(
+        &self, project: &str, key: [u8; 32], command: &mut Command,
+    ) -> std::result::Result<(), String> {
+        let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref())
+            .ok_or("operationId is required")?.to_owned();
+        let roster = command.roster.clone();
+        let sender = command.sender_pubkey.clone();
+        let project = project.to_owned();
+        let sql = self.sql.clone();
+        let allow_loopback = self.allow_loopback;
+        let plan = self.state.block_concurrency_while(async move {
+            let plan = (|| {
+                let row = load(&sql)?.ok_or("account is not initialized")?;
+                let session = match granular::ScopedAccount::open(&sql, key, &project, &row)? {
+                    Some(mut scope) => scope.protocol()?,
+                    None => open_committed(&sql, key, &project, &row)?,
+                };
+                if sender.as_ref().is_some_and(|sender| sender != &row.account_hex) {
+                    return Err("sender identity mismatch".into());
+                }
+                let recipients = session.roster_package_recipients(&operation, &roster)
+                    .map_err(|error| error.to_string())?;
+                let relays = session.binding().map_err(|error| error.to_string())?.relays;
+                relay::validate_relays(&relays, allow_loopback)?;
+                Ok::<_, String>((recipients, relays))
+            })();
+            Ok(plan)
+        }).await.map_err(|error| error.to_string())??;
+        let (recipients, relays) = plan;
+        for recipient in &recipients {
+            let filter = json!({"kinds":[5, 30443], "authors":[recipient], "limit":20});
+            let events = relay::fetch_events(&relays, filter, self.allow_loopback).await
+                .map_err(|error| error.to_string())?;
+            // The canonical roster currently admits one qualified package per account.
+            let package = Session::recipient_key_packages(&events, recipient).into_iter().next()
+                .ok_or("recipient key package was not found")?;
+            command.members.push(MemberPackage {
+                bytes_hex: hex::encode(package.bytes),
+                protocol_profile: Some("current".into()),
+                event_id_hex: package.source.map(|source| hex::encode(source.event_id.as_slice())),
+            });
+        }
+        command.relays = relays;
+        command.publish = true;
+        Ok(())
     }
 
     /// Overlays the stored projection on the response and serializes it.
@@ -188,7 +246,8 @@ impl MarmotSender {
                 .map_err(|error| Error::RustError(error.to_string()))?;
             let event = Session::transport_json(&message)
                 .map_err(|error| Error::RustError(error.to_string()))?;
-            let operation_id = response["operationId"].as_str().unwrap_or_default().to_string();
+            let operation_id = response["publicationOperationId"].as_str()
+                .or_else(|| response["operationId"].as_str()).unwrap_or_default().to_string();
             let phase = publish_and_record(
                 &self.state,
                 &self.sql,
