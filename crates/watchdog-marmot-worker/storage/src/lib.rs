@@ -58,6 +58,9 @@ pub use state::{
     RosterTransition, ServerRelays, StoredWake, SyncCursor,
 };
 
+pub const KEY_PACKAGE_OPERATION: &str = "key-package";
+pub const KEY_PACKAGE_RECOVERY: &str = "key-package:recovery";
+
 const KEY_PACKAGE_LABEL: &[u8] = b"KeyPackage";
 
 struct Frame {
@@ -322,6 +325,14 @@ impl MemoryMdkStorage {
                 .journal
                 .iter()
                 .any(|row| row.alert_id == publication.alert_id);
+            if !in_journal
+                && matches!(publication.alert_id.as_str(), KEY_PACKAGE_OPERATION | KEY_PACKAGE_RECOVERY)
+                && publication.operation_kind != "key_package"
+            {
+                return Err(StorageError::Backend(
+                    "operation id is reserved for KeyPackage maintenance".into(),
+                ));
+            }
             let consulted = state
                 .history_consulted
                 .iter()
@@ -435,6 +446,16 @@ impl MemoryMdkStorage {
             state.tombstones_indexed = true;
             Ok(())
         })
+    }
+
+    /// Require an authenticated indexed lookup before preparing a new operation.
+    pub fn require_history_consulted(&self, operation: &str) -> StorageResult<()> {
+        let bag = self.lock()?;
+        let state = &bag.state;
+        if state.tombstones_indexed && !state.history_consulted.iter().any(|id| id == operation) {
+            return Err(StorageError::Backend("deduplication state was not consulted".into()));
+        }
+        Ok(())
     }
 
     /// Record the result of one indexed lookup. `None` means the id is absent.
@@ -2146,7 +2167,10 @@ fn trim_journal(state: &mut state::State, protected: &str) -> StorageResult<()> 
     let mut index = 0;
     while state.journal.len() > state::MAX_JOURNAL && index < state.journal.len() {
         let row = &state.journal[index];
-        if row.alert_id != protected && row.operation_kind != "welcome" && row.settled() {
+        if row.alert_id != protected
+            && !matches!(row.operation_kind.as_str(), "welcome" | "key_package")
+            && row.settled()
+        {
             let row = state.journal.remove(index);
             remember_tombstone(state, &row);
         } else {
