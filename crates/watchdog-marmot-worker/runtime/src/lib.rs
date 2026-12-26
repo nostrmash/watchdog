@@ -1370,6 +1370,39 @@ impl Session {
         Ok(active)
     }
 
+    pub fn key_package_ready(&self) -> Result<bool, SessionError> {
+        let Some(row) = self.active_key_package()? else {
+            return Ok(false);
+        };
+        if row.message_phase != "relay_accepted" {
+            return Ok(false);
+        }
+        if row.alert_id == KEY_PACKAGE_OPERATION {
+            return Ok(true);
+        }
+        let Ok(event) = serde_json::from_slice(&row.message.payload) else {
+            return Ok(false);
+        };
+        self.owns_usable_recovery_package(&event)
+    }
+
+    fn owns_usable_recovery_package(&self, event: &serde_json::Value) -> Result<bool, SessionError> {
+        use cgka_engine::key_package::{durably_owned_key_packages, key_package_metadata};
+
+        let account = self.public_key_hex();
+        let Ok(package) = Self::key_package_from_relay_event(event, &account) else {
+            return Ok(false);
+        };
+        let now = unix_now();
+        if !key_package_metadata(&package).is_ok_and(|metadata| {
+            metadata.credential_identity_hex == account && metadata.not_before <= now && now < metadata.not_after
+        }) {
+            return Ok(false);
+        }
+        let owned = durably_owned_key_packages(&self.storage, ProtocolProfile::Current).map_err(map_engine)?;
+        Ok(owned.iter().any(|candidate| candidate.bytes == package.bytes))
+    }
+
     pub async fn ensure_key_package_event(&self) -> Result<serde_json::Value, SessionError> {
         let (_, event) = self.ensure_key_package_publication().await?;
         Ok(event)
@@ -1386,6 +1419,14 @@ impl Session {
             }
             let event = serde_json::from_slice(&active.message.payload)
                 .map_err(|error| SessionError::Engine(error.to_string()))?;
+            if active.alert_id == KEY_PACKAGE_RECOVERY {
+                if self.storage.tombstone(KEY_PACKAGE_RECOVERY).map_err(map_storage)?.is_some() {
+                    return Err(SessionError::Engine("KeyPackage publication conflicts with history".into()));
+                }
+                if !self.owns_usable_recovery_package(&event)? {
+                    return Err(SessionError::Engine("recovered KeyPackage is no longer usable".into()));
+                }
+            }
             return Ok((active.alert_id, event));
         }
         let operation = if retired.is_some() { KEY_PACKAGE_RECOVERY } else { KEY_PACKAGE_OPERATION };
@@ -1780,6 +1821,10 @@ pub enum AttemptStart {
     Conflict,
 }
 
+fn reannounces_key_package(publication: &PreparedPublication) -> bool {
+    publication.alert_id == KEY_PACKAGE_RECOVERY && publication.operation_kind == "key_package"
+}
+
 pub fn apply_network_attempt(
     existing: &mut PreparedPublication,
     role: &str,
@@ -1787,8 +1832,8 @@ pub fn apply_network_attempt(
     event_id: &str,
     destination: &str,
 ) -> AttemptStart {
-    // Maintenance can republish the already accepted, exact signed KeyPackage.
-    if existing.operation_kind != "key_package" && existing.publications.iter().any(|record| {
+    // Only the fresh recovery package changes the legacy reannouncement policy.
+    if !reannounces_key_package(existing) && existing.publications.iter().any(|record| {
         record.event_id == event_id && record.phase == "relay_accepted"
     }) {
         return AttemptStart::Accepted;
@@ -1848,7 +1893,7 @@ pub fn apply_message_receipt(
         .any(|record| record.event_id == event_id && record.phase == "relay_accepted");
     // A republish can settle its own recorded attempt without replacing
     // earlier acceptance or admitting an unrecorded attempt.
-    if accepted && (existing.operation_kind != "key_package"
+    if accepted && (!reannounces_key_package(existing)
         || previous.is_none_or(|record| record.phase == "relay_accepted")) {
         return Ok(None);
     }
@@ -2574,15 +2619,22 @@ mod tests {
             &session.seal(&[27; 32], "pressure").unwrap()).unwrap();
         assert!(restored.storage.tombstone(KEY_PACKAGE_OPERATION).unwrap().is_none());
         assert_eq!(restored.ensure_key_package_event().await.unwrap(), event);
-        assert!(restored.begin_network_attempt(KEY_PACKAGE_OPERATION, "message", "maintenance", id, "second").unwrap());
-        assert!(restored.begin_network_attempt(KEY_PACKAGE_OPERATION, "message", "maintenance", id, "second").unwrap());
-        restored.note_message_outcome(KEY_PACKAGE_OPERATION, "rejected", id, "second", "maintenance", "relay_rejected").await.unwrap();
+        assert!(!restored.begin_network_attempt(KEY_PACKAGE_OPERATION, "message", "maintenance", id, "second").unwrap());
         let publication = restored.active_key_package().unwrap().unwrap();
         assert_eq!(publication.message_phase, "relay_accepted");
-        assert_eq!(publication.publications.len(), 2);
-        assert_eq!(publication.publications[0].phase, "relay_accepted");
-        assert_eq!(publication.publications[1].phase, "rejected");
-        assert_eq!(restored.ensure_key_package_event().await.unwrap(), event);
+        assert_eq!(publication.publications.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn usable_recovery_evidence_requires_the_owned_private_bundle() {
+        let secret = [27; 32];
+        let session = Session::import(secret).unwrap();
+        let event = session.ensure_key_package_event().await.unwrap();
+        assert!(session.owns_usable_recovery_package(&event).unwrap());
+
+        let missing_bundle = Session::import(secret).unwrap();
+        assert_eq!(session.public_key_hex(), missing_bundle.public_key_hex());
+        assert!(!missing_bundle.owns_usable_recovery_package(&event).unwrap());
     }
 
     #[tokio::test]

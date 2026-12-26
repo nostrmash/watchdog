@@ -1990,6 +1990,28 @@ fn hydrate(session: &Session) -> std::result::Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+// Keep failed authentication distinct from a failed SQL operation. Only
+// a verified inconsistency in committed history can latch the account hold.
+enum HistoryReadError {
+    Corrupt(&'static str),
+    Storage(String),
+}
+
+impl HistoryReadError {
+    fn storage(error: impl std::fmt::Display) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
+
+impl From<HistoryReadError> for String {
+    fn from(error: HistoryReadError) -> Self {
+        match error {
+            HistoryReadError::Corrupt(reason) => reason.to_owned(),
+            HistoryReadError::Storage(reason) => reason,
+        }
+    }
+}
+
 fn consult_operation(
     sql: &AccountSql,
     session: &Session,
@@ -1999,12 +2021,12 @@ fn consult_operation(
 ) -> std::result::Result<(), String> {
     let manifest = session.storage().history_manifest().map_err(|error| error.to_string())?
         .unwrap_or_default();
-    let found = verified_operation(sql, &session.public_key_hex(), project, storage_key, operation_id, &manifest);
-    if found.is_err() {
+    let verified = verified_operation(sql, &session.public_key_hex(), project, storage_key, operation_id, &manifest);
+    if matches!(verified, Err(HistoryReadError::Corrupt(_))) {
         sql.exec("INSERT OR IGNORE INTO marmot_history_bucket VALUES (-1, 'integrity_failure')", None)
             .map_err(|error| error.to_string())?;
     }
-    session.storage().consult_history(operation_id, found?).map_err(|error| error.to_string())
+    session.storage().consult_history(operation_id, verified?).map_err(|error| error.to_string())
 }
 
 fn verified_operation(
@@ -2014,22 +2036,22 @@ fn verified_operation(
     storage_key: &[u8; 32],
     operation_id: &str,
     manifest: &HistoryManifest,
-) -> std::result::Result<Option<OperationTombstone>, String> {
+) -> std::result::Result<Option<OperationTombstone>, HistoryReadError> {
     let bucket = history_bucket(sql, manifest, bucket_for(operation_id))?;
     let record = read_operation(sql, operation_id)?;
     match (bucket.get(operation_id), record) {
         (None, None) => Ok(None),
         (Some(digest), Some(record)) if *digest == history_digest(&record) => {
             let stone = serde_json::from_str::<OperationTombstone>(&record)
-                .map_err(|_| "corrupted historical record")?;
+                .map_err(|_| HistoryReadError::Corrupt("corrupted historical record"))?;
             if stone.alert_id != operation_id {
-                return Err("historical record is bound to another operation".into());
+                return Err(HistoryReadError::Corrupt("historical record is bound to another operation"));
             }
             verify_tombstone(&stone, storage_key, project, account, manifest)
-                .map_err(|error| error.to_string())?;
+                .map_err(|_| HistoryReadError::Corrupt("corrupted historical record"))?;
             Ok(Some(stone))
         }
-        _ => Err("historical operation index is incomplete or corrupt".into()),
+        _ => Err(HistoryReadError::Corrupt("historical operation index is incomplete or corrupt")),
     }
 }
 
@@ -2147,13 +2169,14 @@ async fn admit_inboxes(
     Ok(())
 }
 
-fn read_operation(sql: &AccountSql, alert_id: &str) -> std::result::Result<Option<String>, String> {
+fn read_operation(sql: &AccountSql, alert_id: &str) -> std::result::Result<Option<String>, HistoryReadError> {
     let cursor = sql
         .exec("SELECT record FROM marmot_operation WHERE alert_id = ?", vec![alert_id.into()])
-        .map_err(|error| error.to_string())?;
+        .map_err(HistoryReadError::storage)?;
     cursor.raw().next().map(|values| {
-        let values = values.map_err(|error| error.to_string())?;
-        sql_string(values.first().ok_or("historical record is corrupt")?)
+        let values = values.map_err(HistoryReadError::storage)?;
+        let malformed = || HistoryReadError::Corrupt("corrupted historical record");
+        sql_string(values.first().ok_or_else(malformed)?).map_err(|_| malformed())
     }).transpose()
 }
 
@@ -2167,27 +2190,28 @@ fn history_digest(record: &str) -> String {
 
 fn history_bucket(
     sql: &AccountSql, manifest: &HistoryManifest, bucket: u8,
-) -> std::result::Result<BTreeMap<String, String>, String> {
+) -> std::result::Result<BTreeMap<String, String>, HistoryReadError> {
     let cursor = sql.exec(
         "SELECT entries FROM marmot_history_bucket WHERE bucket = ?",
         vec![(bucket as i64).into()],
-    ).map_err(|error| error.to_string())?;
-    let row = cursor.raw().next().transpose().map_err(|error| error.to_string())?;
+    ).map_err(HistoryReadError::storage)?;
+    let row = cursor.raw().next().transpose().map_err(HistoryReadError::storage)?;
     match (manifest.buckets.get(&bucket), row) {
         (None, None) => Ok(BTreeMap::new()),
         (Some(expected), Some(row)) => {
-            let entries = sql_string(row.first().ok_or("history bucket is malformed")?)?;
+            let malformed = || HistoryReadError::Corrupt("history bucket is malformed");
+            let entries = sql_string(row.first().ok_or_else(malformed)?).map_err(|_| malformed())?;
             if history_digest(&entries) != *expected {
-                return Err("history bucket commitment mismatch".into());
+                return Err(HistoryReadError::Corrupt("history bucket commitment mismatch"));
             }
             let entries: BTreeMap<String, String> = serde_json::from_str(&entries)
-                .map_err(|_| "malformed history bucket")?;
+                .map_err(|_| malformed())?;
             if entries.len() > MAX_HISTORY_BUCKET {
-                return Err("history bucket exceeds capacity".into());
+                return Err(HistoryReadError::Corrupt("history bucket exceeds capacity"));
             }
             Ok(entries)
         }
-        _ => Err("history bucket missing or uncommitted".into()),
+        _ => Err(HistoryReadError::Corrupt("history bucket missing or uncommitted")),
     }
 }
 

@@ -502,8 +502,7 @@ pub(super) fn readiness_snapshot(session: &Session, project: &str, conversation:
         }
         view
     });
-    let key_package_ready = session.active_key_package()
-        .map_err(|error| error.to_string())?.is_some_and(|row| row.message_phase == "relay_accepted");
+    let key_package_ready = session.key_package_ready().map_err(|error| error.to_string())?;
     Ok((json!({
         "ok": true,
         "projectId": project,
