@@ -47,6 +47,16 @@ The production operator interface rejects promotion to `MWG4` and `MWG5`. Leave 
 
 The focused workerd regression exercises the shared attempt path with live message and push records. It asserts zero unrelated attempt reads, fewer than 45 application-record reads and under 128 KiB of non-protocol reads for the sampled mutations. The preparation and final response projection are outside the mutation trace. These sample thresholds do not establish an account-wide resource envelope.
 
+### Indexed push outcome qualification
+
+The extended local run held MLS confirmation at 12 record reads with zero unrelated attempt reads at 0, 1,024, 4,096 and 16,320 unrelated attempts. It populated 16,410 selected message attempts and appended 1,024 additional unknown push outcomes through the acknowledgement path. Late push acceptance read 57,833 application bytes across 21 records and wrote 13,548 bytes. A stale message acknowledgement after push activity wrote zero records. The test rejects conflicting identities, missing or substituted event outcomes, stale pointers and orphaned rows. An interruption after the indexed changes and before authority advancement preserved the source revision. [Exact revisions and results](../probes/marmot-phase2b/push-outcome-evidence.json).
+
+The isolated hosted run opened 3,903,888 decoded protocol bytes from a 1,425,452-byte legacy snapshot, then promoted the synthetic account and ran the indexed transitions. Late push acceptance read 51,845 bytes and wrote 11,575. The hosted message append measurements were 159 ms p50 and 180 ms p95 over 24 HTTP samples. No Durable Object CPU or peak isolate memory measurement was available. The tested decoded protocol state remains below the latest observed NostrMash state. The disposable Worker was deleted. [Hosted fixture and limits](../probes/marmot-phase2b/push-outcome-evidence.json).
+
+A separate 21 MB synthetic budget denied a new conversation with three admitted obligations outstanding and no relay side effects. An injected SQLite capacity failure preserved the revision before restart. The confirmed self-update, final Welcome, and ambiguous push settled in successive commits after reopening. The allowance fell from 18,092,782 to 3,808,192 bytes and SQLite-reported size grew from 180,224 to 229,376 bytes between the loaded and settled observations. The budget is a test parameter. Safe production sizing requires the remaining scoped paths and larger hosted pressure coverage. [Pressure and rollback evidence](../probes/marmot-phase2b/push-outcome-evidence.json).
+
+The combined MWG5 migration converted 65,536 legacy facts with a 1,403,204-byte legacy snapshot, two groups, and 24 active publications. The 2,049 legacy-validation calls read zero protocol bytes. Adaptive import and validation took 46.7 and 31.5 seconds locally, with a 98 ms maximum step. The fixture verifies source drift, current peer communication, exact retry, and post-migration reopening on the candidate. A separate local autonomous workload exercised delivery, push capability changes and retirement after MWG5 promotion. [Migration and autonomous evidence](../probes/marmot-phase2b/push-outcome-evidence.json).
+
 ## Reader compatibility
 
 | Build                                                                  | Legacy `MWDO`    | Granular `MWGP`                            | Adaptive `MWG2`                                                                 | Adaptive with paged attempts `MWG3`                                     |
@@ -105,6 +115,7 @@ sh probes/marmot-phase2b/run.sh rollback-indexed
 sh probes/marmot-phase2b/run.sh indexed-large
 sh probes/marmot-phase2b/run.sh indexed-extended
 sh probes/marmot-phase2b/run.sh indexed-combined
+sh probes/marmot-phase2b/run.sh outcome-combined
 sh probes/marmot-phase2b/run.sh indexed-autonomous
 ```
 
