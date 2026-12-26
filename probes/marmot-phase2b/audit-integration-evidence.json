@@ -984,5 +984,394 @@
       },
       "workerdPassed": 2
     }
+  },
+  "hostedNearEnvelope": {
+    "revision": "fd2e93e15f2cf6b113d605621bc8539568da136b",
+    "workerVersion": "43ebd7ff-eb26-4ebc-9a7d-498f5b656c73",
+    "worker": "marmot-qualification-8d13ae8446",
+    "environment": "Isolated Cloudflare Worker and SQLite Durable Object with synthetic credentials and fixtures",
+    "test": "indexed_chat_attempts_append_and_settle_without_a_history_scan",
+    "reproduction": "MARMOT_ISOLATED_WARMUP_SECONDS=30 MARMOT_HOSTED_INDEXED=1 MARMOT_INTEROP_INDEXED_NEAR_ENVELOPE=1 sh probes/marmot-phase2b/hosted.sh <output-directory>",
+    "testWallSeconds": 360.01,
+    "maximumWorkloadRequests": 1500,
+    "legacyProtocolFixture": {
+      "incomingMessages": 520,
+      "plainBytes": 4068434,
+      "sealedBytes": 1475230
+    },
+    "granularProtocolFixture": {
+      "applicationLimitBytes": 1900000,
+      "decodedProtocolBytes": 4938061,
+      "groups": 2,
+      "incomingMessages": 640,
+      "sealedBytes": 1795838,
+      "sqliteDatabaseBytes": 1904640
+    },
+    "scopedOperations": {
+      "primaryAttempts": 666,
+      "unrelatedAttempts": 576,
+      "sqliteBefore": 3584000,
+      "sqliteAfter": 3604480,
+      "appendLatency": {
+        "maxMs": 220,
+        "p50Ms": 179,
+        "p95Ms": 204,
+        "samples": 24
+      },
+      "unknownLatency": {
+        "maxMs": 210,
+        "p50Ms": 172,
+        "p95Ms": 209,
+        "samples": 24
+      },
+      "combinedMlsWithUnrelatedHistory": {
+        "authorityBytes": 1249,
+        "payloadRead": 1868354,
+        "payloadWritten": 1836426,
+        "pointAbsenceChecks": 7,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {
+          "activation": 33,
+          "directory": 1734,
+          "head": 1249,
+          "history": 103,
+          "page": 4822,
+          "prepared": 42005,
+          "protocol": 1816764,
+          "receipt": 1644
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history": 1,
+          "page": 2,
+          "prepared": 2,
+          "protocol": 1,
+          "receipt": 3
+        },
+        "recordReads": 13,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "protocol": 1,
+          "readiness": 1,
+          "receipt": 1
+        }
+      },
+      "pushWithLongSelectedHistory": {
+        "ambiguous": {
+          "authorityBytes": 1249,
+          "payloadRead": 57316,
+          "payloadWritten": 14429,
+          "pointAbsenceChecks": 8,
+          "preparedWrites": 0,
+          "protocolHydrations": 0,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "readBytesByFamily": {
+            "activation": 33,
+            "attempt_index_node": 12348,
+            "attempt_page": 6013,
+            "directory": 867,
+            "head": 1249,
+            "page": 2404,
+            "prepared": 33265,
+            "receipt": 1137
+          },
+          "readsByFamily": {
+            "activation": 1,
+            "attempt_index_node": 9,
+            "attempt_page": 5,
+            "directory": 1,
+            "head": 1,
+            "page": 1,
+            "prepared": 1,
+            "receipt": 1
+          },
+          "recordReads": 20,
+          "recordsWritten": 12,
+          "unrelatedAttemptReads": 0,
+          "writesByFamily": {
+            "attempt_index": 1,
+            "attempt_index_node": 3,
+            "attempt_page": 3,
+            "head": 1,
+            "page": 1,
+            "push_index_node": 1,
+            "push_outcome": 1,
+            "receipt": 1
+          }
+        },
+        "appendAfterOutage": {
+          "authorityBytes": 1249,
+          "payloadRead": 56250,
+          "payloadWritten": 12420,
+          "pointAbsenceChecks": 4,
+          "preparedWrites": 0,
+          "protocolHydrations": 0,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "readBytesByFamily": {
+            "activation": 33,
+            "attempt_index_node": 11910,
+            "attempt_page": 4479,
+            "directory": 867,
+            "head": 1249,
+            "page": 2404,
+            "prepared": 33265,
+            "push_index_node": 438,
+            "push_outcome": 352,
+            "receipt": 1253
+          },
+          "readsByFamily": {
+            "activation": 1,
+            "attempt_index_node": 9,
+            "attempt_page": 5,
+            "directory": 1,
+            "head": 1,
+            "page": 1,
+            "prepared": 1,
+            "push_index_node": 2,
+            "push_outcome": 1,
+            "receipt": 1
+          },
+          "recordReads": 23,
+          "recordsWritten": 12,
+          "unrelatedAttemptReads": 0,
+          "writesByFamily": {
+            "attempt_index": 1,
+            "attempt_index_node": 3,
+            "attempt_page": 3,
+            "head": 1,
+            "page": 1,
+            "push_index_node": 1,
+            "push_outcome": 1,
+            "receipt": 1
+          }
+        },
+        "appendedUnknownAttempts": 40,
+        "indexIntegrity": {
+          "absenceRestored": true,
+          "missing": true,
+          "orphan": true,
+          "presenceRestored": true,
+          "stale": true,
+          "substitution": true
+        },
+        "lateAccepted": {
+          "authorityBytes": 1249,
+          "payloadRead": 52452,
+          "payloadWritten": 11965,
+          "pointAbsenceChecks": 2,
+          "preparedWrites": 0,
+          "protocolHydrations": 0,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "readBytesByFamily": {
+            "activation": 33,
+            "attempt_index": 33,
+            "attempt_index_node": 4254,
+            "attempt_page": 8305,
+            "directory": 867,
+            "head": 1249,
+            "page": 2404,
+            "prepared": 33265,
+            "push_index_node": 438,
+            "push_outcome": 351,
+            "receipt": 1253
+          },
+          "readsByFamily": {
+            "activation": 1,
+            "attempt_index": 1,
+            "attempt_index_node": 3,
+            "attempt_page": 5,
+            "directory": 1,
+            "head": 1,
+            "page": 1,
+            "prepared": 1,
+            "push_index_node": 2,
+            "push_outcome": 1,
+            "receipt": 1
+          },
+          "recordReads": 18,
+          "recordsWritten": 8,
+          "unrelatedAttemptReads": 0,
+          "writesByFamily": {
+            "attempt_page": 3,
+            "head": 1,
+            "page": 1,
+            "push_index_node": 1,
+            "push_outcome": 1,
+            "receipt": 1
+          }
+        },
+        "messageAckAfterPushEvidence": {
+          "authorityBytes": 1249,
+          "payloadRead": 50060,
+          "payloadWritten": 0,
+          "pointAbsenceChecks": 3,
+          "preparedWrites": 0,
+          "protocolHydrations": 0,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "readBytesByFamily": {
+            "activation": 33,
+            "attempt_index": 33,
+            "attempt_index_node": 4038,
+            "attempt_page": 6577,
+            "directory": 867,
+            "head": 1249,
+            "page": 2395,
+            "prepared": 33265,
+            "push_index_node": 219,
+            "receipt": 1384
+          },
+          "readsByFamily": {
+            "activation": 1,
+            "attempt_index": 1,
+            "attempt_index_node": 3,
+            "attempt_page": 3,
+            "directory": 1,
+            "head": 1,
+            "page": 1,
+            "prepared": 1,
+            "push_index_node": 1,
+            "receipt": 1
+          },
+          "recordReads": 14,
+          "recordsWritten": 0,
+          "unrelatedAttemptReads": 0,
+          "writesByFamily": {}
+        },
+        "startAfterOutage": {
+          "authorityBytes": 1249,
+          "payloadRead": 1884255,
+          "payloadWritten": 12989,
+          "pointAbsenceChecks": 4,
+          "preparedWrites": 0,
+          "protocolHydrations": 1,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "readBytesByFamily": {
+            "activation": 33,
+            "attempt_index_node": 12789,
+            "attempt_page": 4754,
+            "directory": 867,
+            "head": 1249,
+            "history": 103,
+            "page": 2404,
+            "prepared": 33265,
+            "protocol": 1826748,
+            "push_index_node": 438,
+            "push_outcome": 352,
+            "receipt": 1253
+          },
+          "readsByFamily": {
+            "activation": 1,
+            "attempt_index_node": 9,
+            "attempt_page": 5,
+            "directory": 1,
+            "head": 1,
+            "history": 1,
+            "page": 1,
+            "prepared": 1,
+            "protocol": 1,
+            "push_index_node": 2,
+            "push_outcome": 1,
+            "receipt": 1
+          },
+          "recordReads": 25,
+          "recordsWritten": 12,
+          "unrelatedAttemptReads": 0,
+          "writesByFamily": {
+            "attempt_index": 1,
+            "attempt_index_node": 3,
+            "attempt_page": 3,
+            "head": 1,
+            "page": 1,
+            "push_index_node": 1,
+            "push_outcome": 1,
+            "receipt": 1
+          }
+        }
+      }
+    },
+    "limits": [
+      "Latency measures HTTP round trip. Durable Object CPU and peak isolate memory were not measured.",
+      "The hosted workload used a synthetic two-group account and prohibited relay publication.",
+      "The run does not qualify hosted simultaneous settlement at the production admission threshold or the later additive terminal archive commitment.",
+      "The run did not force physical database exhaustion."
+    ],
+    "cleanup": {
+      "wranglerDeleted": true,
+      "providerResourceRead": "not_found"
+    }
+  },
+  "scheduledTerminalArchive": {
+    "revision": "9e6bb212bf8a826e965a799e4bacf4fdf9c1829a",
+    "priorSchedulerProgressRevision": "fd2e93e15f2cf6b113d605621bc8539568da136b",
+    "test": "journal_pressure_transfers_attempt_archive_without_hydrating_it",
+    "environment": "Optimized candidate bundle on local workerd with a disposable relay",
+    "activeAtDeniedAdmission": 127,
+    "terminalPushReceipts": 8,
+    "orderedAttemptsOnMessageVictim": 256,
+    "trace": {
+      "authorityBytes": 2986,
+      "payloadRead": 146059,
+      "payloadWritten": 28703,
+      "pointAbsenceChecks": 3,
+      "preparedWrites": 0,
+      "protocolHydrations": 0,
+      "protocolSerializations": 0,
+      "protocolWrites": 0,
+      "readBytesByFamily": {
+        "activation": 32,
+        "directory": 32758,
+        "head": 3005,
+        "history_node": 2176,
+        "page": 95056,
+        "prepared": 9383,
+        "readiness": 1463,
+        "receipt": 2186
+      },
+      "readsByFamily": {
+        "activation": 1,
+        "directory": 2,
+        "head": 1,
+        "history_node": 2,
+        "page": 32,
+        "prepared": 2,
+        "readiness": 1,
+        "receipt": 2
+      },
+      "recordReads": 43,
+      "recordsWritten": 7,
+      "unrelatedAttemptReads": 0,
+      "writesByFamily": {
+        "directory": 1,
+        "head": 1,
+        "history_fact": 1,
+        "history_node": 1,
+        "page": 1,
+        "retired_prepared": 1,
+        "retired_receipt": 1
+      }
+    },
+    "verified": [
+      "Repeated denied admission preserved the authority revision.",
+      "An interrupted scheduler step preserved the previous revision.",
+      "The real settle_due route reopened and continued bounded pressure work.",
+      "Retired indexed push events kept exact terminal phase and reason, with authenticated absence for a different event.",
+      "Missing, stale, substituted and orphaned terminal outcome evidence failed closed."
+    ]
   }
 }
