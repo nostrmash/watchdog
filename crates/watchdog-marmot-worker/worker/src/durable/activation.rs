@@ -7,6 +7,7 @@ pub(super) struct Activation {
     pub(super) token: String,
     project: String,
     budget: u64,
+    may_stage_or_promote: bool,
 }
 
 #[derive(Deserialize)]
@@ -38,11 +39,14 @@ impl Activation {
             .to_string()
             .parse::<u64>()
             .ok()?;
+        let may_stage_or_promote = env.var("MARMOT_PERSISTENCE_ACTIVATION_WRITE")
+            .ok().is_some_and(|flag| flag.to_string() == "1");
         (token.len() >= 32 && valid_name(&project) && (1..=2_000_000_000).contains(&budget))
             .then_some(Self {
                 token,
                 project,
                 budget,
+                may_stage_or_promote,
             })
     }
 
@@ -87,6 +91,9 @@ impl Activation {
         ) || (!legacy && action == "validate")
         {
             return Err("unsupported_action");
+        }
+        if !self.may_stage_or_promote && action != "preflight" {
+            return Err("preflight_only");
         }
         if action != "abort" {
             // Bounded validation reads the staged history commitment, and

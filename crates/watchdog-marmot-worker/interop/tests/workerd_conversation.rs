@@ -4589,14 +4589,26 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
     let call = |action| request(plan("MWDO", "MWGP", 0, revision, action), &secret);
     assert_eq!(call("stage").0, 404);
     stop_child(&mut server);
-    let configure = |budget| {
+    let configure = |budget, write| {
         write_dev_vars(&worker_dir);
         let mut devvars = std::fs::OpenOptions::new().append(true).open(worker_dir.join(".dev.vars")).unwrap();
         writeln!(devvars, "MARMOT_PERSISTENCE_ACTIVATION_TOKEN={secret}").unwrap();
         writeln!(devvars, "MARMOT_PERSISTENCE_ACTIVATION_PROJECT={SENDER}").unwrap();
         writeln!(devvars, "MARMOT_PERSISTENCE_ACTIVATION_BUDGET_BYTES={budget}").unwrap();
+        if write {
+            writeln!(devvars, "MARMOT_PERSISTENCE_ACTIVATION_WRITE=1").unwrap();
+        }
     };
-    configure(64_000_000);
+    configure(64_000_000, false);
+    server = start_phase2a(&worker_dir, &persist.0, true);
+    guard.0 = server.id();
+    assert_eq!(call("preflight").1["withinBudget"], true);
+    for action in ["stage", "validate", "promote", "abort"] {
+        assert_eq!(call(action).1["error"], "preflight_only");
+    }
+    assert_eq!(phase2a_https(json!({"op":"status"})).1["revision"], revision);
+    stop_child(&mut server);
+    configure(64_000_000, true);
     server = start_phase2a(&worker_dir, &persist.0, true);
     guard.0 = server.id();
     assert_eq!(request(plan("MWDO", "MWGP", 0, revision, "stage"), "wrong").0, 403);
@@ -4617,14 +4629,14 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
         preflight["estimatedRemainingPublicationStagingBytes"].as_u64().unwrap() + 40 * 8192);
     assert_eq!(phase2a_https(json!({"op":"status"})).1["revision"], revision);
     stop_child(&mut server);
-    configure(budget_without_stage);
+    configure(budget_without_stage, true);
     server = start_phase2a(&worker_dir, &persist.0, true);
     guard.0 = server.id();
     assert_eq!(call("preflight").1["withinBudget"], false);
     assert_eq!(call("stage").1["error"], "migration_reserve_deficit");
     assert_eq!(phase2a_https(json!({"op":"status"})).1["revision"], revision);
     stop_child(&mut server);
-    configure(budget_without_stage + preflight["estimatedRemainingPublicationStagingBytes"].as_u64().unwrap());
+    configure(budget_without_stage + preflight["estimatedRemainingPublicationStagingBytes"].as_u64().unwrap(), true);
     server = start_phase2a(&worker_dir, &persist.0, true);
     guard.0 = server.id();
     let publication_only = call("preflight").1;
@@ -4632,7 +4644,7 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
     assert_eq!(call("stage").1["error"], "migration_reserve_deficit");
     assert_eq!(phase2a_https(json!({"op":"status"})).1["revision"], revision);
     stop_child(&mut server);
-    configure(64_000_000);
+    configure(64_000_000, true);
     server = start_phase2a(&worker_dir, &persist.0, true);
     guard.0 = server.id();
     assert_eq!(call("promote").1["error"], "incomplete_stage");
