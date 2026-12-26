@@ -2436,7 +2436,12 @@ async fn admit_inboxes(
     events: Vec<Value>,
     allow_loopback: bool,
 ) -> std::result::Result<(), String> {
-    let (session, row) = open_account(sql, storage_key, project)?;
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
+    let session = match scoped.as_mut() {
+        Some(scope) => scope.protocol()?,
+        None => open_committed(sql, storage_key, project, &row)?,
+    };
     let now = js_sys::Date::now() as u64;
     let mut directories = session.storage().server_relays().map_err(|error| error.to_string())?;
     for server in servers {
@@ -2460,7 +2465,11 @@ async fn admit_inboxes(
         .storage()
         .put_server_relays(directories)
         .map_err(|error| error.to_string())?;
-    persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+    if let Some(scope) = scoped {
+        scope.commit_protocol(&session)?;
+    } else {
+        persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+    }
     Ok(())
 }
 
