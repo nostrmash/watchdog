@@ -1920,5 +1920,119 @@
         "samples": 24
       }
     }
+  },
+  "finalRuntimeCombinedMigration": {
+    "revision": "5a51558ded8395905d2d244b124b16b65ce6bb6b",
+    "command": "sh probes/marmot-phase2b/run.sh outcome-combined",
+    "test": "granular_publications_migrate_and_commit_canonical_receipts",
+    "executed": 1,
+    "passed": 1,
+    "fixture": "Synthetic local workerd: two groups, 24 active publications, and the maximum 65,536 legacy facts.",
+    "elapsedSeconds": 194.56,
+    "trace": {
+      "adaptive": {
+        "importSteps": 2049,
+        "importWallMs": 42165,
+        "maxStepMs": 50,
+        "validateSteps": 2049,
+        "validateWallMs": 28955
+      },
+      "adaptivePromotion": {
+        "history": {
+          "factSealedBytes": 69550668,
+          "facts": 65536,
+          "maxFactSealedBytes": 65566,
+          "maxPageSealedBytes": 12318,
+          "pageSealedBytes": 13577285,
+          "pages": 24673,
+          "rootSealedBytes": 1958,
+          "splits": 2043
+        },
+        "wallMs": 65
+      },
+      "currentRevision": 756,
+      "legacySealedBytes": 1401689,
+      "legacyValidation": {
+        "maxStepMs": 21,
+        "protocolBytesRead": 0,
+        "protocolHydrations": 0,
+        "steps": 2049,
+        "wallMs": 23289
+      },
+      "publicationPromotion": {
+        "trace": {
+          "authorityBytes": 1325,
+          "payloadRead": 2924911,
+          "payloadWritten": 1358,
+          "pointAbsenceChecks": 0,
+          "preparedWrites": 0,
+          "protocolHydrations": 1,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "readBytesByFamily": {
+            "directory": 3329,
+            "history": 18680,
+            "page": 9568,
+            "prepared": 166324,
+            "protocol": 2712256,
+            "readiness": 2061,
+            "receipt": 11273,
+            "stage": 1420
+          },
+          "readsByFamily": {
+            "directory": 1,
+            "history": 1,
+            "page": 3,
+            "prepared": 24,
+            "protocol": 2,
+            "readiness": 1,
+            "receipt": 24,
+            "stage": 1
+          },
+          "recordReads": 57,
+          "recordsWritten": 2,
+          "unrelatedAttemptReads": 0,
+          "writesByFamily": {
+            "activation": 1,
+            "head": 1
+          }
+        },
+        "wallMs": 215
+      },
+      "publicationStage": {
+        "trace": {
+          "authorityBytes": 0,
+          "payloadRead": 1346,
+          "payloadWritten": 1568709,
+          "pointAbsenceChecks": 0,
+          "preparedWrites": 24,
+          "protocolHydrations": 0,
+          "protocolSerializations": 0,
+          "protocolWrites": 1,
+          "readBytesByFamily": {
+            "stage": 1346
+          },
+          "readsByFamily": {
+            "stage": 1
+          },
+          "recordReads": 1,
+          "recordsWritten": 56,
+          "unrelatedAttemptReads": 0,
+          "writesByFamily": {
+            "directory": 1,
+            "history": 1,
+            "page": 3,
+            "prepared": 24,
+            "protocol": 1,
+            "readiness": 1,
+            "receipt": 24,
+            "stage": 1
+          }
+        },
+        "wallMs": 208
+      },
+      "seedWallMs": 43862
+    },
+    "limitations": "Local workerd wall time and application byte accounting. No hosted near-capacity migration or production eligibility claim."
   }
 }
