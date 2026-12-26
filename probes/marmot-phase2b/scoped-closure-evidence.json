@@ -1,0 +1,1530 @@
+{
+  "commands": {
+    "adaptiveAutonomous": "sh probes/marmot-phase2b/run.sh indexed-autonomous",
+    "archive": "sh probes/marmot-phase2b/run.sh quick",
+    "combined": "sh probes/marmot-phase2b/run.sh indexed-combined",
+    "extended": "sh probes/marmot-phase2b/run.sh indexed-extended",
+    "hosted": "MARMOT_ISOLATED_WARMUP_SECONDS=60 MARMOT_HOSTED_INDEXED=1 MARMOT_INTEROP_INDEXED_PROTOCOL_LOAD=1 sh probes/marmot-phase2b/hosted.sh /path/to/aggregate-output",
+    "large": "sh probes/marmot-phase2b/run.sh indexed-large"
+  },
+  "environment": {
+    "node": "v24.9.0",
+    "rust": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "system": "macOS-27.3.1-arm64-arm-64bit",
+    "workerBuild": "0.9.0"
+  },
+  "hosted": {
+    "configuredWorkerCpuMs": 1500,
+    "limitations": [
+      "HTTP measurements include network and local client. Worker aggregation does not isolate Durable Object execution.",
+      "The test used one synthetic account and no production bindings. It did not qualify the approved 1.9 MB application envelope, multi-obligation pressure at the envelope, billing, or deployed rollback."
+    ],
+    "protocolSeed": {
+      "incomingMessages": 508,
+      "plainBytes": 3902896,
+      "sealedBytes": 1425959
+    },
+    "providerAnalytics": {
+      "durableObjectCpuSamples": 0,
+      "isolateMemorySamples": 0,
+      "sampledRequests": 95,
+      "scope": "workersInvocationsAdaptive, disposable Worker sampled while active, mixed requests",
+      "workerCpuMicrosecondsP50": 616,
+      "workerCpuMicrosecondsP95": 1092,
+      "workerCpuMicrosecondsP99": 2071
+    },
+    "result": "passed",
+    "scopedReceiptAndMls": {
+      "appendAfter64": {
+        "authorityBytes": 1225,
+        "payloadRead": 16790,
+        "payloadWritten": 7397,
+        "pointAbsenceChecks": 5,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 33,
+          "attempt_index_node": 7782,
+          "attempt_page": 543,
+          "directory": 595,
+          "head": 1225,
+          "page": 1625,
+          "prepared": 4145,
+          "receipt": 842
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index_node": 6,
+          "attempt_page": 1,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 13,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 2,
+          "attempt_page": 2,
+          "head": 1,
+          "page": 1,
+          "receipt": 1
+        }
+      },
+      "appendAfterBacklog": {
+        "authorityBytes": 1225,
+        "payloadRead": 25277,
+        "payloadWritten": 10594,
+        "pointAbsenceChecks": 4,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 33,
+          "attempt_index_node": 13227,
+          "attempt_page": 3574,
+          "directory": 595,
+          "head": 1225,
+          "page": 1628,
+          "prepared": 4145,
+          "receipt": 850
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index_node": 9,
+          "attempt_page": 5,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 20,
+        "recordsWritten": 10,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 3,
+          "attempt_page": 3,
+          "head": 1,
+          "page": 1,
+          "receipt": 1
+        }
+      },
+      "appendLatency": {
+        "maxMs": 321,
+        "p50Ms": 159,
+        "p95Ms": 170,
+        "samples": 24
+      },
+      "combinedMlsWith1024UnrelatedAttempts": null,
+      "combinedMlsWith4096UnrelatedAttempts": null,
+      "combinedMlsWithUnrelatedHistory": {
+        "authorityBytes": 1225,
+        "payloadRead": 1487410,
+        "payloadWritten": 1453453,
+        "pointAbsenceChecks": 7,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {
+          "activation": 33,
+          "directory": 1462,
+          "head": 1225,
+          "history": 103,
+          "page": 4036,
+          "prepared": 41973,
+          "protocol": 1437621,
+          "receipt": 957
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history": 1,
+          "page": 2,
+          "prepared": 2,
+          "protocol": 1,
+          "receipt": 2
+        },
+        "recordReads": 12,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "protocol": 1,
+          "readiness": 1,
+          "receipt": 1
+        }
+      },
+      "combinedMlsWithoutUnrelatedHistory": {
+        "authorityBytes": 1225,
+        "payloadRead": 1472329,
+        "payloadWritten": 1436998,
+        "pointAbsenceChecks": 7,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {
+          "activation": 33,
+          "directory": 1190,
+          "head": 1225,
+          "history": 103,
+          "page": 3266,
+          "prepared": 41940,
+          "protocol": 1423615,
+          "receipt": 957
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history": 1,
+          "page": 2,
+          "prepared": 2,
+          "protocol": 1,
+          "receipt": 2
+        },
+        "recordReads": 12,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "protocol": 1,
+          "readiness": 1,
+          "receipt": 1
+        }
+      },
+      "environment": "isolated_hosted",
+      "logicalPublicationsAfter": 677622,
+      "logicalPublicationsBefore": 671249,
+      "primaryAttempts": 666,
+      "pushWithLongSelectedHistory": null,
+      "secondSettlement": {
+        "authorityBytes": 1225,
+        "payloadRead": 26125,
+        "payloadWritten": 13995,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 33,
+          "attempt_index": 31,
+          "attempt_index_node": 4847,
+          "attempt_page": 12721,
+          "directory": 595,
+          "head": 1225,
+          "page": 1628,
+          "prepared": 4195,
+          "receipt": 850
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index": 1,
+          "attempt_index_node": 3,
+          "attempt_page": 5,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 15,
+        "recordsWritten": 6,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_page": 3,
+          "head": 1,
+          "page": 1,
+          "receipt": 1
+        }
+      },
+      "settled": {
+        "authorityBytes": 1225,
+        "payloadRead": 25879,
+        "payloadWritten": 13996,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 33,
+          "attempt_index": 31,
+          "attempt_index_node": 4649,
+          "attempt_page": 12723,
+          "directory": 595,
+          "head": 1225,
+          "page": 1628,
+          "prepared": 4145,
+          "receipt": 850
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index": 1,
+          "attempt_index_node": 3,
+          "attempt_page": 5,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 15,
+        "recordsWritten": 6,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_page": 3,
+          "head": 1,
+          "page": 1,
+          "receipt": 1
+        }
+      },
+      "sqliteAfter": 3207168,
+      "sqliteBefore": 3178496,
+      "stale": {
+        "authorityBytes": 1225,
+        "payloadRead": 19359,
+        "payloadWritten": 0,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 33,
+          "attempt_index": 33,
+          "attempt_index_node": 4535,
+          "attempt_page": 6253,
+          "directory": 595,
+          "head": 1225,
+          "page": 1628,
+          "prepared": 4145,
+          "receipt": 912
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index": 1,
+          "attempt_index_node": 3,
+          "attempt_page": 3,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 13,
+        "recordsWritten": 0,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {}
+      },
+      "unknown": {
+        "authorityBytes": 1225,
+        "payloadRead": 20914,
+        "payloadWritten": 9956,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 33,
+          "attempt_index": 33,
+          "attempt_index_node": 4535,
+          "attempt_page": 7870,
+          "directory": 595,
+          "head": 1225,
+          "page": 1628,
+          "prepared": 4145,
+          "receipt": 850
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index": 1,
+          "attempt_index_node": 3,
+          "attempt_page": 5,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 15,
+        "recordsWritten": 6,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_page": 3,
+          "head": 1,
+          "page": 1,
+          "receipt": 1
+        }
+      },
+      "unknownLatency": {
+        "maxMs": 180,
+        "p50Ms": 159,
+        "p95Ms": 177,
+        "samples": 24
+      },
+      "unrelatedAttempts": 576
+    },
+    "workerDeleted": true,
+    "workerVersion": "dde00819-a582-4c2d-b8e3-690d598c37bb"
+  },
+  "hostedFirstAttempt": {
+    "protocolSeed": {
+      "incomingMessages": 508,
+      "plainBytes": 3908685,
+      "sealedBytes": 1425559
+    },
+    "result": "Synthetic harness refused self_update before the combined transition. Worker deleted. No acknowledgement result from this run.",
+    "workerRevision": "3d80d892e21c2fd9d5214958fceb7d77449f1415",
+    "workerVersion": "bd83f767-beb9-4805-acf2-0c3af5a42e91"
+  },
+  "localWorkerd": {
+    "archivePass": true,
+    "combined": {
+      "granularAck": {
+        "authorityBytes": 1585,
+        "payloadRead": 20927,
+        "payloadWritten": 6173,
+        "pointAbsenceChecks": 6,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 33,
+          "directory": 3329,
+          "head": 1585,
+          "history_node": 8122,
+          "page": 3191,
+          "prepared": 4209,
+          "receipt": 458
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 1,
+          "head": 1,
+          "history_node": 4,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 10,
+        "recordsWritten": 6,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "receipt": 1
+        }
+      },
+      "legacyAck": {
+        "authorityBytes": 0,
+        "payloadRead": 1401940,
+        "payloadWritten": 1402021,
+        "pointAbsenceChecks": 0,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {},
+        "readsByFamily": {},
+        "recordReads": 0,
+        "recordsWritten": 1,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {}
+      },
+      "migration": {
+        "adaptive": {
+          "importSteps": 2049,
+          "importWallMs": 38421,
+          "maxStepMs": 44,
+          "validateSteps": 2049,
+          "validateWallMs": 25593
+        },
+        "adaptivePromotion": {
+          "history": {
+            "factSealedBytes": 69550668,
+            "facts": 65536,
+            "maxFactSealedBytes": 65566,
+            "maxPageSealedBytes": 12318,
+            "pageSealedBytes": 13606523,
+            "pages": 24854,
+            "rootSealedBytes": 1958,
+            "splits": 2069
+          },
+          "wallMs": 20
+        },
+        "currentRevision": 756,
+        "legacySealedBytes": 1401940,
+        "legacyValidation": {
+          "maxStepMs": 23,
+          "protocolBytesRead": 0,
+          "protocolHydrations": 0,
+          "steps": 2049,
+          "wallMs": 20342
+        },
+        "publicationPromotion": {
+          "trace": {
+            "authorityBytes": 1325,
+            "payloadRead": 2926340,
+            "payloadWritten": 1358,
+            "pointAbsenceChecks": 0,
+            "preparedWrites": 0,
+            "protocolHydrations": 1,
+            "protocolSerializations": 0,
+            "protocolWrites": 0,
+            "readBytesByFamily": {
+              "directory": 3329,
+              "history": 18680,
+              "page": 9568,
+              "prepared": 166204,
+              "protocol": 2713840,
+              "readiness": 2026,
+              "receipt": 11273,
+              "stage": 1420
+            },
+            "readsByFamily": {
+              "directory": 1,
+              "history": 1,
+              "page": 3,
+              "prepared": 24,
+              "protocol": 2,
+              "readiness": 1,
+              "receipt": 24,
+              "stage": 1
+            },
+            "recordReads": 57,
+            "recordsWritten": 2,
+            "unrelatedAttemptReads": 0,
+            "writesByFamily": {
+              "activation": 1,
+              "head": 1
+            }
+          },
+          "wallMs": 209
+        },
+        "publicationStage": {
+          "trace": {
+            "authorityBytes": 0,
+            "payloadRead": 1346,
+            "payloadWritten": 1569346,
+            "pointAbsenceChecks": 0,
+            "preparedWrites": 24,
+            "protocolHydrations": 0,
+            "protocolSerializations": 0,
+            "protocolWrites": 1,
+            "readBytesByFamily": {
+              "stage": 1346
+            },
+            "readsByFamily": {
+              "stage": 1
+            },
+            "recordReads": 1,
+            "recordsWritten": 56,
+            "unrelatedAttemptReads": 0,
+            "writesByFamily": {
+              "directory": 1,
+              "history": 1,
+              "page": 3,
+              "prepared": 24,
+              "protocol": 1,
+              "readiness": 1,
+              "receipt": 24,
+              "stage": 1
+            }
+          },
+          "wallMs": 201
+        },
+        "seedWallMs": 41815
+      },
+      "protocolConfirmation": {
+        "authorityBytes": 1585,
+        "payloadRead": 1484977,
+        "payloadWritten": 1376786,
+        "pointAbsenceChecks": 6,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {
+          "activation": 33,
+          "directory": 6658,
+          "head": 1585,
+          "history": 18680,
+          "history_node": 8122,
+          "page": 12759,
+          "prepared": 78565,
+          "protocol": 1356920,
+          "receipt": 1655
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history": 1,
+          "history_node": 4,
+          "page": 4,
+          "prepared": 3,
+          "protocol": 1,
+          "receipt": 3
+        },
+        "recordReads": 20,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "protocol": 1,
+          "readiness": 1,
+          "receipt": 1
+        }
+      }
+    },
+    "extended": {
+      "appendAfter64": {
+        "authorityBytes": 1212,
+        "payloadRead": 18367,
+        "payloadWritten": 7896,
+        "pointAbsenceChecks": 5,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 31,
+          "attempt_index_node": 9396,
+          "attempt_page": 535,
+          "directory": 595,
+          "head": 1211,
+          "page": 1609,
+          "prepared": 4152,
+          "receipt": 838
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index_node": 6,
+          "attempt_page": 1,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 13,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 2,
+          "attempt_page": 2,
+          "head": 1,
+          "page": 1,
+          "receipt": 1
+        }
+      },
+      "appendAfterBacklog": {
+        "authorityBytes": 1219,
+        "payloadRead": 32114,
+        "payloadWritten": 13143,
+        "pointAbsenceChecks": 4,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 31,
+          "attempt_index_node": 19893,
+          "attempt_page": 2712,
+          "directory": 867,
+          "head": 1219,
+          "page": 2378,
+          "prepared": 4152,
+          "receipt": 862
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index_node": 12,
+          "attempt_page": 7,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 25,
+        "recordsWritten": 12,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 4,
+          "attempt_page": 4,
+          "head": 1,
+          "page": 1,
+          "receipt": 1
+        }
+      },
+      "appendLatency": {
+        "maxMs": 11,
+        "p50Ms": 10,
+        "p95Ms": 11,
+        "samples": 24
+      },
+      "combinedMlsWith1024UnrelatedAttempts": {
+        "authorityBytes": 1215,
+        "payloadRead": 89046,
+        "payloadWritten": 56038,
+        "pointAbsenceChecks": 7,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {
+          "activation": 31,
+          "directory": 1462,
+          "head": 1215,
+          "history": 101,
+          "page": 4004,
+          "prepared": 41992,
+          "protocol": 39284,
+          "receipt": 957
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history": 1,
+          "page": 2,
+          "prepared": 2,
+          "protocol": 1,
+          "receipt": 2
+        },
+        "recordReads": 12,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "protocol": 1,
+          "readiness": 1,
+          "receipt": 1
+        }
+      },
+      "combinedMlsWith4096UnrelatedAttempts": {
+        "authorityBytes": 1219,
+        "payloadRead": 102336,
+        "payloadWritten": 72250,
+        "pointAbsenceChecks": 7,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {
+          "activation": 31,
+          "directory": 1734,
+          "head": 1219,
+          "history": 101,
+          "page": 4774,
+          "prepared": 41993,
+          "protocol": 51527,
+          "receipt": 957
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history": 1,
+          "page": 2,
+          "prepared": 2,
+          "protocol": 1,
+          "receipt": 2
+        },
+        "recordReads": 12,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "protocol": 1,
+          "readiness": 1,
+          "receipt": 1
+        }
+      },
+      "combinedMlsWithUnrelatedHistory": {
+        "authorityBytes": 1220,
+        "payloadRead": 123880,
+        "payloadWritten": 93354,
+        "pointAbsenceChecks": 7,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {
+          "activation": 31,
+          "directory": 2006,
+          "head": 1220,
+          "history": 101,
+          "page": 5536,
+          "prepared": 41979,
+          "protocol": 72050,
+          "receipt": 957
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history": 1,
+          "page": 2,
+          "prepared": 2,
+          "protocol": 1,
+          "receipt": 2
+        },
+        "recordReads": 12,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "protocol": 1,
+          "readiness": 1,
+          "receipt": 1
+        }
+      },
+      "combinedMlsWithoutUnrelatedHistory": {
+        "authorityBytes": 1211,
+        "payloadRead": 73790,
+        "payloadWritten": 37817,
+        "pointAbsenceChecks": 7,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {
+          "activation": 31,
+          "directory": 1190,
+          "head": 1211,
+          "history": 101,
+          "page": 3234,
+          "prepared": 41977,
+          "protocol": 25089,
+          "receipt": 957
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history": 1,
+          "page": 2,
+          "prepared": 2,
+          "protocol": 1,
+          "receipt": 2
+        },
+        "recordReads": 12,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "protocol": 1,
+          "readiness": 1,
+          "receipt": 1
+        }
+      },
+      "environment": "local_workerd",
+      "logicalPublicationsAfter": 16716883,
+      "logicalPublicationsBefore": 16710510,
+      "primaryAttempts": 16410,
+      "pushWithLongSelectedHistory": null,
+      "secondSettlement": {
+        "authorityBytes": 1219,
+        "payloadRead": 32924,
+        "payloadWritten": 16675,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 31,
+          "attempt_index": 31,
+          "attempt_index_node": 6776,
+          "attempt_page": 16565,
+          "directory": 867,
+          "head": 1219,
+          "page": 2378,
+          "prepared": 4195,
+          "receipt": 862
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index": 1,
+          "attempt_index_node": 4,
+          "attempt_page": 7,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 18,
+        "recordsWritten": 7,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_page": 4,
+          "head": 1,
+          "page": 1,
+          "receipt": 1
+        }
+      },
+      "settled": {
+        "authorityBytes": 1219,
+        "payloadRead": 32646,
+        "payloadWritten": 16778,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 31,
+          "attempt_index": 31,
+          "attempt_index_node": 6337,
+          "attempt_page": 16769,
+          "directory": 867,
+          "head": 1219,
+          "page": 2378,
+          "prepared": 4152,
+          "receipt": 862
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index": 1,
+          "attempt_index_node": 4,
+          "attempt_page": 7,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 18,
+        "recordsWritten": 7,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_page": 4,
+          "head": 1,
+          "page": 1,
+          "receipt": 1
+        }
+      },
+      "sqliteAfter": 42119168,
+      "sqliteBefore": 42094592,
+      "stale": {
+        "authorityBytes": 1219,
+        "payloadRead": 22185,
+        "payloadWritten": 0,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 31,
+          "attempt_index": 35,
+          "attempt_index_node": 6757,
+          "attempt_page": 5822,
+          "directory": 867,
+          "head": 1219,
+          "page": 2378,
+          "prepared": 4152,
+          "receipt": 924
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index": 1,
+          "attempt_index_node": 4,
+          "attempt_page": 4,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 15,
+        "recordsWritten": 0,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {}
+      },
+      "unknown": {
+        "authorityBytes": 1219,
+        "payloadRead": 23309,
+        "payloadWritten": 10281,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 31,
+          "attempt_index": 35,
+          "attempt_index_node": 6757,
+          "attempt_page": 7008,
+          "directory": 867,
+          "head": 1219,
+          "page": 2378,
+          "prepared": 4152,
+          "receipt": 862
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index": 1,
+          "attempt_index_node": 4,
+          "attempt_page": 7,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 18,
+        "recordsWritten": 7,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_page": 4,
+          "head": 1,
+          "page": 1,
+          "receipt": 1
+        }
+      },
+      "unknownLatency": {
+        "maxMs": 12,
+        "p50Ms": 9,
+        "p95Ms": 11,
+        "samples": 24
+      },
+      "unrelatedAttempts": 16320
+    },
+    "indexedAutonomousPass": true,
+    "large": {
+      "appendAfter64": {
+        "authorityBytes": 1212,
+        "payloadRead": 16553,
+        "payloadWritten": 7293,
+        "pointAbsenceChecks": 5,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 31,
+          "attempt_index_node": 7587,
+          "attempt_page": 535,
+          "directory": 595,
+          "head": 1211,
+          "page": 1609,
+          "prepared": 4147,
+          "receipt": 838
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index_node": 6,
+          "attempt_page": 1,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 13,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 2,
+          "attempt_page": 2,
+          "head": 1,
+          "page": 1,
+          "receipt": 1
+        }
+      },
+      "appendAfterBacklog": {
+        "authorityBytes": 1216,
+        "payloadRead": 27747,
+        "payloadWritten": 11367,
+        "pointAbsenceChecks": 4,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 31,
+          "attempt_index_node": 16704,
+          "attempt_page": 2064,
+          "directory": 731,
+          "head": 1216,
+          "page": 1997,
+          "prepared": 4147,
+          "receipt": 857
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index_node": 12,
+          "attempt_page": 7,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 25,
+        "recordsWritten": 12,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 4,
+          "attempt_page": 4,
+          "head": 1,
+          "page": 1,
+          "receipt": 1
+        }
+      },
+      "appendLatency": {
+        "maxMs": 16,
+        "p50Ms": 10,
+        "p95Ms": 11,
+        "samples": 24
+      },
+      "combinedMlsWith1024UnrelatedAttempts": {
+        "authorityBytes": 1215,
+        "payloadRead": 89187,
+        "payloadWritten": 55520,
+        "pointAbsenceChecks": 7,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {
+          "activation": 31,
+          "directory": 1462,
+          "head": 1215,
+          "history": 101,
+          "page": 4004,
+          "prepared": 41775,
+          "protocol": 39642,
+          "receipt": 957
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history": 1,
+          "page": 2,
+          "prepared": 2,
+          "protocol": 1,
+          "receipt": 2
+        },
+        "recordReads": 12,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "protocol": 1,
+          "readiness": 1,
+          "receipt": 1
+        }
+      },
+      "combinedMlsWith4096UnrelatedAttempts": null,
+      "combinedMlsWithUnrelatedHistory": {
+        "authorityBytes": 1219,
+        "payloadRead": 106372,
+        "payloadWritten": 74257,
+        "pointAbsenceChecks": 7,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {
+          "activation": 31,
+          "directory": 1734,
+          "head": 1219,
+          "history": 101,
+          "page": 4774,
+          "prepared": 41789,
+          "protocol": 55767,
+          "receipt": 957
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history": 1,
+          "page": 2,
+          "prepared": 2,
+          "protocol": 1,
+          "receipt": 2
+        },
+        "recordReads": 12,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "protocol": 1,
+          "readiness": 1,
+          "receipt": 1
+        }
+      },
+      "combinedMlsWithoutUnrelatedHistory": {
+        "authorityBytes": 1211,
+        "payloadRead": 73349,
+        "payloadWritten": 38724,
+        "pointAbsenceChecks": 7,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {
+          "activation": 31,
+          "directory": 1190,
+          "head": 1211,
+          "history": 101,
+          "page": 3234,
+          "prepared": 41795,
+          "protocol": 24830,
+          "receipt": 957
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history": 1,
+          "page": 2,
+          "prepared": 2,
+          "protocol": 1,
+          "receipt": 2
+        },
+        "recordReads": 12,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "protocol": 1,
+          "readiness": 1,
+          "receipt": 1
+        }
+      },
+      "environment": "local_workerd",
+      "logicalPublicationsAfter": 4201518,
+      "logicalPublicationsBefore": 4195145,
+      "primaryAttempts": 4122,
+      "pushWithLongSelectedHistory": {
+        "accepted": {
+          "authorityBytes": 1219,
+          "payloadRead": 2171507,
+          "payloadWritten": 8483,
+          "pointAbsenceChecks": 2,
+          "preparedWrites": 0,
+          "protocolHydrations": 0,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "readBytesByFamily": {
+            "activation": 31,
+            "attempt_page": 2132821,
+            "directory": 867,
+            "head": 1219,
+            "page": 2381,
+            "prepared": 33271,
+            "receipt": 917
+          },
+          "readsByFamily": {
+            "activation": 1,
+            "attempt_page": 281,
+            "directory": 1,
+            "head": 1,
+            "page": 1,
+            "prepared": 1,
+            "receipt": 1
+          },
+          "recordReads": 287,
+          "recordsWritten": 7,
+          "unrelatedAttemptReads": 0,
+          "writesByFamily": {
+            "attempt_page": 4,
+            "head": 1,
+            "page": 1,
+            "receipt": 1
+          }
+        },
+        "ambiguous": {
+          "authorityBytes": 1219,
+          "payloadRead": 2176687,
+          "payloadWritten": 14060,
+          "pointAbsenceChecks": 3,
+          "preparedWrites": 0,
+          "protocolHydrations": 0,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "readBytesByFamily": {
+            "activation": 31,
+            "attempt_index_node": 5461,
+            "attempt_page": 2132543,
+            "directory": 867,
+            "head": 1219,
+            "page": 2381,
+            "prepared": 33271,
+            "receipt": 914
+          },
+          "readsByFamily": {
+            "activation": 1,
+            "attempt_index_node": 4,
+            "attempt_page": 281,
+            "directory": 1,
+            "head": 1,
+            "page": 1,
+            "prepared": 1,
+            "receipt": 1
+          },
+          "recordReads": 291,
+          "recordsWritten": 12,
+          "unrelatedAttemptReads": 0,
+          "writesByFamily": {
+            "attempt_index": 1,
+            "attempt_index_node": 4,
+            "attempt_page": 4,
+            "head": 1,
+            "page": 1,
+            "receipt": 1
+          }
+        }
+      },
+      "secondSettlement": {
+        "authorityBytes": 1216,
+        "payloadRead": 30625,
+        "payloadWritten": 15744,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 31,
+          "attempt_index": 31,
+          "attempt_index_node": 6134,
+          "attempt_page": 15479,
+          "directory": 731,
+          "head": 1216,
+          "page": 1997,
+          "prepared": 4148,
+          "receipt": 858
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index": 1,
+          "attempt_index_node": 3,
+          "attempt_page": 5,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 15,
+        "recordsWritten": 6,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_page": 3,
+          "head": 1,
+          "page": 1,
+          "receipt": 1
+        }
+      },
+      "settled": {
+        "authorityBytes": 1216,
+        "payloadRead": 30853,
+        "payloadWritten": 16065,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 31,
+          "attempt_index": 31,
+          "attempt_index_node": 5722,
+          "attempt_page": 16121,
+          "directory": 731,
+          "head": 1216,
+          "page": 1997,
+          "prepared": 4147,
+          "receipt": 857
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index": 1,
+          "attempt_index_node": 4,
+          "attempt_page": 7,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 18,
+        "recordsWritten": 7,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_page": 4,
+          "head": 1,
+          "page": 1,
+          "receipt": 1
+        }
+      },
+      "sqliteAfter": 11251712,
+      "sqliteBefore": 11202560,
+      "stale": {
+        "authorityBytes": 1216,
+        "payloadRead": 20268,
+        "payloadWritten": 0,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 31,
+          "attempt_index": 34,
+          "attempt_index_node": 5695,
+          "attempt_page": 5498,
+          "directory": 731,
+          "head": 1216,
+          "page": 1997,
+          "prepared": 4147,
+          "receipt": 919
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index": 1,
+          "attempt_index_node": 4,
+          "attempt_page": 4,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 15,
+        "recordsWritten": 0,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {}
+      },
+      "unknown": {
+        "authorityBytes": 1216,
+        "payloadRead": 21068,
+        "payloadWritten": 9568,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 31,
+          "attempt_index": 34,
+          "attempt_index_node": 5695,
+          "attempt_page": 6360,
+          "directory": 731,
+          "head": 1216,
+          "page": 1997,
+          "prepared": 4147,
+          "receipt": 857
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index": 1,
+          "attempt_index_node": 4,
+          "attempt_page": 7,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 18,
+        "recordsWritten": 7,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_page": 4,
+          "head": 1,
+          "page": 1,
+          "receipt": 1
+        }
+      },
+      "unknownLatency": {
+        "maxMs": 12,
+        "p50Ms": 10,
+        "p95Ms": 11,
+        "samples": 24
+      },
+      "unrelatedAttempts": 4032
+    },
+    "notes": [
+      "Comparisons use the same mandatory confirmation with different unrelated backlog sizes and fixture epochs. Protocol bytes are measured separately.",
+      "The large selected push fixture uses locally generated trigger material and checks canonical late acceptance and exact retry. It is not a hosted push or recipient-delivery measurement."
+    ]
+  },
+  "productionBaselineRevision": "b12f4d125c8bcc360a4f263a43c2f79c459617e0",
+  "releaseHold": [
+    "Push target resolution still needs the selected ordered evidence. The scoped transaction eliminates unrelated history for the selected path but its working set still grows with the selected attempt count.",
+    "The generic path remains for eager push expiration, reconciliation and some publication preparation and retirement under journal pressure.",
+    "The provisional 1.9 MB application envelope and multi-obligation settlement budget are unqualified. Production legacy encoding eligibility has not been run.",
+    "MWG4 remains experimental. Production does not authorize promotion and has no deployed rollback reader for this representation."
+  ],
+  "runtimeAndTestRevision": "3cd11827ad4d13b6f74ce6f810b1b55c17d5c844"
+}
