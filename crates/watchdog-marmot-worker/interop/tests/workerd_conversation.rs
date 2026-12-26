@@ -3209,7 +3209,9 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     let mut received = event;
     let mut latest_operation = "phase2a-after";
     if rollback_reader.is_some() {
-        promote_adaptive_history_with_attempts(SENDER, None, segmented_rollback);
+        if !combined {
+            promote_adaptive_history_with_attempts(SENDER, None, segmented_rollback);
+        }
         let epoch = peer.epoch(&group_id).unwrap();
         let update = post(json!({"op":"self_update", "operationId":"history-floor-update", "groupIdHex":group}));
         let change = post(receipt("history-floor-update", &update["messageEventId"], "relay_accepted", ""));
@@ -3255,7 +3257,9 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     assert_eq!(phase2a_https(migration("stage")).0, 403);
     if rollback_reader.is_some() {
         assert_eq!(phase2a_https(json!({"op":"phase2a_history","text":"stage"})).0, 403);
-        if segmented_rollback {
+        if indexed_conversion {
+            assert_eq!(phase2a_https(json!({"op":"readiness"})).1["storageFormat"], "granular_publications_v4_indexed_attempts");
+        } else if segmented_rollback {
             assert_eq!(phase2a_https(json!({"op":"readiness"})).1["storageFormat"], "granular_publications_v3_attempts");
         }
         let message = peer.send_chat(&group_id, "the rollback reader continues the current epoch").await.unwrap();
