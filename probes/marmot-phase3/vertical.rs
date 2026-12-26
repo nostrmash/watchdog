@@ -342,6 +342,10 @@ impl Store<'_> {
         mut index: MlsIndex,
         before: &[MlsPair],
     ) -> Fallible<Value> {
+        session
+            .storage()
+            .require_probe_coverage()
+            .map_err(display)?;
         let mut doc = serde_json::to_value(session.storage().to_document().map_err(display)?)
             .map_err(display)?;
         let state = doc["state"]
@@ -507,6 +511,23 @@ pub(super) async fn run(
     if action == "peer_message" {
         let prepared: Value = db.read(&root, "prepared/alert")?;
         return Ok(json!({"message": prepared["message"]}));
+    }
+    if action == "unloaded_hydrate" {
+        let (session, index, before) = db.hydrate(&root, true)?;
+        let nominal = session.probe_engine_hydration().is_ok();
+        let result = sql.transaction(|| {
+            db.save_protocol(&mut root, revision + 1, &session, index, &before)?;
+            db.activate(revision, &root)
+        });
+        let blocked = result
+            .err()
+            .as_deref()
+            .is_some_and(|error| error.contains("probe transaction has an unloaded dependency"));
+        let calls = session.storage().probe_calls().map_err(display)?;
+        return Ok(
+            json!({"nominalEngineHydration": nominal, "blocked": blocked, "calls": calls,
+            "revision": revision, "trace": db.io}),
+        );
     }
     if action == "unloaded_send" {
         let (session, _, _) = db.hydrate(&root, true)?;

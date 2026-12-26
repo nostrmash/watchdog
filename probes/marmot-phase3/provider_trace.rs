@@ -33,6 +33,15 @@ impl ProviderTrace {
         Ok(())
     }
 
+    pub(super) fn require_covered(&self) -> StorageResult<()> {
+        if self.calls()?.contains_key("unloaded") {
+            return Err(StorageError::Backend(
+                "probe transaction has an unloaded dependency".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn calls(&self) -> StorageResult<BTreeMap<&'static str, usize>> {
         self.calls
             .lock()

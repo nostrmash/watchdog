@@ -37,6 +37,10 @@ with (workspace / "runtime/src/lib.rs").open("a") as runtime:
 pub use mdk_do_storage::{Document as ProbeDocument, MemoryMdkStorage as ProbeStorage};
 
 impl Session {
+    pub fn probe_engine_hydration(&self) -> Result<(), SessionError> {
+        self.engine().map(drop)
+    }
+
     pub fn open_probe(storage: ProbeStorage, account: &str) -> Result<Self, SessionError> {
         let key = storage.account_secret().ok_or(SessionError::IdentityMismatch)?;
         let session = Self::bind(storage, key)?;
@@ -61,6 +65,10 @@ insert(storage, "    pub fn to_document(&self) -> Result<Document, PersistError>
         Arc::get_mut(&mut self.shared).ok_or(StorageError::Backend("probe provider is already shared".into()))?
             .probe_trace = provider_trace::ProviderTrace::omitting_history();
         Ok(())
+    }
+
+    pub fn require_probe_coverage(&self) -> StorageResult<()> {
+        self.shared.probe_trace.require_covered()
     }
 
     pub fn probe_calls(&self) -> StorageResult<std::collections::BTreeMap<&'static str, usize>> {
