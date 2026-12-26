@@ -583,14 +583,19 @@ async fn execute(
         }, command.fault.as_deref())?.ok_or("qualification requires granular receipt mutation")?;
         return Ok(response_gate(json!({"evidence":result.0,"trace":result.1})));
     }
-    if matches!(command.op.as_str(), "phase2a_bounded_attempt" | "phase2a_attempt_index_integrity") {
+    if matches!(command.op.as_str(), "phase2a_bounded_attempt" | "phase2a_attempt_index_integrity" | "phase2a_push_index_integrity") {
         if !allow_loopback || project != "phase2b-attempts" {
             return Err("diagnostic commands are test-only".into());
         }
         let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
         let payload = command.message.as_ref().ok_or("receipt is required")?;
-        let attempt = payload["attemptId"].as_str().ok_or("attempt identity is required")?;
         let row = load(sql)?.ok_or("account is not initialized")?;
+        if command.op == "phase2a_push_index_integrity" {
+            let present = payload["eventId"].as_str().ok_or("event identity is required")?;
+            let absent = payload["absentId"].as_str().ok_or("absent identity is required")?;
+            return Ok(response_gate(granular::qualify_push_index(sql, storage_key, project, &row, operation, present, absent)?));
+        }
+        let attempt = payload["attemptId"].as_str().ok_or("attempt identity is required")?;
         if command.op == "phase2a_attempt_index_integrity" {
             let absent = payload["absentId"].as_str().ok_or("absent identity is required")?;
             return Ok(response_gate(granular::qualify_attempt_index(sql, storage_key, project, &row, operation, attempt, absent)?));
@@ -599,7 +604,7 @@ async fn execute(
         let (granular::AttemptMutationResult::Start(started), trace) = granular::mutate_attempt(
             sql, storage_key, project, &row, operation,
             AttemptIdentity { event, id: attempt, destination: "ws://127.0.0.1:8556" },
-            granular::AttemptMutation::Start, false, command.fault.as_deref(),
+            granular::AttemptMutation::Start, payload["role"] == "push", command.fault.as_deref(),
         ).await?.ok_or("bounded attempt path is unavailable")? else { return Err("unexpected attempt result".into()); };
         return Ok(response_gate(json!({"started":started,"trace":trace})));
     }
@@ -1480,6 +1485,16 @@ fn validate_push_attempt(
     session: &Session, operation_id: &str,
     publication: &marmot_worker_runtime::PreparedPublication, event_id: &str,
 ) -> std::result::Result<(), String> {
+    let accepted = publication.publications.iter().any(|record| {
+        record.role == "push" && record.event_id == event_id && record.phase == "relay_accepted"
+    });
+    validate_push_attempt_with_evidence(session, operation_id, publication, event_id, accepted)
+}
+
+fn validate_push_attempt_with_evidence(
+    session: &Session, operation_id: &str,
+    publication: &marmot_worker_runtime::PreparedPublication, event_id: &str, accepted: bool,
+) -> std::result::Result<(), String> {
     if let Some(bytes) = publication.push_trigger.as_ref() {
         if let Ok(envelope @ Value::Array(_)) = serde_json::from_slice::<Value>(bytes) {
             let binding = session.binding().map_err(|error| error.to_string())?;
@@ -1491,7 +1506,6 @@ fn validate_push_attempt(
             let authorized = session.select_push_tokens(&publication.group_id).map_err(|error| error.to_string())?
                 .iter().map(wake_capability).collect::<std::result::Result<Vec<_>, _>>()?;
             let (_, jobs, _) = revalidate_trigger_envelope(&envelope, &authorized);
-            let accepted = publication.publications.iter().any(|record| record.role == "push" && record.event_id == event_id && record.phase == "relay_accepted");
             if !accepted && !jobs.iter().any(|job| job.event["id"].as_str() == Some(event_id)) {
                 return Err("push capability changed before publication".into());
             }
@@ -1588,6 +1602,13 @@ fn trigger_ack_server(
             recorded |= attempt.role == "push" && attempt.event_id == event_id;
         }
     }
+    trigger_ack_server_with_evidence(record, event_id, phase, require_evidence, recorded)
+}
+
+fn trigger_ack_server_with_evidence(
+    record: &marmot_worker_runtime::PreparedPublication, event_id: &str,
+    phase: &str, require_evidence: bool, recorded: bool,
+) -> std::result::Result<String, String> {
     if let Some(bytes) = record.push_trigger.as_deref() {
         let prepared = push_event_ids(bytes);
         let matches = prepared.iter().any(|id| id == event_id);

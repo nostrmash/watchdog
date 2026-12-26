@@ -1257,32 +1257,32 @@ impl PreparedPublication {
                 *state = (record.phase.clone(), record.reason.clone());
             }
         }
-        let terminal = |phase: &str, reason: &str| {
-            matches!(
-                phase,
-                "relay_accepted" | "rejected" | "retired" | "expired" | "terminal_failure"
-            ) || (phase == "unobservable" && reason == "push_unobservable")
-        };
-        if !targets
-            .values()
-            .all(|(phase, reason)| terminal(phase, reason))
-        {
-            return None;
+        self.push_targets_terminal(targets.len(), targets.values().all(|(phase, reason)| is_terminal_push_target(phase, reason)))
+            .then_some(targets)
+    }
+
+    fn push_targets_terminal(&self, count: usize, all_terminal: bool) -> bool {
+        all_terminal && match self.push_phase.as_str() {
+            "relay_accepted" | "rejected" | "not_required" | "expired" | "terminal_failure" => true,
+            "unobservable" if count != 0 => true,
+            _ => self.message_phase == "rejected" && count == 0,
         }
-        match self.push_phase.as_str() {
-            "relay_accepted" | "rejected" | "not_required" | "expired" | "terminal_failure" => {
-                Some(targets)
-            }
-            "unobservable" if !targets.is_empty() => Some(targets),
-            _ if self.message_phase == "rejected" && targets.is_empty() => Some(targets),
-            _ => None,
-        }
+    }
+
+    pub fn settled_with_push_targets(&self, count: usize, all_terminal: bool) -> bool {
+        matches!(self.message_phase.as_str(), "relay_accepted" | "rejected")
+            && self.push_targets_terminal(count, all_terminal)
     }
 
     pub fn settled(&self) -> bool {
         matches!(self.message_phase.as_str(), "relay_accepted" | "rejected")
             && self.terminal_push_records().is_some()
     }
+}
+
+pub fn is_terminal_push_target(phase: &str, reason: &str) -> bool {
+    matches!(phase, "relay_accepted" | "rejected" | "retired" | "expired" | "terminal_failure")
+        || (phase == "unobservable" && reason == "push_unobservable")
 }
 
 /// One correlated relay attempt. Acceptance of a different event cannot confirm this one.

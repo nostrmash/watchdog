@@ -4,8 +4,9 @@
 
 use super::*;
 use marmot_worker_runtime::{
-    AttemptIdentity, AttemptStart, PublicationRecord, apply_message_receipt, apply_network_attempt,
-    apply_trigger_receipt, stage_message_receipt, stage_network_attempt,
+    apply_message_receipt, apply_network_attempt, apply_trigger_receipt, set_push_outcome,
+    stage_message_receipt, stage_network_attempt, stage_trigger_receipt, welcome_event_ids,
+    AttemptIdentity, AttemptStart, PublicationRecord,
 };
 
 pub(in crate::durable) struct ScopedAccount<'a> {
@@ -53,10 +54,123 @@ enum ReceiptEvidence {
     Point {
         acceptance: AttemptAcceptance,
         prior: AttemptVersion,
-        change: PublicationRecord,
+        change: Option<PublicationRecord>,
+        push_outcomes: Option<PointOutcomes>,
         previous_logical_bytes: usize,
     },
     CompleteSelected(Receipt),
+}
+
+struct PointOutcomes {
+    index: Option<outcomes::Outcomes>,
+    inline: BTreeMap<String, outcomes::EventOutcome>,
+    summary: outcomes::OutcomeSummary,
+    proof: Option<outcomes::EventProof>,
+    change: Option<outcomes::EventOutcome>,
+}
+
+impl PointOutcomes {
+    fn open(
+        saved: Option<outcomes::Outcomes>,
+        attempts: &AttemptVersion,
+        has_push: bool,
+    ) -> Result<Self> {
+        let (index, inline, summary) = match attempts {
+            AttemptVersion::Indexed { .. } => {
+                let index = saved.ok_or_else(corrupt)?;
+                index.validate()?;
+                let summary = index.summary.clone();
+                (Some(index), BTreeMap::new(), summary)
+            }
+            AttemptVersion::Inline { records, .. } => {
+                let inline = outcomes::Outcomes::from_records(records)?;
+                let summary = outcomes::OutcomeSummary::from_events(&inline)?;
+                if let Some(saved) = saved {
+                    saved.validate()?;
+                    if !inline.is_empty() || saved.summary != summary {
+                        return Err(corrupt());
+                    }
+                }
+                (None, inline, summary)
+            }
+        };
+        if (summary.tally.targets > 0) != has_push
+            || summary.tally.targets > attempts.len()
+            || summary
+                .first_accepted
+                .as_ref()
+                .is_some_and(|(index, _)| *index as usize >= attempts.len())
+        {
+            return Err(corrupt());
+        }
+        Ok(Self {
+            index,
+            inline,
+            summary,
+            proof: None,
+            change: None,
+        })
+    }
+
+    fn lookup(
+        &self,
+        store: &mut Store<'_>,
+        owner: &str,
+        event: &str,
+        len: u32,
+    ) -> Result<(Option<outcomes::EventProof>, Option<outcomes::EventOutcome>)> {
+        if let Some(index) = &self.index {
+            let proof = index.event(store, owner, event, len)?;
+            let previous = proof.as_ref().map(|proof| proof.event.clone());
+            Ok((proof, previous))
+        } else {
+            Ok((None, self.inline.get(event).cloned()))
+        }
+    }
+
+    fn observe(
+        &mut self,
+        proof: Option<outcomes::EventProof>,
+        previous: Option<outcomes::EventOutcome>,
+        position: u32,
+        attempt: &PublicationRecord,
+        appended: bool,
+    ) -> Result<()> {
+        let next =
+            outcomes::EventOutcome::observe(previous.clone(), position, attempt.clone(), appended)?;
+        self.summary.change(previous.as_ref(), &next)?;
+        self.proof = proof;
+        self.change = Some(next);
+        Ok(())
+    }
+
+    fn persist(
+        mut self,
+        store: &mut Store<'_>,
+        owner: &str,
+        rev: u64,
+        inline: Option<&[Value]>,
+    ) -> Result<outcomes::Outcomes> {
+        let index = if let Some(mut index) = self.index.take() {
+            if let Some(next) = self.change {
+                index.put(store, owner, rev, self.proof, next)?;
+            }
+            index
+        } else {
+            outcomes::Outcomes::write_complete(
+                store,
+                owner,
+                rev,
+                None,
+                &[],
+                inline.ok_or_else(corrupt)?,
+            )?
+        };
+        if index.summary != self.summary {
+            return Err(corrupt());
+        }
+        Ok(index)
+    }
 }
 
 enum AttemptVersion {
@@ -87,32 +201,56 @@ impl AttemptVersion {
         }
     }
 
+    fn position(&self) -> Result<u32> {
+        match self {
+            Self::Inline { position, records } => {
+                u32::try_from(position.unwrap_or(records.len())).map_err(|_| corrupt())
+            }
+            Self::Indexed { tree, located } => {
+                Ok(located.as_ref().map_or_else(|| tree.len(), |(pos, _)| *pos))
+            }
+        }
+    }
+
     fn persist(
         self,
         store: &mut Store<'_>,
         owner: &str,
         revision: u64,
-        change: Value,
-    ) -> Result<Option<attempts::Attempts>> {
+        change: Option<Value>,
+        push_outcomes: Option<PointOutcomes>,
+    ) -> Result<(Option<attempts::Attempts>, Option<outcomes::Outcomes>)> {
         match self {
             Self::Inline {
                 mut records,
                 position,
             } => {
-                if let Some(position) = position {
-                    records[position] = change;
-                } else {
-                    records.push(change);
+                if let Some(change) = change {
+                    if let Some(position) = position {
+                        records[position] = change;
+                    } else {
+                        records.push(change);
+                    }
                 }
-                attempts::Attempts::write(store, owner, revision, None, &[], &records, true)
+                let index = push_outcomes
+                    .map(|outcomes| outcomes.persist(store, owner, revision, Some(&records)))
+                    .transpose()?;
+                let attempts =
+                    attempts::Attempts::write(store, owner, revision, None, &[], &records, true)?;
+                Ok((attempts, index))
             }
             Self::Indexed { mut tree, located } => {
-                if let Some((pos, records)) = located {
-                    tree.replace_indexed(store, owner, revision, pos, records, change)?;
-                } else {
-                    tree.append(store, owner, revision, change)?;
+                if let Some(change) = change {
+                    if let Some((pos, records)) = located {
+                        tree.replace_indexed(store, owner, revision, pos, records, change)?;
+                    } else {
+                        tree.append(store, owner, revision, change)?;
+                    }
                 }
-                Ok(Some(tree))
+                let index = push_outcomes
+                    .map(|outcomes| outcomes.persist(store, owner, revision, None))
+                    .transpose()?;
+                Ok((Some(tree), index))
             }
         }
     }
@@ -125,7 +263,7 @@ impl<'a> ScopedAccount<'a> {
         project: &'a str,
         row: &'a Row,
     ) -> Result<Option<Self>> {
-        if !row.sealed.starts_with(INDEXED_MAGIC) {
+        if !row.sealed.starts_with(INDEXED_MAGIC) && !row.sealed.starts_with(OUTCOMES_MAGIC) {
             return Ok(None);
         }
         let mut store = Store::new(sql, &key, project, row)?;
@@ -421,24 +559,37 @@ impl ReceiptEdit {
         } else {
             RECORD_LIMIT
         };
+        let mut settled = self.current.settled();
         self.entry.receipt = match self.evidence {
             ReceiptEvidence::Point {
                 acceptance,
                 prior,
                 change,
+                push_outcomes,
                 previous_logical_bytes,
             } => {
-                let record = serde_json::to_value(change).map_err(|_| corrupt())?;
-                let record_bytes = serde_json::to_vec(&record).map_err(|_| corrupt())?.len();
-                let previous_bytes = prior.selected().map_or_else(
-                    || Ok(0),
-                    |value| {
-                        serde_json::to_vec(value)
-                            .map(|v| v.len())
-                            .map_err(|_| corrupt())
-                    },
-                )?;
-                let separator = usize::from(prior.selected().is_none() && prior.len() != 0);
+                let record = change
+                    .map(serde_json::to_value)
+                    .transpose()
+                    .map_err(|_| corrupt())?;
+                let record_bytes = record
+                    .as_ref()
+                    .map(|record| serde_json::to_vec(record).map(|v| v.len()))
+                    .transpose()
+                    .map_err(|_| corrupt())?
+                    .unwrap_or(0);
+                let previous_bytes = if record.is_some() {
+                    prior
+                        .selected()
+                        .map(|record| serde_json::to_vec(record).map(|v| v.len()))
+                        .transpose()
+                        .map_err(|_| corrupt())?
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let separator =
+                    usize::from(record.is_some() && prior.selected().is_none() && prior.len() != 0);
                 let new_logical = serde_json::to_vec(&self.current)
                     .map_err(|_| corrupt())?
                     .len();
@@ -451,8 +602,14 @@ impl ReceiptEdit {
                     + new_logical
                     + record_bytes
                     + separator;
-                receipt.fields.remove("publications").ok_or_else(corrupt)?;
-                receipt.attempts = prior.persist(store, &self.entry.key, next, record)?;
+                (receipt.attempts, receipt.outcomes) =
+                    prior.persist(store, &self.entry.key, next, record, push_outcomes)?;
+                if receipt.attempts.is_some() {
+                    receipt.fields.remove("publications").ok_or_else(corrupt)?;
+                }
+                if let Some(outcomes) = &receipt.outcomes {
+                    settled = outcomes.summary.tally.settled(&self.current);
+                }
                 receipt.acceptance = Some(acceptance);
                 store.write("receipt", &self.entry.key, next, &receipt, limit)?
             }
@@ -475,7 +632,7 @@ impl ReceiptEdit {
         if fault == Some("after_receipt") {
             return Err("crash_injected:after_receipt".into());
         }
-        let unresolved = !self.current.settled();
+        let unresolved = !settled;
         self.entry.unresolved_since = unresolved.then_some(self.current.started_at_ms);
         head.unresolved = head
             .unresolved
@@ -486,7 +643,7 @@ impl ReceiptEdit {
             .retirable
             .checked_sub(usize::from(self.was_retirable))
             .ok_or_else(corrupt)?
-            + usize::from(retirable(&self.current));
+            + usize::from(settled && self.current.operation_kind != "welcome");
         self.page[self.slot % WIDTH] = Some(self.entry);
         store.write_page(head, self.slot / WIDTH, next, &self.page)
     }
@@ -553,7 +710,7 @@ pub(in crate::durable) async fn mutate_attempt(
         }
         acceptance.has_push
     };
-    if push || has_push {
+    if !account.head.indexed_outcomes && (push || has_push) {
         return account
             .mutate_complete_selected(
                 operation,
@@ -603,29 +760,93 @@ pub(in crate::durable) async fn mutate_attempt(
         }
     };
     let mut current = join(&material, &receipt)?;
-    if current.alert_id != operation || current.settled() == entry.unresolved_since.is_some() {
+    let len = u32::try_from(prior.len()).map_err(|_| corrupt())?;
+    let mut push_outcomes = if account.head.indexed_outcomes {
+        Some(PointOutcomes::open(
+            receipt.outcomes.take(),
+            &prior,
+            has_push,
+        )?)
+    } else {
+        None
+    };
+    let settled = push_outcomes.as_ref().map_or_else(
+        || current.settled(),
+        |index| index.summary.tally.settled(&current),
+    );
+    if current.alert_id != operation || settled == entry.unresolved_since.is_some() {
         return Err(corrupt());
     }
     let previous_logical_bytes = serde_json::to_vec(&current).map_err(|_| corrupt())?.len();
-    let was_retirable = retirable(&current);
-    let was_unresolved = !current.settled();
-    let previous = prior
+    let was_retirable = settled && current.operation_kind != "welcome";
+    let was_unresolved = !settled;
+    let previous: Option<PublicationRecord> = prior
         .selected()
         .cloned()
         .map(serde_json::from_value)
         .transpose()
         .map_err(|_| corrupt())?;
-    let (result, change, confirm) = match action {
-        AttemptMutation::Start => {
-            if !marmot_worker_runtime::event_matches_publication(&current, attempt.event) {
-                return Err("attempt does not match the prepared event".into());
+
+    let mut accepted = acceptance.messages.clone();
+    let (proof, push_event) = if let Some(index) = &push_outcomes {
+        let selected = if push || has_push {
+            index.lookup(&mut account.store, &entry.key, attempt.event, len)?
+        } else {
+            (None, None)
+        };
+        if selected
+            .1
+            .as_ref()
+            .is_some_and(outcomes::EventOutcome::accepted)
+        {
+            accepted.insert(attempt.event.into());
+        }
+        if !push && has_push && current.operation_kind == "welcome" {
+            for event in welcome_event_ids(&current) {
+                if event != attempt.event
+                    && !accepted.contains(&event)
+                    && index
+                        .lookup(&mut account.store, &entry.key, &event, len)?
+                        .1
+                        .as_ref()
+                        .is_some_and(outcomes::EventOutcome::accepted)
+                {
+                    accepted.insert(event);
+                }
             }
+        }
+        selected
+    } else {
+        (None, None)
+    };
+    let push_accepted = push_event
+        .as_ref()
+        .is_some_and(outcomes::EventOutcome::accepted);
+    let mut push_receipt = false;
+    let (mut result, change, confirm) = match action {
+        AttemptMutation::Start => {
+            let role = if push {
+                let protocol = account.protocol()?;
+                validate_push_attempt_with_evidence(
+                    &protocol,
+                    operation,
+                    &current,
+                    attempt.event,
+                    push_accepted,
+                )?;
+                "push"
+            } else {
+                if !marmot_worker_runtime::event_matches_publication(&current, attempt.event) {
+                    return Err("attempt does not match the prepared event".into());
+                }
+                "message"
+            };
             let (result, change) = stage_network_attempt(
                 &mut current,
-                "message",
+                role,
                 attempt,
                 previous.as_ref(),
-                acceptance.messages.contains(attempt.event),
+                accepted.contains(attempt.event),
             );
             match result {
                 AttemptStart::Accepted => {
@@ -643,12 +864,48 @@ pub(in crate::durable) async fn mutate_attempt(
                 AttemptStart::Conflict => {
                     return Err("attempt identity conflicts with the prepared event".into());
                 }
-                AttemptStart::Recorded => (
-                    AttemptMutationResult::Start(true),
-                    change.ok_or_else(corrupt)?,
-                    false,
-                ),
+                AttemptStart::Recorded => (AttemptMutationResult::Start(true), change, false),
             }
+        }
+        AttemptMutation::Receipt { outcome, reason } if push => {
+            if previous
+                .as_ref()
+                .is_some_and(|record| record.role != "push" || record.event_id != attempt.event)
+            {
+                return Err("push acknowledgement conflicts with the stored attempt".into());
+            }
+            if previous.is_some() && push_event.is_none() {
+                return Err(corrupt());
+            }
+            let server = trigger_ack_server_with_evidence(
+                &current,
+                attempt.event,
+                outcome,
+                true,
+                push_event.is_some(),
+            )?;
+            if push_accepted {
+                let phase = push_outcomes
+                    .as_ref()
+                    .ok_or_else(corrupt)?
+                    .summary
+                    .tally
+                    .phase();
+                return Ok(Some((
+                    AttemptMutationResult::Receipt(phase.into()),
+                    account.store.trace,
+                )));
+            }
+            let change = stage_trigger_receipt(
+                &mut current,
+                attempt,
+                outcome,
+                reason,
+                &server,
+                previous.as_ref(),
+            );
+            push_receipt = true;
+            (AttemptMutationResult::Receipt(String::new()), change, false)
         }
         AttemptMutation::Receipt { outcome, reason } => {
             let Some(change) = stage_message_receipt(
@@ -657,7 +914,7 @@ pub(in crate::durable) async fn mutate_attempt(
                 attempt,
                 reason,
                 previous.as_ref(),
-                &acceptance.messages,
+                &accepted,
             )
             .map_err(|error| error.to_string())?
             else {
@@ -671,11 +928,34 @@ pub(in crate::durable) async fn mutate_attempt(
             }
             (
                 AttemptMutationResult::Receipt(current.message_phase.clone()),
-                change.record,
+                Some(change.record),
                 change.confirm,
             )
         }
     };
+    if push {
+        let index = push_outcomes.as_mut().ok_or_else(corrupt)?;
+        if let Some(record) = &change {
+            index.observe(
+                proof,
+                push_event,
+                prior.position()?,
+                record,
+                previous.is_none(),
+            )?;
+            acceptance.has_push = true;
+        }
+        if push_receipt {
+            let phase = index.summary.tally.phase();
+            let first = index
+                .summary
+                .first_accepted
+                .as_ref()
+                .map(|(_, event)| event.clone());
+            set_push_outcome(&mut current, phase, first);
+            result = AttemptMutationResult::Receipt(phase.into());
+        }
+    }
     let edit = ReceiptEdit {
         slot,
         page,
@@ -686,6 +966,7 @@ pub(in crate::durable) async fn mutate_attempt(
             acceptance,
             prior,
             change,
+            push_outcomes,
             previous_logical_bytes,
         },
         was_retirable,
@@ -708,8 +989,7 @@ impl ScopedAccount<'_> {
         push: bool,
         fault: Option<&str>,
     ) -> Result<Option<(AttemptMutationResult, Trace)>> {
-        // Push aggregation still requires complete evidence for its selected
-        // operation. The storage boundary restricts that read to this receipt.
+        // Compatibility with MWG4 receipts, which have no push outcome index.
         let (material, prior, mut current) = self
             .store
             .complete_publication(&entry, records.0, records.1)?;

@@ -1352,28 +1352,7 @@ impl Session {
                 return Err(SessionError::MissingPublication(operation_id.to_owned()));
             };
             let project_id = self.binding().map(|binding| binding.project_id).unwrap_or_default();
-            return Ok(serde_json::json!({
-                "projectId": project_id,
-                "operationId": operation_id,
-                "messagePhase": stone.message_phase,
-                "messageState": stone.message_phase,
-                "messageEventId": stone.message_event_id,
-                "pushPhase": stone.push_phase,
-                "pushState": stone.push_phase,
-                "pushEventId": stone.push_event_id,
-                "evidence": "retired",
-                "error": null,
-                "settled": true,
-                "disposition": "settled",
-                "retryAfterMs": 0,
-                "retryAtMs": 0,
-                "reconcileAfterMs": 0,
-                "phoneDelivery": false,
-                "resubmittable": false,
-                "pushRetryable": false,
-                "startedAtMs": stone.started_at_ms,
-                "updatedAtMs": stone.updated_at_ms,
-            }));
+            return Ok(project_retired_publication(&stone, &project_id, operation_id));
         };
         let project_id = self.binding().map(|binding| binding.project_id).unwrap_or_default();
         Ok(project_live_publication(&row, &project_id, operation_id))
@@ -1637,6 +1616,31 @@ fn unix_now() -> u64 {
     clock::unix_secs()
 }
 
+pub fn project_retired_publication(stone: &OperationTombstone, project_id: &str, operation_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "projectId": project_id,
+        "operationId": operation_id,
+        "messagePhase": stone.message_phase,
+        "messageState": stone.message_phase,
+        "messageEventId": stone.message_event_id,
+        "pushPhase": stone.push_phase,
+        "pushState": stone.push_phase,
+        "pushEventId": stone.push_event_id,
+        "evidence": "retired",
+        "error": null,
+        "settled": true,
+        "disposition": "settled",
+        "retryAfterMs": 0,
+        "retryAtMs": 0,
+        "reconcileAfterMs": 0,
+        "phoneDelivery": false,
+        "resubmittable": false,
+        "pushRetryable": false,
+        "startedAtMs": stone.started_at_ms,
+        "updatedAtMs": stone.updated_at_ms,
+    })
+}
+
 pub fn project_live_publication(row: &PreparedPublication, project_id: &str, operation_id: &str) -> serde_json::Value {
     let error = push_error(row);
     let push_retryable = row.terminal_push_records().is_none();
@@ -1698,39 +1702,61 @@ pub fn apply_trigger_receipt(
     }) {
         return (aggregate_push(&existing.publications), false);
     }
-    let now = clock::unix_ms();
-    let mut count_outcome = true;
-    if let Some(record) = existing
-        .publications
-        .iter_mut()
-        .find(|record| record.attempt_id == attempt_id)
-    {
-        if record.phase == outcome {
-            count_outcome = false;
+    let position = existing.publications.iter().position(|record| record.attempt_id == attempt_id);
+    let prior = position.map(|pos| existing.publications[pos].clone());
+    let target = AttemptIdentity { id: attempt_id, event: event_id, destination };
+    if let Some(record) = stage_trigger_receipt(existing, target, outcome, reason, server, prior.as_ref()) {
+        if let Some(position) = position {
+            existing.publications[position] = record;
         } else {
+            existing.publications.push(record);
+        }
+    }
+    let phase = aggregate_push(&existing.publications);
+    let first = existing.publications.iter().find(|record|
+        record.role == "push" && record.phase == "relay_accepted"
+    ).map(|record| record.event_id.clone());
+    set_push_outcome(existing, &phase, first);
+    (phase, true)
+}
+
+/// The caller checks sticky event acceptance and the identity of the selected
+/// attempt. This transition changes only its outcome and receipt metadata.
+pub fn stage_trigger_receipt(
+    existing: &mut PreparedPublication,
+    target: AttemptIdentity<'_>,
+    outcome: &str,
+    reason: &str,
+    server: &str,
+    previous: Option<&PublicationRecord>,
+) -> Option<PublicationRecord> {
+    let now = clock::unix_ms();
+    let change = match previous.cloned() {
+        Some(record) if record.phase == outcome => None,
+        Some(mut record) => {
             record.phase = outcome.to_owned();
-            record.destination = destination.to_owned();
+            record.destination = target.destination.to_owned();
             record.reason = reason.to_owned();
             record.server = server.to_owned();
             record.finished_at_ms = now;
+            Some(record)
         }
-    } else {
-        existing.publications.push(PublicationRecord {
-            attempt_id: attempt_id.to_owned(),
-            event_id: event_id.to_owned(),
+        None => Some(PublicationRecord {
+            attempt_id: target.id.to_owned(),
+            event_id: target.event.to_owned(),
             role: "push".into(),
-            destination: destination.to_owned(),
+            destination: target.destination.to_owned(),
             phase: outcome.to_owned(),
             server: server.to_owned(),
             reason: reason.to_owned(),
             started_at_ms: now,
             finished_at_ms: now,
-        });
-    }
-    if count_outcome && outcome == "unobservable" {
+        }),
+    };
+    if change.is_some() && outcome == "unobservable" {
         existing.unobservable_attempts = existing.unobservable_attempts.saturating_add(1);
     }
-    if count_outcome && matches!(outcome, "relay_accepted" | "rejected" | "unobservable") {
+    if change.is_some() && matches!(outcome, "relay_accepted" | "rejected" | "unobservable") {
         existing.push_attempts = existing.push_attempts.saturating_add(1);
     }
     if let Some(bytes) = existing.push_trigger.as_deref() {
@@ -1738,7 +1764,7 @@ pub fn apply_trigger_receipt(
             let phase = serde_json::Value::String(outcome.to_owned());
             let mut changed = false;
             for item in &mut items {
-                if item.pointer("/event/id").and_then(serde_json::Value::as_str) == Some(event_id) {
+                if item.pointer("/event/id").and_then(serde_json::Value::as_str) == Some(target.event) {
                     if let Some(map) = item.as_object_mut() {
                         if map.get("phase") != Some(&phase) {
                             map.insert("phase".into(), phase.clone());
@@ -1754,14 +1780,14 @@ pub fn apply_trigger_receipt(
             }
         }
     }
-    let phase = aggregate_push(&existing.publications);
-    existing.push_phase = phase.clone();
-    existing.push_published = phase == "relay_accepted";
-    existing.push_event_id = existing.publications.iter().find(|record|
-        record.role == "push" && record.phase == "relay_accepted"
-    ).map(|record| record.event_id.clone());
     existing.updated_at_ms = now;
-    (phase, true)
+    change
+}
+
+pub fn set_push_outcome(existing: &mut PreparedPublication, phase: &str, first: Option<String>) {
+    existing.push_phase = phase.into();
+    existing.push_published = phase == "relay_accepted";
+    existing.push_event_id = first;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1923,7 +1949,7 @@ pub fn stage_message_receipt(
             finished_at_ms: now,
         }
     };
-    let welcome_ids = existing.welcomes.iter().filter_map(transport_event_id).collect::<Vec<_>>();
+    let welcome_ids = welcome_event_ids(existing);
     if existing.operation_kind == "welcome" && !welcome_ids.is_empty() {
         let all_accepted = welcome_ids.iter().all(|id| {
             accepted.contains(id) || (*id == identity.event && outcome == "relay_accepted")
@@ -1970,6 +1996,10 @@ pub fn event_matches_publication(row: &PreparedPublication, event_id: &str) -> b
             .welcomes
             .iter()
             .any(|welcome| transport_event_id(welcome).as_deref() == Some(event_id))
+}
+
+pub fn welcome_event_ids(row: &PreparedPublication) -> Vec<String> {
+    row.welcomes.iter().filter_map(transport_event_id).collect()
 }
 
 fn transport_event_id(message: &TransportMessage) -> Option<String> {
@@ -2058,48 +2088,87 @@ fn target_evidence(row: &PreparedPublication) -> serde_json::Value {
 }
 
 fn aggregate_push(records: &[PublicationRecord]) -> String {
-    let mut by_event: Vec<(String, String)> = Vec::new();
-    for record in records.iter().filter(|record| record.role == "push") {
-        if let Some(slot) = by_event.iter_mut().find(|(id, _)| id == &record.event_id) {
-            if slot.1 != "relay_accepted" {
-                slot.1 = record.phase.clone();
-            }
-        } else {
-            by_event.push((record.event_id.clone(), record.phase.clone()));
+    let mut by_event = std::collections::BTreeMap::new();
+    for (position, record) in records.iter().enumerate().filter(|(_, row)| row.role == "push") {
+        let point = by_event.entry(record.event_id.as_str()).or_insert_with(|| (position, record));
+        if push_outcome_precedes(point.0 as u64, &point.1.phase, position as u64, &record.phase) {
+            *point = (position, record);
         }
     }
-    if by_event.is_empty() {
-        return "not_attempted".into();
+    let mut tally = PushOutcomeTally::default();
+    for (_, record) in by_event.into_values() {
+        tally.add(&record.phase, &record.reason);
     }
-    let phases = by_event
-        .iter()
-        .map(|(_, phase)| phase.as_str())
-        .collect::<Vec<_>>();
-    if phases.iter().all(|phase| *phase == "relay_accepted") {
-        return "relay_accepted".into();
+    tally.phase().into()
+}
+
+/// The first accepted attempt wins, otherwise the last inserted attempt wins.
+/// Updating an attempt in place does not move it to the end of the sequence.
+pub fn push_outcome_precedes(current: u64, phase: &str, candidate: u64, next: &str) -> bool {
+    match (phase == "relay_accepted", next == "relay_accepted") {
+        (true, true) => candidate <= current,
+        (true, false) => false,
+        (false, true) => true,
+        (false, false) => candidate >= current,
     }
-    if phases.iter().any(|phase| *phase == "unobservable") {
-        return "unobservable".into();
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushOutcomeTally {
+    pub targets: usize,
+    accepted: usize,
+    rejected: usize,
+    unobservable: usize,
+    aggregate_terminal: usize,
+    terminal: usize,
+}
+
+impl PushOutcomeTally {
+    fn matching(phase: &str, reason: &str) -> [bool; 5] {
+        [phase == "relay_accepted", phase == "rejected", phase == "unobservable",
+         matches!(phase, "relay_accepted" | "rejected" | "expired" | "retired"),
+         mdk_do_storage::is_terminal_push_target(phase, reason)]
     }
-    if phases
-        .iter()
-        .any(|phase| *phase == "rejected")
-        && phases.iter().all(|phase| *phase == "rejected")
-    {
-        return "rejected".into();
+
+    pub fn add(&mut self, phase: &str, reason: &str) {
+        self.targets += 1;
+        for (total, applies) in [&mut self.accepted, &mut self.rejected, &mut self.unobservable,
+            &mut self.aggregate_terminal, &mut self.terminal].into_iter().zip(Self::matching(phase, reason)) {
+            *total += usize::from(applies);
+        }
     }
-    if phases.iter().all(|phase| matches!(*phase, "relay_accepted" | "rejected" | "expired" | "retired")) {
-        return "terminal_failure".into();
+
+    pub fn remove(&mut self, phase: &str, reason: &str) -> Option<()> {
+        self.targets = self.targets.checked_sub(1)?;
+        for (total, applies) in [&mut self.accepted, &mut self.rejected, &mut self.unobservable,
+            &mut self.aggregate_terminal, &mut self.terminal].into_iter().zip(Self::matching(phase, reason)) {
+            *total = total.checked_sub(usize::from(applies))?;
+        }
+        Some(())
     }
-    if phases.iter().any(|phase| {
-        matches!(
-            *phase,
-            "publication_attempted" | "prepared" | "pending" | "rejected" | "token_unavailable"
-        )
-    }) {
-        return "publication_attempted".into();
+
+    pub fn phase(&self) -> &'static str {
+        match self.targets {
+            0 => "not_attempted",
+            n if self.accepted == n => "relay_accepted",
+            _ if self.unobservable > 0 => "unobservable",
+            n if self.rejected == n => "rejected",
+            n if self.aggregate_terminal == n => "terminal_failure",
+            _ => "publication_attempted",
+        }
     }
-    "publication_attempted".into()
+
+    pub fn settled(&self, publication: &PreparedPublication) -> bool {
+        publication.settled_with_push_targets(self.targets, self.targets == self.terminal)
+    }
+
+    pub fn valid(&self, first_accepted: bool) -> bool {
+        (self.accepted != 0) == first_accepted && self.accepted <= self.aggregate_terminal
+            && self.rejected <= self.aggregate_terminal - self.accepted
+            && self.unobservable <= self.targets.saturating_sub(self.aggregate_terminal)
+            && self.aggregate_terminal <= self.terminal && self.terminal <= self.targets
+    }
 }
 
 fn trigger_evidence(row: &PreparedPublication) -> serde_json::Value {
@@ -2485,6 +2554,92 @@ mod tests {
                     (None, None) => {}
                     _ => panic!("the point transition changed attempt membership"),
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn push_outcome_evidence_matches_ordered_history() {
+        use std::collections::BTreeMap;
+
+        let sequences = [
+            [("a0", "a", "rejected"), ("a1", "a", "unobservable"), ("b0", "b", "expired"),
+             ("a0", "a", "rejected"), ("a0", "a", "relay_accepted"), ("a1", "a", "rejected"),
+             ("b0", "b", "relay_accepted"), ("b0", "b", "relay_accepted")],
+            [("a1", "a", "unobservable"), ("a0", "a", "rejected"), ("b0", "b", "rejected"),
+             ("a1", "a", "unobservable"), ("b0", "b", "relay_accepted"), ("a1", "a", "relay_accepted"),
+             ("a0", "a", "rejected"), ("a1", "a", "relay_accepted")],
+        ];
+        for sequence in sequences {
+            let mut reference = stored_chat("vector", "chat");
+            let mut point = reference.clone();
+            let mut ordered = Vec::<PublicationRecord>::new();
+            let mut outcomes = BTreeMap::<String, (usize, PublicationRecord)>::new();
+            let mut tally = PushOutcomeTally::default();
+            let mut first_accepted = None;
+            let mut count = 0;
+            let mut unknown = 0;
+            fn stable_fields(row: &PublicationRecord) -> (&str, &str, &str, &str, &str, &str) {
+                (&row.attempt_id, &row.event_id, &row.phase, &row.reason, &row.destination, &row.server)
+            }
+
+            for (id, event, phase) in sequence {
+                let position = ordered.iter().position(|row| row.attempt_id == id).unwrap_or(ordered.len());
+                let prior = ordered.get(position).cloned();
+                let reason = if phase == "unobservable" { "publication_timeout" } else { "" };
+                let (reference_phase, changed) = apply_trigger_receipt(
+                    &mut reference, phase, event, "relay", id, reason, "fixture-server",
+                );
+                let previous = outcomes.get(event).cloned();
+                let already_accepted = previous.as_ref().is_some_and(|(_, row)| row.phase == "relay_accepted");
+                assert_eq!(changed, !already_accepted);
+                if !already_accepted {
+                    let identity = AttemptIdentity { id, event, destination: "relay" };
+                    if let Some(record) = stage_trigger_receipt(&mut point, identity, phase, reason, "fixture-server", prior.as_ref()) {
+                        count += usize::from(matches!(phase, "relay_accepted" | "rejected" | "unobservable"));
+                        unknown += usize::from(phase == "unobservable");
+                        if position == ordered.len() {
+                            ordered.push(record.clone());
+                        } else {
+                            ordered[position] = record.clone();
+                        }
+                        if previous.as_ref().is_none_or(|(index, old)|
+                            push_outcome_precedes(*index as u64, &old.phase, position as u64, &record.phase))
+                        {
+                            if let Some((_, old)) = previous {
+                                assert!(tally.remove(&old.phase, &old.reason).is_some());
+                            }
+                            tally.add(&record.phase, &record.reason);
+                            outcomes.insert(event.into(), (position, record));
+                        }
+                        if phase == "relay_accepted" && first_accepted.as_ref().is_none_or(|(index, _)| position < *index) {
+                            first_accepted = Some((position, event.to_owned()));
+                        }
+                    }
+                    set_push_outcome(&mut point, tally.phase(), first_accepted.as_ref().map(|(_, id)| id.clone()));
+                }
+                let mut effective = BTreeMap::<&str, &PublicationRecord>::new();
+                for record in &reference.publications {
+                    let prior = effective.entry(&record.event_id).or_insert(record);
+                    if prior.phase != "relay_accepted" {
+                        *prior = record;
+                    }
+                }
+                assert_eq!(outcomes.len(), effective.len());
+                for (event, (_, value)) in &outcomes {
+                    assert_eq!(stable_fields(value), stable_fields(effective[event.as_str()]));
+                }
+                assert!(tally.valid(first_accepted.is_some()));
+                assert_eq!(reference_phase, tally.phase());
+                assert_eq!(reference.settled(), tally.settled(&point));
+                assert_eq!(reference.push_event_id, point.push_event_id);
+                assert_eq!(reference.push_published, point.push_published);
+                assert_eq!(reference.push_attempts, count as u64);
+                assert_eq!(reference.push_attempts, point.push_attempts);
+                assert_eq!(reference.unobservable_attempts, unknown as u64);
+                assert_eq!(reference.unobservable_attempts, point.unobservable_attempts);
+                assert_eq!(reference.publications.iter().map(stable_fields).collect::<Vec<_>>(),
+                           ordered.iter().map(stable_fields).collect::<Vec<_>>());
             }
         }
     }

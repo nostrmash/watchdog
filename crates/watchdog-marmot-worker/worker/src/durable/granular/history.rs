@@ -38,6 +38,7 @@ enum Node {
 pub(super) enum IndexScope<'a> {
     History,
     Attempts(&'a str),
+    PushOutcomes(&'a str),
 }
 
 impl IndexScope<'_> {
@@ -45,13 +46,14 @@ impl IndexScope<'_> {
         match self {
             Self::History => NODE,
             Self::Attempts(_) => "attempt_index_node",
+            Self::PushOutcomes(_) => "push_index_node",
         }
     }
 
     fn node_name(self, path: &str) -> String {
         match self {
             Self::History => path.into(),
-            Self::Attempts(owner) => format!("{owner}:{path}"),
+            Self::Attempts(owner) | Self::PushOutcomes(owner) => format!("{owner}:{path}"),
         }
     }
 
@@ -62,6 +64,7 @@ impl IndexScope<'_> {
         let context = match self {
             Self::History => format!("history-route\0{id}"),
             Self::Attempts(owner) => format!("attempt-route\0{owner}\0{id}"),
+            Self::PushOutcomes(owner) => format!("push-outcome-route\0{owner}\0{id}"),
         };
         let tag = store
             .cipher
@@ -320,6 +323,39 @@ impl History {
         )?);
         self.facts += 1;
         Ok(())
+    }
+
+    pub(super) fn replace_pointer(
+        &mut self, store: &mut Store<'_>, scope: IndexScope<'_>, revision: u64,
+        id: &str, expected: &Pointer, pointer: Pointer,
+    ) -> Result<()> {
+        let route = scope.route(store, id)?;
+        let root = self.root.clone().ok_or_else(corrupt)?;
+        let bytes = self.fact_bytes.checked_sub(expected.sealed_bytes).ok_or_else(corrupt)?
+            + pointer.sealed_bytes;
+        self.root = Some(self.replace_at(store, scope, revision, "", &root, &route, id, expected, pointer)?);
+        self.fact_bytes = bytes;
+        Ok(())
+    }
+
+    fn replace_at(
+        &mut self, store: &mut Store<'_>, scope: IndexScope<'_>, revision: u64,
+        path: &str, current: &Pointer, route: &str, id: &str, expected: &Pointer, pointer: Pointer,
+    ) -> Result<Pointer> {
+        let mut node = read_index_node(store, scope, path, current)?;
+        match &mut node {
+            Node::Leaf(facts) => {
+                let old = facts.get_mut(id).filter(|old| &**old == expected).ok_or_else(corrupt)?;
+                *old = pointer;
+            }
+            Node::Branch { prefix, children } => {
+                let digit = *route.strip_prefix(prefix.as_str()).and_then(|tail| tail.as_bytes().first()).ok_or_else(corrupt)?;
+                let child = children.get_mut(&digit).ok_or_else(corrupt)?;
+                let child_path = key(prefix, digit);
+                *child = self.replace_at(store, scope, revision, &child_path, child, route, id, expected, pointer)?;
+            }
+        }
+        self.write_node(store, scope, revision, path, Some(current), &node)
     }
 
     fn write_node(
@@ -770,6 +806,10 @@ pub(in crate::durable) fn convert(
                 qualification.is_some_and(|config| config["segmentedAttempts"] == true);
             head.indexed_attempts =
                 qualification.is_some_and(|config| config["indexedAttempts"] == true);
+            head.indexed_outcomes = qualification.is_some_and(|config| config["indexedOutcomes"] == true);
+            if head.indexed_outcomes && !head.indexed_attempts {
+                return Err("indexed outcomes require indexed attempts".into());
+            }
             if head.indexed_attempts && !head.segmented {
                 return Err("indexed attempts require segmented evidence".into());
             }

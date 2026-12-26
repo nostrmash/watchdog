@@ -3411,7 +3411,7 @@ async fn long_lived_attempts_settle_without_a_single_receipt_blob() {
 }
 
 #[tokio::test]
-#[ignore = "qualifies the MWG4 indexed receipt candidate in isolated workerd"]
+#[ignore = "qualifies indexed attempt and push outcome persistence in isolated workerd"]
 async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
     let _standalone = choose_standalone_port();
     let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
@@ -3468,8 +3468,8 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
         assert!(step < 95);
     }
     assert_eq!(post_to(project,json!({"op":"phase2a_history","text":"promote","message":{
-        "indexedAttempts":true,"segmentedAttempts":true}}))["active"], true);
-    assert_eq!(post_to(project,json!({"op":"readiness"}))["storageFormat"], "granular_publications_v4_indexed_attempts");
+        "indexedAttempts":true,"indexedOutcomes":true,"segmentedAttempts":true}}))["active"], true);
+    assert_eq!(post_to(project,json!({"op":"readiness"}))["storageFormat"], "granular_publications_v5_outcomes");
     async fn confirm_update(
         project: &str, group: &str, group_id: &cgka_traits::GroupId, relay: &str,
         peer: &OfficialRecipient, operation: &str, inject_failure: bool,
@@ -3607,28 +3607,79 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
     }
     let inbound = peer.send_chat(&group_id, "scoped inbound after confirmation").await.unwrap();
     assert_eq!(post_to(project, json!({"op":"ingest","message":inbound}))["chats"][0], "scoped inbound after confirmation");
-    let selected_push = if batches == 64 && !hosted {
+    let selected_push = {
         use marmot_worker_runtime::push::{Platform, encrypt_token};
         let server = peer.public_key_hex();
         let token = encrypt_token(Platform::Fcm, b"scoped-integration-token", &server).unwrap();
         let trigger = post_to(project, json!({"op":"stage_push","operationId":"indexed-primary",
             "encryptedTokenHex":hex::encode(token), "serverPubkeyHex":server}));
         let event = trigger["trigger"]["id"].as_str().expect("prepared synthetic push event");
-        let receipt = |outcome| json!({"op":"phase2a_receipt","operationId":"indexed-primary","message":{
-            "eventId":event, "outcome":outcome, "relay":relay, "attemptId":"scoped-push-late-success", "role":"push"}});
-        let uncertain = post_to(project, receipt("completion_unknown"));
+        let receipt = |id: &str, outcome| json!({"op":"phase2a_receipt","operationId":"indexed-primary","message":{
+            "eventId":event, "outcome":outcome, "relay":relay, "attemptId":id, "role":"push"}});
+        let first = "scoped-push-late-success";
+        let uncertain = post_to(project, receipt(first, "completion_unknown"));
         assert_eq!(uncertain["phase"], "unobservable");
-        let accepted = post_to(project, receipt("relay_accepted"));
+        // Exercise the real acknowledgement path with enough push attempts to
+        // cross several leaf pages. The selected message attempts are present too.
+        let samples = if batches == 10 { 40 } else { batches * 4 };
+        let mut latest = Value::Null;
+        for ordinal in 0..samples {
+            let id = format!("push-during-outage-{ordinal}");
+            latest = post_to(project, receipt(&id, "completion_unknown"));
+        }
+        let older_rejected = post_to(project, receipt(first, "rejected"));
+        assert_eq!(older_rejected["phase"], "unobservable", "newer inserted attempt stays effective");
+        let older_duplicate = post_to(project, receipt(first, "rejected"));
+        assert_eq!(older_duplicate["phase"], "unobservable");
+        assert_eq!(older_duplicate["trace"]["writesByFamily"].get("attempt_page"), None);
+        let mut conflicting = receipt("attempt-000000000000000000000000", "relay_accepted");
+        assert!(http(&conflicting).1.contains("push acknowledgement conflicts with the stored attempt"));
+        if !hosted {
+            let before = post_to(project, json!({"op":"status"}))["revision"].clone();
+            conflicting = receipt(first, "relay_accepted");
+            conflicting["fault"] = json!("after_index_insert");
+            assert!(http(&conflicting).1.contains("crash_injected:after_index_insert"));
+            assert_eq!(post_to(project, json!({"op":"status"}))["revision"], before);
+        }
+        let start = json!({"op":"phase2a_bounded_attempt","operationId":"indexed-primary","message":{
+            "eventId":event,"attemptId":"push-start-after-outage","role":"push"}});
+        let push_start = post_to(project, start.clone());
+        assert_eq!(push_start["started"], true);
+        let trace = &push_start["trace"];
+        assert_eq!(trace["unrelatedAttemptReads"], 0, "{trace}");
+        assert_eq!(trace["preparedWrites"], 0, "{trace}");
+        assert_eq!(trace["protocolWrites"], 0, "{trace}");
+        assert!(trace["recordReads"].as_u64().unwrap() < 45, "{trace}");
+        assert!(trace["payloadRead"].as_u64().unwrap() - trace["readBytesByFamily"]["protocol"].as_u64().unwrap() < 128 * 1024, "{trace}");
+        assert_eq!(post_to(project, start)["trace"]["recordsWritten"], 0);
+        let integrity = post_to(project, json!({"op":"phase2a_push_index_integrity","operationId":"indexed-primary",
+            "message":{"eventId":event,"absentId":"not-yet-published"}}));
+        for check in ["missing", "stale", "substitution", "orphan", "presenceRestored", "absenceRestored"] {
+            assert_eq!(integrity[check], true, "{integrity}");
+        }
+        let accepted = post_to(project, receipt(first, "relay_accepted"));
         assert_eq!(accepted["phase"], "relay_accepted");
-        for sample in [&uncertain, &accepted] {
+        let stale_push = post_to(project, receipt("push-during-outage-0", "rejected"));
+        assert_eq!(stale_push["phase"], "relay_accepted");
+        assert_eq!(stale_push["trace"]["recordsWritten"], 0);
+        let stale_chat = post_to(project, ack("after-outage", "rejected"));
+        assert_eq!(stale_chat["phase"], "relay_accepted");
+        assert_eq!(stale_chat["trace"]["recordsWritten"], 0);
+        for sample in [&uncertain, &latest, &older_rejected, &accepted, &stale_push, &stale_chat] {
             let trace = &sample["trace"];
             assert_eq!(trace["unrelatedAttemptReads"], 0, "{trace}");
             assert_eq!(trace["preparedWrites"], 0, "{trace}");
             assert_eq!(trace["protocolHydrations"], 0, "{trace}");
+            assert!(trace["recordReads"].as_u64().unwrap() < 45, "{trace}");
+            assert!(trace["payloadRead"].as_u64().unwrap() < 128 * 1024, "{trace}");
         }
-        assert_eq!(post_to(project,json!({"op":"publication","operationId":"indexed-primary"}))["message"], primary["message"]);
-        json!({"ambiguous":uncertain["trace"],"accepted":accepted["trace"]})
-    } else { Value::Null };
+        let reopened = post_to(project, json!({"op":"publication","operationId":"indexed-primary"}));
+        assert_eq!(reopened["message"], primary["message"]);
+        json!({"appendedUnknownAttempts":samples,"ambiguous":uncertain["trace"],
+            "appendAfterOutage":latest["trace"],"startAfterOutage":push_start["trace"],
+            "indexIntegrity":integrity,"lateAccepted":accepted["trace"],
+            "messageAckAfterPushEvidence":stale_chat["trace"]})
+    };
     println!("phase2b-indexed-chat {}", json!({
         "environment": if hosted { "isolated_hosted" } else { "local_workerd" },
         "primaryAttempts":batches*64 + 26, "unrelatedAttempts":(batches-1)*64,

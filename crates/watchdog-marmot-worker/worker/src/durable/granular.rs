@@ -10,6 +10,7 @@ use serde_json::Map;
 mod attempts;
 mod history;
 mod scoped;
+mod outcomes;
 
 pub(super) use scoped::{mutate_attempt, ScopedAccount};
 
@@ -17,6 +18,7 @@ const MAGIC: &[u8] = b"MWGP";
 const ADAPTIVE_MAGIC: &[u8] = b"MWG2";
 const SEGMENTED_MAGIC: &[u8] = b"MWG3";
 const INDEXED_MAGIC: &[u8] = b"MWG4";
+const OUTCOMES_MAGIC: &[u8] = b"MWG5";
 const GENERATION: u64 = 1;
 const ACTIVE: usize = 128;
 const TARGET: usize = 64;
@@ -100,6 +102,8 @@ struct Head {
     segmented: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     indexed_attempts: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    indexed_outcomes: bool,
     readiness: Pointer,
     directory: Pointer,
     pages: [Option<Pointer>; PAGES],
@@ -167,6 +171,8 @@ struct Receipt {
     attempts: Option<attempts::Attempts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acceptance: Option<AttemptAcceptance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outcomes: Option<outcomes::Outcomes>,
 }
 
 #[derive(Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,6 +220,7 @@ struct Store<'a> {
     cipher: RecordCipher,
     trace: Trace,
     attempt_owner: Option<String>,
+    indexed_outcomes: bool,
 }
 
 impl Trace {
@@ -264,11 +271,11 @@ pub(super) fn is_granular(row: &Row) -> bool {
     row.sealed.starts_with(MAGIC)
         || row.sealed.starts_with(ADAPTIVE_MAGIC)
         || row.sealed.starts_with(SEGMENTED_MAGIC)
-        || row.sealed.starts_with(INDEXED_MAGIC)
+        || row.sealed.starts_with(INDEXED_MAGIC) || row.sealed.starts_with(OUTCOMES_MAGIC)
 }
 
 fn is_adaptive_marker(bytes: &[u8]) -> bool {
-    matches!(bytes.get(..4), Some(ADAPTIVE_MAGIC | SEGMENTED_MAGIC | INDEXED_MAGIC))
+    matches!(bytes.get(..4), Some(ADAPTIVE_MAGIC | SEGMENTED_MAGIC | INDEXED_MAGIC | OUTCOMES_MAGIC))
 }
 
 pub(super) fn format(row: &Row) -> Result<bool> {
@@ -349,6 +356,7 @@ impl<'a> Store<'a> {
             cipher,
             trace: Trace::default(),
             attempt_owner: None,
+            indexed_outcomes: row.sealed.starts_with(OUTCOMES_MAGIC),
         })
     }
 
@@ -386,7 +394,7 @@ impl<'a> Store<'a> {
             self.trace.payload_read += bytes.len();
             *self.trace.reads_by_family.entry(family.into()).or_default() += 1;
             *self.trace.read_bytes_by_family.entry(family.into()).or_default() += bytes.len();
-            if matches!(family, "attempt_page" | "attempt_index" | "attempt_index_node")
+            if matches!(family, "attempt_page" | "attempt_index" | "attempt_index_node" | "push_outcome" | "push_index_node")
                 && name.split_once(':').map(|(owner, _)| owner) != self.attempt_owner.as_deref()
             {
                 self.trace.unrelated_attempt_reads += 1;
@@ -467,10 +475,13 @@ impl<'a> Store<'a> {
     }
 
     fn head(&mut self, row: &Row) -> Result<Head> {
-        let indexed = row.sealed.starts_with(INDEXED_MAGIC);
+        let outcomes = row.sealed.starts_with(OUTCOMES_MAGIC);
+        let indexed = outcomes || row.sealed.starts_with(INDEXED_MAGIC);
         let segmented = indexed || row.sealed.starts_with(SEGMENTED_MAGIC);
         let adaptive = segmented || row.sealed.starts_with(ADAPTIVE_MAGIC);
-        let marker = if indexed {
+        let marker = if outcomes {
+            OUTCOMES_MAGIC
+        } else if indexed {
             INDEXED_MAGIC
         } else if segmented {
             SEGMENTED_MAGIC
@@ -493,7 +504,8 @@ impl<'a> Store<'a> {
                 HEAD_LIMIT,
             )
             .map_err(|_| corrupt())?;
-        if indexed != head.indexed_attempts
+        if outcomes != head.indexed_outcomes
+            || indexed != head.indexed_attempts
             || segmented != head.segmented
             || adaptive != head.adaptive.is_some()
             || head
@@ -573,6 +585,11 @@ impl<'a> Store<'a> {
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
+            if self.indexed_outcomes {
+                receipt.outcomes = Some(outcomes::Outcomes::write_complete(
+                    self, name, revision, previous.and_then(|receipt| receipt.outcomes.as_ref()), previous_records, records,
+                )?);
+            }
             receipt.attempts =
                 attempts::Attempts::write(self, name, revision, old, previous_records, records, indexed)?;
             if receipt.attempts.is_none() {
@@ -629,7 +646,9 @@ impl<'a> Store<'a> {
     }
 
     fn set_head(&mut self, previous: &Row, next: u64, floors: &str, head: &Head) -> Result<()> {
-        let mut bytes = if head.indexed_attempts {
+        let mut bytes = if head.indexed_outcomes {
+            OUTCOMES_MAGIC
+        } else if head.indexed_attempts {
             INDEXED_MAGIC
         } else if head.segmented {
             SEGMENTED_MAGIC
@@ -717,6 +736,7 @@ fn split(publication: &PreparedPublication) -> Result<(Map<String, Value>, Recei
             push_phases: None,
             attempts: None,
             acceptance: None,
+            outcomes: None,
         },
     ))
 }
@@ -1257,7 +1277,7 @@ pub(super) fn adaptive_active(sql: &AccountSql) -> Result<bool> {
         .map(|row| {
             Ok(matches!(
                 sql_blob(&row[0])?.as_slice(),
-                ADAPTIVE_MAGIC | SEGMENTED_MAGIC | INDEXED_MAGIC
+                ADAPTIVE_MAGIC | SEGMENTED_MAGIC | INDEXED_MAGIC | OUTCOMES_MAGIC
             ))
         })
         .transpose()
@@ -1406,11 +1426,10 @@ pub(super) fn project(
             &row, project, operation,
         )));
     }
-    if retired.is_none() {
-        return Err("publication is missing".into());
-    }
-    // Use the canonical retired projection on the full path.
-    Ok(None)
+    let retired = retired.ok_or("publication is missing")?;
+    Ok(Some(marmot_worker_runtime::project_retired_publication(
+        &retired, project, operation,
+    )))
 }
 
 // A known ordinary message attempt needs just its authenticated page. The
@@ -1541,6 +1560,21 @@ pub(super) fn qualify_attempt_index(
     let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
     let receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
     receipt.attempts.ok_or_else(corrupt)?.qualify_index(&mut store, &entry.key, present, absent)
+}
+
+pub(super) fn qualify_push_index(
+    sql: &AccountSql, key: [u8; 32], project: &str, account: &Row, operation: &str,
+    present: &str, absent: &str,
+) -> Result<Value> {
+    let mut store = Store::new(sql, &key, project, account)?;
+    let head = store.head(account)?;
+    if !head.indexed_outcomes { return Err(corrupt()); }
+    let (selected, _) = find_operation(&mut store, account, &head, project, &key, operation)?;
+    let (slot, page) = selected.ok_or_else(corrupt)?;
+    let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
+    let receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+    let len = receipt.attempts.ok_or_else(corrupt)?.len();
+    receipt.outcomes.ok_or_else(corrupt)?.qualify_index(&mut store, &entry.key, len, present, absent)
 }
 
 pub(super) enum AttemptMutationResult {
@@ -1830,6 +1864,7 @@ pub(super) fn activation_marker(row: &Row) -> Result<&'static str> {
         Some(ADAPTIVE_MAGIC) => Ok("MWG2"),
         Some(SEGMENTED_MAGIC) => Ok("MWG3"),
         Some(INDEXED_MAGIC) => Ok("MWG4"),
+        Some(OUTCOMES_MAGIC) => Ok("MWG5"),
         _ => Err(corrupt()),
     }
 }
@@ -1941,6 +1976,7 @@ pub(super) fn migrate(
             admission_budget: None,
             segmented: false,
             indexed_attempts: false,
+            indexed_outcomes: false,
             readiness: placeholder.clone(),
             directory: placeholder,
             pages: std::array::from_fn(|_| None),
@@ -2132,7 +2168,7 @@ pub(super) fn active(sql: &AccountSql) -> Result<bool> {
         return Ok(false);
     };
     match sql_blob(&row[0])?.as_slice() {
-        MAGIC | ADAPTIVE_MAGIC | SEGMENTED_MAGIC | INDEXED_MAGIC => Ok(true),
+        MAGIC | ADAPTIVE_MAGIC | SEGMENTED_MAGIC | INDEXED_MAGIC | OUTCOMES_MAGIC => Ok(true),
         b"MWDO" => Ok(false),
         _ => Err(corrupt()),
     }
@@ -2411,7 +2447,9 @@ pub(super) fn readiness(
             })
             .collect::<Vec<_>>()),
     );
-    body["storageFormat"] = json!(if head.indexed_attempts {
+    body["storageFormat"] = json!(if head.indexed_outcomes {
+        "granular_publications_v5_outcomes"
+    } else if head.indexed_attempts {
         "granular_publications_v4_indexed_attempts"
     } else if head.segmented {
         "granular_publications_v3_attempts"

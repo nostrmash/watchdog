@@ -54,7 +54,7 @@ use state::{
 
 pub use state::{
     HistoryManifest,
-    AccountBinding, ConversationMigration, MembershipIntent, ObservedLeaf, OperationTombstone, PreparedPublication, PublicationRecord,
+    AccountBinding, ConversationMigration, MembershipIntent, ObservedLeaf, OperationTombstone, PreparedPublication, PublicationRecord, is_terminal_push_target,
     RosterTransition, ServerRelays, StoredWake, SyncCursor,
 };
 
