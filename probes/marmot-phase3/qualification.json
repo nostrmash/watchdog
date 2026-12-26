@@ -1,0 +1,356 @@
+{
+  "archivedBaseline": "09cb6818f57367d7902c38e929687cafaeb6b5b0",
+  "probeSourceSha256": {
+    "install.py": "a489f2c6f7ef150246c5fb591ceda2b226f599793607acfcc49c244338d5b673",
+    "provider_trace.rs": "152ada4d0cf83a0bb852e676d52c4622945b4f833e5b1e0fd084d5f33453c725",
+    "run.sh": "1542517cb43a7f9b4e232dd4f0d3ab231b9915adb860ec965cf49d348f7a3d67",
+    "vertical.rs": "d4640f7343d875b0d243561ee0708d8ce32a69ed7a7265c3b7d0931cdef959db",
+    "workerd-test.rs": "2634bb709615cadae2e744ebb5d40d3b3b28904b658360ff7f5df97e2bdd41ae"
+  },
+  "environment": {
+    "platform": "Darwin arm64",
+    "rust": "1.100.0",
+    "node": "24.9.0",
+    "workerBuild": "0.9.0",
+    "wrangler": "4.176.0",
+    "workerd": "1.20261216.1"
+  },
+  "suite": {
+    "executed": 1,
+    "passed": 1,
+    "externalRelayWrites": 0,
+    "test": "granular_records_in_workerd_survive_restart_and_reject_corruption"
+  },
+  "fixture": {
+    "selectedRealGroups": 1,
+    "unrelatedSentinels": 1,
+    "nativeMdkSqlCipherPeers": 1,
+    "epochBeforeConfirmation": 1,
+    "epochAfterConfirmation": 2
+  },
+  "nativeStorageWasmCheck": {
+    "status": "failed",
+    "dependency": "errno 0.3.15",
+    "reason": "Unsupported target OS unknown"
+  },
+  "transitions": {
+    "probe_interrupt": {
+      "rowsRead": 19,
+      "rowsWritten": 7,
+      "sealedBytesRead": 118603,
+      "sealedBytesWritten": 75011,
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 1124,
+          "sealedBytesWritten": 0
+        },
+        "mls-item": {
+          "plainBytesWritten": 8521,
+          "rowsDeleted": 0,
+          "rowsRead": 13,
+          "rowsWritten": 1,
+          "sealedBytesRead": 26703,
+          "sealedBytesWritten": 8551
+        },
+        "prepared": {
+          "plainBytesWritten": 4545,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 37045,
+          "sealedBytesWritten": 4575
+        },
+        "protocol-account": {
+          "plainBytesWritten": 1823,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1419,
+          "sealedBytesWritten": 1853
+        },
+        "protocol-group": {
+          "plainBytesWritten": 29044,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 28881,
+          "sealedBytesWritten": 29074
+        },
+        "protocol-messages": {
+          "plainBytesWritten": 25926,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 18495,
+          "sealedBytesWritten": 25956
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 4904,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 4936,
+          "sealedBytesWritten": 4934
+        },
+        "receipt": {
+          "plainBytesWritten": 38,
+          "rowsDeleted": 0,
+          "rowsRead": 0,
+          "rowsWritten": 1,
+          "sealedBytesRead": 0,
+          "sealedBytesWritten": 68
+        }
+      }
+    },
+    "probe_send": {
+      "rowsRead": 19,
+      "rowsWritten": 8,
+      "sealedBytesRead": 118603,
+      "sealedBytesWritten": 76418,
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 1406,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1124,
+          "sealedBytesWritten": 1436
+        },
+        "mls-item": {
+          "plainBytesWritten": 8521,
+          "rowsDeleted": 0,
+          "rowsRead": 13,
+          "rowsWritten": 1,
+          "sealedBytesRead": 26703,
+          "sealedBytesWritten": 8551
+        },
+        "prepared": {
+          "plainBytesWritten": 4520,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 37045,
+          "sealedBytesWritten": 4550
+        },
+        "protocol-account": {
+          "plainBytesWritten": 1823,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1419,
+          "sealedBytesWritten": 1853
+        },
+        "protocol-group": {
+          "plainBytesWritten": 29044,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 28881,
+          "sealedBytesWritten": 29074
+        },
+        "protocol-messages": {
+          "plainBytesWritten": 25913,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 18495,
+          "sealedBytesWritten": 25943
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 4913,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 4936,
+          "sealedBytesWritten": 4943
+        },
+        "receipt": {
+          "plainBytesWritten": 38,
+          "rowsDeleted": 0,
+          "rowsRead": 0,
+          "rowsWritten": 1,
+          "sealedBytesRead": 0,
+          "sealedBytesWritten": 68
+        }
+      },
+      "messageStorageCalls": {
+        "get_message": 2,
+        "list_messages": 5,
+        "put_message": 2
+      }
+    },
+    "probe_ack": {
+      "rowsRead": 3,
+      "rowsWritten": 2,
+      "sealedBytesRead": 6054,
+      "sealedBytesWritten": 1504,
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 1407,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1436,
+          "sealedBytesWritten": 1437
+        },
+        "prepared": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 4550,
+          "sealedBytesWritten": 0
+        },
+        "receipt": {
+          "plainBytesWritten": 37,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 68,
+          "sealedBytesWritten": 67
+        }
+      }
+    },
+    "probe_unloaded_send": {
+      "rowsRead": 19,
+      "rowsWritten": 0,
+      "sealedBytesRead": 106297,
+      "sealedBytesWritten": 0,
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 1437,
+          "sealedBytesWritten": 0
+        },
+        "mls-item": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 13,
+          "rowsWritten": 0,
+          "sealedBytesRead": 27395,
+          "sealedBytesWritten": 0
+        },
+        "prepared": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 2,
+          "rowsWritten": 0,
+          "sealedBytesRead": 41595,
+          "sealedBytesWritten": 0
+        },
+        "protocol-account": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 1853,
+          "sealedBytesWritten": 0
+        },
+        "protocol-group": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 29074,
+          "sealedBytesWritten": 0
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 4943,
+          "sealedBytesWritten": 0
+        }
+      },
+      "messageStorageCalls": {
+        "list_messages": 2,
+        "unloaded": 2
+      }
+    },
+    "probe_update_confirm": {
+      "rowsRead": 22,
+      "rowsWritten": 16,
+      "sealedBytesRead": 166714,
+      "sealedBytesWritten": 190196,
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 1723,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1760,
+          "sealedBytesWritten": 1753
+        },
+        "mls-item": {
+          "plainBytesWritten": 30616,
+          "rowsDeleted": 1,
+          "rowsRead": 13,
+          "rowsWritten": 10,
+          "sealedBytesRead": 45155,
+          "sealedBytesWritten": 30916
+        },
+        "prepared": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 3,
+          "rowsWritten": 0,
+          "sealedBytesRead": 47235,
+          "sealedBytesWritten": 0
+        },
+        "protocol-account": {
+          "plainBytesWritten": 1823,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1853,
+          "sealedBytesWritten": 1853
+        },
+        "protocol-group": {
+          "plainBytesWritten": 114019,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 29703,
+          "sealedBytesWritten": 114049
+        },
+        "protocol-messages": {
+          "plainBytesWritten": 36605,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 36013,
+          "sealedBytesWritten": 36635
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 4898,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 4932,
+          "sealedBytesWritten": 4928
+        },
+        "receipt": {
+          "plainBytesWritten": 32,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 63,
+          "sealedBytesWritten": 62
+        }
+      },
+      "messageStorageCalls": {
+        "get_message": 3,
+        "list_messages": 3,
+        "put_message": 1
+      }
+    }
+  }
+}
