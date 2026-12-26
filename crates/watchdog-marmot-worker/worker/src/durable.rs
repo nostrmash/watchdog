@@ -2308,10 +2308,15 @@ fn consult_operation(
         .unwrap_or_default();
     let found = authoritative_retired_operation(sql, &session.public_key_hex(), project, storage_key, operation_id, &manifest);
     if found.is_err() {
-        sql.exec("INSERT OR IGNORE INTO marmot_history_bucket VALUES (-1, 'integrity_failure')", None)
-            .map_err(|error| error.to_string())?;
+        hold_history_integrity(sql)?;
     }
     session.storage().consult_history(operation_id, found?).map_err(|error| error.to_string())
+}
+
+fn hold_history_integrity(sql: &AccountSql) -> std::result::Result<(), String> {
+    sql.exec("INSERT OR IGNORE INTO marmot_history_bucket VALUES (-1, 'integrity_failure')", None)
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn authoritative_retired_operation(

@@ -1408,7 +1408,11 @@ pub(super) fn reconcile_ended(
     let id = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
     let mut store = Store::new(sql, &key, project, row)?;
     let head = store.head(row)?;
-    let (active, retired) = find_operation(&mut store, row, &head, project, &key, id)?;
+    let lookup = find_operation(&mut store, row, &head, project, &key, id);
+    if lookup.as_ref().err().is_some_and(|error| error == INTEGRITY) {
+        hold_history_integrity(sql)?;
+    }
+    let (active, retired) = lookup?;
     if active.is_some() { return Ok(None); }
     let mut body = if let Some(fact) = &retired {
         match command.op.as_str() {
