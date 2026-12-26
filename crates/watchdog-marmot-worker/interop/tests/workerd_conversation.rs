@@ -5172,6 +5172,7 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
 
     if let Some(server) = &mut server {
         stop_child(server);
+        qualify_native_sqlite_quota(&persist.0);
         *server = start_phase2a(&worker_dir, &persist.0, false);
         guard.as_mut().unwrap().0 = server.id();
     }
@@ -5270,6 +5271,63 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
     if let Some(relay) = &mut relay { stop_child(&mut relay.child); }
     std::mem::forget(guard);
     std::mem::forget(relay_guard);
+}
+
+/// Use a native SQLite page quota on a copy of the stopped workerd fixture.
+/// The live WASM test independently injects its failure at the writer boundary.
+fn qualify_native_sqlite_quota(fixture: &Path) {
+    let copy = TestDirectory::new();
+    copy_fixture(fixture, &copy.0);
+    let script = r#"
+import pathlib, sqlite3, sys
+from contextlib import closing
+for path in pathlib.Path(sys.argv[1], 'v3', 'do').rglob('*.sqlite'):
+    with closing(sqlite3.connect(path)) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='marmot_granular'").fetchone():
+            break
+else:
+    raise RuntimeError("no synthetic granular SQLite fixture")
+
+def rows(db):
+    authority = db.execute("SELECT * FROM marmot_account").fetchall()
+    records = db.execute("SELECT * FROM marmot_granular ORDER BY generation, family, name").fetchall()
+    return authority, records
+
+with closing(sqlite3.connect(path)) as db:
+    before = rows(db)
+    assert len(before[0]) == 1 and before[1]
+    page_count = db.execute("PRAGMA page_count").fetchone()[0]
+    page_size = db.execute("PRAGMA page_size").fetchone()[0]
+    unused = db.execute("PRAGMA freelist_count").fetchone()[0]
+    assert db.execute(f"PRAGMA max_page_count = {page_count}").fetchone()[0] == page_count
+    overflow = (unused + 4) * page_size
+    assert 0 < overflow <= 1024 * 1024
+    db.execute("BEGIN IMMEDIATE")
+    assert db.execute("UPDATE marmot_account SET revision = revision + 1").rowcount == 1
+    try:
+        db.execute(
+            "INSERT INTO marmot_granular (generation, family, name, revision, sealed)"
+            " VALUES (1, 'history_fact', 'native-quota-fixture', 1, zeroblob(?))",
+            (overflow,),
+        )
+    except sqlite3.OperationalError as error:
+        code = getattr(error, "sqlite_errorcode", None)
+        if code is None:
+            # Python <3.11 exposes only the SQLite exception message.
+            assert str(error) == "database or disk is full", error
+        else:
+            assert code == sqlite3.SQLITE_FULL, error
+    else:
+        raise AssertionError("native SQLite accepted a write beyond its fixed page quota")
+    if db.in_transaction:
+        db.rollback()
+
+with closing(sqlite3.connect(path)) as reopened:
+    assert rows(reopened) == before
+print(f"phase2b-native-quota sqlite={sqlite3.sqlite_version} pages={page_count} pageBytes={page_size} reusablePages={unused} rejectedBytes={overflow}")
+"#;
+    let status = Command::new("python3").args(["-c", script]).arg(&copy.0).status().unwrap();
+    assert!(status.success(), "native quota fixture did not establish the previous authority");
 }
 
 fn promote_adaptive_history(project: &str, budget: Option<u64>) -> Value {
