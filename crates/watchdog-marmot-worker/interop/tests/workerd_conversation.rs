@@ -4141,6 +4141,11 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     let group = post(json!({"op":"create_group","operationId":"welcome","relays":[relay],
         "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"2d".repeat(32)}]}));
     let prepare = |id: &str| post(json!({"op":"send","operationId":id,"groupIdHex":group["groupIdHex"],"text":id}));
+    let aged = (0..8).map(|index| {
+        let operation = format!("push-debt-{index}");
+        let prepared = prepare(&operation);
+        (operation, prepared)
+    }).collect::<Vec<_>>();
     let blocked = (0..8).map(|index| {
         let operation = format!("push-pressure-{index}");
         let prepared = prepare(&operation);
@@ -4168,6 +4173,10 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     let settle = |id: &str, prepared: &Value, attempt: &str| json!({"op":"phase2a_receipt","operationId":id,"message":{
         "eventId":prepared["messageEventId"],"role":"message","attemptId":attempt,"relay":relay,"outcome":"relay_accepted"
     }});
+    for (operation, prepared) in &aged {
+        let settled = post(settle(operation, prepared, "message-before-aging"));
+        assert_eq!(settled["phase"], "relay_accepted");
+    }
     let server_key = peer.public_key_hex();
     let token = push::encrypt_token(Platform::Fcm, b"pressure-token", &server_key).unwrap();
     let blocked = blocked.into_iter().map(|(operation, prepared)| {
@@ -4226,11 +4235,17 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
 
     // Eight terminal push receipts must retain their canonical terminal maps.
     // They fill one bounded scan batch before the next message-only victim.
-    for (operation, trigger) in &blocked {
-        let accepted = post(json!({"op":"phase2a_receipt","operationId":operation,"message":{
-            "eventId":trigger,"role":"push","attemptId":"push-accepted","relay":relay,"outcome":"relay_accepted"
+    for (index, (operation, trigger)) in blocked.iter().enumerate() {
+        let unobservable = post(json!({"op":"phase2a_receipt","operationId":operation,"message":{
+            "eventId":trigger,"role":"push","attemptId":"push-unknown","relay":relay,"outcome":"completion_unknown",
+            "reason":"publication_timeout",
         }}));
-        assert_eq!(accepted["phase"], "relay_accepted");
+        assert_eq!(unobservable["phase"], "unobservable");
+        let (phase, reason) = if index % 2 == 0 { ("relay_accepted", "") } else { ("rejected", "relay_rejected") };
+        let settled = post(json!({"op":"phase2a_receipt","operationId":operation,"message":{
+            "eventId":trigger,"role":"push","attemptId":"push-final","relay":relay,"outcome":phase,"reason":reason,
+        }}));
+        assert_eq!(settled["phase"], phase);
     }
     let mut settle_old = settle("pressure-old", &retiring, "attempt-000000000000000000000000");
     settle_old["message"]["outcome"] = json!("rejected");
@@ -4252,6 +4267,14 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     assert_eq!(interrupted.0, 400, "{interrupted:?}");
     assert!(interrupted.1.contains("crash_injected:before_head"), "{interrupted:?}");
     assert_eq!(capacity()["committedRevision"], previous);
+    let age = aged.iter().map(|(_, row)| row["startedAtMs"].as_u64().unwrap()).max().unwrap() + 900_001;
+    let mixed = post(json!({"op":"phase2a_settle_due","message":{"nowMs":age}}));
+    assert_eq!(mixed["settled"], 0, "{mixed}");
+    let opened = mixed["trace"]["readsByFamily"]["prepared"].as_u64().unwrap();
+    assert!((8..=16).contains(&opened), "{mixed}");
+    assert!(mixed["trace"]["readBytesByFamily"]["prepared"].as_u64().unwrap()
+        + mixed["trace"]["readBytesByFamily"]["receipt"].as_u64().unwrap() <= 4 * 1024 * 1024, "{mixed}");
+    assert_eq!(mixed["trace"]["readsByFamily"].get("attempt_page"), None, "{mixed}");
     let mut resumed = false;
     let mut outcome = Value::Null;
     for _ in 0..8 {
@@ -4304,16 +4327,18 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     assert_eq!(post(json!({"op":"phase2a_settlement_evidence","operationId":"pressure-old"}))["message"],
         retiring["message"]);
     assert_eq!(post(json!({"op":"publication","operationId":"pressure-selected"}))["message"], selected["message"]);
-    for (operation, trigger) in &blocked {
+    for (index, (operation, trigger)) in blocked.iter().enumerate() {
         let active = post(json!({"op":"inspect_operation","operationId":operation}));
-        assert_eq!(active["pushEventId"], *trigger);
+        let (phase, reason) = if index % 2 == 0 { ("relay_accepted", "") } else { ("rejected", "relay_rejected") };
+        assert_eq!(active["pushPhase"], phase);
         assert_eq!(active["evidence"], "retired");
         let archive = |event: &Value| post(json!({"op":"phase2a_history","text":"qualify_runtime_archive","message":{
             "operation":operation,"terminalEvent":event,
         }}));
         let present = archive(trigger);
-        assert_eq!(present["terminalOutcome"], json!(["relay_accepted",""]), "{present}");
-        assert_eq!(present["archive"]["records"][1]["attempt_id"], "push-accepted");
+        assert_eq!(present["terminalOutcome"], json!([phase, reason]), "{present}");
+        assert_eq!(present["archive"]["records"][1]["attempt_id"], "push-unknown");
+        assert_eq!(present["archive"]["records"][2]["attempt_id"], "push-final");
         assert_eq!(archive(&json!("no-trigger-with-this-id"))["terminalOutcome"], Value::Null);
     }
     let integrity = post(json!({"op":"phase2a_history","text":"qualify_terminal_archive","message":{
@@ -4322,6 +4347,12 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     for evidence in ["missing", "stale", "substitution", "orphan", "presenceRestored", "absenceRestored"] {
         assert_eq!(integrity[evidence], true, "{integrity}");
     }
+    for (operation, prepared) in &aged {
+        let unchanged = post(json!({"op":"inspect_operation","operationId":operation}));
+        assert_eq!(unchanged["messageEventId"], prepared["messageEventId"]);
+        assert_ne!(unchanged["evidence"], "retired");
+    }
+    println!("phase2b-mixed-scheduler-bound {}", mixed["trace"]);
     println!("phase2b-pressure-archive {}", outcome["trace"]);
     stop_child(&mut server);
     std::mem::forget(guard);

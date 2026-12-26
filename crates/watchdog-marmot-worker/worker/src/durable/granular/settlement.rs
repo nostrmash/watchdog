@@ -257,8 +257,10 @@ pub(super) fn retire_under_pressure(
     Ok(())
 }
 
-/// Read the authenticated fixed-size directory and at most eight candidate
-/// publications. Save the next slot with the same CAS as any retirement.
+/// Aged settlement and pressure each open at most eight candidates and 2 MiB
+/// of candidate ciphertext. Pressure runs only if no aged operation settles,
+/// so a combined invocation opens at most 16 candidates and retires up to two.
+/// Each cursor and retirement advances in the same authority transaction.
 pub(in crate::durable) fn settle_due(
     sql: &AccountSql,
     key: [u8; 32],
