@@ -68,7 +68,7 @@ case "$mode" in
     MARMOT_INTEROP_OVERSIZED_LEGACY_RECEIPT=1 qualify long_lived_attempts_settle_without_a_single_receipt_blob
     qualify persistence_activation_is_fenced_and_default_disabled
     qualify alternate_admission_routes_cannot_bypass_settlement_reserve
-    MARMOT_INTEROP_GRANULAR=1 MARMOT_INTEROP_ADAPTIVE=1 qualify autonomous_delivery_discovers_tokens_and_publishes_the_trigger
+    MARMOT_INTEROP_GRANULAR=1 MARMOT_INTEROP_ADAPTIVE=1 MARMOT_INTEROP_OUTCOME_AUTONOMOUS=1 qualify autonomous_delivery_discovers_tokens_and_publishes_the_trigger
     ;;
   scale)
     MARMOT_INTEROP_HISTORY_FACTS=100000 qualify adaptive_history_scales_and_fails_closed_in_workerd

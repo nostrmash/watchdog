@@ -902,7 +902,8 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
     }
 
     let adaptive = std::env::var_os("MARMOT_INTEROP_ADAPTIVE").is_some();
-    let indexed_receipts = adaptive && std::env::var_os("MARMOT_INTEROP_INDEXED_AUTONOMOUS").is_some();
+    let outcome_receipts = adaptive && std::env::var_os("MARMOT_INTEROP_OUTCOME_AUTONOMOUS").is_some();
+    let indexed_receipts = outcome_receipts || adaptive && std::env::var_os("MARMOT_INTEROP_INDEXED_AUTONOMOUS").is_some();
     if adaptive {
         let history = |step: &str| json!({"op":"phase2a_history", "text":step});
         let history_status = |value: &Value| post_raw(
@@ -939,12 +940,16 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
         assert_eq!(failure.0, 400, "{failure:?}");
         assert_eq!(post_to(sender, json!({"op":"status"}))["revision"], before["revision"]);
         let converted = post_to(sender, json!({"op":"phase2a_history","text":"promote","message":{
-            "segmentedAttempts":indexed_receipts,"indexedAttempts":indexed_receipts}}));
+            "segmentedAttempts":indexed_receipts,"indexedAttempts":indexed_receipts,"indexedOutcomes":outcome_receipts}}));
         assert_eq!(converted["active"], true);
         assert_eq!(converted["history"]["facts"], stage["history"]["facts"]);
         let active = post_to(sender, json!({"op":"status"}));
         if indexed_receipts {
-            assert_eq!(post_to(sender,json!({"op":"readiness"}))["storageFormat"], "granular_publications_v4_indexed_attempts");
+            assert_eq!(post_to(sender,json!({"op":"readiness"}))["storageFormat"], if outcome_receipts {
+                "granular_publications_v5_outcomes"
+            } else {
+                "granular_publications_v4_indexed_attempts"
+            });
         }
         for fault in ["after_index_insert", "before_head", "lose_history_cas", "sqlite_full"] {
             let failure = history_status(&json!({
