@@ -3961,6 +3961,11 @@ else:
         assert_eq!(inspected["admission"], "admitted");
         assert_eq!(inspected["conversationId"], group);
         assert_eq!(inspected["messageEventId"], prepared["messageEventId"]);
+        let maintained = post_to(project, json!({"op":"maintain","publish":true,"relays":[reconciliation_relay.url]}));
+        assert_eq!(maintained["operationId"], "key-package");
+        assert_eq!(maintained["messagePhase"], "relay_accepted");
+        assert_eq!(query_relay(&worker_dir, &reconciliation_relay.url, &json!({"kinds":[30443]})),
+            vec![maintained["event"].clone()]);
         stop_child(&mut reconciliation_relay.child);
         std::mem::forget(relay_guard);
 

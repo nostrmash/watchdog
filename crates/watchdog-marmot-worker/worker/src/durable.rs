@@ -798,12 +798,14 @@ async fn execute(
             }
         }
     }
-    if matches!(command.op.as_str(), "send" | "deliver") && command.sender_secret_hex.is_none() {
+    if matches!(command.op.as_str(), "send" | "deliver" | "key_package" | "maintain")
+        && command.sender_secret_hex.is_none()
+    {
         if let Some(row) = &loaded {
             if let Some(scope) = granular::ScopedAccount::open(sql, storage_key, project, row)
                 .map_err(GateFailure::at(Stage::OpenAccount))? {
-                if scope.supports_scoped_delivery() {
-                    return scope.deliver(&command, allow_loopback).await;
+                if scope.supports_scoped_publications() {
+                    return scope.prepare_publication(&command, allow_loopback).await;
                 }
             }
         }

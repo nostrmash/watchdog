@@ -286,51 +286,55 @@ impl<'a> ScopedAccount<'a> {
         }))
     }
 
-    pub(in crate::durable) fn supports_scoped_delivery(&self) -> bool {
+    pub(in crate::durable) fn supports_scoped_publications(&self) -> bool {
         self.head.indexed_outcomes
     }
 
-    /// The canonical chat path checks existing IDs against the exact
-    /// preparation and receipt. Creating a chat only needs protocol state and
-    /// authenticated absence of the requested identity. Neither path uses a
-    /// selected or unrelated attempt array to authorize publication.
-    pub(in crate::durable) async fn deliver(
+    /// The canonical chat and KeyPackage commands check existing identities
+    /// against their preparation and receipt. Creating a publication uses
+    /// protocol state and authenticated absence. Neither decision uses the
+    /// selected or unrelated historical attempt arrays.
+    pub(in crate::durable) async fn prepare_publication(
         mut self, command: &Command, allow_loopback: bool,
     ) -> std::result::Result<Gate, GateFailure> {
-        let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref())
-            .ok_or("operationId is required")?;
-        let (active, retired) = find_operation(
-            &mut self.store, self.row, &self.head, self.project, &self.key, operation,
-        ).map_err(GateFailure::at(Stage::VerifyHistory))?;
-        let existing = active.as_ref().map(|(slot, page)| -> Result<_> {
-            let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
-            let prepared: Map<String, Value> = self.store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
-            let mut receipt: Receipt = self.store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
-            if let Some(tree) = &receipt.attempts {
-                if !tree.is_indexed() || receipt.fields.insert("publications".into(), json!([])).is_some() {
-                    return Err(corrupt());
-                }
+        let key_package = matches!(command.op.as_str(), "key_package" | "maintain");
+        let ids = if key_package {
+            vec![KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY]
+        } else {
+            vec![command.operation_id.as_deref().or(command.operation_id_camel.as_deref())
+                .ok_or("operationId is required")?]
+        };
+        let mut existing = Vec::new();
+        let mut history = Vec::new();
+        for operation in &ids {
+            let (active, retired) = find_operation(
+                &mut self.store, self.row, &self.head, self.project, &self.key, operation,
+            ).map_err(GateFailure::at(Stage::VerifyHistory))?;
+            if let Some((slot, page)) = active {
+                let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
+                let publication = self.preparation_and_receipt(entry, operation)
+                    .map_err(GateFailure::at(Stage::OpenAccount))?;
+                existing.push(publication);
             }
-            let publication = join(&prepared, &receipt)?;
-            if publication.alert_id != operation {
-                return Err(corrupt());
-            }
-            Ok(publication)
-        }).transpose().map_err(GateFailure::at(Stage::OpenAccount))?;
-        let new = existing.is_none() && retired.is_none();
-        let session = self.store.open_protocol(self.row, &self.head, &self.key, self.project,
-            existing.into_iter().collect(),
-        ).map_err(GateFailure::at(Stage::OpenAccount))?;
+            history.push((*operation, retired));
+        }
+        let empty = existing.is_empty();
+        let session = self.store.open_protocol(self.row, &self.head, &self.key, self.project, existing)
+            .map_err(GateFailure::at(Stage::OpenAccount))?;
         verify_configured_identity(&session, command).map_err(GateFailure::at(Stage::AuthorizeConversation))?;
-        session.storage().consult_history(operation, retired).map_err(|error| error.to_string())?;
+        for (operation, retired) in history {
+            session.storage().consult_history(operation, retired).map_err(|error| error.to_string())?;
+        }
         let response = dispatch(&session, self.project, allow_loopback, command).await?;
         if command.fault.as_deref() == Some("before_store") {
             return Err("crash_injected:before_store".into());
         }
-        if new {
+        if empty && response["retired"] != true {
             let mut journal = session.storage().publications().map_err(|error| error.to_string())?;
-            let publication = journal.pop().filter(|row| row.alert_id == operation
-                && row.operation_kind == "chat" && row.publications.is_empty()).ok_or_else(corrupt)?;
+            let kind = if key_package { "key_package" } else { "chat" };
+            let publication = journal.pop().filter(|row| ids.contains(&row.alert_id.as_str())
+                && response["operationId"] == row.alert_id
+                && row.operation_kind == kind && row.publications.is_empty()).ok_or_else(corrupt)?;
             if !journal.is_empty() {
                 return Err(corrupt().into());
             }
@@ -341,6 +345,21 @@ impl<'a> ScopedAccount<'a> {
             return Ok(Gate { response: json!({"ok":false}), publish: None, pull: None, hide: true, follow_push: false });
         }
         publication_gate(&session, command, response, allow_loopback)
+    }
+
+    fn preparation_and_receipt(&mut self, entry: &Entry, operation: &str) -> Result<PreparedPublication> {
+        let prepared = self.store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+        let mut receipt: Receipt = self.store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+        if let Some(tree) = &receipt.attempts {
+            if !tree.is_indexed() || receipt.fields.insert("publications".into(), json!([])).is_some() {
+                return Err(corrupt());
+            }
+        }
+        let publication = join(&prepared, &receipt)?;
+        if publication.alert_id != operation {
+            return Err(corrupt());
+        }
+        Ok(publication)
     }
 
     pub(in crate::durable) fn protocol(&mut self) -> Result<Session> {
@@ -662,6 +681,7 @@ impl<'a> ScopedAccount<'a> {
             if fault == Some("before_index_insert") {
                 return Err("crash_injected:before_index_insert".into());
             }
+            let mut new_elective = false;
             match change {
                 Some(PublicationChange::Receipt(edit)) => {
                     let protected = edit.entry.key.clone();
@@ -680,16 +700,17 @@ impl<'a> ScopedAccount<'a> {
                         next, &identity, 1, fault,
                     )?;
                     let directory = self.store.directory(&self.head)?;
-                    if directory.slots.contains_key(&identity) || directory.order.len() >= ACTIVE {
-                        return Err(ELECTIVE_CAPACITY.into());
+                    if directory.slots.contains_key(&identity) {
+                        return Err(corrupt());
+                    }
+                    if directory.order.len() >= ACTIVE {
+                        return Err("storage capacity exhausted".into());
                     }
                     let mut assigned: Vec<_> = directory.order.iter().map(|key| (key.clone(), None)).collect();
                     self.head.unresolved += usize::from(!publication.settled());
                     self.head.retirable += usize::from(retirable(&publication));
                     assigned.push((identity, Some(publication)));
-                    if !self.store.write_journal_by_key(&mut self.head, next, assigned, Some(directory))? {
-                        return Err(corrupt());
-                    }
+                    new_elective = self.store.write_journal_by_key(&mut self.head, next, assigned, Some(directory))?;
                     if fault == Some("after_index_insert") {
                         return Err("crash_injected:after_index_insert".into());
                     }
@@ -716,7 +737,7 @@ impl<'a> ScopedAccount<'a> {
                 return Err("revision_conflict".into());
             }
             self.store.set_head(self.row, next, &floors, &self.head)?;
-            if let Some(budget) = self.head.admission_budget.filter(|_| admission) {
+            if let Some(budget) = self.head.admission_budget.filter(|_| new_elective) {
                 let (used, reserve) = resources(sql, &self.head)?;
                 if used.saturating_add(reserve) > budget {
                     return Err(ELECTIVE_CAPACITY.into());
