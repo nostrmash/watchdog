@@ -1373,5 +1373,129 @@
       "Retired indexed push events kept exact terminal phase and reason, with authenticated absence for a different event.",
       "Missing, stale, substituted and orphaned terminal outcome evidence failed closed."
     ]
+  },
+  "scopedWelcomeAndSelfUpdate": {
+    "revision": "c4e4ca8ccccd970ab79252bcfcba889b24897612",
+    "environment": "Optimized WASM in isolated local Wrangler/workerd, dedicated SQLite and loopback relay",
+    "optimizedWasmBytes": 12347097,
+    "tests": [
+      {
+        "name": "alternate_admission_routes_cannot_bypass_settlement_reserve",
+        "executed": 1,
+        "passed": 1
+      },
+      {
+        "name": "journal_pressure_transfers_attempt_archive_without_hydrating_it",
+        "executed": 1,
+        "passed": 1
+      },
+      {
+        "name": "indexed_chat_attempts_append_and_settle_without_a_history_scan",
+        "executed": 1,
+        "passed": 1
+      },
+      {
+        "name": "granular_publications_migrate_and_commit_canonical_receipts",
+        "executed": 1,
+        "passed": 1
+      }
+    ],
+    "recoveryDeadline": {
+      "revision": "cd6003ed3681c1ec4714f3fb4a5051f7a2588c30",
+      "name": "readiness::tests::cached_recovery_readiness_obeys_its_deadline",
+      "executed": 1,
+      "passed": 1
+    },
+    "metrics": {
+      "phase2b-mixed-scheduler-bound": {
+        "authorityBytes": 3023,
+        "payloadRead": 284575,
+        "payloadWritten": 94351,
+        "pointAbsenceChecks": 6,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 32,
+          "directory": 34934,
+          "head": 2984,
+          "history_node": 990,
+          "page": 101216,
+          "prepared": 132040,
+          "readiness": 1463,
+          "receipt": 10916
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history_node": 4,
+          "page": 32,
+          "prepared": 10,
+          "readiness": 1,
+          "receipt": 10
+        },
+        "recordReads": 61,
+        "recordsWritten": 11,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "directory": 1,
+          "head": 1,
+          "history_fact": 2,
+          "history_node": 2,
+          "page": 1,
+          "retired_prepared": 2,
+          "retired_receipt": 2
+        }
+      },
+      "phase2b-pressure-archive": {
+        "authorityBytes": 2988,
+        "payloadRead": 139960,
+        "payloadWritten": 28844,
+        "pointAbsenceChecks": 3,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 32,
+          "directory": 32744,
+          "head": 3005,
+          "history_node": 2460,
+          "page": 95072,
+          "prepared": 4119,
+          "readiness": 1463,
+          "receipt": 1065
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history_node": 2,
+          "page": 32,
+          "prepared": 1,
+          "readiness": 1,
+          "receipt": 1
+        },
+        "recordReads": 41,
+        "recordsWritten": 7,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "directory": 1,
+          "head": 1,
+          "history_fact": 1,
+          "history_node": 1,
+          "page": 1,
+          "retired_prepared": 1,
+          "retired_receipt": 1
+        }
+      }
+    },
+    "limitations": [
+      "The scheduler measures two phases with an aggregate 16-candidate and 4 MiB sealed preparation and receipt bound, plus directory, index and history work.",
+      "Workerd tests use selected fault injection and local process restarts. They do not measure hosted Durable Object CPU or memory.",
+      "The mixed push archive fixture covers accepted and rejected operations, with one trigger per operation."
+    ]
   }
 }
