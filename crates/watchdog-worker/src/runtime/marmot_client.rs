@@ -19,6 +19,28 @@ pub(super) async fn post_marmot(
     body: String,
     timeout_ms: u64,
 ) -> MarmotCall {
+    post_marmot_request(namespace, token, url, body, timeout_ms, None).await
+}
+
+pub(super) async fn post_marmot_activation(
+    namespace: &ObjectNamespace,
+    token: &str,
+    url: &str,
+    body: String,
+    timeout_ms: u64,
+    approval: &str,
+) -> MarmotCall {
+    post_marmot_request(namespace, token, url, body, timeout_ms, Some(approval)).await
+}
+
+async fn post_marmot_request(
+    namespace: &ObjectNamespace,
+    token: &str,
+    url: &str,
+    body: String,
+    timeout_ms: u64,
+    approval: Option<&str>,
+) -> MarmotCall {
     let project = url
         .split("sender=")
         .nth(1)
@@ -37,6 +59,11 @@ pub(super) async fn post_marmot(
         .set("authorization", &format!("Bearer {token}"))
         .is_err()
         || headers.set("content-type", "application/json").is_err()
+        || approval.is_some_and(|value| {
+            headers
+                .set("x-watchdog-persistence-authorization", value)
+                .is_err()
+        })
     {
         return MarmotCall::Request;
     }

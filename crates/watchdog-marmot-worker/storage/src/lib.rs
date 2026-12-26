@@ -54,7 +54,7 @@ use state::{
 
 pub use state::{
     HistoryManifest,
-    AccountBinding, ConversationMigration, MembershipIntent, ObservedLeaf, OperationTombstone, PreparedPublication, PublicationRecord,
+    AccountBinding, ConversationMigration, MembershipIntent, ObservedLeaf, OperationTombstone, PreparedPublication, PublicationRecord, is_terminal_push_target,
     RosterTransition, ServerRelays, StoredWake, SyncCursor,
 };
 
@@ -112,6 +112,28 @@ pub struct PublicationDebt {
     pub welcome_operation_bytes: usize,
 }
 
+/// Application journal after a scoped commit. Only edited publications carry
+/// bodies. Ordered identities describe the authoritative inventory.
+pub struct PublicationChanges {
+    pub order: Vec<String>,
+    pub edited: HashMap<String, PreparedPublication>,
+    pub unresolved: usize,
+    pub retirable: usize,
+}
+
+impl PublicationChanges {
+    pub fn all(rows: Vec<PreparedPublication>) -> Self {
+        let unresolved = rows.iter().filter(|row| !row.settled()).count();
+        let retirable = rows.iter().filter(|row| row.operation_kind != "welcome" && row.settled()).count();
+        Self {
+            order: rows.iter().map(|row| row.alert_id.clone()).collect(),
+            edited: rows.into_iter().map(|row| (row.alert_id.clone(), row)).collect(),
+            unresolved,
+            retirable,
+        }
+    }
+}
+
 #[derive(Default)]
 struct ByteCount(usize);
 
@@ -160,6 +182,14 @@ impl MemoryMdkStorage {
     }
 
     pub fn to_document(&self) -> Result<Document, PersistError> {
+        self.document(true)
+    }
+
+    pub fn to_protocol_document(&self) -> Result<Document, PersistError> {
+        self.document(false)
+    }
+
+    fn document(&self, include_journal: bool) -> Result<Document, PersistError> {
         let bag = self.lock().map_err(|_| PersistError::Busy)?;
         if !bag.frames.is_empty() {
             return Err(PersistError::Busy);
@@ -167,7 +197,7 @@ impl MemoryMdkStorage {
         let mls = export_mls(&self.shared.mls).map_err(|_| PersistError::Capacity)?;
         Ok(Document {
             format: persist::FORMAT_VERSION,
-            state: bag.state.save(&mls)?,
+            state: bag.state.save(&mls, include_journal)?,
         })
     }
 
@@ -362,6 +392,9 @@ impl MemoryMdkStorage {
                 publication.recipient_hex = state.binding.recipient_hex.clone();
             }
             let protected = publication.alert_id.clone();
+            if let Some(edited) = &mut state.edited_publications {
+                edited.insert(protected.clone());
+            }
             upsert_alert(&mut state.journal, publication);
             trim_journal(state, &protected)?;
             Ok(())
@@ -496,15 +529,30 @@ impl MemoryMdkStorage {
         })
     }
 
+    /// Import the transport's current in-flight operations into this session.
+    /// The caller holds the account gate for the lifetime of the mutation.
+    pub fn protect_in_flight_publications(
+        &self, operations: impl IntoIterator<Item = String>,
+    ) -> StorageResult<()> {
+        self.mutate(|state| {
+            state.in_flight_publications = operations.into_iter().collect();
+            Ok(())
+        })
+    }
+
     pub fn expire_overdue_pushes(&self, now: u64, max_age_ms: u64) -> StorageResult<()> {
         self.mutate(|state| {
             for row in &mut state.journal {
                 if row.operation_kind == "chat"
                     && row.message_phase == "relay_accepted"
                     && now.saturating_sub(row.started_at_ms) >= max_age_ms
+                    && !state.in_flight_publications.contains(&row.alert_id)
                     && !row.settled()
                 {
                     row.expire_push(now);
+                    if let Some(edited) = &mut state.edited_publications {
+                        edited.insert(row.alert_id.clone());
+                    }
                 }
             }
             Ok(())
@@ -516,6 +564,9 @@ impl MemoryMdkStorage {
             let row = state.journal.iter_mut().find(|row| row.alert_id == operation_id)
                 .ok_or_else(|| StorageError::Backend("operation is missing".into()))?;
             row.expire_push(now);
+            if let Some(edited) = &mut state.edited_publications {
+                edited.insert(row.alert_id.clone());
+            }
             Ok(())
         })
     }
@@ -533,6 +584,51 @@ impl MemoryMdkStorage {
 
     pub fn take_pending_tombstones(&self) -> StorageResult<Vec<OperationTombstone>> {
         self.mutate(|state| Ok(std::mem::take(&mut state.pending_tombstones)))
+    }
+
+    pub fn capture_retired_attempts(&self) -> StorageResult<()> {
+        self.mutate(|state| {
+            state.pending_attempt_archives.get_or_insert_with(HashMap::new);
+            Ok(())
+        })
+    }
+
+    pub fn track_publication_changes(&self) -> StorageResult<()> {
+        self.mutate(|state| {
+            state.edited_publications.get_or_insert_with(Default::default);
+            Ok(())
+        })
+    }
+
+    pub fn publication_changes(&self) -> StorageResult<Option<PublicationChanges>> {
+        let bag = self.lock()?;
+        let state = &bag.state;
+        Ok(state.edited_publications.as_ref().map(|edited| {
+            let mut changes = PublicationChanges {
+                order: Vec::with_capacity(state.journal.len()),
+                edited: HashMap::new(),
+                unresolved: 0,
+                retirable: 0,
+            };
+            for row in &state.journal {
+                changes.order.push(row.alert_id.clone());
+                if edited.contains(&row.alert_id) {
+                    changes.edited.insert(row.alert_id.clone(), row.clone());
+                }
+                if !row.settled() {
+                    changes.unresolved += 1;
+                } else if row.operation_kind != "welcome" {
+                    changes.retirable += 1;
+                }
+            }
+            changes
+        }))
+    }
+
+    pub fn take_retired_attempts(&self) -> StorageResult<HashMap<String, Vec<PublicationRecord>>> {
+        self.mutate(|state| {
+            Ok(state.pending_attempt_archives.as_mut().map(std::mem::take).unwrap_or_default())
+        })
     }
 
     pub fn tombstone_status(&self) -> StorageResult<(u64, Option<u64>)> {
@@ -2168,11 +2264,15 @@ fn trim_journal(state: &mut state::State, protected: &str) -> StorageResult<()> 
     while state.journal.len() > state::MAX_JOURNAL && index < state.journal.len() {
         let row = &state.journal[index];
         if row.alert_id != protected
+            && !state.in_flight_publications.contains(&row.alert_id)
             && !matches!(row.operation_kind.as_str(), "welcome" | "key_package")
             && row.settled()
         {
             let row = state.journal.remove(index);
             remember_tombstone(state, &row);
+            if let Some(archives) = &mut state.pending_attempt_archives {
+                archives.insert(row.alert_id, row.publications);
+            }
         } else {
             index += 1;
         }
@@ -2249,8 +2349,8 @@ fn tombstone_mac(stone: &OperationTombstone, storage_key: &[u8; 32]) -> StorageR
     Ok(mac)
 }
 
-fn remember_tombstone(state: &mut state::State, row: &PreparedPublication) {
-    let tombstone = OperationTombstone {
+pub fn publication_tombstone(row: &PreparedPublication, project_id: &str) -> OperationTombstone {
+    OperationTombstone {
         alert_id: row.alert_id.clone(),
         operation_kind: row.operation_kind.clone(),
         payload_sha256: row.payload_sha256,
@@ -2269,7 +2369,7 @@ fn remember_tombstone(state: &mut state::State, row: &PreparedPublication) {
         push_publication_attempts: row.push_publication_attempts,
         unobservable_attempts: row.unobservable_attempts,
         push_attempts: row.push_attempts,
-        project_id: state.binding.project_id.clone(),
+        project_id: project_id.to_owned(),
         account_hex: String::new(),
         bound_revision: 0,
         bound_writer: String::new(),
@@ -2277,7 +2377,11 @@ fn remember_tombstone(state: &mut state::State, row: &PreparedPublication) {
         version: 0,
         recipient_hex: row.recipient_hex.clone(),
         terminal_pushes: row.terminal_push_records().unwrap_or_default(),
-    };
+    }
+}
+
+fn remember_tombstone(state: &mut state::State, row: &PreparedPublication) {
+    let tombstone = publication_tombstone(row, &state.binding.project_id);
     if state.tombstones_indexed {
         if let Some(existing) = state
             .pending_tombstones
@@ -2456,7 +2560,7 @@ mod tests {
         }
         assert_eq!(live.operation_tombstones.len(), 4_100);
         let exported = live.operation_tombstones.clone();
-        let saved = live.save(&[]).expect("save indexed snapshot");
+        let saved = live.save(&[], true).expect("save indexed snapshot");
         assert!(saved.operation_tombstones.is_empty());
         assert_eq!(saved.tombstone_high_water, 4_100);
         let document = Document {
@@ -2507,6 +2611,26 @@ mod tests {
     }
 
     #[test]
+    fn in_flight_relay_work_survives_generic_journal_pressure() {
+        let storage = MemoryMdkStorage::empty();
+        let original = sample_publication(1);
+        storage.put_publication(original.clone()).unwrap();
+        storage.protect_in_flight_publications([original.alert_id.clone()]).unwrap();
+        for id in 2..=state::MAX_JOURNAL as u32 + 1 {
+            storage.put_publication(wide_publication(id)).unwrap();
+        }
+        let retained = storage.publication(&original.alert_id).unwrap().unwrap();
+        assert_eq!(retained.message, original.message);
+        assert!(storage.tombstone(&original.alert_id).unwrap().is_none());
+        assert!(storage.tombstone("alert-2").unwrap().is_some());
+
+        storage.protect_in_flight_publications([]).unwrap();
+        storage.put_publication(wide_publication(10_000)).unwrap();
+        assert!(storage.publication(&original.alert_id).unwrap().is_none());
+        assert!(storage.tombstone(&original.alert_id).unwrap().is_some());
+    }
+
+    #[test]
     fn retryable_unobservable_push_remains_in_the_journal() {
         let storage = MemoryMdkStorage::empty();
         let mut pending = sample_publication(1);
@@ -2533,6 +2657,55 @@ mod tests {
         assert_eq!(retired.message_phase, "relay_accepted");
         assert_eq!(retired.push_phase, "expired");
 
+    }
+
+    #[test]
+    fn retired_attempt_capture_contains_the_final_ordered_receipts_and_rolls_back() {
+        let storage = MemoryMdkStorage::empty();
+        storage.enable_incremental_history().unwrap();
+        storage.capture_retired_attempts().unwrap();
+        for id in 1..=state::MAX_JOURNAL as u32 {
+            let mut row = wide_publication(id);
+            row.message_phase = "publication_attempted".into();
+            storage.consult_history(&row.alert_id, None).unwrap();
+            storage.put_publication(row).unwrap();
+        }
+        let mut row = storage.publication("alert-1").unwrap().unwrap();
+        let mut attempt = PublicationRecord {
+            attempt_id: "attempt-a".into(), event_id: "event".into(), role: "message".into(),
+            destination: "fixture".into(), phase: "completion_unknown".into(), server: String::new(),
+            reason: "relay_disconnected".into(), started_at_ms: 1, finished_at_ms: 2,
+        };
+        row.publications.push(attempt.clone());
+        storage.put_publication(row.clone()).unwrap();
+        attempt.attempt_id = "attempt-b".into();
+        attempt.phase = "relay_accepted".into();
+        row.publications[0].phase = "rejected".into();
+        row.publications.push(attempt);
+        row.message_phase = "relay_accepted".into();
+        let mut fresh = wide_publication(9_000);
+        fresh.message_phase = "publication_attempted".into();
+        storage.consult_history(&fresh.alert_id, None).unwrap();
+        let retire = |storage: &MemoryMdkStorage| -> StorageResult<()> {
+            storage.put_publication(row.clone())?;
+            storage.put_publication(fresh.clone())
+        };
+        let result: StorageResult<()> = storage.with_transaction(|storage| {
+            retire(storage)?;
+            Err(StorageError::Backend("fixture rollback".into()))
+        });
+        assert!(result.is_err());
+        assert!(storage.take_retired_attempts().unwrap().is_empty());
+        assert!(storage.take_pending_tombstones().unwrap().is_empty());
+        assert_eq!(storage.publication("alert-1").unwrap().unwrap().publications[0].phase, "completion_unknown");
+        storage.with_transaction(retire).unwrap();
+        let archived = storage.take_retired_attempts().unwrap();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived["alert-1"], row.publications);
+        let facts = storage.take_pending_tombstones().unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].alert_id, "alert-1");
+        assert_eq!(facts[0].message_phase, "relay_accepted");
     }
 
     #[test]

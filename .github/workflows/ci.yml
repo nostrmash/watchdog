@@ -696,9 +696,23 @@ jobs:
             -p marmot-worker-interop --test workerd_conversation -- --ignored --test-threads=1 \
             --skip public --skip browser_setup_sends_one_test_alert_through_the_operator_page \
             --skip legacy_key_package_repairs_real_retirement_across_distinct_builds \
-            --skip granular_publications_migrate_and_commit_canonical_receipts --show-output
+            --skip granular_publications_migrate_and_commit_canonical_receipts \
+            --skip adaptive_history_scales_and_fails_closed_in_workerd \
+            --skip bounded_legacy_history_conversion_resumes_in_workerd \
+            --skip long_lived_attempts_settle_without_a_single_receipt_blob \
+            --skip indexed_chat_attempts_append_and_settle_without_a_history_scan \
+            --skip granular_admission_leaves_a_live_slot_for_key_package_maintenance \
+            --skip ambiguous_terminal_d1_delivery_releases_only_safe_do_debt \
+            --skip accepted_canonical_key_package_is_reused_without_reannouncement \
+            --skip outcome_format_preserves_multiple_settlements_under_admission_pressure \
+            --skip indexed_attempt_archive_is_anchored_to_the_retired_fact \
+            --skip journal_pressure_transfers_attempt_archive_without_hydrating_it \
+            --skip persistence_activation_is_fenced_and_default_disabled \
+            --skip alternate_admission_routes_cannot_bypass_settlement_reserve --show-output
 
       - name: Execute the focused granular publication qualification
+        env:
+          MARMOT_INTEROP_INDEXED_WELCOMES: "1"
         run: |
           log="$RUNNER_TEMP/marmot-granular-focus.log"
           cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
@@ -717,6 +731,36 @@ jobs:
           cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
             -p marmot-worker-interop --test workerd_conversation \
             autonomous_delivery_discovers_tokens_and_publishes_the_trigger -- --ignored --exact --test-threads=1
+
+      - name: Qualify adaptive history conversion, settlement pressure and integrity
+        env:
+          MARMOT_INTEROP_GRANULAR: "1"
+          MARMOT_INTEROP_ADAPTIVE: "1"
+        run: |
+          qualify() {
+            log="$RUNNER_TEMP/$1.log"
+            cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
+              -p marmot-worker-interop --test workerd_conversation "$1" \
+              -- --ignored --exact --test-threads=1 > "$log" 2>&1 || { cat "$log"; exit 1; }
+            cat "$log"
+            grep -Fx 'running 1 test' "$log"
+            grep -E '^test result: ok\. 1 passed; 0 failed;' "$log"
+          }
+          qualify adaptive_history_scales_and_fails_closed_in_workerd
+          qualify bounded_legacy_history_conversion_resumes_in_workerd
+          qualify long_lived_attempts_settle_without_a_single_receipt_blob
+          qualify indexed_chat_attempts_append_and_settle_without_a_history_scan
+          qualify outcome_format_preserves_multiple_settlements_under_admission_pressure
+          qualify ambiguous_terminal_d1_delivery_releases_only_safe_do_debt
+          qualify accepted_canonical_key_package_is_reused_without_reannouncement
+          qualify granular_admission_leaves_a_live_slot_for_key_package_maintenance
+          qualify indexed_attempt_archive_is_anchored_to_the_retired_fact
+          qualify journal_pressure_transfers_attempt_archive_without_hydrating_it
+          MARMOT_INTEROP_OVERSIZED_LEGACY_RECEIPT=1 qualify long_lived_attempts_settle_without_a_single_receipt_blob
+          qualify persistence_activation_is_fenced_and_default_disabled
+          qualify alternate_admission_routes_cannot_bypass_settlement_reserve
+          MARMOT_INTEROP_OUTCOME_AUTONOMOUS=1 qualify autonomous_delivery_discovers_tokens_and_publishes_the_trigger
+          MARMOT_INTEROP_PRESSURE=1 qualify granular_publications_migrate_and_commit_canonical_receipts
 
       - name: Install Chrome
         id: chrome

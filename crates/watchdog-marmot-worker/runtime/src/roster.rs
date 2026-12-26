@@ -42,11 +42,11 @@ fn transition_id_ok(id: &str) -> bool {
         })
 }
 
-fn welcome_id(id: &str) -> String {
+pub fn welcome_id(id: &str) -> String {
     format!("roster-welcome:{id}")
 }
 
-pub(super) fn test_id(id: &str) -> String {
+pub fn test_id(id: &str) -> String {
     format!("roster-test:{id}")
 }
 
@@ -189,6 +189,21 @@ impl Session {
         })
     }
 
+    /// Resolve package discovery targets for a new transition. An existing
+    /// preparation can retry without reading the relay directory again.
+    pub fn roster_package_recipients(&self, operation: &str, roster: &[String]) -> Result<Vec<String>, SessionError> {
+        if !transition_id_ok(operation) {
+            return Err(SessionError::Roster("roster_transition_id_invalid"));
+        }
+        let target = watchdog_core::group_auth::canonical_roster(roster).map_err(SessionError::Roster)?;
+        let binding = self.binding()?;
+        if binding.roster_transitions.contains_key(operation) {
+            Ok(Vec::new())
+        } else {
+            Ok(target)
+        }
+    }
+
     /// Opens a new explicit conversation for `roster` and leaves the current
     /// one, including its ciphertext, unchanged.
     pub async fn prepare_roster_transition(
@@ -198,6 +213,22 @@ impl Session {
         roster: &[String],
         packages: Vec<KeyPackage>,
         relays: Vec<String>,
+    ) -> Result<(GroupId, Vec<TransportMessage>), SessionError> {
+        self.prepare_roster_with_presence(operation_id, name, roster, packages, relays, |id| {
+            self.storage.publication(id).map(|row| row.is_some()).map_err(map_storage)
+        }).await
+    }
+
+    /// The caller authenticates publication presence independently of the
+    /// preparation view available to the protocol transaction.
+    pub async fn prepare_roster_with_presence(
+        &self,
+        operation_id: &str,
+        name: &str,
+        roster: &[String],
+        packages: Vec<KeyPackage>,
+        relays: Vec<String>,
+        has_publication: impl Fn(&str) -> Result<bool, SessionError>,
     ) -> Result<(GroupId, Vec<TransportMessage>), SessionError> {
         if !transition_id_ok(operation_id) {
             return Err(SessionError::Roster("roster_transition_id_invalid"));
@@ -216,9 +247,6 @@ impl Session {
         let (_, target) =
             authorize_roster_transition(direct, &self.public_key_hex(), &source, roster)
                 .map_err(SessionError::Roster)?;
-        if packages.len() != target.len() {
-            return Err(SessionError::Roster("recipient_device_absent"));
-        }
         if let Some(existing) = binding.roster_transitions.get(operation_id) {
             if existing.cancelled {
                 return Err(SessionError::Roster("roster_transition_cancelled"));
@@ -243,6 +271,9 @@ impl Session {
         if binding.roster_transitions.values().any(|row| row.pending()) {
             return Err(SessionError::Roster("another_roster_transition_is_pending"));
         }
+        if packages.len() != target.len() {
+            return Err(SessionError::Roster("recipient_device_absent"));
+        }
         let (group, welcomes) = self
             .create_conversation(
                 &welcome_id(operation_id),
@@ -254,13 +285,7 @@ impl Session {
             .await?;
         let mut binding = self.binding()?;
         for intent in &mut binding.membership_intents {
-            if intent.group_id_hex == source_group
-                && self
-                    .storage
-                    .publication(&intent.alert_id)
-                    .map_err(map_storage)?
-                    .is_none()
-            {
+            if intent.group_id_hex == source_group && !has_publication(&intent.alert_id)? {
                 intent.withheld = true;
             }
         }
@@ -287,6 +312,16 @@ impl Session {
     }
 
     pub fn cancel_roster_transition(&self, operation_id: &str) -> Result<(), SessionError> {
+        self.cancel_roster_with_presence(operation_id, |id| {
+            self.storage.publication(id).map(|row| row.is_some()).map_err(map_storage)
+        })
+    }
+
+    pub fn cancel_roster_with_presence(
+        &self,
+        operation_id: &str,
+        has_publication: impl Fn(&str) -> Result<bool, SessionError>,
+    ) -> Result<(), SessionError> {
         let mut binding = self.binding()?;
         let Some(saved) = binding.roster_transitions.get_mut(operation_id) else {
             return Err(SessionError::Roster("roster_transition_absent"));
@@ -296,13 +331,7 @@ impl Session {
         }
         saved.cancelled = true;
         for intent in &mut binding.membership_intents {
-            if intent.withheld
-                && self
-                    .storage
-                    .publication(&intent.alert_id)
-                    .map_err(map_storage)?
-                    .is_none()
-            {
+            if intent.withheld && !has_publication(&intent.alert_id)? {
                 intent.withheld = false;
             }
         }

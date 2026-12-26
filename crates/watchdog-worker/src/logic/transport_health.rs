@@ -23,6 +23,7 @@ const CAPACITY_TYPES: &[&str] = &[
     "sealedSnapshotBytes",
     "plainSnapshotBytes",
     "granularProtocolSealedBytes",
+    "granularAdmissionBytes",
     "granularAuthorityBytes",
     "granularDirectoryBytes",
     "granularPreparedRecordBytes",
@@ -303,6 +304,206 @@ fn capacity_view(authority: &Value, enabled: bool, warning: u64, critical: u64) 
         "integrityScope": authority["storageIntegrityScope"],
         "warningThresholdPercent": warning, "criticalThresholdPercent": critical,
     })
+}
+
+const DAY_MS: i64 = 86_400_000;
+const CAPACITY_RETENTION_DAYS: i64 = 90;
+const CAPACITY_FORECAST_DAYS: usize = 28;
+
+/// Keep one bounded summary per UTC day in the existing health projection.
+fn capacity_trend(authority: &Value, previous: &Value, now: i64) -> (Vec<Value>, Value) {
+    let metric = &authority["storageCapacity"];
+    let format = authority["storageFormat"]
+        .as_str()
+        .unwrap_or("legacy_monolithic");
+    let primary = if format.starts_with("granular_publications") {
+        "granularProtocolSealedBytes"
+    } else {
+        "sealedSnapshotBytes"
+    };
+    let envelope = &metric[primary];
+    let day = now.div_euclid(DAY_MS);
+    let mut days: Vec<_> = previous
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|value| {
+            value["day"]
+                .as_i64()
+                .is_some_and(|date| (day - CAPACITY_RETENTION_DAYS + 1..=day).contains(&date))
+        })
+        .rev()
+        .take(CAPACITY_RETENTION_DAYS as usize)
+        .cloned()
+        .collect();
+    days.reverse();
+    let sampled_ms = metric["sampledAtMs"].as_i64();
+    let fresh = authority["binding"] == "authenticated"
+        && authority["storageIntegrity"] == true
+        && sampled_ms.is_some_and(|sample| {
+            sample.abs_diff(now) <= 180_000 && sample.div_euclid(DAY_MS) == day
+        })
+        && metric["committedRevision"].is_u64()
+        && envelope["used"].is_u64()
+        && envelope["limit"].as_u64().is_some_and(|limit| limit > 0);
+    let history = metric["authenticatedHistory"]["factSealedBytes"]
+        .as_u64()
+        .zip(metric["authenticatedHistory"]["pageSealedBytes"].as_u64())
+        .map(|(facts, pages)| facts.saturating_add(pages));
+    let samples = [
+        ("protocolOrAccount", envelope["used"].as_u64()),
+        (
+            "sqliteDatabaseBytes",
+            metric["sqliteDatabaseBytes"].as_u64(),
+        ),
+        (
+            "preparedBytes",
+            metric["granularPreparedSealedBytes"].as_u64(),
+        ),
+        (
+            "receiptBytes",
+            metric["granularReceiptsSealedBytes"].as_u64(),
+        ),
+        (
+            "publicationLogicalBytes",
+            metric["granularPublicationLogicalBytes"].as_u64(),
+        ),
+        ("historyBytes", history),
+        ("retiredOperations", metric["retiredOperations"].as_u64()),
+        (
+            "admissionBytes",
+            metric["granularAdmissionBytes"]["used"].as_u64(),
+        ),
+        ("reserveBytes", metric["settlementReserveBytes"].as_u64()),
+        ("unresolved", metric["unresolvedJournal"]["used"].as_u64()),
+        (
+            "unresolvedBytes",
+            metric["publicationDebt"]["unresolvedBytes"].as_u64(),
+        ),
+        (
+            "oldestUnresolvedAgeMs",
+            metric["publicationDebt"]["oldestUnresolvedAgeMs"].as_u64(),
+        ),
+        (
+            "welcomeBytes",
+            metric["publicationDebt"]["welcomeOperationBytes"].as_u64(),
+        ),
+        (
+            "migrationStagingBytes",
+            metric["migrationStagingBytes"].as_u64(),
+        ),
+    ];
+    let same_series = |point: &Value| {
+        point["format"] == format
+            && point["generation"] == metric["activeGeneration"]
+            && point["protocolOrAccount"]["limit"] == envelope["limit"]
+            && point["admissionLimit"] == metric["granularAdmissionBytes"]["limit"]
+    };
+    if let Some(sample) = sampled_ms.filter(|_| fresh) {
+        let reading = json!({
+            "day":day,"format":format,"generation":metric["activeGeneration"],
+            "revision":metric["committedRevision"],"protocolOrAccount":envelope,
+            "admissionLimit":metric["granularAdmissionBytes"]["limit"],
+            "firstRevision":metric["committedRevision"],"firstSampledAtMs":sample,
+            "observations":0,"series":{},
+        });
+        if days.last().is_some_and(|last| last["day"] == day) {
+            let last = days.last_mut().expect("daily sample");
+            if !same_series(last) {
+                *last = reading;
+            }
+        } else {
+            days.push(reading);
+        }
+        let last = days.last_mut().expect("daily sample");
+        if last["lastSampledAtMs"]
+            .as_i64()
+            .is_none_or(|prior| sample > prior)
+            && last["revision"].as_u64() <= metric["committedRevision"].as_u64()
+        {
+            for (name, value) in samples {
+                if let Some(value) = value {
+                    let range = &mut last["series"][name];
+                    let first = range[0].as_u64().unwrap_or(value);
+                    let low = range[2].as_u64().unwrap_or(value).min(value);
+                    let high = range[3].as_u64().unwrap_or(value).max(value);
+                    *range = json!([first, value, low, high]);
+                }
+            }
+            last["lastSampledAtMs"] = json!(sample);
+            last["revision"] = metric["committedRevision"].clone();
+            last["protocolOrAccount"] = envelope.clone();
+            last["observations"] =
+                json!(last["observations"].as_u64().unwrap_or(0).saturating_add(1));
+        }
+    }
+
+    let comparable: Vec<_> = if fresh {
+        days.iter()
+            .rev()
+            .enumerate()
+            .take_while(|(offset, point)| {
+                point["day"] == day - *offset as i64 && same_series(point)
+            })
+            .map(|(_, point)| point)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut growth = Map::new();
+    for (name, current) in samples {
+        if matches!(
+            name,
+            "unresolved" | "retiredOperations" | "oldestUnresolvedAgeMs"
+        ) {
+            continue;
+        }
+        let values: Vec<_> = comparable
+            .iter()
+            .map(|point| {
+                point["series"][name][1].as_u64().or_else(|| {
+                    (name == "protocolOrAccount")
+                        .then(|| point["protocolOrAccount"]["used"].as_u64())
+                        .flatten()
+                })
+            })
+            .map_while(|value| value)
+            .collect();
+        if let (Some(current), Some(bytes_per_day)) = (current, capacity_daily_slope(&values)) {
+            let limit = match name {
+                "protocolOrAccount" => envelope["limit"].as_u64(),
+                "admissionBytes" => metric["granularAdmissionBytes"]["limit"].as_u64(),
+                _ => None,
+            };
+            growth.insert(name.into(), json!({
+                "metric": if name == "protocolOrAccount" { primary } else { name },
+                "bytesPerDay":bytes_per_day,"comparableDays":values.len(),
+                "estimatedDaysToLimit":limit.map(|limit| limit.saturating_sub(current) as f64 / bytes_per_day),
+                "method":"seven_day_endpoint_medians",
+            }));
+        }
+    }
+    let summary = json!({
+        "observationDays":days.len(),"consecutiveComparableDays":comparable.len(),
+        "fresh":fresh,"latestDay":days.last().map(|last| &last["day"]),
+        "latestDailySummary":days.last(), "forecast":growth.get("protocolOrAccount"), "growth":growth,
+    });
+    (days, summary)
+}
+
+fn capacity_daily_slope(samples: &[u64]) -> Option<f64> {
+    if samples.len() < CAPACITY_FORECAST_DAYS {
+        return None;
+    }
+    let median = |slice: &[u64]| {
+        let mut values = slice.to_vec();
+        values.sort_unstable();
+        values[3]
+    };
+    let latest = median(&samples[..7]);
+    let earliest = median(&samples[samples.len() - 7..]);
+    let growth = latest.checked_sub(earliest)?;
+    (growth > 0).then(|| growth as f64 / (samples.len() - 7) as f64)
 }
 
 /// The identity and readiness the authenticated Marmot authority actually
@@ -627,7 +828,10 @@ pub(crate) fn assess(
         );
         episodes.insert(key.to_owned(), json!(episode));
     }
+    let (daily, trend) = capacity_trend(authority, &previous["capacityDaily"], now);
+    capacity["trend"] = trend;
     let payload = json!({
+        "capacityDaily": daily,
         "view": {"projectId": project.id, "observedAt": now, "transports": channels, "capacity": capacity},
         "episodes": episodes,
     });

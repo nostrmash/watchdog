@@ -5,6 +5,9 @@
 
 mod cas;
 
+#[cfg(any(test, target_arch = "wasm32"))]
+mod readiness;
+
 #[cfg(target_arch = "wasm32")]
 mod durable;
 #[cfg(target_arch = "wasm32")]

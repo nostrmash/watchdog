@@ -88,6 +88,12 @@ pub(crate) struct State {
     pub history_consulted: Vec<String>,
     /// Tombstones created in this process and not yet committed.
     pub pending_tombstones: Vec<OperationTombstone>,
+    /// Ephemeral attempt evidence handed to the indexed writer on retirement.
+    /// Keeping this in State makes it follow savepoint rollback with the fact.
+    pub pending_attempt_archives: Option<HashMap<String, Vec<PublicationRecord>>>,
+    pub edited_publications: Option<std::collections::BTreeSet<String>>,
+    /// Current isolate relay work. This set is never included in SavedState.
+    pub in_flight_publications: std::collections::BTreeSet<String>,
     pub observed_leaves: Vec<ObservedLeaf>,
     pub sync_cursors: Vec<SyncCursor>,
     pub wakes: Vec<StoredWake>,
@@ -169,6 +175,9 @@ impl State {
             tombstones_indexed: false,
             history_consulted: Vec::new(),
             pending_tombstones: Vec::new(),
+            pending_attempt_archives: None,
+            edited_publications: None,
+            in_flight_publications: Default::default(),
             observed_leaves: Vec::new(),
             sync_cursors: Vec::new(),
             wakes: Vec::new(),
@@ -444,7 +453,7 @@ impl State {
         Ok(())
     }
 
-    pub(crate) fn save(&self, mls: &[(Vec<u8>, Vec<u8>)]) -> Result<SavedState, PersistError> {
+    pub(crate) fn save(&self, mls: &[(Vec<u8>, Vec<u8>)], include_journal: bool) -> Result<SavedState, PersistError> {
         if mls.len() > MAX_MLS_ENTRIES {
             return Err(PersistError::Capacity);
         }
@@ -560,7 +569,7 @@ impl State {
             transport_fanouts: self.transport_fanouts.clone(),
             periodic: self.periodic,
             mls: encode_pairs(mls),
-            journal: self.journal.clone(),
+            journal: if include_journal { self.journal.clone() } else { Vec::new() },
             operation_tombstones: if self.tombstones_indexed {
                 Vec::new()
             } else {
@@ -1220,20 +1229,15 @@ pub struct PreparedPublication {
 }
 
 impl PreparedPublication {
-    pub(crate) fn expire_push(&mut self, now: u64) {
-        for attempt in self
-            .publications
-            .iter_mut()
-            .filter(|item| item.role == "push")
-        {
-            if !matches!(
-                attempt.phase.as_str(),
-                "relay_accepted" | "rejected" | "retired"
-            ) {
-                attempt.phase = "expired".into();
-                attempt.reason = "operation_expired".into();
-            }
+    pub fn expire_push(&mut self, now: u64) {
+        for attempt in &mut self.publications {
+            attempt.expire_push();
         }
+        self.mark_push_expired(now);
+    }
+
+    /// The indexed writer commits the outcome cutoff alongside this metadata.
+    pub fn mark_push_expired(&mut self, now: u64) {
         self.push_trigger = None;
         self.push_phase = "expired".into();
         self.updated_at_ms = self.updated_at_ms.max(now);
@@ -1251,32 +1255,32 @@ impl PreparedPublication {
                 *state = (record.phase.clone(), record.reason.clone());
             }
         }
-        let terminal = |phase: &str, reason: &str| {
-            matches!(
-                phase,
-                "relay_accepted" | "rejected" | "retired" | "expired" | "terminal_failure"
-            ) || (phase == "unobservable" && reason == "push_unobservable")
-        };
-        if !targets
-            .values()
-            .all(|(phase, reason)| terminal(phase, reason))
-        {
-            return None;
+        self.push_targets_terminal(targets.len(), targets.values().all(|(phase, reason)| is_terminal_push_target(phase, reason)))
+            .then_some(targets)
+    }
+
+    pub fn push_targets_terminal(&self, count: usize, all_terminal: bool) -> bool {
+        all_terminal && match self.push_phase.as_str() {
+            "relay_accepted" | "rejected" | "not_required" | "expired" | "terminal_failure" => true,
+            "unobservable" if count != 0 => true,
+            _ => self.message_phase == "rejected" && count == 0,
         }
-        match self.push_phase.as_str() {
-            "relay_accepted" | "rejected" | "not_required" | "expired" | "terminal_failure" => {
-                Some(targets)
-            }
-            "unobservable" if !targets.is_empty() => Some(targets),
-            _ if self.message_phase == "rejected" && targets.is_empty() => Some(targets),
-            _ => None,
-        }
+    }
+
+    pub fn settled_with_push_targets(&self, count: usize, all_terminal: bool) -> bool {
+        matches!(self.message_phase.as_str(), "relay_accepted" | "rejected")
+            && self.push_targets_terminal(count, all_terminal)
     }
 
     pub fn settled(&self) -> bool {
         matches!(self.message_phase.as_str(), "relay_accepted" | "rejected")
             && self.terminal_push_records().is_some()
     }
+}
+
+pub fn is_terminal_push_target(phase: &str, reason: &str) -> bool {
+    matches!(phase, "relay_accepted" | "rejected" | "retired" | "expired" | "terminal_failure")
+        || (phase == "unobservable" && reason == "push_unobservable")
 }
 
 /// One correlated relay attempt. Acceptance of a different event cannot confirm this one.
@@ -1295,6 +1299,15 @@ pub struct PublicationRecord {
     pub started_at_ms: u64,
     #[serde(default)]
     pub finished_at_ms: u64,
+}
+
+impl PublicationRecord {
+    pub fn expire_push(&mut self) {
+        if self.role == "push" && !matches!(self.phase.as_str(), "relay_accepted" | "rejected" | "retired") {
+            self.phase = "expired".into();
+            self.reason = "operation_expired".into();
+        }
+    }
 }
 
 /// Compact identity kept after the ciphertext journal drops a terminal row.

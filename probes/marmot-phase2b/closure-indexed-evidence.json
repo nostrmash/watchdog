@@ -1,0 +1,651 @@
+{
+  "autonomousFixtureRevision": "d974fff4b7cdc85ba5b72617bc2a10d746cfe847",
+  "commands": {
+    "hosted": "MARMOT_ISOLATED_WARMUP_SECONDS=60 MARMOT_HOSTED_INDEXED=1 MARMOT_INTEROP_INDEXED_PROTOCOL_LOAD=1 sh probes/marmot-phase2b/hosted.sh /path/to/aggregate-output",
+    "indexedAutonomous": "sh probes/marmot-phase2b/run.sh indexed-autonomous",
+    "indexedCombined": "sh probes/marmot-phase2b/run.sh indexed-combined",
+    "indexedLarge": "sh probes/marmot-phase2b/run.sh indexed-large",
+    "nativeQuotaModel": "python3 probes/marmot-persistence/model.py"
+  },
+  "deploymentGate": "Held: combined MLS still restores unrelated attempt pages, large mandatory push and Welcome cases remain unbounded, and no production-compatible indexed rollback reader is deployed.",
+  "environment": {
+    "local": "Darwin arm64",
+    "node": "v24.9.0",
+    "rust": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "wasmSha256": "0e5fc24bd522abda90bb759aa7a3702eb3e468e5d4b7912bfb385673ed3d50e2",
+    "wrangler": "4.176.0"
+  },
+  "hosted": {
+    "cpuLimitMsSet": 1500,
+    "earlierRuns": [
+      {
+        "outcome": "HTTP 500 code 1104 during history operations",
+        "version": "a25785f2-a0ba-43d0-a23f-8cf590a80ee1",
+        "workerDeleted": true
+      },
+      {
+        "outcome": "HTTP 500 code 1042 during history operations",
+        "version": "b994a9b7-bc80-42a3-b254-3750408876f9",
+        "workerDeleted": true
+      },
+      {
+        "outcome": "464 messages ingested and 3.58 MB plaintext reopened. The fixture allowlist refused a later status read and was corrected.",
+        "version": "78ea47fc-5fd0-4154-89de-75db214906b4",
+        "workerDeleted": true
+      }
+    ],
+    "indexedChat": {
+      "appendAfter64": {
+        "authorityBytes": 1225,
+        "payloadRead": 17166,
+        "payloadWritten": 7312,
+        "pointAbsenceChecks": 5,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 13,
+        "recordsWritten": 8
+      },
+      "appendAfterBacklog": {
+        "authorityBytes": 1225,
+        "payloadRead": 24492,
+        "payloadWritten": 10122,
+        "pointAbsenceChecks": 4,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 20,
+        "recordsWritten": 10
+      },
+      "appendLatency": {
+        "maxMs": 191,
+        "p50Ms": 161,
+        "p95Ms": 180,
+        "samples": 24
+      },
+      "environment": "isolated_hosted",
+      "logicalPublicationsAfter": 671683,
+      "logicalPublicationsBefore": 665310,
+      "primaryAttempts": 666,
+      "secondSettlement": {
+        "authorityBytes": 1225,
+        "payloadRead": 24863,
+        "payloadWritten": 13614,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 15,
+        "recordsWritten": 6
+      },
+      "settled": {
+        "authorityBytes": 1225,
+        "payloadRead": 24862,
+        "payloadWritten": 13615,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 15,
+        "recordsWritten": 6
+      },
+      "sqliteAfter": 3067904,
+      "sqliteBefore": 3039232,
+      "stale": {
+        "authorityBytes": 1225,
+        "payloadRead": 18756,
+        "payloadWritten": 0,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 13,
+        "recordsWritten": 0
+      },
+      "unknown": {
+        "authorityBytes": 1225,
+        "payloadRead": 20311,
+        "payloadWritten": 9575,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 15,
+        "recordsWritten": 6
+      },
+      "unknownLatency": {
+        "maxMs": 206,
+        "p50Ms": 168,
+        "p95Ms": 183,
+        "samples": 24
+      },
+      "unrelatedAttempts": 576
+    },
+    "limitations": [
+      "No hosted max 1.9 MB protocol-row result",
+      "No hosted combined MLS benchmark with multiple long mandatory receipts",
+      "No peak isolate-memory or physical SQLite quota measurement",
+      "No production or hosted current-state application rollback-floor deployment"
+    ],
+    "preparedProtocol": {
+      "incomingMessages": 464,
+      "plainBytes": 3574320,
+      "sealedBytes": 1303909
+    },
+    "providerAnalyticsPartial": {
+      "cpuTimeP50Microseconds": 488,
+      "cpuTimeP99Microseconds": 1346,
+      "durableObjectMemorySamplesAvailable": false,
+      "errors": 0,
+      "requests": 428,
+      "scope": "workersInvocationsAdaptive for disposable script while it was active, mixed invocation sample, no CPU isolation for the Durable Object"
+    },
+    "result": {
+      "outcome": "passed indexed chat append, ambiguous receipt, settlement, exact retry, intercepted transaction failure, migration and native peer decryption",
+      "version": "fa635647-b2f4-4569-996f-a2bd55f28614",
+      "workerDeleted": true
+    },
+    "wallSeconds": 222.66
+  },
+  "hostedFixtureRevision": "7c9011d3f77ae0d7f59d748a45bdb0866758df6d",
+  "local": {
+    "activationPreflightAndFencing": "passed",
+    "afterCombinedMigration": {
+      "activeGeneration": 1,
+      "activeJournal": {
+        "limit": 128,
+        "used": 24
+      },
+      "authenticatedHistory": {
+        "factSealedBytes": 69550668,
+        "facts": 65536,
+        "maxFactSealedBytes": 65566,
+        "maxPageSealedBytes": 12318,
+        "pageSealedBytes": 13600396,
+        "pages": 24818,
+        "rootSealedBytes": 1958,
+        "splits": 2053
+      },
+      "checkpointsPerGroup": {
+        "limit": 32,
+        "used": 0
+      },
+      "committedRevision": 751,
+      "granularAuthorityBytes": {
+        "limit": 4130,
+        "used": 1585
+      },
+      "granularDirectoryBytes": {
+        "limit": 24606,
+        "used": 3329
+      },
+      "granularJournalSealedBytes": 177883,
+      "granularPreparedRecordBytes": {
+        "limit": 524318,
+        "used": 36615
+      },
+      "granularPreparedSealedBytes": 166174,
+      "granularProtocolSealedBytes": {
+        "limit": 1900000,
+        "used": 1356973
+      },
+      "granularPublicationLogicalBytes": 175532,
+      "granularReceiptRecordBytes": {
+        "limit": 524318,
+        "used": 894
+      },
+      "granularReceiptsSealedBytes": 11709,
+      "groups": {
+        "limit": 64,
+        "used": 2
+      },
+      "lastAuthoritativeWriteAtMs": 1797928202749,
+      "messagesPerGroup": {
+        "limit": 4096,
+        "used": 509
+      },
+      "mlsEntries": {
+        "limit": 20000,
+        "used": 25
+      },
+      "publicationDebt": {
+        "oldestUnresolvedAgeMs": 161391,
+        "unresolvedBytes": 138264,
+        "welcomeOperationBytes": 74209,
+        "welcomeOperations": 2,
+        "welcomeRecords": 2
+      },
+      "retiredOperations": 65536,
+      "sampledAtMs": 1797928202760,
+      "settlementReserveBytes": 113323382,
+      "snapshotsPerGroup": {
+        "limit": 32,
+        "used": 1
+      },
+      "sqliteDatabaseBytes": 219074560,
+      "targetJournal": {
+        "limit": 64,
+        "used": 24
+      },
+      "unresolvedJournal": {
+        "limit": 128,
+        "used": 23
+      },
+      "warnings": []
+    },
+    "archivedFactIntegrity": "passed",
+    "autonomousIndexed": "passed",
+    "beforeCombinedMigration": {
+      "activeJournal": {
+        "limit": 128,
+        "used": 24
+      },
+      "checkpointsPerGroup": {
+        "limit": 32,
+        "used": 0
+      },
+      "committedRevision": 747,
+      "groups": {
+        "limit": 64,
+        "used": 2
+      },
+      "historyRecordsPerBucket": {
+        "limit": 256,
+        "used": 256
+      },
+      "lastAuthoritativeWriteAtMs": null,
+      "messagesPerGroup": {
+        "limit": 4096,
+        "used": 509
+      },
+      "mlsEntries": {
+        "limit": 20000,
+        "used": 25
+      },
+      "plainSnapshotBytes": {
+        "limit": 8388608,
+        "used": 4004117
+      },
+      "publicationDebt": {
+        "oldestUnresolvedAgeMs": 77082,
+        "unresolvedBytes": 137995,
+        "welcomeOperationBytes": 74209,
+        "welcomeOperations": 2,
+        "welcomeRecords": 2
+      },
+      "retiredOperations": 65536,
+      "sampledAtMs": 1797928118451,
+      "sealedSnapshotBytes": {
+        "limit": 1500000,
+        "used": 1402185
+      },
+      "snapshotsPerGroup": {
+        "limit": 32,
+        "used": 1
+      },
+      "sqliteDatabaseBytes": 101445632,
+      "targetJournal": {
+        "limit": 64,
+        "used": 24
+      },
+      "unresolvedJournal": {
+        "limit": 128,
+        "used": 23
+      },
+      "warnings": ["sealedSnapshotBytes", "historyRecordsPerBucket"]
+    },
+    "combinedMandatoryReproducer": {
+      "appendAfter64": {
+        "authorityBytes": 1211,
+        "payloadRead": 17784,
+        "payloadWritten": 7483,
+        "pointAbsenceChecks": 5,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 13,
+        "recordsWritten": 8
+      },
+      "appendAfterBacklog": {
+        "authorityBytes": 1213,
+        "payloadRead": 26705,
+        "payloadWritten": 10596,
+        "pointAbsenceChecks": 4,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 22,
+        "recordsWritten": 11
+      },
+      "appendLatency": {
+        "maxMs": 13,
+        "p50Ms": 11,
+        "p95Ms": 12,
+        "samples": 24
+      },
+      "combinedMlsWithUnrelatedHistory": {
+        "authorityBytes": 1219,
+        "payloadRead": 4280029,
+        "payloadWritten": 39485,
+        "pointAbsenceChecks": 3,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "recordReads": 560,
+        "recordsWritten": 8
+      },
+      "environment": "local_workerd",
+      "logicalPublicationsAfter": 4189878,
+      "logicalPublicationsBefore": 4183505,
+      "primaryAttempts": 4122,
+      "secondSettlement": {
+        "authorityBytes": 1213,
+        "payloadRead": 29292,
+        "payloadWritten": 14984,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 15,
+        "recordsWritten": 6
+      },
+      "settled": {
+        "authorityBytes": 1213,
+        "payloadRead": 29719,
+        "payloadWritten": 15302,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 18,
+        "recordsWritten": 7
+      },
+      "sqliteAfter": 11141120,
+      "sqliteBefore": 11108352,
+      "stale": {
+        "authorityBytes": 1213,
+        "payloadRead": 19247,
+        "payloadWritten": 0,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 14,
+        "recordsWritten": 0
+      },
+      "unknown": {
+        "authorityBytes": 1213,
+        "payloadRead": 20047,
+        "payloadWritten": 8809,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 17,
+        "recordsWritten": 7
+      },
+      "unknownLatency": {
+        "maxMs": 15,
+        "p50Ms": 11,
+        "p95Ms": 12,
+        "samples": 24
+      },
+      "unrelatedAttempts": 4032
+    },
+    "combinedMigration": {
+      "adaptive": {
+        "importSteps": 2049,
+        "importWallMs": 34073,
+        "maxStepMs": 82,
+        "validateSteps": 2049,
+        "validateWallMs": 25178
+      },
+      "adaptivePromotion": {
+        "history": {
+          "factSealedBytes": 69550668,
+          "facts": 65536,
+          "maxFactSealedBytes": 65566,
+          "maxPageSealedBytes": 12318,
+          "pageSealedBytes": 13600396,
+          "pages": 24818,
+          "rootSealedBytes": 1958,
+          "splits": 2053
+        },
+        "wallMs": 22
+      },
+      "currentRevision": 756,
+      "legacySealedBytes": 1402185,
+      "legacyValidation": {
+        "maxStepMs": 15,
+        "protocolBytesRead": 0,
+        "protocolHydrations": 0,
+        "steps": 2049,
+        "wallMs": 17459
+      },
+      "publicationPromotion": {
+        "trace": {
+          "authorityBytes": 1325,
+          "payloadRead": 2926416,
+          "payloadWritten": 1358,
+          "pointAbsenceChecks": 0,
+          "preparedWrites": 0,
+          "protocolHydrations": 1,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "recordReads": 57,
+          "recordsWritten": 2
+        },
+        "wallMs": 194
+      },
+      "publicationStage": {
+        "trace": {
+          "authorityBytes": 0,
+          "payloadRead": 1346,
+          "payloadWritten": 1569369,
+          "pointAbsenceChecks": 0,
+          "preparedWrites": 24,
+          "protocolHydrations": 0,
+          "protocolSerializations": 0,
+          "protocolWrites": 1,
+          "recordReads": 1,
+          "recordsWritten": 56
+        },
+        "wallMs": 190
+      },
+      "seedWallMs": 39745
+    },
+    "history100k": {
+      "batchMaxMs": 219,
+      "batchP50Ms": 80,
+      "batchP95Ms": 111,
+      "batches": 391,
+      "databaseBytes": 183144448,
+      "history": {
+        "factSealedBytes": 107000902,
+        "facts": 100000,
+        "maxFactSealedBytes": 65566,
+        "maxPageSealedBytes": 12318,
+        "pageSealedBytes": 23181577,
+        "pages": 53937,
+        "rootSealedBytes": 1958,
+        "splits": 4180
+      },
+      "lastBatchTrace": {
+        "authorityBytes": 1201,
+        "payloadRead": 2476016,
+        "payloadWritten": 1444831,
+        "pointAbsenceChecks": 260,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 1534,
+        "recordsWritten": 1000
+      },
+      "maximumSampledProofRecordReads": 8,
+      "wallMs": 33700
+    },
+    "indexedLarge": {
+      "appendAfter64": {
+        "authorityBytes": 1211,
+        "payloadRead": 15166,
+        "payloadWritten": 6620,
+        "pointAbsenceChecks": 5,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 13,
+        "recordsWritten": 8
+      },
+      "appendAfterBacklog": {
+        "authorityBytes": 1213,
+        "payloadRead": 27060,
+        "payloadWritten": 10725,
+        "pointAbsenceChecks": 4,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 25,
+        "recordsWritten": 12
+      },
+      "appendLatency": {
+        "maxMs": 11,
+        "p50Ms": 8,
+        "p95Ms": 10,
+        "samples": 24
+      },
+      "environment": "local_workerd",
+      "logicalPublicationsAfter": 4189901,
+      "logicalPublicationsBefore": 4183528,
+      "primaryAttempts": 4122,
+      "secondSettlement": {
+        "authorityBytes": 1213,
+        "payloadRead": 29597,
+        "payloadWritten": 14984,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 15,
+        "recordsWritten": 6
+      },
+      "settled": {
+        "authorityBytes": 1213,
+        "payloadRead": 30076,
+        "payloadWritten": 15302,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 17,
+        "recordsWritten": 7
+      },
+      "sqliteAfter": 11149312,
+      "sqliteBefore": 11116544,
+      "stale": {
+        "authorityBytes": 1213,
+        "payloadRead": 19347,
+        "payloadWritten": 0,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 15,
+        "recordsWritten": 0
+      },
+      "unknown": {
+        "authorityBytes": 1213,
+        "payloadRead": 20147,
+        "payloadWritten": 8809,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "recordReads": 18,
+        "recordsWritten": 7
+      },
+      "unknownLatency": {
+        "maxMs": 10,
+        "p50Ms": 8,
+        "p95Ms": 10,
+        "samples": 24
+      },
+      "unrelatedAttempts": 4032
+    },
+    "nativeRuntimeTestsPassed": 34,
+    "nativeSqliteFullModeledRollback": true,
+    "nativeStorageTestsPassed": 13,
+    "oversizedLegacyPreflight": "passed"
+  },
+  "localScaleFixtureRevision": "932496b2c6b82e8acc5f00709714be625cf3fa86",
+  "productionReadOnly": {
+    "accounts": {
+      "nostrmash": {
+        "active": 64,
+        "capacityWarning": true,
+        "fallback": "NIP-17",
+        "fallbackHealthy": true,
+        "groups": 2,
+        "headroomBytes": 281855,
+        "identityAndConversationMatchBaseline": true,
+        "legacyLimitBytes": 1500000,
+        "observedFormat": "legacy inferred from authenticated sealedSnapshotBytes",
+        "plainBytes": 4062601,
+        "readinessSample": "current",
+        "reconciliationPending": 0,
+        "retired": 67,
+        "revision": 66215,
+        "sealedBytes": 1218145,
+        "syncAtUtc": "2026-12-22T08:31:30.510000+00:00",
+        "unresolved": 0
+      },
+      "smartflowsocial": {
+        "active": 53,
+        "capacityWarning": false,
+        "fallback": "NIP-17",
+        "fallbackHealthy": true,
+        "groups": 2,
+        "headroomBytes": 623967,
+        "identityAndConversationMatchBaseline": true,
+        "legacyLimitBytes": 1500000,
+        "observedFormat": "legacy inferred from authenticated sealedSnapshotBytes",
+        "plainBytes": 2809174,
+        "readinessSample": "current",
+        "reconciliationPending": 0,
+        "retired": 0,
+        "revision": 65615,
+        "sealedBytes": 876033,
+        "syncAtUtc": "2026-12-22T08:31:30.253000+00:00",
+        "unresolved": 0
+      }
+    },
+    "ready": true,
+    "scheduler": "fresh",
+    "transports": {
+      "marmot": "ready",
+      "nip17": "ready",
+      "telegram": "intentionally_disabled"
+    },
+    "utc": "2026-12-22T08:32:29.161042+00:00"
+  },
+  "runtimeBuildRevision": "4a7beff3f39bd2f077d38e37eb64aeab8532c180"
+}

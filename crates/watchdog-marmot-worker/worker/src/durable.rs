@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
+use std::rc::Rc;
 
 use cgka_traits::storage::GroupStorage;
 use cgka_traits::{GroupId, KeyPackage, KeyPackageSource, MessageId, TransportMessage};
@@ -8,7 +10,8 @@ use marmot_worker_runtime::marmot_failure::{Admission, Code, Failure, Stage};
 use marmot_worker_runtime::publication::{self, revalidate_trigger_envelope};
 use marmot_worker_runtime::push::{capability_identity, notification_gift_wrap, CapabilityId, Platform, TokenRecord};
 use marmot_worker_runtime::{
-    CapacityReading, ConversationConfig, ConversationMigration, HistoryManifest, KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY, MAX_DOCUMENT_BYTES, OperationTombstone, ServerRelays, Session, StoredWake,
+    AttemptIdentity, KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY,
+    CapacityReading, ConversationConfig, ConversationMigration, HistoryManifest, MAX_DOCUMENT_BYTES, OperationTombstone, ServerRelays, Session, StoredWake,
     stamp_tombstone, verify_tombstone,
 };
 use serde::Deserialize;
@@ -20,6 +23,7 @@ use worker::*;
 use crate::cas::commit_won;
 use crate::relay;
 
+mod activation;
 mod commands;
 mod respond;
 mod granular;
@@ -40,6 +44,7 @@ pub struct MarmotSender {
     storage_key: Option<[u8; 32]>,
     operator_token: String,
     allow_loopback: bool,
+    activation: Option<activation::Activation>,
 }
 
 struct Gate {
@@ -85,6 +90,8 @@ impl GateFailure {
                 | "sealed account capacity exhausted"
                 | "storage: backend failure: publication journal exceeded its bound" =>
                     (Code::StorageCapacityExhausted, false, Admission::Unknown),
+            granular::ELECTIVE_CAPACITY | granular::KEY_PACKAGE_SLOT_CAPACITY =>
+                (Code::StorageCapacityExhausted, true, Admission::NotAttempted),
             "group epoch is unsettled" => (Code::EpochUnsettled, true, Admission::NotAttempted),
             "group epoch changed before encryption" => (Code::EpochChanged, true, Admission::NotAttempted),
             "group epoch requires repair" | "refusing to persist an earlier MLS epoch" =>
@@ -224,6 +231,23 @@ struct Row {
 struct AccountSql {
     sql: SqlStorage,
     raw_storage: JsValue,
+    in_flight_publications: Rc<RefCell<HashMap<String, usize>>>,
+}
+
+struct InFlightPublication<'a> {
+    publications: &'a RefCell<HashMap<String, usize>>,
+    operation: &'a str,
+}
+
+impl Drop for InFlightPublication<'_> {
+    fn drop(&mut self) {
+        let mut publications = self.publications.borrow_mut();
+        let count = publications.get_mut(self.operation).expect("registered publication");
+        *count -= 1;
+        if *count == 0 {
+            publications.remove(self.operation);
+        }
+    }
 }
 
 impl Deref for AccountSql {
@@ -235,18 +259,51 @@ impl Deref for AccountSql {
 }
 
 impl AccountSql {
-    fn transaction(&self, mut action: impl FnMut() -> std::result::Result<(), String>) -> std::result::Result<(), String> {
+    fn track_publication<'a>(&'a self, operation: &'a str) -> InFlightPublication<'a> {
+        *self.in_flight_publications.borrow_mut().entry(operation.to_owned()).or_default() += 1;
+        InFlightPublication { publications: &self.in_flight_publications, operation }
+    }
+
+    fn publication_in_flight(&self, operation: &str) -> bool {
+        self.in_flight_publications.borrow().contains_key(operation)
+    }
+
+    fn protect_in_flight_publications(&self, session: &Session) -> std::result::Result<(), String> {
+        session.storage().protect_in_flight_publications(
+            self.in_flight_publications.borrow().keys().cloned(),
+        ).map_err(|error| error.to_string())
+    }
+
+    fn database_bytes(&self) -> std::result::Result<u64, String> {
+        // workers-rs converts databaseSize to usize, which saturates at 4 GiB
+        // in WASM. The platform SQLite quota can exceed that envelope.
+        let bytes = js_sys::Reflect::get(&self.raw_storage, &JsValue::from_str("sql"))
+            .and_then(|sql| js_sys::Reflect::get(&sql, &JsValue::from_str("databaseSize")))
+            .ok().and_then(|result| result.as_f64())
+            .filter(|bytes| (0.0..=9_007_199_254_740_991.0).contains(bytes) && bytes.fract() == 0.0)
+            .ok_or("SQLite database size is unavailable")?;
+        Ok(bytes as u64)
+    }
+
+    fn transaction<T>(&self, action: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<T, String> {
         // workers-rs exposes the underlying context but does not bind transactionSync.
         let method = js_sys::Reflect::get(&self.raw_storage, &JsValue::from_str("transactionSync"))
             .and_then(|value| value.dyn_into::<js_sys::Function>())
             .map_err(|_| "synchronous SQLite transaction is unavailable")?;
-        let mut callback = || action().map_err(|error| JsValue::from_str(&error));
-        let closure = ScopedClosure::<dyn FnMut() -> std::result::Result<(), JsValue>>::borrow_mut_assert_unwind_safe(&mut callback);
-        method.call1(&self.raw_storage, closure.as_ref())
-            .map_err(|error| error.as_string().or_else(|| {
-                js_sys::Reflect::get(&error, &JsValue::from_str("message")).ok()?.as_string()
-            }).unwrap_or_else(|| "SQLite transaction failed".into()))?;
-        Ok(())
+        let mut output = None;
+        let mut action = Some(action);
+        {
+            let mut callback = || action.take()
+                .ok_or_else(|| JsValue::from_str("SQLite transaction callback ran twice"))?()
+                .map(|result| output = Some(result))
+                .map_err(|error| JsValue::from_str(&error));
+            let closure = ScopedClosure::<dyn FnMut() -> std::result::Result<(), JsValue>>::borrow_mut_assert_unwind_safe(&mut callback);
+            method.call1(&self.raw_storage, closure.as_ref())
+                .map_err(|error| error.as_string().or_else(|| {
+                    js_sys::Reflect::get(&error, &JsValue::from_str("message")).ok()?.as_string()
+                }).unwrap_or_else(|| "SQLite transaction failed".into()))?;
+        }
+        output.ok_or_else(|| "SQLite transaction callback did not run".into())
     }
 }
 
@@ -255,6 +312,7 @@ impl DurableObject for MarmotSender {
         let sql = AccountSql {
             sql: state.storage().sql(),
             raw_storage: state.as_raw().storage().expect("Durable Object storage").into(),
+            in_flight_publications: Rc::default(),
         };
         sql.exec(
             "CREATE TABLE IF NOT EXISTS marmot_account (
@@ -305,12 +363,9 @@ impl DurableObject for MarmotSender {
             .var("MARMOT_ALLOW_LOOPBACK")
             .map(|value| value.to_string() == "1")
             .unwrap_or(false);
+        let activation = activation::Activation::load(&env);
         Self {
-            state,
-            sql,
-            storage_key,
-            operator_token,
-            allow_loopback,
+            state, sql, storage_key, operator_token, allow_loopback, activation,
         }
     }
 
@@ -342,6 +397,24 @@ impl DurableObject for MarmotSender {
             }
             Err(_) => return invalid(400),
         };
+        if url.path() == "/marmot/persistence-activation" {
+            let Some(activation) = &self.activation else {
+                return invalid(404);
+            };
+            if req.method() != Method::Post || url.scheme() != "https"
+                || !authorized(req.headers().get("x-watchdog-persistence-authorization")?, &activation.token)
+            {
+                return invalid(403);
+            }
+            let activation = activation.clone();
+            let sql = self.sql.clone();
+            return self.state.block_concurrency_while(async move {
+                match activation.run(&sql, storage_key, &project, &bytes) {
+                    Ok(result) => Response::from_json(&result),
+                    Err(code) => Ok(Response::from_json(&json!({"ok":false,"error":code}))?.with_status(409)),
+                }
+            }).await;
+        }
         let Ok(command) = serde_json::from_slice::<Command>(&bytes) else {
             return invalid(400);
         };
@@ -368,28 +441,38 @@ async fn apply_projection(
     project: &str,
     allow_loopback: bool,
     mut response: Value,
-) -> Result<Value> {
-    if let Some(operation_id) = response["operationId"].as_str().map(str::to_owned) {
+) -> Result<Response> {
+    let publication = response.get("publicationOperationId").map(Value::as_str)
+        .unwrap_or_else(|| response["operationId"].as_str());
+    if let Some(operation_id) = publication.map(str::to_owned) {
         let sql_view = sql.clone();
         let project_view = project.to_owned();
+        let operation_view = operation_id.clone();
         let projected = state
             .block_concurrency_while(async move {
-                Ok(project_stored(&sql_view, storage_key, &project_view, &operation_id))
+                Ok(project_stored(&sql_view, storage_key, &project_view, &operation_view))
             })
             .await?;
-        if let Ok(projected) = projected {
-            overlay_projection(&mut response, projected);
+        match projected {
+            Ok(projected) => overlay_projection(&mut response, projected),
+            Err(error) => {
+                let failure = GateFailure::at(Stage::VerifyHistory)(error).classified();
+                if matches!(failure.code, Code::SnapshotIntegrityFailed | Code::HistoricalIndexIntegrityFailed) {
+                    return failure_response(project, Some(&operation_id), 400, failure);
+                }
+            }
         }
     }
     if let Some(map) = response.as_object_mut() {
         map.remove("publicationRelays");
+        map.remove("publicationOperationId");
         if !allow_loopback {
             map.remove("welcomes");
             map.remove("message");
             map.remove("trigger");
         }
     }
-    Ok(response)
+    Response::from_json(&response)
 }
 
 fn project_stored(
@@ -399,7 +482,7 @@ fn project_stored(
     operation_id: &str,
 ) -> std::result::Result<Value, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
-    if let Some(view) = granular::project(sql, storage_key, project, &row, operation_id)? { return Ok(view); }
+    if let Some((view, _)) = granular::project(sql, storage_key, project, &row, operation_id)? { return Ok(view); }
     let session = open_committed(sql, storage_key, project, &row)?;
     consult_operation(sql, &session, project, &storage_key, operation_id)?;
     session
@@ -435,6 +518,7 @@ fn overlay_projection(response: &mut Value, projected: Value) {
         "projectId",
         "targets",
         "triggers",
+        "targetEvidenceOmitted",
         "messageAttempts",
         "messagePublicationAttempts",
         "messageReconcileAttempts",
@@ -469,10 +553,176 @@ async fn execute(
     {
         return Err(GateFailure::at(Stage::Request)("project identity mismatch".into()));
     }
-    if matches!(command.op.as_str(), "phase2a_migration" | "phase2a_receipt" | "phase2a_integrity") {
+    if command.op == "phase2a_storage_envelope" {
+        if !allow_loopback || project != "phase2b-attempts" {
+            return Err("diagnostic commands are test-only".into());
+        }
+        let bytes = command.message.as_ref().and_then(|value| value["bytes"].as_u64())
+            .ok_or("row size is required")?;
+        if !matches!(bytes, 1_900_000 | 7_900_000 | 8_500_000) {
+            return Err("qualification row size is not allowed".into());
+        }
+        let revision = load_account_row(sql, false)?.ok_or("account is not initialized")?.revision;
+        let result: std::result::Result<(), String> = sql.transaction(|| {
+            sql.exec("CREATE TABLE probe_row_envelope (value BLOB)", None)
+                .map_err(|error| error.to_string())?;
+            sql.exec("INSERT INTO probe_row_envelope VALUES (zeroblob(?))", vec![(bytes as i64).into()])
+                .map_err(|error| error.to_string())?;
+            Err("probe rollback".into())
+        });
+        let preserved = !sql.exec("SELECT 1 FROM sqlite_schema WHERE name='probe_row_envelope'", None)
+            .map_err(|error| error.to_string())?.raw().next().is_some()
+            && load_account_row(sql, false)?.is_some_and(|row| row.revision == revision);
+        let provider_limit = result.as_ref().err().is_some_and(|error| {
+            error.contains("SQLITE_TOOBIG") || error.contains("string or blob too big")
+                || error.contains("maximum length")
+        });
+        return Ok(response_gate(json!({
+            "bytes":bytes, "accepted":result.err().as_deref() == Some("probe rollback"),
+            "providerLimit":provider_limit, "authorityPreserved":preserved
+        })));
+    }
+    if matches!(command.op.as_str(), "phase2a_push_preparation" | "phase2a_live_projection") {
+        if !allow_loopback || project != "phase2b-attempts" {
+            return Err("diagnostic commands are test-only".into());
+        }
+        let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
+        if command.op == "phase2a_live_projection" {
+            let row = load(sql)?.ok_or("account is not initialized")?;
+            let (projection, trace) = granular::project(sql, storage_key, project, &row, operation)?
+                .ok_or("granular projection is required")?;
+            return Ok(response_gate(json!({"projection":projection, "trace":trace})));
+        }
+        let work = prepare_push(sql, storage_key, project, operation, allow_loopback, command.text.as_deref() == Some("rediscovery")).await?;
+        return Ok(response_gate(json!({"events":work.jobs.into_iter().map(|(event, _)| event).collect::<Vec<_>>(),
+            "trace":work.trace, "phase":work.phase, "discover":work.discover})));
+    }
+    if command.op == "phase2a_attempt_batch" {
+        let preflight_fixture = project == "workerdtest"
+            && command.message.as_ref().and_then(|value| value["destinationBytes"].as_u64()) == Some(17_000);
+        if !allow_loopback || (project != "phase2b-attempts" && !preflight_fixture) {
+            return Err("diagnostic commands are test-only".into());
+        }
+        let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
+        let payload = command.message.as_ref().ok_or("receipt is required")?;
+        let first = payload["first"].as_u64().ok_or("invalid attempt range")?;
+        let amount = payload["amount"].as_u64().ok_or("invalid attempt range")?;
+        if !(1..=64).contains(&amount) || first.saturating_add(amount) > 16_384 {
+            return Err("invalid attempt range".into());
+        }
+        let event = payload["eventId"].as_str().ok_or("event ID is required")?;
+        let row = load(sql)?.ok_or("account is not initialized")?;
+        let destination = format!("wss://qualification-relay.example/{}", "a".repeat(if preflight_fixture { 17_000 } else { 180 }));
+        let append = |record: &mut marmot_worker_runtime::PreparedPublication| -> std::result::Result<Value, String> {
+            use marmot_worker_runtime::{apply_message_receipt, apply_network_attempt, AttemptStart};
+            if record.operation_kind != "chat" || !marmot_worker_runtime::event_matches_publication(record, event) {
+                return Err("qualification requires a prepared chat".into());
+            }
+            for index in first..first + amount {
+                let id = format!("attempt-{index:024}");
+                if apply_network_attempt(record, "message", &id, event, &destination) != AttemptStart::Recorded {
+                    return Err("fixture attempt was already recorded".into());
+                }
+                apply_message_receipt(record, "completion_unknown", event, &destination, &id, "publication_timeout")
+                    .map_err(|error| error.to_string())?;
+            }
+            let bytes = serde_json::to_vec(&record.publications).map_err(|error| error.to_string())?.len();
+            Ok(json!({"attempts": record.publications.len(), "plainEvidenceBytes": bytes}))
+        };
+        if !granular::format(&row)? {
+            if command.fault.is_some() {
+                return Err("qualification rollback requires granular receipt mutation".into());
+            }
+            let session = open_committed(sql, storage_key, project, &row)?;
+            let mut record = session.storage().publication(operation).map_err(|error| error.to_string())?
+                .ok_or("qualification requires a prepared chat")?;
+            let evidence = append(&mut record)?;
+            session.storage().put_publication(record).map_err(|error| error.to_string())?;
+            persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+            return Ok(response_gate(json!({"evidence":evidence})));
+        }
+        let result = granular::mutate(sql, storage_key, project, &row, operation, |record| {
+            append(record).map(granular::Mutation::Receipt)
+        }, command.fault.as_deref())?.ok_or("qualification requires granular receipt mutation")?;
+        return Ok(response_gate(json!({"evidence":result.0,"trace":result.1})));
+    }
+    if matches!(command.op.as_str(), "phase2a_bounded_attempt" | "phase2a_attempt_index_integrity" | "phase2a_push_index_integrity") {
+        if !allow_loopback || project != "phase2b-attempts" {
+            return Err("diagnostic commands are test-only".into());
+        }
+        let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
+        let payload = command.message.as_ref().ok_or("receipt is required")?;
+        let row = load(sql)?.ok_or("account is not initialized")?;
+        if command.op == "phase2a_push_index_integrity" {
+            let present = payload["eventId"].as_str().ok_or("event identity is required")?;
+            let absent = payload["absentId"].as_str().ok_or("absent identity is required")?;
+            return Ok(response_gate(granular::qualify_push_index(sql, storage_key, project, &row, operation, present, absent)?));
+        }
+        let attempt = payload["attemptId"].as_str().ok_or("attempt identity is required")?;
+        if command.op == "phase2a_attempt_index_integrity" {
+            let absent = payload["absentId"].as_str().ok_or("absent identity is required")?;
+            return Ok(response_gate(granular::qualify_attempt_index(sql, storage_key, project, &row, operation, attempt, absent)?));
+        }
+        let event = payload["eventId"].as_str().ok_or("event ID is required")?;
+        let (granular::AttemptMutationResult::Start(started), trace) = granular::mutate_attempt(
+            sql, storage_key, project, &row, operation,
+            AttemptIdentity { event, id: attempt, destination: "ws://127.0.0.1:8556" },
+            granular::AttemptMutation::Start, payload["role"] == "push", command.fault.as_deref(),
+        ).await?.ok_or("bounded attempt path is unavailable")? else { return Err("unexpected attempt result".into()); };
+        return Ok(response_gate(json!({"started":started,"trace":trace})));
+    }
+    if matches!(command.op.as_str(), "settle_due" | "phase2a_settle_due" | "phase2a_settlement_evidence") {
+        let row = load(sql)?.ok_or("account is not initialized")?;
+        if command.op != "settle_due" && !allow_loopback {
+            return Err("diagnostic commands are test-only".into());
+        }
+        if command.op == "phase2a_settlement_evidence" {
+            let id = command.operation_id_camel.as_deref().ok_or("operationId is required")?;
+            return Ok(response_gate(granular::settled_preparation(sql, storage_key, project, &row, id)?));
+        }
+        let now = if command.op == "phase2a_settle_due" {
+            command.message.as_ref().and_then(|value| value["nowMs"].as_u64()).ok_or("synthetic time is required")?
+        } else {
+            if command.fault.is_some() {
+                return Err("fault injection is test-only".into());
+            }
+            marmot_worker_runtime::clock::unix_ms()
+        };
+        return Ok(response_gate(granular::settle_due(sql, storage_key, project, &row, &command, now, command.fault.as_deref())?));
+    }
+    if command.op == "phase2a_retirement_commit" {
+        if !allow_loopback || project != "phase2b-history-scale" {
+            return Err("diagnostic commands are test-only".into());
+        }
+        let input = command.message.as_ref().ok_or("retirement fixture is required")?;
+        let field = |key| input.get(key).and_then(Value::as_str).ok_or("retirement fixture field is required");
+        let operation = field("operation")?;
+        let row = load(sql)?.ok_or("account is not initialized")?;
+        if !row.sealed.starts_with(b"MWG4") {
+            return Err("indexed history qualification is required".into());
+        }
+        let session = open_committed(sql, storage_key, project, &row)?;
+        for (outcome, id) in [("rejected", "prior-attempt"), ("relay_accepted", "final-attempt")] {
+            session.note_message_outcome(operation, outcome, field("event")?, "fixture-relay", id, "relay_rejected")
+                .await.map_err(|error| error.to_string())?;
+        }
+        session.storage().expire_operation_push(operation, marmot_worker_runtime::clock::unix_ms())
+            .map_err(|error| error.to_string())?;
+        session.begin_network_attempt(field("protected")?, "message", &format!("later-{operation}"), field("protectedEvent")?, "fixture-relay")
+            .map_err(|error| error.to_string())?;
+        if session.storage().tombstone(operation).map_err(|error| error.to_string())?.is_none() {
+            return Err("fixture did not retire the settled publication".into());
+        }
+        let trace = commit_account_traced(sql, storage_key, project, &session, Some(row.revision as u64), command.fault.as_deref())?;
+        return Ok(response_gate(json!({"trace":trace})));
+    }
+    if matches!(command.op.as_str(), "phase2a_migration" | "phase2a_receipt" | "phase2a_integrity" | "phase2a_history") {
         if !allow_loopback { return Err("diagnostic commands are test-only".into()); }
+        if command.op == "phase2a_history" {
+            return Ok(response_gate(granular::convert_history(sql, storage_key, project, command.text.as_deref().unwrap_or(""), command.fault.as_deref(), command.message.as_ref(), None)?));
+        }
         if command.op == "phase2a_migration" {
-            return Ok(response_gate(granular::migrate(sql, storage_key, project, command.text.as_deref().unwrap_or(""))?));
+            return Ok(response_gate(granular::migrate(sql, storage_key, project, command.text.as_deref().unwrap_or(""), None)?));
         }
         let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
         if command.op == "phase2a_integrity" {
@@ -532,13 +782,98 @@ async fn execute(
     if fault.is_some() && !allow_loopback {
         return Err("fault injection is test-only".into());
     }
-    if command.op == "readiness" && command.sender_secret_hex.is_none() {
+    if let Some(row) = &loaded {
+        if granular::is_outcomes(row) {
+            if let Some(secret) = command.sender_secret_hex.as_deref() {
+                let imported = Session::import(parse_secret(secret)?).map_err(|error| error.to_string())?;
+                if imported.public_key_hex() != row.account_hex {
+                    return Err("sender_identity_mismatch".into());
+                }
+            }
+        }
+    }
+    let imports_existing = command.sender_secret_hex.is_none()
+        || loaded.as_ref().is_some_and(granular::is_outcomes);
+    if command.op == "readiness" && imports_existing {
         if let Some(row) = &loaded {
             if let Some(body) = granular::readiness(sql, storage_key, project, row, &command)
                 .map_err(GateFailure::at(Stage::OpenAccount))? {
                 return Ok(response_gate(body));
             }
         }
+    }
+    let incoming = command.op == "ingest" && !command.publish
+        && command.operation_id.is_none() && command.operation_id_camel.is_none();
+    let protocol_only = matches!(command.op.as_str(), "join_welcome" | "init" | "onboard") && !command.publish;
+    if (incoming || (protocol_only && loaded.as_ref().is_some_and(granular::is_outcomes)))
+        && imports_existing {
+        if let Some(row) = &loaded {
+            if let Some(mut scope) = granular::ScopedAccount::open(sql, storage_key, project, row)
+                .map_err(GateFailure::at(Stage::OpenAccount))? {
+                let session = scope.protocol().map_err(GateFailure::at(Stage::OpenAccount))?;
+                if let Some(operation) = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()) {
+                    consult_operation(sql, &session, project, &storage_key, operation).map_err(GateFailure::at(Stage::VerifyHistory))?;
+                }
+                verify_configured_identity(&session, &command).map_err(GateFailure::at(Stage::AuthorizeConversation))?;
+                let result = dispatch(&session, project, allow_loopback, &command).await?;
+                if fault.as_deref() == Some("before_store") {
+                    return Err("crash_injected:before_store".into());
+                }
+                scope.commit_protocol_with_fault(&session, fault.as_deref())
+                    .map_err(GateFailure::at(Stage::PersistAdmission))?;
+                return Ok(if fault.as_deref() == Some("after_store") {
+                    Gate { response: json!({"ok":false}), publish: None, pull: None, hide: true, follow_push: false }
+                } else {
+                    response_gate(result)
+                });
+            }
+        }
+    }
+    if matches!(command.op.as_str(), "reconcile" | "inspect_operation") {
+        if let Some(row) = &loaded {
+            if let Some(gate) = granular::reconcile_operation(sql, storage_key, project, row, &command, allow_loopback)? {
+                return Ok(gate);
+            }
+        }
+    }
+    if matches!(command.op.as_str(), "send" | "deliver" | "self_update" | "key_package" | "maintain")
+        && imports_existing
+    {
+        if let Some(row) = &loaded {
+            if let Some(scope) = granular::ScopedAccount::open(sql, storage_key, project, row)
+                .map_err(GateFailure::at(Stage::OpenAccount))? {
+                if scope.supports_scoped_publications() {
+                    return scope.prepare_publication(&command, allow_loopback).await;
+                }
+            }
+        }
+    }
+    let roster = matches!(command.op.as_str(), "roster_prepare" | "roster_test" | "roster_commit" | "roster_cancel");
+    let migration_control = matches!(command.op.as_str(), "migrate_test" | "migrate_commit" | "migrate_cancel");
+    let create_group = command.op == "create_group";
+    let stored_publication = command.op == "publication" && !allow_loopback;
+    if (roster || migration_control || create_group || stored_publication) && imports_existing {
+        if let Some(row) = &loaded {
+            if let Some(mut scope) = granular::ScopedAccount::open(sql, storage_key, project, row)
+                .map_err(GateFailure::at(Stage::OpenAccount))? {
+                if scope.supports_scoped_publications() {
+                    return if roster {
+                        scope.roster(&command, allow_loopback).await
+                    } else if migration_control {
+                        scope.migration_control(&command, allow_loopback).await
+                    } else if create_group {
+                        scope.create_group(&command, allow_loopback).await
+                    } else {
+                        scope.stored_publication(&command).map(response_gate).map_err(GateFailure::at(Stage::OpenAccount))
+                    };
+                }
+            }
+        }
+    }
+    // A final-format production request must have an explicit evidence path.
+    // The compatibility and isolated qualification routes retain the generic reader.
+    if !allow_loopback && loaded.as_ref().is_some_and(granular::is_outcomes) {
+        return Err("command has no scoped persistence path".into());
     }
     let session = open_session(sql, &loaded, storage_key, project, allow_loopback, &command)
         .map_err(GateFailure::at(Stage::OpenAccount))?;
@@ -569,15 +904,23 @@ async fn execute(
         consult_operation(sql, &session, project, &storage_key, &migration_test_id(id))
             .map_err(GateFailure::at(Stage::VerifyHistory))?;
     }
+    let derived_roster_operation: Option<fn(&str) -> String> = match command.op.as_str() {
+        "roster_prepare" => Some(marmot_worker_runtime::roster_welcome_id),
+        "roster_test" => Some(marmot_worker_runtime::roster_test_id),
+        _ => None,
+    };
+    if let Some(derive) = derived_roster_operation {
+        let id = command.operation_id.as_deref().or(command.operation_id_camel.as_deref())
+            .ok_or("operationId is required")?;
+        consult_operation(sql, &session, project, &storage_key, &derive(id))
+            .map_err(GateFailure::at(Stage::VerifyHistory))?;
+    }
     if matches!(command.op.as_str(), "key_package" | "maintain") {
-        consult_operation(
-            sql,
-            &session,
-            project,
-            &storage_key,
-            KEY_PACKAGE_OPERATION,
-        ).map_err(GateFailure::at(Stage::VerifyHistory))?;
-        if session.storage().tombstone(KEY_PACKAGE_OPERATION).map_err(|error| error.to_string())?.is_some() {
+        consult_operation(sql, &session, project, &storage_key, KEY_PACKAGE_OPERATION)
+            .map_err(GateFailure::at(Stage::VerifyHistory))?;
+        if session.storage().tombstone(KEY_PACKAGE_OPERATION)
+            .map_err(|error| error.to_string())?.is_some()
+        {
             consult_operation(sql, &session, project, &storage_key, KEY_PACKAGE_RECOVERY)
                 .map_err(GateFailure::at(Stage::VerifyHistory))?;
         }
@@ -591,7 +934,7 @@ async fn execute(
         body["storageCapacity"] = storage_capacity(sql, &session, loaded.as_ref())?;
     }
     if command.op == "readiness" || body["admission"] == "absent"
-        || (command.op == "publication" && loaded.as_ref().is_some_and(|row| row.sealed.starts_with(granular::MAGIC))) {
+        || (command.op == "publication" && loaded.as_ref().is_some_and(|row| granular::is_granular(row))) {
         return Ok(Gate { response: body, publish: None, pull: None, hide: false, follow_push: false });
     }
     if fault.as_deref() == Some("before_store") {
@@ -599,10 +942,7 @@ async fn execute(
     }
     remember_consistent(&session).map_err(GateFailure::at(Stage::PersistAdmission))?;
     commit_account(
-        sql,
-        storage_key,
-        project,
-        &session,
+        sql, storage_key, project, &session,
         loaded.as_ref().map(|row| row.revision as u64),
         fault.as_deref(),
     ).map_err(GateFailure::at(Stage::PersistAdmission))?;
@@ -615,10 +955,37 @@ async fn execute(
             follow_push: false,
         });
     }
-    let publish = publish_job(&session, &command, &body, allow_loopback)
-        .map_err(GateFailure::at(Stage::PublishMessage))?;
+    publication_gate(&session, &command, body, allow_loopback)
+}
+
+fn publication_gate(
+    session: &Session, command: &Command, mut body: Value, allow_loopback: bool,
+) -> std::result::Result<Gate, GateFailure> {
+    if matches!(command.op.as_str(), "roster_cancel" | "roster_commit") {
+        body["publicationOperationId"] = Value::Null;
+        return Ok(response_gate(body));
+    }
+    if command.op == "roster_prepare" {
+        let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref())
+            .ok_or("operationId is required")?;
+        body["publicationOperationId"] = json!(marmot_worker_runtime::roster_welcome_id(operation));
+        if !command.publish {
+            return Ok(response_gate(body));
+        }
+        let relays = if allow_loopback && !command.relays.is_empty() {
+            command.relays.clone()
+        } else {
+            session.binding().map_err(|error| error.to_string())?.relays
+        };
+        relay::validate_relays(&relays, allow_loopback)?;
+        body["publicationRelays"] = json!(relays);
+        return Ok(response_gate(body));
+    }
+    let publish = publish_job(
+        || session.binding().map_err(|error| error.to_string()).map(|binding| binding.relays),
+        command, &body, allow_loopback,
+    ).map_err(GateFailure::at(Stage::PublishMessage))?;
     let follow_push = matches!(command.op.as_str(), "deliver" | "reconcile" | "migrate_test") && body["retired"] != true && body["operationId"].is_string();
-    let mut body = body;
     if matches!(command.op.as_str(), "deliver" | "reconcile" | "migrate_test") {
         if let Some(map) = body.as_object_mut() {
             map.remove("message");
@@ -677,7 +1044,7 @@ fn storage_capacity(sql: &AccountSql, session: &Session, row: Option<&Row>) -> s
     let sampled_at_ms = marmot_worker_runtime::clock::unix_ms();
     output.insert("committedRevision".into(), json!(row.map(|row| row.revision)));
     output.insert("sampledAtMs".into(), json!(sampled_at_ms));
-    output.insert("sqliteDatabaseBytes".into(), json!(sql.database_size()));
+    output.insert("sqliteDatabaseBytes".into(), json!(sql.database_bytes()?));
     output.insert("lastAuthoritativeWriteAtMs".into(), json!(match row {
         Some(row) => observed_write_ms(sql, row.revision),
         None => None,
@@ -711,7 +1078,12 @@ fn establish_plan(
     if command.fault.is_some() && !allow_loopback {
         return Err("fault injection is test-only".into());
     }
-    let (session, _row) = open_account(sql, storage_key, project)?;
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
+    let session = match scoped.as_mut() {
+        Some(scope) => scope.protocol()?,
+        None => open_committed(sql, storage_key, project, &row)?,
+    };
     verify_configured_identity(&session, command)?;
     command.conversation.validate()?;
     let binding = session.binding().map_err(|error| error.to_string())?;
@@ -722,9 +1094,12 @@ fn establish_plan(
                 return Ok(response_gate(migration_view(id, saved)));
             }
             validate_target_profile(&session, saved, &command.conversation)?;
-            return Ok(response_gate(recovery_response(
-                &session, id, &saved.target_group, &saved.welcome_relays,
-            )?));
+            let relays = if saved.welcome_relays.is_empty() { &binding.relays } else { &saved.welcome_relays };
+            let response = match scoped.as_mut() {
+                Some(scope) => scope.recover_welcome(&session, id, &saved.target_group, relays)?,
+                None => recovery_response(&session, id, &saved.target_group, relays)?,
+            };
+            return Ok(response_gate(response));
         }
         if binding.migrations.values().any(ConversationMigration::pending) {
             return Err("another conversation migration is pending".into());
@@ -742,7 +1117,14 @@ fn establish_plan(
     let operation = command.operation_id.clone().or(command.operation_id_camel.clone())
         .unwrap_or_else(|| "establish".into());
     if let Some(group) = binding.group_id_hex.as_ref().filter(|_| migration_source.is_none()) {
-        return Ok(response_gate(recovery_response(&session, &operation, group, &binding.welcome_relays)?));
+        let response = match scoped.as_mut() {
+            Some(scope) => {
+                let relays = if binding.welcome_relays.is_empty() { &binding.relays } else { &binding.welcome_relays };
+                scope.recover_welcome(&session, &operation, group, relays)?
+            },
+            None => recovery_response(&session, &operation, group, &binding.welcome_relays)?,
+        };
+        return Ok(response_gate(response));
     }
     let relays = if allow_loopback && !command.relays.is_empty() {
         command.relays.clone()
@@ -793,15 +1175,28 @@ async fn establish_from(
     conversation: &ConversationConfig,
     migration_source: Option<&str>,
 ) -> std::result::Result<Value, String> {
-    let (session, row) = open_account(sql, storage_key, project)?;
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?
+        .filter(granular::ScopedAccount::supports_conversation_admission);
+    let session = match scoped.as_mut() {
+        Some(scope) => scope.protocol()?,
+        None => open_committed(sql, storage_key, project, &row)?,
+    };
     let mut binding = session.binding().map_err(|error| error.to_string())?;
+    let recover = |scope: Option<&mut granular::ScopedAccount<'_>>, group: &str, relays: &[String]| {
+        match scope {
+            Some(scope) => scope.recover_welcome(&session, operation_id, group, relays),
+            None => recovery_response(&session, operation_id, group, relays),
+        }
+    };
     if let Some(source) = migration_source {
         if let Some(saved) = binding.migrations.get(operation_id) {
             if !saved.pending() {
                 return Ok(migration_view(operation_id, saved));
             }
             validate_target_profile(&session, saved, conversation)?;
-            return recovery_response(&session, operation_id, &saved.target_group, &saved.welcome_relays);
+            let relays = if saved.welcome_relays.is_empty() { &binding.relays } else { &saved.welcome_relays };
+            return recover(scoped.as_mut(), &saved.target_group, relays);
         }
         if binding.group_id_hex.as_deref() != Some(source)
             || binding.migrations.values().any(ConversationMigration::pending)
@@ -809,9 +1204,14 @@ async fn establish_from(
             return Err("conversation migration changed while discovering packages".into());
         }
     } else if let Some(group) = binding.group_id_hex.as_ref() {
-        return recovery_response(&session, operation_id, group, &binding.welcome_relays);
+        let relays = if binding.welcome_relays.is_empty() { &binding.relays } else { &binding.welcome_relays };
+        return recover(scoped.as_mut(), group, relays);
     }
-    if let Some(group_id) = session.reusable_conversation(conversation, migration_source).map_err(|error| error.to_string())? {
+    let reusable = match scoped.as_mut() {
+        Some(scope) => scope.reusable_conversation(&session, conversation, migration_source)?,
+        None => session.reusable_conversation(conversation, migration_source).map_err(|error| error.to_string())?,
+    };
+    if let Some(group_id) = reusable {
         let group = hex::encode(group_id.as_slice());
         let (route, welcome_relays) = session.conversation_route(&group_id).map_err(|error| error.to_string())?;
         if let Some(source) = migration_source {
@@ -824,9 +1224,19 @@ async fn establish_from(
             binding.nostr_group_hex = Some(route);
             binding.welcome_relays = welcome_relays.clone();
         }
+        let response_relays = if welcome_relays.is_empty() { binding.relays.clone() } else { welcome_relays };
         session.storage().set_binding(binding, false).map_err(|error| error.to_string())?;
-        persist_session(sql, storage_key, project, &session, row.revision as u64)?;
-        return recovery_response(&session, operation_id, &group, &welcome_relays);
+        return match scoped {
+            Some(mut scope) => {
+                let response = scope.recover_welcome(&session, operation_id, &group, &response_relays)?;
+                scope.commit_protocol(&session)?;
+                Ok(response)
+            }
+            None => {
+                persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+                recovery_response(&session, operation_id, &group, &response_relays)
+            }
+        };
     }
 
     let mut packages = Vec::new();
@@ -840,7 +1250,17 @@ async fn establish_from(
         packages.extend(found);
     }
     let welcome_operation = migration_source.map_or_else(|| operation_id.to_owned(), |_| format!("migration-welcome:{operation_id}"));
-    consult_operation(sql, &session, project, &storage_key, &welcome_operation)?;
+    match scoped.as_mut() {
+        Some(scope) => {
+            if let Some(group) = scope.consult_welcome_admission(&session, &welcome_operation)? {
+                if session.conversation_membership(&group).map_err(|error| error.to_string())?.is_none() {
+                    return Err("conversation member accounts do not match the authorized accounts".into());
+                }
+                return scope.recover_welcome(&session, operation_id, &hex::encode(group.as_slice()), &relays);
+            }
+        }
+        None => consult_operation(sql, &session, project, &storage_key, &welcome_operation)?,
+    }
     let (group_id, _) = session
         .create_conversation(&welcome_operation, &conversation.name, packages, relays.clone(),
             migration_source.map(|source| (operation_id, source)))
@@ -849,8 +1269,18 @@ async fn establish_from(
     if session.conversation_membership(&group_id).map_err(|error| error.to_string())?.is_none() {
         return Err("conversation member accounts do not match the authorized accounts".into());
     }
-    persist_session(sql, storage_key, project, &session, row.revision as u64)?;
-    recovery_response(&session, operation_id, &hex::encode(group_id.as_slice()), &relays)
+    let group = hex::encode(group_id.as_slice());
+    match scoped {
+        Some(scope) => {
+            let response = recovery_response(&session, operation_id, &group, &relays)?;
+            scope.commit_welcome(&session, &welcome_operation)?;
+            Ok(response)
+        }
+        None => {
+            persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+            recovery_response(&session, operation_id, &group, &relays)
+        }
+    }
 }
 
 fn response_gate(response: Value) -> Gate {
@@ -883,6 +1313,11 @@ fn validate_target_profile(session: &Session, saved: &ConversationMigration, con
 }
 
 fn migration_target_ready(session: &Session, saved: &ConversationMigration, target: &GroupId) -> std::result::Result<bool, String> {
+    let onboarding = session.conversation_onboarding_view(&saved.target_group).map_err(|error| error.to_string())?;
+    migration_target_ready_with_onboarding(session, saved, target, &onboarding)
+}
+
+fn migration_target_ready_with_onboarding(session: &Session, saved: &ConversationMigration, target: &GroupId, onboarding: &Value) -> std::result::Result<bool, String> {
     let cursors = session.storage().sync_cursors().map_err(|error| error.to_string())?;
     if !["group-445", "group-gossip"].into_iter().all(|prefix| {
         let stream = format!("{prefix}:{}", saved.target_route);
@@ -891,7 +1326,6 @@ fn migration_target_ready(session: &Session, saved: &ConversationMigration, targ
     }) {
         return Ok(false);
     }
-    let onboarding = session.conversation_onboarding_view(&saved.target_group).map_err(|error| error.to_string())?;
     let members = session.conversation_membership(target).map_err(|error| error.to_string())?;
     let tokens = session.select_push_tokens(target).map_err(|error| error.to_string())?;
     Ok(onboarding["conversationReady"] == true && members.is_some() && !tokens.is_empty())
@@ -904,7 +1338,11 @@ fn sync_plan(
     project: &str,
     command: &Command,
 ) -> std::result::Result<Gate, String> {
-    let (session, _row) = open_account(sql, storage_key, project)?;
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    let session = match granular::ScopedAccount::open(sql, storage_key, project, &row)? {
+        Some(mut scope) => scope.protocol()?,
+        None => open_committed(sql, storage_key, project, &row)?,
+    };
     verify_configured_identity(&session, command)?;
     let binding = session.binding().map_err(|error| error.to_string())?;
     let relays = if allow_loopback && !command.relays.is_empty() {
@@ -982,7 +1420,12 @@ async fn ingest_pulled(
     events: Vec<Value>,
     stream: &str,
 ) -> std::result::Result<Value, String> {
-    let (session, row) = open_account(sql, storage_key, project)?;
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
+    let session = match scoped.as_mut() {
+        Some(scope) => scope.protocol()?,
+        None => open_committed(sql, storage_key, project, &row)?,
+    };
     let mut chats = Vec::new();
     let mut processed = Vec::new();
     let mut failed = false;
@@ -1006,7 +1449,11 @@ async fn ingest_pulled(
     session
         .note_sync_page(stream, &processed, 20, !failed)
         .map_err(|error| error.to_string())?;
-    commit_account(sql, storage_key, project, &session, Some(row.revision as u64), None)?;
+    if let Some(scope) = scoped {
+        scope.commit_protocol(&session)?;
+    } else {
+        commit_account(sql, storage_key, project, &session, Some(row.revision as u64), None)?;
+    }
     Ok(json!({
         "stream": stream,
         "chats": chats,
@@ -1090,12 +1537,12 @@ fn open_session(
 }
 
 fn publish_job(
-    session: &Session,
+    configured_relays: impl FnOnce() -> std::result::Result<Vec<String>, String>,
     command: &Command,
     body: &Value,
     allow_loopback: bool,
 ) -> std::result::Result<Option<Publish>, String> {
-    if !command.publish || (command.op == "migrate_test" && body["operationId"].is_null()) {
+    if !command.publish || body["retired"] == true || (command.op == "migrate_test" && body["operationId"].is_null()) {
         return Ok(None);
     }
     let publishing_trigger = command.op == "stage_push";
@@ -1106,7 +1553,7 @@ fn publish_job(
     let relays = if allow_loopback && !command.relays.is_empty() {
         command.relays.clone()
     } else {
-        session.binding().map_err(|error| error.to_string())?.relays
+        configured_relays()?
     };
     relay::validate_relays(&relays, allow_loopback)?;
     let operation_id = body
@@ -1160,6 +1607,9 @@ async fn publish_and_record(
         return Err(Error::RustError("event id is missing".into()));
     }
     let attempt_id = publication::new_attempt_id();
+    // The relay runs outside the SQLite gate. Keep the operation live until
+    // its acknowledgement has passed that gate or this invocation is dropped.
+    let _publication = sql.track_publication(operation_id);
     let destination = relays.first().cloned().unwrap_or_default();
     let sql_begin = sql.clone();
     let project_begin = project.to_owned();
@@ -1235,6 +1685,10 @@ async fn begin_attempt(
     destination: &str,
 ) -> std::result::Result<bool, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
+    if let Some((granular::AttemptMutationResult::Start(started), _)) = granular::mutate_attempt(
+        sql, storage_key, project, &row, operation_id, AttemptIdentity { event: event_id, id: attempt_id, destination },
+        granular::AttemptMutation::Start, kind == "push", None,
+    ).await? { return Ok(started); }
     if kind != "push" {
         if let Some((started, _)) = granular::mutate(sql, storage_key, project, &row, operation_id, |record| {
             use marmot_worker_runtime::{apply_network_attempt, AttemptStart};
@@ -1254,23 +1708,7 @@ async fn begin_attempt(
     if kind == "push" {
         let publication = session.storage().publication(operation_id).map_err(|error| error.to_string())?
             .ok_or("push publication is missing")?;
-        if let Some(bytes) = publication.push_trigger.as_ref() {
-            if let Ok(envelope @ Value::Array(_)) = serde_json::from_slice::<Value>(bytes) {
-                let binding = session.binding().map_err(|error| error.to_string())?;
-                if binding.recipient_hex != publication.recipient_hex
-                    || !push_conversation_allowed(&session, operation_id, &publication.group_id)?
-                {
-                    return Err("push conversation changed".into());
-                }
-                let authorized = session.select_push_tokens(&publication.group_id).map_err(|error| error.to_string())?
-                    .iter().map(wake_capability).collect::<std::result::Result<Vec<_>, _>>()?;
-                let (_, jobs, _) = revalidate_trigger_envelope(&envelope, &authorized);
-                let accepted = publication.publications.iter().any(|record| record.role == "push" && record.event_id == event_id && record.phase == "relay_accepted");
-                if !accepted && !jobs.iter().any(|job| job.event["id"].as_str() == Some(event_id)) {
-                    return Err("push capability changed before publication".into());
-                }
-            }
-        }
+        validate_push_attempt(&session, operation_id, &publication, event_id)?;
     }
     let role = if kind == "push" { "push" } else { "message" };
     let started = session
@@ -1280,6 +1718,47 @@ async fn begin_attempt(
         persist_session(sql, storage_key, project, &session, row.revision as u64)?;
     }
     Ok(started)
+}
+
+fn validate_push_attempt(
+    session: &Session, operation_id: &str,
+    publication: &marmot_worker_runtime::PreparedPublication, event_id: &str,
+) -> std::result::Result<(), String> {
+    let accepted = publication.publications.iter().any(|record| {
+        record.role == "push" && record.event_id == event_id && record.phase == "relay_accepted"
+    });
+    validate_push_attempt_with_evidence(session, operation_id, publication, event_id, accepted)
+}
+
+fn validate_push_attempt_with_evidence(
+    session: &Session, operation_id: &str,
+    publication: &marmot_worker_runtime::PreparedPublication, event_id: &str, accepted: bool,
+) -> std::result::Result<(), String> {
+    if accepted {
+        return Ok(());
+    }
+    if marmot_worker_runtime::clock::unix_ms().saturating_sub(publication.started_at_ms) >= MAX_PUSH_AGE_MS {
+        return Err("push trigger is no longer prepared".into());
+    }
+    let bytes = publication.push_trigger.as_deref().ok_or("push trigger is no longer prepared")?;
+    let envelope: Value = serde_json::from_slice(bytes).map_err(|_| "push trigger is malformed")?;
+    if envelope.is_array() {
+        let binding = session.binding().map_err(|error| error.to_string())?;
+        if binding.recipient_hex != publication.recipient_hex
+            || !push_conversation_allowed(session, operation_id, &publication.group_id)?
+        {
+            return Err("push conversation changed".into());
+        }
+        let authorized = session.select_push_tokens(&publication.group_id).map_err(|error| error.to_string())?
+            .iter().map(wake_capability).collect::<std::result::Result<Vec<_>, _>>()?;
+        let (_, jobs, _) = revalidate_trigger_envelope(&envelope, &authorized);
+        if !jobs.iter().any(|job| job.event["id"].as_str() == Some(event_id)) {
+            return Err("push capability changed before publication".into());
+        }
+    } else if envelope["id"].as_str() != Some(event_id) {
+        return Err("push attempt does not match the prepared trigger".into());
+    }
+    Ok(())
 }
 
 async fn acknowledge(
@@ -1307,6 +1786,20 @@ async fn acknowledge_inner(
         _ => "completion_unknown",
     };
     let reason = if kind == "push" && outcome == "unobservable" && !publication.retryable { "push_unobservable" } else { &publication.reason };
+    if let Some((granular::AttemptMutationResult::Receipt(phase), trace)) = granular::mutate_attempt(
+        sql, storage_key, project, &row, operation_id,
+        AttemptIdentity { event: &publication.event_id, id: &publication.attempt_id, destination: &publication.relay },
+        granular::AttemptMutation::Receipt { outcome, reason }, kind == "push", fault,
+    ).await? { return Ok((phase, Some(trace))); }
+    if kind != "push" && outcome == "relay_accepted" && fault.is_none() {
+        if let Some((phase, trace)) = granular::settle_indexed_message(
+            sql, storage_key, project, &row, operation_id, &publication.event_id,
+            &publication.relay, &publication.attempt_id, reason,
+        )? {
+            return Ok((phase, Some(trace)));
+        }
+    }
+
     if let Some((phase, trace)) = granular::mutate(sql, storage_key, project, &row, operation_id, |record| {
         if kind == "push" {
             let server = trigger_ack_server(record, &publication.event_id, &publication.attempt_id, outcome, true)?;
@@ -1319,7 +1812,14 @@ async fn acknowledge_inner(
             Ok(match applied { None => Mutation::Unchanged(phase), Some(false) => Mutation::Receipt(phase), Some(true) => Mutation::Combined })
         }
     }, fault)? { return Ok((phase, Some(trace))); }
-    let session = open_committed(sql, storage_key, project, &row)?;
+    let (session, opened) = if granular::format(&row)? {
+        granular::open_traced(sql, storage_key, project, &row, operation_id)?
+    } else {
+        let session = open_committed(sql, storage_key, project, &row)?;
+        let mut trace = granular::Trace::default();
+        trace.snapshot_open(row.sealed.len());
+        (session, trace)
+    };
     let phase = if kind == "push" {
         let stored = session.storage().publication(operation_id).map_err(|error| error.to_string())?.ok_or("push publication is missing")?;
         let server = trigger_ack_server(&stored, &publication.event_id, &publication.attempt_id, outcome, granular::format(&row)?)?;
@@ -1332,7 +1832,7 @@ async fn acknowledge_inner(
             .map(|stored| stored.message_phase).unwrap_or_else(|| outcome.to_owned())
     };
     let mut trace = commit_account_traced(sql, storage_key, project, &session, Some(row.revision as u64), fault)?;
-    trace.snapshot_open(row.sealed.len());
+    trace.include_open(opened);
     Ok((phase, Some(trace)))
 }
 
@@ -1349,6 +1849,13 @@ fn trigger_ack_server(
             recorded |= attempt.role == "push" && attempt.event_id == event_id;
         }
     }
+    trigger_ack_server_with_evidence(record, event_id, phase, require_evidence, recorded)
+}
+
+fn trigger_ack_server_with_evidence(
+    record: &marmot_worker_runtime::PreparedPublication, event_id: &str,
+    phase: &str, require_evidence: bool, recorded: bool,
+) -> std::result::Result<String, String> {
     if let Some(bytes) = record.push_trigger.as_deref() {
         let prepared = push_event_ids(bytes);
         let matches = prepared.iter().any(|id| id == event_id);
@@ -1446,14 +1953,30 @@ fn commit_account_traced(
         .map_err(|error| error.to_string())?;
     let mut trace = granular::Trace::default();
     let mut sealed_candidate_bytes = None;
+    let mut history_corruption = false;
     let result = sql.transaction(|| {
+        granular::verify_history_hold(sql)?;
         // The snapshot and index advance in one transaction. An exception from
         // this callback rolls back both, including writes made before a lost CAS.
         if fault == Some("before_index_insert") {
             return Err("crash_injected:before_index_insert".into());
         }
+        if granular::adaptive_active(sql)? {
+            let previous = load(sql)?.ok_or("account is not initialized")?;
+            if expected != Some(previous.revision as u64) || fault == Some("lose_history_cas") {
+                return Err("revision_conflict".into());
+            }
+            trace = granular::commit_adaptive(sql, storage_key, project, &previous, session, next, &writer, &floors, &stamped, fault)?;
+            if fault == Some("before_head") { return Err("crash_injected:before_head".into()); }
+            if fault == Some("sqlite_full") { return Err("SQLITE_FULL: injected quota failure".into()); }
+            return Ok(());
+        }
         let mut manifest = original.clone().unwrap_or_default();
-        let touched_bucket_peak = write_pending_operations(sql, &stamped, &mut manifest)?;
+        let touched_bucket_peak = write_pending_operations(sql, &stamped, &mut manifest)
+            .map_err(|error| {
+                history_corruption = matches!(error, HistoryReadError::Corrupt(_));
+                String::from(error)
+            })?;
         if fault == Some("after_index_insert") {
             return Err("crash_injected:after_index_insert".into());
         }
@@ -1481,6 +2004,9 @@ fn commit_account_traced(
         trace = granular::Trace::legacy_write(sealed.len());
         store(sql, expected, next, &writer, &account, &floors, &sealed)
     });
+    if history_corruption {
+        hold_history_integrity(sql)?;
+    }
     if let Err(error) = &result {
         if let Some((kind, classification)) = capacity_failure_kind(error, sealed_candidate_bytes) {
             console_warn!("{}", json!({
@@ -1511,7 +2037,11 @@ fn commit_account_traced(
 // Keep existing operator responses and admission semantics. This is diagnostic
 // classification after the transaction callback has rolled back.
 fn capacity_failure_kind(error: &str, candidate: Option<usize>) -> Option<(&'static str, &'static str)> {
-    if candidate.is_some_and(|bytes| bytes > MAX_SEALED_ACCOUNT_BYTES) {
+    if error == granular::KEY_PACKAGE_SLOT_CAPACITY {
+        Some(("elective_key_package_slot", "authoritative_transaction_check"))
+    } else if error == granular::ELECTIVE_CAPACITY {
+        Some(("elective_admission_reserve", "authoritative_transaction_check"))
+    } else if candidate.is_some_and(|bytes| bytes > MAX_SEALED_ACCOUNT_BYTES) {
         Some(("application_capacity", "verified_candidate_limit"))
     } else if error.contains("SQLITE_FULL") || error.contains("database or disk is full") {
         Some(("sqlite_full", "provider_error_text"))
@@ -1527,6 +2057,7 @@ struct PushWork {
     discover: Vec<String>,
     discovery_relays: Vec<String>,
     phase: Option<String>,
+    trace: Option<granular::Trace>,
 }
 
 fn empty_push(phase: Option<String>) -> PushWork {
@@ -1535,6 +2066,7 @@ fn empty_push(phase: Option<String>) -> PushWork {
         discover: Vec::new(),
         discovery_relays: Vec::new(),
         phase,
+        trace: None,
     }
 }
 
@@ -1554,7 +2086,18 @@ async fn prepare_push(
     allow_loopback: bool,
     rediscovery: bool,
 ) -> std::result::Result<PushWork, String> {
-    let (session, row) = open_account(sql, storage_key, project)?;
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    let scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?
+        .map(|scope| scope.prepare_push(operation_id)).transpose()?.flatten();
+    let (session, mut scoped) = if let Some((session, scope)) = scoped {
+        (session, Some(scope))
+    } else {
+        (open_committed(sql, storage_key, project, &row)?, None)
+    };
+    let persist = |session: &Session, scoped: Option<granular::ScopedPush<'_>>| match scoped {
+        Some(scope) => scope.commit(session).map(Some),
+        None => persist_session(sql, storage_key, project, session, row.revision as u64).map(|()| None),
+    };
     let stored = session
         .storage()
         .publication(operation_id)
@@ -1563,7 +2106,7 @@ async fn prepare_push(
     if stored.message_phase != "relay_accepted" {
         return Ok(empty_push(Some(stored.push_phase)));
     }
-    if stored.settled() {
+    if scoped.as_ref().map_or_else(|| stored.settled(), |scope| scope.settled()) {
         return Ok(empty_push(Some(stored.push_phase)));
     }
     let binding = session.binding().map_err(|error| error.to_string())?;
@@ -1571,9 +2114,16 @@ async fn prepare_push(
         || binding.recipient_hex != stored.recipient_hex
         || marmot_worker_runtime::clock::unix_ms().saturating_sub(stored.started_at_ms) >= MAX_PUSH_AGE_MS
     {
-        session.storage().expire_operation_push(operation_id, marmot_worker_runtime::clock::unix_ms())
-            .map_err(|error| error.to_string())?;
-        persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+        if sql.publication_in_flight(operation_id) {
+            return Ok(empty_push(Some(stored.push_phase)));
+        }
+        let now = marmot_worker_runtime::clock::unix_ms();
+        if let Some(scope) = scoped {
+            scope.expire(now)?;
+        } else {
+            session.storage().expire_operation_push(operation_id, now).map_err(|error| error.to_string())?;
+            persist(&session, None)?;
+        }
         return Ok(empty_push(Some("expired".into())));
     }
     let discovery_relays = binding.relays.clone();
@@ -1589,14 +2139,12 @@ async fn prepare_push(
         if let Ok(envelope) = serde_json::from_slice::<Value>(bytes) {
             if envelope.get(0).and_then(|item| item.get("event")).is_some() {
                 return retry_stored_push(
-                    sql,
-                    storage_key,
-                    project,
+                    persist,
+                    scoped,
                     operation_id,
                     allow_loopback,
                     rediscovery,
                     session,
-                    row.revision as u64,
                     &tokens,
                     &directories,
                     &discovery_relays,
@@ -1611,8 +2159,8 @@ async fn prepare_push(
         session
             .note_token_wait(operation_id)
             .map_err(|error| error.to_string())?;
-        persist_session(sql, storage_key, project, &session, row.revision as u64)?;
-        return Ok(empty_push(Some("token_unavailable".into())));
+        let trace = persist(&session, scoped)?;
+        return Ok(PushWork { trace, ..empty_push(Some("token_unavailable".into())) });
     }
     let (jobs, envelope, discover, terminal) =
         build_trigger_batches(&tokens, &directories, allow_loopback, now, rediscovery).await?;
@@ -1622,16 +2170,19 @@ async fn prepare_push(
             .stage_push(operation_id, &bytes)
             .map_err(|error| error.to_string())?;
     }
-    record_push_targets(&session, operation_id, &envelope, &terminal)?;
+    record_push_targets(&session, scoped.as_mut(), operation_id, &envelope, &terminal)?;
     if !discover.is_empty() && !rediscovery {
-        if !envelope.is_empty() || !terminal.is_empty() {
-            persist_session(sql, storage_key, project, &session, row.revision as u64)?;
-        }
+        let trace = if !envelope.is_empty() || !terminal.is_empty() {
+            persist(&session, scoped)?
+        } else {
+            None
+        };
         return Ok(PushWork {
             jobs: Vec::new(),
             discover,
             discovery_relays,
             phase: None,
+            trace,
         });
     }
     if jobs.is_empty() {
@@ -1640,15 +2191,16 @@ async fn prepare_push(
                 .note_push(operation_id, "unobservable", None)
                 .map_err(|error| error.to_string())?;
         }
-        persist_session(sql, storage_key, project, &session, row.revision as u64)?;
-        return Ok(empty_push(Some("unobservable".into())));
+        let trace = persist(&session, scoped)?;
+        return Ok(PushWork { trace, ..empty_push(Some("unobservable".into())) });
     }
-    persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+    let trace = persist(&session, scoped)?;
     Ok(PushWork {
         jobs,
         discover: Vec::new(),
         discovery_relays,
         phase: None,
+        trace,
     })
 }
 
@@ -1675,15 +2227,13 @@ fn cached_inbox(
     )
 }
 
-async fn retry_stored_push(
-    sql: &AccountSql,
-    storage_key: [u8; 32],
-    project: &str,
+async fn retry_stored_push<'a>(
+    persist: impl FnOnce(&Session, Option<granular::ScopedPush<'a>>) -> std::result::Result<Option<granular::Trace>, String>,
+    mut scoped: Option<granular::ScopedPush<'a>>,
     operation_id: &str,
     allow_loopback: bool,
     rediscovery: bool,
     session: Session,
-    revision: u64,
     tokens: &[marmot_worker_runtime::StoredWake],
     directories: &[ServerRelays],
     discovery_relays: &[String],
@@ -1715,8 +2265,9 @@ async fn retry_stored_push(
             let Some(event_id) = event["id"].as_str() else {
                 continue;
             };
-            let attempts = stored.publications.iter().filter(|record| record.role == "push"
-                && record.event_id == event_id && !record.attempt_id.starts_with("target:")).count();
+            let indexed_attempts = scoped.as_mut().map(|scope| scope.network_attempts(event_id)).transpose()?.flatten();
+            let attempts = indexed_attempts.unwrap_or_else(|| stored.publications.iter().filter(|record| record.role == "push"
+                && record.event_id == event_id && !record.attempt_id.starts_with("target:")).count());
             if attempts >= MAX_TRIGGER_ATTEMPTS {
                 item["phase"] = json!("expired");
                 continue;
@@ -1781,24 +2332,26 @@ async fn retry_stored_push(
     session
         .replace_push_envelope(operation_id, &bytes)
         .map_err(|error| error.to_string())?;
-    record_push_targets(&session, operation_id, updated.as_array().map(Vec::as_slice).unwrap_or(&[]), &terminal)?;
-    persist_session(sql, storage_key, project, &session, revision)?;
+    record_push_targets(&session, scoped.as_mut(), operation_id, updated.as_array().map(Vec::as_slice).unwrap_or(&[]), &terminal)?;
+    let trace = persist(&session, scoped)?;
     if !discover.is_empty() && !rediscovery {
         return Ok(PushWork {
             jobs: Vec::new(),
             discover,
             discovery_relays: discovery_relays.to_vec(),
             phase: None,
+            trace,
         });
     }
     if publish.is_empty() && tokens.is_empty() {
-        return Ok(empty_push(Some("token_unavailable".into())));
+        return Ok(PushWork { trace, ..empty_push(Some("token_unavailable".into())) });
     }
     Ok(PushWork {
         jobs: publish,
         discover: Vec::new(),
         discovery_relays: discovery_relays.to_vec(),
         phase: None,
+        trace,
     })
 }
 
@@ -1845,26 +2398,40 @@ fn wake_capability(wake: &StoredWake) -> std::result::Result<CapabilityId, Strin
     })
 }
 
+#[derive(Clone)]
+enum PushTargetEdit {
+    Gap { server: String, resolved: bool },
+    Target { server: String, event: String, phase: String },
+}
+
 fn record_push_targets(
     session: &Session,
+    scoped: Option<&mut granular::ScopedPush<'_>>,
     operation_id: &str,
     envelope: &[Value],
     terminal: &[String],
 ) -> std::result::Result<(), String> {
+    let mut changes = Vec::new();
     for item in envelope {
-        if let (Some(server), Some(event_id), Some(phase)) =
+        if let (Some(server), Some(event), Some(phase)) =
             (item["server"].as_str(), item["event"]["id"].as_str(), item["phase"].as_str())
         {
-            session.retire_destination_gap(operation_id, server).map_err(|error| error.to_string())?;
+            changes.push(PushTargetEdit::Gap { server: server.into(), resolved: true });
             if matches!(phase, "prepared" | "retired" | "expired") {
-                session.record_trigger_target(operation_id, event_id, server, phase).map_err(|error| error.to_string())?;
+                changes.push(PushTargetEdit::Target { server: server.into(), event: event.into(), phase: phase.into() });
             }
         }
     }
-    for server in terminal {
-        session
-            .note_destination_gap(operation_id, server)
-            .map_err(|error| error.to_string())?;
+    changes.extend(terminal.iter().cloned().map(|server| PushTargetEdit::Gap { server, resolved: false }));
+    if scoped.is_some_and(|scope| scope.stage_targets(&changes)) {
+        return Ok(());
+    }
+    for change in changes {
+        match change {
+            PushTargetEdit::Gap { server, resolved: true } => session.retire_destination_gap(operation_id, &server),
+            PushTargetEdit::Gap { server, resolved: false } => session.note_destination_gap(operation_id, &server),
+            PushTargetEdit::Target { server, event, phase } => session.record_trigger_target(operation_id, &event, &server, &phase),
+        }.map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -1948,16 +2515,6 @@ async fn build_trigger_batches(
     Ok((jobs, envelope, discover, terminal))
 }
 
-fn open_account(
-    sql: &AccountSql,
-    storage_key: [u8; 32],
-    project: &str,
-) -> std::result::Result<(Session, Row), String> {
-    let row = load(sql)?.ok_or("account is not initialized")?;
-    let session = open_committed(sql, storage_key, project, &row)?;
-    Ok((session, row))
-}
-
 fn open_committed(
     sql: &AccountSql,
     storage_key: [u8; 32],
@@ -1971,15 +2528,15 @@ fn open_committed(
     let manifest = session.storage().history_manifest().map_err(|error| error.to_string())?
         .ok_or("legacy operation history requires recovery")?;
     if manifest.revision != row.revision as u64 || manifest.writer != row.writer
-        || sql.exec("SELECT 1 FROM marmot_history_bucket WHERE bucket = -1", None)
-            .map_err(|error| error.to_string())?.raw().next().is_some()
     {
         return Err("account history integrity check failed".into());
     }
+    granular::verify_history_hold(sql)?;
     if parse_floors(&row.floors)? != floor_map(&session)? {
         return Err("epoch floor metadata is corrupt".into());
     }
     hydrate(&session)?;
+    sql.protect_in_flight_publications(&session)?;
     Ok(session)
 }
 
@@ -2001,6 +2558,15 @@ impl HistoryReadError {
     fn storage(error: impl std::fmt::Display) -> Self {
         Self::Storage(error.to_string())
     }
+
+    fn from_granular(error: String) -> Self {
+        // The granular reader emits this sentinel only after record validation.
+        if error == granular::INTEGRITY {
+            Self::Corrupt(granular::INTEGRITY)
+        } else {
+            Self::Storage(error)
+        }
+    }
 }
 
 impl From<HistoryReadError> for String {
@@ -2012,6 +2578,16 @@ impl From<HistoryReadError> for String {
     }
 }
 
+fn guard_history_lookup<T>(
+    sql: &AccountSql,
+    verified: std::result::Result<T, HistoryReadError>,
+) -> std::result::Result<T, String> {
+    if matches!(verified, Err(HistoryReadError::Corrupt(_))) {
+        hold_history_integrity(sql)?;
+    }
+    verified.map_err(String::from)
+}
+
 fn consult_operation(
     sql: &AccountSql,
     session: &Session,
@@ -2021,12 +2597,24 @@ fn consult_operation(
 ) -> std::result::Result<(), String> {
     let manifest = session.storage().history_manifest().map_err(|error| error.to_string())?
         .unwrap_or_default();
-    let verified = verified_operation(sql, &session.public_key_hex(), project, storage_key, operation_id, &manifest);
-    if matches!(verified, Err(HistoryReadError::Corrupt(_))) {
-        sql.exec("INSERT OR IGNORE INTO marmot_history_bucket VALUES (-1, 'integrity_failure')", None)
-            .map_err(|error| error.to_string())?;
+    let found = authoritative_retired_operation(sql, &session.public_key_hex(), project, storage_key, operation_id, &manifest)?;
+    session.storage().consult_history(operation_id, found).map_err(|error| error.to_string())
+}
+
+fn hold_history_integrity(sql: &AccountSql) -> std::result::Result<(), String> {
+    sql.exec("INSERT OR IGNORE INTO marmot_history_bucket VALUES (-1, 'integrity_failure')", None)
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn authoritative_retired_operation(
+    sql: &AccountSql, account: &str, project: &str, storage_key: &[u8; 32],
+    operation_id: &str, manifest: &HistoryManifest,
+) -> std::result::Result<Option<OperationTombstone>, String> {
+    match granular::lookup_adaptive(sql, storage_key, project, operation_id)? {
+        Some(found) => Ok(found),
+        None => guard_history_lookup(sql, verified_operation(sql, account, project, storage_key, operation_id, manifest)),
     }
-    session.storage().consult_history(operation_id, verified?).map_err(|error| error.to_string())
 }
 
 fn verified_operation(
@@ -2064,7 +2652,7 @@ fn inspect_operation(
 ) -> std::result::Result<Value, String> {
     let manifest = session.storage().history_manifest().map_err(|error| error.to_string())?
         .ok_or("account history integrity check failed")?;
-    let retired = verified_operation(sql, &session.public_key_hex(), project, storage_key, operation, &manifest)?;
+    let retired = authoritative_retired_operation(sql, &session.public_key_hex(), project, storage_key, operation, &manifest)?;
     let active = session.storage().publication(operation).map_err(|error| error.to_string())?;
     let group = active.as_ref().map(|row| row.group_id.clone())
         .or_else(|| retired.as_ref().map(|row| row.group_id.clone()));
@@ -2093,17 +2681,24 @@ fn recovery_response(session: &Session, requested_operation: &str, group: &str, 
         .welcome_publication_for_group(group)
         .map_err(|error| error.to_string())?;
     let relays = if welcome_relays.is_empty() { &binding.relays } else { welcome_relays };
-    let operation_id = welcome
-        .as_ref()
-        .map(|row| row.alert_id.clone())
-        .unwrap_or_else(|| requested_operation.to_owned());
-    let ready = view
-        .get("conversationReady")
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false);
+    let welcome = welcome.as_ref().map(|row| {
+        let messages = if row.welcomes.is_empty() { std::slice::from_ref(&row.message) } else { &row.welcomes };
+        (row.alert_id.as_str(), row.message_phase.as_str(), messages)
+    });
+    Ok(recovery_response_view(requested_operation, group, relays, view, welcome))
+}
+
+fn recovery_response_view(
+    requested_operation: &str,
+    group: &str,
+    relays: &[String],
+    view: Value,
+    welcome: Option<(&str, &str, &[TransportMessage])>,
+) -> Value {
+    let ready = view["conversationReady"] == true;
     let mut body = json!({
         "ok": true,
-        "operationId": operation_id,
+        "operationId": welcome.map_or(requested_operation, |(id, _, _)| id),
         "requestedOperationId": requested_operation,
         "groupBound": true,
         "groupIdHex": group,
@@ -2114,23 +2709,17 @@ fn recovery_response(session: &Session, requested_operation: &str, group: &str, 
         "settled": ready,
         "phoneDelivery": false
     });
-    if let Some(row) = welcome {
-        let republish = row.message_phase != "relay_accepted" && row.message_phase != "rejected";
-        if republish {
-            let welcomes = if row.welcomes.is_empty() {
-                vec![row.message.clone()]
-            } else {
-                row.welcomes.clone()
-            };
-            body["welcomes"] = serde_json::to_value(&welcomes).map_err(|error| error.to_string())?;
+    if let Some((_, phase, messages)) = welcome {
+        if !matches!(phase, "relay_accepted" | "rejected") {
+            body["welcomes"] = json!(messages);
         }
-        body["messagePhase"] = json!(row.message_phase);
-        body["messageState"] = json!(row.message_phase);
+        body["messagePhase"] = json!(phase);
+        body["messageState"] = json!(phase);
     } else {
         body["completion"] = json!("unknown");
         body["error"] = json!("onboarding_completion_unknown");
     }
-    Ok(body)
+    body
 }
 
 async fn admit_inboxes(
@@ -2141,7 +2730,12 @@ async fn admit_inboxes(
     events: Vec<Value>,
     allow_loopback: bool,
 ) -> std::result::Result<(), String> {
-    let (session, row) = open_account(sql, storage_key, project)?;
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
+    let session = match scoped.as_mut() {
+        Some(scope) => scope.protocol()?,
+        None => open_committed(sql, storage_key, project, &row)?,
+    };
     let now = js_sys::Date::now() as u64;
     let mut directories = session.storage().server_relays().map_err(|error| error.to_string())?;
     for server in servers {
@@ -2165,7 +2759,11 @@ async fn admit_inboxes(
         .storage()
         .put_server_relays(directories)
         .map_err(|error| error.to_string())?;
-    persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+    if let Some(scope) = scoped {
+        scope.commit_protocol(&session)?;
+    } else {
+        persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+    }
     Ok(())
 }
 
@@ -2229,30 +2827,30 @@ fn count_operations(sql: &AccountSql) -> std::result::Result<i64, String> {
 
 fn write_pending_operations(
     sql: &AccountSql, stones: &[OperationTombstone], manifest: &mut HistoryManifest,
-) -> std::result::Result<usize, String> {
+) -> std::result::Result<usize, HistoryReadError> {
     let mut peak = 0;
     for stone in stones {
         let bucket = bucket_for(&stone.alert_id);
         let mut entries = history_bucket(sql, manifest, bucket)?;
         if entries.len() >= MAX_HISTORY_BUCKET {
-            return Err("history capacity exhausted".into());
+            return Err(HistoryReadError::Storage("history capacity exhausted".into()));
         }
-        let record = serde_json::to_string(stone).map_err(|error| error.to_string())?;
+        let record = serde_json::to_string(stone).map_err(HistoryReadError::storage)?;
         if entries.insert(stone.alert_id.clone(), history_digest(&record)).is_some() {
-            return Err("operation already retired".into());
+            return Err(HistoryReadError::Storage("operation already retired".into()));
         }
         sql.exec(
             "INSERT INTO marmot_operation (alert_id, record) VALUES (?, ?)",
             vec![stone.alert_id.clone().into(), record.into()],
-        ).map_err(|error| error.to_string())?;
+        ).map_err(HistoryReadError::storage)?;
         peak = peak.max(entries.len());
-        let serialized = serde_json::to_string(&entries).map_err(|error| error.to_string())?;
+        let serialized = serde_json::to_string(&entries).map_err(HistoryReadError::storage)?;
         manifest.buckets.insert(bucket, history_digest(&serialized));
         sql.exec(
             "INSERT INTO marmot_history_bucket (bucket, entries) VALUES (?, ?)
              ON CONFLICT(bucket) DO UPDATE SET entries = excluded.entries",
             vec![(bucket as i64).into(), serialized.into()],
-        ).map_err(|error| error.to_string())?;
+        ).map_err(HistoryReadError::storage)?;
     }
     Ok(peak)
 }
@@ -2277,16 +2875,20 @@ fn retired_outcome(session: &Session, operation: &str) -> std::result::Result<Va
         .tombstone(operation)
         .map_err(|error| error.to_string())?
         .ok_or("retired operation has no record")?;
-    Ok(outcome(
-        operation,
+    Ok(retired_outcome_fact(&stone))
+}
+
+fn retired_outcome_fact(stone: &OperationTombstone) -> Value {
+    outcome(
+        &stone.alert_id,
         &stone.message_phase,
-        Some(stone.message_event_id),
+        Some(stone.message_event_id.clone()),
         &stone.push_phase,
-        stone.push_event_id,
+        stone.push_event_id.clone(),
         "retired",
         true,
         json!({"retired": true, "resubmittable": false}),
-    ))
+    )
 }
 
 fn with_counters(extra: Value, message_attempts: u64, push_attempts: u64, started_at_ms: u64) -> Value {
@@ -2340,23 +2942,34 @@ fn outcome(
 }
 
 fn status(sql: &AccountSql, storage_key: [u8; 32], project: &str) -> std::result::Result<Value, String> {
-    if load(sql)?.is_none() {
+    let Some(row) = load(sql)? else {
         return Ok(json!({
             "ready": false,
             "revision": null,
             "pubkey": null,
             "groups": 0,
-            "databaseBytes": sql.database_size(),
+            "databaseBytes": sql.database_bytes()?,
             "historicalOperations": 0,
             "historicalCapacityRemaining": 4096
         }));
-    }
-    let (session, row) = open_account(sql, storage_key, project)?;
+    };
+    let (session, onboarding) = if let Some(mut scope) = granular::ScopedAccount::open(sql, storage_key, project, &row)? {
+        let session = scope.protocol()?;
+        let onboarding = scope.onboarding(&session)?;
+        (session, onboarding)
+    } else {
+        let session = open_committed(sql, storage_key, project, &row)?;
+        let onboarding = session.onboarding_view().map_err(|error| error.to_string())?;
+        (session, onboarding)
+    };
     let groups = session.storage().list_groups().map_err(|error| error.to_string())?.len();
     let binding = session.binding().map_err(|error| error.to_string())?;
-    let onboarding = session.onboarding_view().map_err(|error| error.to_string())?;
     let (_used, remaining) = session.storage().tombstone_status().map_err(|error| error.to_string())?;
-    let historical = count_operations(sql)?;
+    let adaptive = granular::history_status(sql, &storage_key, project, &row)?;
+    let historical = match &adaptive {
+        Some(history) => history["facts"].clone(),
+        None => json!(count_operations(sql)?),
+    };
     Ok(json!({
         "ready": true,
         "revision": row.revision,
@@ -2366,8 +2979,10 @@ fn status(sql: &AccountSql, storage_key: [u8; 32], project: &str) -> std::result
         "recipient": binding.recipient_hex,
         "onboarding": onboarding,
         "historicalOperations": historical,
-        "historicalCapacityRemaining": remaining,
-        "databaseBytes": sql.database_size()
+        "historicalCapacityRemaining": (adaptive.is_none()).then_some(remaining),
+        "authenticatedHistory": adaptive,
+        "decodedProtocolBytes": granular::is_granular(&row).then(|| session.committed_plain_bytes()).flatten(),
+        "databaseBytes": sql.database_bytes()?
     }))
 }
 
@@ -2458,9 +3073,18 @@ fn parse_floors(value: &str) -> std::result::Result<HashMap<String, u64>, String
 }
 
 fn load(sql: &AccountSql) -> std::result::Result<Option<Row>, String> {
+    load_account_row(sql, true)
+}
+
+fn load_account_row(sql: &AccountSql, full: bool) -> std::result::Result<Option<Row>, String> {
+    let query = if full {
+        "SELECT revision, writer, account_hex, floors, sealed FROM marmot_account WHERE id = ?"
+    } else {
+        "SELECT revision, writer, account_hex, floors, substr(sealed,1,4) FROM marmot_account WHERE id = ?"
+    };
     let cursor = sql
         .exec(
-            "SELECT revision, writer, account_hex, floors, sealed FROM marmot_account WHERE id = ?",
+            query,
             vec![ACCOUNT.into()],
         )
         .map_err(|error| error.to_string())?;
@@ -2660,7 +3284,7 @@ fn sanitize(error: &str) -> String {
 #[event(fetch)]
 async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let url = req.url()?;
-    if url.path() != "/marmot" {
+    if !matches!(url.path(), "/marmot" | "/marmot/persistence-activation") {
         return Response::error("not found", 404);
     }
     let sender = query_value(&url, "sender").unwrap_or_default();

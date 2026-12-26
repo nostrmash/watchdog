@@ -1,0 +1,53 @@
+{
+  "candidate": "853e094a074b9aff292900e2726ef879caf311c8",
+  "environment": {
+    "kind": "local workerd",
+    "os": "Darwin arm64",
+    "rust": "1.100.0",
+    "node": "24.9.0",
+    "wrangler": "4.176.0",
+    "workerd": "1.20261216.1",
+    "workerBuild": "0.9.0"
+  },
+  "fixture": {
+    "facts": 100000,
+    "batchSize": 256,
+    "legacyBucketOverflowAt": 55350,
+    "legacyMaxAtFixtureEnd": 452
+  },
+  "metrics": {
+    "batchMaxMs": 2255,
+    "batchP50Ms": 136,
+    "batchP95Ms": 294,
+    "batches": 391,
+    "databaseBytes": 506990592,
+    "history": {
+      "factSealedBytes": 107000902,
+      "facts": 100000,
+      "maxFactSealedBytes": 65566,
+      "maxPageSealedBytes": 12318,
+      "pageSealedBytes": 23126182,
+      "pages": 53588,
+      "rootSealedBytes": 1958,
+      "splits": 4165
+    },
+    "lastBatchTrace": {
+      "authorityBytes": 1201,
+      "payloadRead": 2464882,
+      "payloadWritten": 1441185,
+      "preparedWrites": 0,
+      "protocolHydrations": 0,
+      "protocolSerializations": 0,
+      "protocolWrites": 0,
+      "recordReads": 1518,
+      "recordsWritten": 1004
+    },
+    "maximumSampledProofRecordReads": 8,
+    "wallMs": 68565
+  },
+  "derived": {
+    "occupiedDatabaseBytesPerFact": 5069.90592,
+    "sealedFactAndPageBytesPerFact": 1301.27084
+  },
+  "command": "sh probes/marmot-phase2b/run.sh scale"
+}

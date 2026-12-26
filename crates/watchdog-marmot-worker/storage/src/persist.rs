@@ -409,11 +409,12 @@ impl RecordCipher {
 /// or importing and exporting the OpenMLS provider.
 pub fn split_sealed(
     key: &[u8; 32], binding: SealBinding<'_>, source: &[u8],
-) -> Result<(Vec<u8>, Vec<crate::PreparedPublication>), PersistError> {
+) -> Result<(Vec<u8>, Vec<crate::PreparedPublication>, crate::HistoryManifest), PersistError> {
     let mut document = open_sealed(key, binding, source)?;
     document.format = FORMAT_VERSION;
     let journal = document.take_publications();
-    Ok((seal(key, binding, &document)?, journal))
+    let history = document.state.history_manifest.clone().ok_or(PersistError::Corrupt)?;
+    Ok((seal(key, binding, &document)?, journal, history))
 }
 
 pub fn verify_split_protocol(

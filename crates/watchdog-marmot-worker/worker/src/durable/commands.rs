@@ -29,13 +29,13 @@ pub(super) async fn dispatch(
         "create_group" => op_create_group(session, allow_loopback, command, operation_id).await,
         "join_welcome" => op_join_welcome(session, command).await,
         "ingest" => op_ingest(session, command).await,
-        "migrate_cancel" => op_migrate_cancel(session, command),
-        "migrate_commit" => op_migrate_commit(session, command),
-        "roster_prepare" => op_roster_prepare(session, allow_loopback, command, operation_id).await,
+        "migrate_cancel" => op_migrate_cancel(session, command, &mut LegacyMigrationEvidence),
+        "migrate_commit" => op_migrate_commit(session, command, &mut LegacyMigrationEvidence),
+        "roster_prepare" => op_roster_prepare(session, allow_loopback, command, operation_id, None).await,
         "roster_commit" => op_roster_commit(session, operation_id),
-        "roster_cancel" => op_roster_cancel(session, operation_id),
+        "roster_cancel" => op_roster_cancel(session, operation_id, None),
         "roster_test" => op_roster_test(session, command, operation_id).await,
-        "send" | "deliver" | "migrate_test" => op_send(session, project, command, operation_id).await,
+        "send" | "deliver" | "migrate_test" => op_send(session, project, command, operation_id, &mut LegacyMigrationEvidence).await,
         "self_update" => op_self_update(session, command, operation_id).await,
         "ack" | "confirm" => op_acknowledge_synthetic(session, allow_loopback, command, operation_id).await,
         "publication" => op_stored_publication(session, operation_id),
@@ -150,16 +150,58 @@ async fn op_ingest(session: &Session, command: &Command) -> std::result::Result<
     Ok(json!({"chats": chats}))
 }
 
+pub(super) trait MigrationEvidence {
+    fn test_pending(&mut self, session: &Session, operation: &str) -> std::result::Result<bool, String>;
+    fn test_accepted(&mut self, session: &Session, operation: &str, target: &GroupId) -> std::result::Result<bool, String>;
+    fn target_ready(&mut self, session: &Session, saved: &ConversationMigration, target: &GroupId) -> std::result::Result<bool, String>;
+    fn source_pending(&mut self, session: &Session, source: &str) -> std::result::Result<bool, String>;
+}
+
+struct LegacyMigrationEvidence;
+
+impl MigrationEvidence for LegacyMigrationEvidence {
+    fn test_pending(&mut self, session: &Session, operation: &str) -> std::result::Result<bool, String> {
+        Ok(session.storage().publication(operation).map_err(|error| error.to_string())?
+            .is_some_and(|row| !row.settled()))
+    }
+
+    fn test_accepted(&mut self, session: &Session, operation: &str, target: &GroupId) -> std::result::Result<bool, String> {
+        if let Some(row) = session.storage().publication(operation).map_err(|error| error.to_string())? {
+            Ok(&row.group_id == target && row.message_phase == "relay_accepted"
+                && row.push_phase == "relay_accepted" && row.settled())
+        } else {
+            accepted_retired_migration_test(session, operation, target)
+        }
+    }
+
+    fn target_ready(&mut self, session: &Session, saved: &ConversationMigration, target: &GroupId) -> std::result::Result<bool, String> {
+        migration_target_ready(session, saved, target)
+    }
+
+    fn source_pending(&mut self, session: &Session, source: &str) -> std::result::Result<bool, String> {
+        session.storage().group_has_unsettled_publications(source).map_err(|error| error.to_string())
+    }
+}
+
+pub(super) fn accepted_retired_migration_test(
+    session: &Session, operation: &str, target: &GroupId,
+) -> std::result::Result<bool, String> {
+    Ok(session.storage().tombstone(operation).map_err(|error| error.to_string())?.is_some_and(|row| {
+        &row.group_id == target && row.message_phase == "relay_accepted" && row.push_phase == "relay_accepted"
+    }))
+}
+
 /// Cancels a pending migration unless its test message is still in flight.
-fn op_migrate_cancel(session: &Session, command: &Command) -> std::result::Result<Value, String> {
+pub(super) fn op_migrate_cancel(
+    session: &Session, command: &Command, evidence: &mut impl MigrationEvidence,
+) -> std::result::Result<Value, String> {
     let id = migration_id(command)?;
     let mut binding = session.binding().map_err(|error| error.to_string())?;
     let saved = binding.migrations.get_mut(id).ok_or("migration has not been prepared")?;
     if !saved.pending() {
         return Ok(migration_view(id, saved));
     }
-    if session.storage().publication(&migration_test_id(id)).map_err(|error| error.to_string())?
-        .is_some_and(|row| !row.settled()) {
+    if evidence.test_pending(session, &migration_test_id(id))? {
         let mut view = migration_view(id, saved);
         view["blockedBy"] = json!("migration_test_pending");
         return Ok(view);
@@ -171,7 +213,9 @@ fn op_migrate_cancel(session: &Session, command: &Command) -> std::result::Resul
 }
 
 /// Cuts over to the migration target once its test was accepted and the source is drained.
-fn op_migrate_commit(session: &Session, command: &Command) -> std::result::Result<Value, String> {
+pub(super) fn op_migrate_commit(
+    session: &Session, command: &Command, evidence: &mut impl MigrationEvidence,
+) -> std::result::Result<Value, String> {
     let id = migration_id(command)?;
     let mut binding = session.binding().map_err(|error| error.to_string())?;
     let saved = binding.migrations.get(id).cloned().ok_or("migration has not been prepared")?;
@@ -186,19 +230,12 @@ fn op_migrate_commit(session: &Session, command: &Command) -> std::result::Resul
     }
     let target = validate_target_profile(session, &saved, &command.conversation)?;
     let test = migration_test_id(id);
-    let accepted = if let Some(row) = session.storage().publication(&test).map_err(|error| error.to_string())? {
-        row.group_id == target && row.message_phase == "relay_accepted"
-            && row.push_phase == "relay_accepted" && row.settled()
-    } else if let Some(row) = session.storage().tombstone(&test).map_err(|error| error.to_string())? {
-        row.group_id == target && row.message_phase == "relay_accepted" && row.push_phase == "relay_accepted"
-    } else {
-        false
-    };
-    let blocked = if !migration_target_ready(session, &saved, &target)? {
+    let accepted = evidence.test_accepted(session, &test, &target)?;
+    let blocked = if !evidence.target_ready(session, &saved, &target)? {
         Some("migration_target_not_ready")
     } else if !accepted {
         Some("migration_test_pending")
-    } else if session.storage().group_has_unsettled_publications(&saved.source_group).map_err(|error| error.to_string())? {
+    } else if evidence.source_pending(session, &saved.source_group)? {
         Some("source_operations_pending")
     } else {
         None
@@ -218,11 +255,15 @@ fn op_migrate_commit(session: &Session, command: &Command) -> std::result::Resul
     Ok(migration_view(id, &saved))
 }
 
-async fn op_roster_prepare(
+pub(super) type PublicationPresence<'a> =
+    &'a dyn Fn(&str) -> std::result::Result<bool, marmot_worker_runtime::SessionError>;
+
+pub(super) async fn op_roster_prepare(
     session: &Session,
     allow_loopback: bool,
     command: &Command,
     operation_id: Option<String>,
+    presence: Option<PublicationPresence<'_>>,
 ) -> std::result::Result<Value, String> {
     let operation = operation_id.ok_or("operationId is required")?;
     relay::validate_relays(&command.relays, allow_loopback)?;
@@ -231,10 +272,14 @@ async fn op_roster_prepare(
     }
     let members = decode_members(&command.members)?;
     let name = command.name.clone().unwrap_or_else(|| "watchdog".into());
-    let (group_id, welcomes) = session
-        .prepare_roster_transition(&operation, &name, &command.roster, members, command.relays.clone())
-        .await
-        .map_err(|error| error.to_string())?;
+    let (group_id, welcomes) = match presence {
+        Some(presence) => session
+            .prepare_roster_with_presence(&operation, &name, &command.roster, members, command.relays.clone(), presence)
+            .await,
+        None => session
+            .prepare_roster_transition(&operation, &name, &command.roster, members, command.relays.clone())
+            .await,
+    }.map_err(|error| error.to_string())?;
     Ok(json!({
         "ok": true,
         "operationId": operation,
@@ -260,9 +305,16 @@ fn op_roster_commit(session: &Session, operation_id: Option<String>) -> std::res
     }))
 }
 
-fn op_roster_cancel(session: &Session, operation_id: Option<String>) -> std::result::Result<Value, String> {
+pub(super) fn op_roster_cancel(
+    session: &Session,
+    operation_id: Option<String>,
+    presence: Option<PublicationPresence<'_>>,
+) -> std::result::Result<Value, String> {
     let operation = operation_id.ok_or("operationId is required")?;
-    session.cancel_roster_transition(&operation).map_err(|error| error.to_string())?;
+    match presence {
+        Some(presence) => session.cancel_roster_with_presence(&operation, presence),
+        None => session.cancel_roster_transition(&operation),
+    }.map_err(|error| error.to_string())?;
     Ok(json!({"ok": true, "operationId": operation, "cancelled": true}))
 }
 
@@ -276,14 +328,20 @@ async fn op_roster_test(
     let message = session.send_roster_test(&operation, &text).await.map_err(|error| error.to_string())?;
     Ok(json!({
         "ok": true,
-        "operationId": format!("roster-test:{operation}"),
+        "operationId": marmot_worker_runtime::roster_test_id(&operation),
         "message": message
     }))
 }
 
 /// Prepares a chat message: a direct send, a routed delivery, or a migration test.
-async fn op_send(session: &Session, project: &str, command: &Command, operation_id: Option<String>) -> std::result::Result<Value, String> {
+pub(super) async fn op_send(
+    session: &Session, project: &str, command: &Command, operation_id: Option<String>,
+    evidence: &mut impl MigrationEvidence,
+) -> std::result::Result<Value, String> {
     let operation = operation_id.ok_or("operationId is required")?;
+    if matches!(operation.as_str(), marmot_worker_runtime::KEY_PACKAGE_OPERATION | marmot_worker_runtime::KEY_PACKAGE_RECOVERY) {
+        return Err("operation id is reserved for KeyPackage maintenance".into());
+    }
     let (operation, group_id, text) = if command.op == "migrate_test" {
         let id = migration_id(command)?;
         let binding = session.binding().map_err(|error| error.to_string())?;
@@ -292,7 +350,7 @@ async fn op_send(session: &Session, project: &str, command: &Command, operation_
             return Ok(migration_view(id, saved));
         }
         let target = validate_target_profile(session, saved, &command.conversation)?;
-        if !migration_target_ready(session, saved, &target)? {
+        if !evidence.target_ready(session, saved, &target)? {
             let mut view = migration_view(id, saved);
             view["blockedBy"] = json!("migration_target_not_ready");
             return Ok(view);
@@ -408,8 +466,12 @@ fn op_stored_publication(session: &Session, operation_id: Option<String>) -> std
         .publication(&operation)
         .map_err(|error| error.to_string())?
         .ok_or("publication missing")?;
-    Ok(outcome(
-        &operation,
+    Ok(stored_publication(&stored))
+}
+
+pub(super) fn stored_publication(stored: &marmot_worker_runtime::PreparedPublication) -> Value {
+    outcome(
+        &stored.alert_id,
         &stored.message_phase,
         Some(Session::message_id_hex(&stored.message)),
         &stored.push_phase,
@@ -425,7 +487,7 @@ fn op_stored_publication(session: &Session, operation_id: Option<String>) -> std
             stored.push_attempts,
             stored.started_at_ms,
         ),
-    ))
+    )
 }
 
 /// Reports what is known about an operation without sending anything.
@@ -436,25 +498,15 @@ fn op_reconcile(session: &Session, project: &str, operation_id: Option<String>) 
         .publication(&operation)
         .map_err(|error| error.to_string())?
     {
-        return Ok(outcome(
-            &operation,
-            &stored.message_phase,
-            Some(Session::message_id_hex(&stored.message)),
-            &stored.push_phase,
-            stored.push_event_id.clone(),
-            "reconcile",
-            stored.message_phase == "relay_accepted"
-                && matches!(
-                    stored.push_phase.as_str(),
-                    "relay_accepted" | "rejected" | "not_required" | "terminal_failure" | "expired"
-                ),
-            with_counters(
-                json!({"message": stored.message}),
-                stored.message_attempts,
-                stored.push_attempts,
-                stored.started_at_ms,
-            ),
-        ));
+        return Ok(reconciliation_outcome(&operation, ReconciliationEvidence {
+            message: stored.message,
+            message_phase: stored.message_phase,
+            push_phase: stored.push_phase,
+            push_event_id: stored.push_event_id,
+            message_attempts: stored.message_attempts,
+            push_attempts: stored.push_attempts,
+            started_at_ms: stored.started_at_ms,
+        }));
     }
     if session.storage().tombstone(&operation).map_err(|error| error.to_string())?.is_some() {
         return retired_outcome(session, &operation);
@@ -468,13 +520,75 @@ fn op_reconcile(session: &Session, project: &str, operation_id: Option<String>) 
     }))
 }
 
+/// The committed preparation and receipt fields needed to reconcile one
+/// publication. Historical attempts are consulted by the subsequent mutation.
+#[derive(Deserialize)]
+pub(super) struct ReconciliationEvidence {
+    pub message: TransportMessage,
+    pub message_phase: String,
+    pub push_phase: String,
+    pub push_event_id: Option<String>,
+    pub message_attempts: u64,
+    pub push_attempts: u64,
+    pub started_at_ms: u64,
+}
+
+pub(super) fn reconciliation_outcome(operation: &str, evidence: ReconciliationEvidence) -> Value {
+    outcome(
+        operation,
+        &evidence.message_phase,
+        Some(Session::message_id_hex(&evidence.message)),
+        &evidence.push_phase,
+        evidence.push_event_id,
+        "reconcile",
+        evidence.message_phase == "relay_accepted" && matches!(
+            evidence.push_phase.as_str(),
+            "relay_accepted" | "rejected" | "not_required" | "terminal_failure" | "expired"
+        ),
+        with_counters(
+            json!({"message": evidence.message}),
+            evidence.message_attempts,
+            evidence.push_attempts,
+            evidence.started_at_ms,
+        ),
+    )
+}
+
 /// Reports account, conversation, migration and push readiness.
 fn op_readiness(session: &Session, project: &str, command: &Command) -> std::result::Result<Value, String> {
     readiness_snapshot(session, project, &command.conversation).map(|(body, _)| body)
 }
 
 pub(super) fn readiness_snapshot(session: &Session, project: &str, conversation: &ConversationConfig) -> std::result::Result<(Value, Option<ConversationConfig>), String> {
+    readiness_with_publications(session, project, conversation, None)
+}
+
+pub(super) struct WelcomeEvidence {
+    pub operation: String,
+    pub accepted: bool,
+    pub started_at_ms: u64,
+}
+
+impl WelcomeEvidence {
+    pub(super) fn admission(&self) -> (&str, bool) {
+        (&self.operation, self.accepted)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ReadinessPublications {
+    pub welcomes: BTreeMap<String, WelcomeEvidence>,
+    pub key_package_ready: bool,
+    pub recovery_package_expires_at: Option<u64>,
+}
+
+pub(super) fn readiness_with_publications(session: &Session, project: &str, conversation: &ConversationConfig, publications: Option<&ReadinessPublications>) -> std::result::Result<(Value, Option<ConversationConfig>), String> {
     let binding = session.binding().map_err(|error| error.to_string())?;
+    let onboarding_for = |group: &str| match publications {
+        Some(publications) => session.onboarding_with_welcome(group,
+            publications.welcomes.get(group).map(WelcomeEvidence::admission)),
+        None => session.conversation_onboarding_view(group),
+    };
     let tokens = if let Some(group) = binding.group_id_hex.clone() {
         session
             .select_push_tokens(&decode_group(Some(group))?)
@@ -483,7 +597,8 @@ pub(super) fn readiness_snapshot(session: &Session, project: &str, conversation:
     } else {
         0
     };
-    let onboarding = session.onboarding_view().map_err(|error| error.to_string())?;
+    let onboarding = onboarding_for(binding.group_id_hex.as_deref().unwrap_or_default())
+        .map_err(|error| error.to_string())?;
     let (profile, devices) = if let Some(group) = binding.group_id_hex.clone() {
         let group = decode_group(Some(group))?;
         let profile = session.conversation_profile(&group).ok().flatten();
@@ -495,14 +610,18 @@ pub(super) fn readiness_snapshot(session: &Session, project: &str, conversation:
     let pending = binding.migrations.iter().find(|(_, saved)| saved.pending()).map(|(id, saved)| {
         let mut view = migration_view(id, saved);
         if let Ok(target) = decode_group(Some(saved.target_group.clone())) {
-            view["onboarding"] = session.conversation_onboarding_view(&saved.target_group).unwrap_or(Value::Null);
+            let onboarding = onboarding_for(&saved.target_group).unwrap_or(Value::Null);
             view["canonicalMembership"] = json!(session.conversation_membership(&target).ok().flatten().is_some());
             view["recipientTokenCount"] = json!(session.select_push_tokens(&target).map_or(0, |rows| rows.len()));
-            view["testReady"] = json!(migration_target_ready(session, saved, &target).unwrap_or(false));
+            view["testReady"] = json!(migration_target_ready_with_onboarding(session, saved, &target, &onboarding).unwrap_or(false));
+            view["onboarding"] = onboarding;
         }
         view
     });
-    let key_package_ready = session.key_package_ready().map_err(|error| error.to_string())?;
+    let (key_package_ready, recovery_package_expires_at) = match publications {
+        Some(publications) => (publications.key_package_ready, publications.recovery_package_expires_at),
+        None => session.key_package_readiness().map_err(|error| error.to_string())?,
+    };
     Ok((json!({
         "ok": true,
         "projectId": project,
@@ -526,6 +645,7 @@ pub(super) fn readiness_snapshot(session: &Session, project: &str, conversation:
         "recipientAccounts": u8::from(devices.is_some()),
         "recipientDevices": devices,
         "keyPackagePublished": key_package_ready,
+        "recoveryKeyPackageExpiresAt": recovery_package_expires_at,
         "storageIntegrity": "checked",
         "phoneDelivery": false
     }), profile))

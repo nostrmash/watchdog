@@ -1,0 +1,412 @@
+{
+  "environment": {
+    "execution": "local synthetic workerd and SQLite",
+    "architecture": "Darwin arm64",
+    "wrangler": "4.176.0",
+    "workerBuild": "0.9.0",
+    "rustc": "1.100.0",
+    "node": "24.9.0"
+  },
+  "combinedMigration": {
+    "revision": "b3b78305ae7e653ea469c38dd1f320fd2f0438ef",
+    "command": "sh probes/marmot-phase2b/run.sh outcome-combined",
+    "test": "granular_publications_migrate_and_commit_canonical_receipts",
+    "fixture": {
+      "historyFacts": 65536,
+      "groups": 2,
+      "activePublications": 24,
+      "unresolvedPublications": 23,
+      "legacyPlainBytes": 3993876,
+      "legacySealedBytes": 1403857,
+      "targetFixtureBytes": 1300000
+    },
+    "acknowledgements": {
+      "legacy": {
+        "authorityBytes": 0,
+        "payloadRead": 1403857,
+        "payloadWritten": 1404389,
+        "pointAbsenceChecks": 0,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {},
+        "readsByFamily": {},
+        "recordReads": 0,
+        "recordsWritten": 1,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {}
+      },
+      "granularReceiptOnly": {
+        "authorityBytes": 1609,
+        "payloadRead": 20816,
+        "payloadWritten": 6428,
+        "pointAbsenceChecks": 6,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 33,
+          "directory": 3329,
+          "head": 1609,
+          "history_node": 7975,
+          "page": 3191,
+          "prepared": 4221,
+          "receipt": 458
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 1,
+          "head": 1,
+          "history_node": 4,
+          "page": 1,
+          "prepared": 1,
+          "receipt": 1
+        },
+        "recordReads": 10,
+        "recordsWritten": 6,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "receipt": 1
+        }
+      },
+      "granularMlsConfirmation": {
+        "authorityBytes": 1609,
+        "payloadRead": 1484979,
+        "payloadWritten": 1378315,
+        "pointAbsenceChecks": 7,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {
+          "activation": 33,
+          "directory": 6658,
+          "head": 1609,
+          "history": 18680,
+          "history_node": 7587,
+          "page": 12761,
+          "prepared": 78684,
+          "protocol": 1357312,
+          "receipt": 1655
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history": 1,
+          "history_node": 4,
+          "page": 4,
+          "prepared": 3,
+          "protocol": 1,
+          "receipt": 3
+        },
+        "recordReads": 20,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "protocol": 1,
+          "readiness": 1,
+          "receipt": 1
+        }
+      }
+    },
+    "migration": {
+      "adaptive": {
+        "importSteps": 2049,
+        "importWallMs": 50433,
+        "maxStepMs": 141,
+        "validateSteps": 2049,
+        "validateWallMs": 30969
+      },
+      "adaptivePromotion": {
+        "history": {
+          "factSealedBytes": 69550668,
+          "facts": 65536,
+          "maxFactSealedBytes": 65566,
+          "maxPageSealedBytes": 12318,
+          "pageSealedBytes": 13557564,
+          "pages": 24547,
+          "rootSealedBytes": 1958,
+          "splits": 2045
+        },
+        "wallMs": 26
+      },
+      "currentRevision": 756,
+      "legacySealedBytes": 1403857,
+      "legacyValidation": {
+        "maxStepMs": 22,
+        "protocolBytesRead": 0,
+        "protocolHydrations": 0,
+        "steps": 2049,
+        "wallMs": 23485
+      },
+      "publicationPromotion": {
+        "trace": {
+          "authorityBytes": 1325,
+          "payloadRead": 2927164,
+          "payloadWritten": 1358,
+          "pointAbsenceChecks": 0,
+          "preparedWrites": 0,
+          "protocolHydrations": 1,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "readBytesByFamily": {
+            "directory": 3329,
+            "history": 18680,
+            "page": 9568,
+            "prepared": 166244,
+            "protocol": 2714624,
+            "readiness": 2026,
+            "receipt": 11273,
+            "stage": 1420
+          },
+          "readsByFamily": {
+            "directory": 1,
+            "history": 1,
+            "page": 3,
+            "prepared": 24,
+            "protocol": 2,
+            "readiness": 1,
+            "receipt": 24,
+            "stage": 1
+          },
+          "recordReads": 57,
+          "recordsWritten": 2,
+          "unrelatedAttemptReads": 0,
+          "writesByFamily": {
+            "activation": 1,
+            "head": 1
+          }
+        },
+        "wallMs": 220
+      },
+      "publicationStage": {
+        "trace": {
+          "authorityBytes": 0,
+          "payloadRead": 1346,
+          "payloadWritten": 1569778,
+          "pointAbsenceChecks": 0,
+          "preparedWrites": 24,
+          "protocolHydrations": 0,
+          "protocolSerializations": 0,
+          "protocolWrites": 1,
+          "readBytesByFamily": {
+            "stage": 1346
+          },
+          "readsByFamily": {
+            "stage": 1
+          },
+          "recordReads": 1,
+          "recordsWritten": 56,
+          "unrelatedAttemptReads": 0,
+          "writesByFamily": {
+            "directory": 1,
+            "history": 1,
+            "page": 3,
+            "prepared": 24,
+            "protocol": 1,
+            "readiness": 1,
+            "receipt": 24,
+            "stage": 1
+          }
+        },
+        "wallMs": 211
+      },
+      "seedWallMs": 44103
+    },
+    "wallSeconds": 226.0,
+    "passedTests": 1
+  },
+  "scheduledEstablishment": {
+    "revision": "b3b78305ae7e653ea469c38dd1f320fd2f0438ef",
+    "test": "indexed_chat_attempts_append_and_settle_without_a_history_scan",
+    "unrelatedAttempts": 576,
+    "checks": [
+      "Ordinary scheduled establishment reopened the same group and accepted Welcome after removing an unrelated attempt page.",
+      "Reading the damaged operation separately rejected its missing attempt page."
+    ],
+    "passedTests": 1
+  },
+  "reserveAndRollback": {
+    "writerRevision": "5f4f912900f1029dcb010670b98263b9408ec8c9",
+    "compatibleLocalReader": "b3b78305ae7e653ea469c38dd1f320fd2f0438ef",
+    "incompatibleReader": "b12f4d125c8bcc360a4f263a43c2f79c459617e0",
+    "command": "sh probes/marmot-phase2b/run.sh rollback-outcome",
+    "test": "outcome_format_preserves_multiple_settlements_under_admission_pressure",
+    "settlement": {
+      "afterPush": {
+        "electiveCapacity": {
+          "limit": 21000000,
+          "used": 4037568
+        },
+        "reserveBytes": 3808192,
+        "sqliteBytes": 229376,
+        "unresolved": 0
+      },
+      "afterUpdate": {
+        "electiveCapacity": {
+          "limit": 21000000,
+          "used": 13552436
+        },
+        "reserveBytes": 13331252,
+        "sqliteBytes": 221184,
+        "unresolved": 2
+      },
+      "afterWelcome": {
+        "electiveCapacity": {
+          "limit": 21000000,
+          "used": 8799098
+        },
+        "reserveBytes": 8569722,
+        "sqliteBytes": 229376,
+        "unresolved": 1
+      },
+      "combinedWrite": {
+        "authorityBytes": 1266,
+        "payloadRead": 124323,
+        "payloadWritten": 53102,
+        "pointAbsenceChecks": 7,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {
+          "activation": 31,
+          "directory": 918,
+          "head": 1264,
+          "history": 101,
+          "page": 2470,
+          "prepared": 80947,
+          "protocol": 37128,
+          "receipt": 1464
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history": 1,
+          "page": 2,
+          "prepared": 2,
+          "protocol": 1,
+          "receipt": 2
+        },
+        "recordReads": 12,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "protocol": 1,
+          "readiness": 1,
+          "receipt": 1
+        }
+      },
+      "confirmedAdmissionBudgetBytes": 21000000,
+      "initial": {
+        "electiveCapacity": {
+          "limit": 21000000,
+          "used": 8725370
+        },
+        "reserveBytes": 8569722,
+        "sqliteBytes": 155648,
+        "unresolved": 1
+      },
+      "loaded": {
+        "electiveCapacity": {
+          "limit": 21000000,
+          "used": 18273006
+        },
+        "reserveBytes": 18092782,
+        "sqliteBytes": 180224,
+        "unresolved": 3
+      },
+      "pushWrite": {
+        "authorityBytes": 1266,
+        "payloadRead": 39285,
+        "payloadWritten": 4968,
+        "pointAbsenceChecks": 2,
+        "preparedWrites": 0,
+        "protocolHydrations": 0,
+        "protocolSerializations": 0,
+        "protocolWrites": 0,
+        "readBytesByFamily": {
+          "activation": 31,
+          "attempt_index": 31,
+          "attempt_index_node": 290,
+          "attempt_page": 568,
+          "directory": 459,
+          "head": 1266,
+          "page": 1221,
+          "prepared": 33412,
+          "push_index_node": 436,
+          "push_outcome": 341,
+          "receipt": 1230
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "directory": 1,
+          "head": 1,
+          "page": 1,
+          "prepared": 1,
+          "push_index_node": 2,
+          "push_outcome": 1,
+          "receipt": 1
+        },
+        "recordReads": 12,
+        "recordsWritten": 6,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "push_index_node": 1,
+          "push_outcome": 1,
+          "receipt": 1
+        }
+      }
+    },
+    "checks": [
+      "The older published reader refused read and write on a synthetic copy.",
+      "The compatible reader reopened current MWG5 state with the same account, group, revision and historical inventory.",
+      "The specific retired fact, still-ambiguous message identity and accepted push targets matched.",
+      "An official peer sent an accepted message at the current epoch with qualification routes disabled."
+    ],
+    "passedTests": 1
+  },
+  "keyPackageSlot": {
+    "revision": "5f4f912900f1029dcb010670b98263b9408ec8c9",
+    "test": "granular_admission_leaves_a_live_slot_for_key_package_maintenance",
+    "syntheticBudgetBytes": 900000000,
+    "activeBeforeDeniedAdmission": 127,
+    "activeAfterMaintenance": 128,
+    "checks": [
+      "Rejected an elective operation with no revision change, live publication or relay event.",
+      "Scheduled maintenance used the reserved live slot and the relay returned the signed KeyPackage."
+    ],
+    "passedTests": 1
+  },
+  "limitations": [
+    "Only local synthetic data. No provider CPU or peak-memory measurements.",
+    "The reservation budgets are test inputs, not production recommendations.",
+    "The compatible MWG5 reader has not been deployed.",
+    "Full selected attempt-history access remains reachable from push, reconciliation and pressure paths."
+  ]
+}
