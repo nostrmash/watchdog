@@ -59,7 +59,7 @@ impl MarmotSender {
 
     /// Overlays the stored projection on the response and serializes it.
     async fn respond(&self, storage_key: [u8; 32], project: &str, response: Value) -> Result<Response> {
-        let response = apply_projection(
+        apply_projection(
             &self.state,
             &self.sql,
             storage_key,
@@ -67,8 +67,7 @@ impl MarmotSender {
             self.allow_loopback,
             response,
         )
-        .await?;
-        Response::from_json(&response)
+        .await
     }
 
     /// Reads every filter of a pull. A relay set that cannot be read

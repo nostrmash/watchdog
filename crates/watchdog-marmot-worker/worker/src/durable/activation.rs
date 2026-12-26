@@ -100,6 +100,10 @@ impl Activation {
                     granular::activation_preflight(sql, key, project, &row, self.budget)
                         .map_err(|error| migration_error(&error))?;
                 if action == "preflight" {
+                    if !legacy {
+                        granular::validate_outcomes_source(sql, &key, project, &row)
+                            .map_err(|error| migration_error(&error))?;
+                    }
                     return Ok(preflight);
                 }
                 if preflight["withinBudget"] != true {

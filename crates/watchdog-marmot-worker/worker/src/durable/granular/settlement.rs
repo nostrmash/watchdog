@@ -70,7 +70,7 @@ fn expired(
     {
         return Err(corrupt());
     }
-    if !window_elapsed(&publication, now) {
+    if !window_elapsed(&publication, now) || store.sql.publication_in_flight(&publication.alert_id) {
         return Ok(None);
     }
     if let Some(tree) = &receipt.attempts {

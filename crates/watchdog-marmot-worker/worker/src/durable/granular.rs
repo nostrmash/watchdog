@@ -936,6 +936,41 @@ impl Store<'_> {
         Ok(session)
     }
 
+    fn validate_outcomes_source(&mut self, row: &Row, head: &Head, key: &[u8; 32], project: &str) -> Result<()> {
+        self.open_protocol(row, head, key, project, Vec::new())?;
+        self.read::<Readiness>("readiness", ACCOUNT, &head.readiness, RECORD_LIMIT)?;
+        let directory = self.directory(head)?;
+        let order: std::collections::BTreeSet<_> = directory.order.iter().collect();
+        if order.len() != head.active || !directory.slots.keys().all(|key| order.contains(key)) {
+            return Err(corrupt());
+        }
+        let mut active = 0;
+        for index in 0..PAGES {
+            for (offset, cell) in self.page(head, index)?.iter().enumerate() {
+                let Some(entry) = cell else { continue };
+                active += 1;
+                if directory.slots.get(&entry.key).copied().map(usize::from) != Some(index * WIDTH + offset) {
+                    return Err(corrupt());
+                }
+                let (_, receipt, publication) = self.journal_row(entry)?;
+                if receipt.attempts.is_some() || receipt.outcomes.is_some()
+                    || entry.unresolved_since != (!publication.settled()).then_some(publication.started_at_ms)
+                    || (matches!(publication.alert_id.as_str(), marmot_worker_runtime::KEY_PACKAGE_OPERATION | marmot_worker_runtime::KEY_PACKAGE_RECOVERY)
+                        && publication.operation_kind != "key_package")
+                {
+                    return Err(corrupt());
+                }
+                let records = receipt.fields.get("publications").and_then(Value::as_array).ok_or_else(corrupt)?;
+                attempts::validate_inline_migration(records)?;
+                outcomes::validate_inline_migration(records)?;
+            }
+        }
+        if active != head.active {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+
     fn has_key_package_slot(&self, directory: &Directory) -> Result<bool> {
         use marmot_worker_runtime::{KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY};
         let canonical = self.cipher.operation_key(KEY_PACKAGE_OPERATION).map_err(|_| corrupt())?;
@@ -1213,8 +1248,13 @@ fn retired_fact(
 ) -> Result<Option<OperationTombstone>> {
     if let Some(tree) = &head.adaptive {
         let verified = (|| {
-            let retired = tree.lookup(store, operation)
-                .map_err(HistoryReadError::from_granular)?;
+            let retired = tree.lookup(store, operation).map_err(|error| {
+                if error == INTEGRITY {
+                    HistoryReadError::Corrupt("account history integrity check failed")
+                } else {
+                    HistoryReadError::storage(error)
+                }
+            })?;
             if let Some(fact) = &retired {
                 let authority = HistoryManifest {
                     revision: row.revision as u64,
@@ -1222,7 +1262,7 @@ fn retired_fact(
                     ..HistoryManifest::default()
                 };
                 verify_tombstone(fact, key, project, &row.account_hex, &authority)
-                    .map_err(|_| HistoryReadError::Corrupt(INTEGRITY))?;
+                    .map_err(|_| HistoryReadError::Corrupt("account history integrity check failed"))?;
             }
             Ok(retired)
         })();
@@ -1234,6 +1274,12 @@ fn retired_fact(
         });
         guard_history_lookup(store.sql, verified)
     }
+}
+
+pub(super) fn validate_outcomes_source(sql: &AccountSql, key: &[u8; 32], project: &str, row: &Row) -> Result<()> {
+    let mut store = Store::new(sql, key, project, row)?;
+    let head = store.head(row)?;
+    store.validate_outcomes_source(row, &head, key, project)
 }
 
 pub(super) fn lookup_adaptive(
@@ -2329,20 +2375,22 @@ pub(super) fn qualify_corruption(
         return Err(corrupt());
     }
     results.insert("protocolCiphertextOutsideReadinessScope".into(), json!(scoped_integrity));
-    if head.adaptive.is_none() {
-        let mut no_hold = false;
-        let rollback: Result<()> = sql.transaction(|| {
-            sql.exec("ALTER TABLE marmot_operation RENAME TO fixture_unavailable_history", None)
-                .map_err(|error| error.to_string())?;
-            let failure = retired_fact(&mut store, &row, &head, project_id, &key, operation);
-            no_hold = failure.is_err() && verify_history_hold(sql).is_ok();
-            Err("rollback history storage fault qualification".into())
-        });
-        if rollback.err().as_deref() != Some("rollback history storage fault qualification") {
-            return Err(corrupt());
-        }
-        results.insert("historyStorageErrorDidNotLatchHold".into(), json!(no_hold));
+    let mut no_hold = false;
+    let rollback: Result<()> = sql.transaction(|| {
+        let unavailable = if head.adaptive.is_some() {
+            "ALTER TABLE marmot_granular RENAME TO fixture_unavailable_history"
+        } else {
+            "ALTER TABLE marmot_operation RENAME TO fixture_unavailable_history"
+        };
+        sql.exec(unavailable, None).map_err(|error| error.to_string())?;
+        let failure = retired_fact(&mut store, &row, &head, project_id, &key, operation);
+        no_hold = failure.is_err() && verify_history_hold(sql).is_ok();
+        Err("rollback history storage fault qualification".into())
+    });
+    if rollback.err().as_deref() != Some("rollback history storage fault qualification") {
+        return Err(corrupt());
     }
+    results.insert("historyStorageErrorDidNotLatchHold".into(), json!(no_hold));
     let incompatible = Session::open(&key, project_id, &row.account_hex, &row.sealed).is_err();
     results.insert("legacyReaderRejected".into(), json!(incompatible));
     for (name, revision, writer) in [

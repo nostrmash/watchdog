@@ -1141,15 +1141,21 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
     remove_historical_record(&persist, "alert-auto", adaptive);
     workerd = start_workerd(&worker_dir, &persist);
     workerd_guard.0 = workerd.id();
-    let reconcile = json!({"op": "reconcile", "operationId": "alert-auto", "publish": true});
+    let lookup = if outcome_receipts {
+        json!({"op":"phase2a_receipt","operationId":"alert-auto","message":{
+            "eventId":accepted_id,"attemptId":"fixture-receipt","role":"message",
+            "outcome":"relay_accepted","relay":relay_url}})
+    } else {
+        json!({"op": "reconcile", "operationId": "alert-auto", "publish": true})
+    };
     let failure = post_raw(
         standalone_port(),
         sender,
-        &serde_json::to_vec(&reconcile).unwrap(),
+        &serde_json::to_vec(&lookup).unwrap(),
         true,
     );
     assert_eq!(failure.0, 400, "{failure:?}");
-    assert!(failure.1.contains(if adaptive { "granular account integrity" } else { "index is incomplete" }), "{failure:?}");
+    assert!(failure.1.contains(if adaptive { "history integrity check failed" } else { "index is incomplete" }), "{failure:?}");
     let relay_before = query_relay(&worker_dir, &relay_url, &json!({"kinds":[445],"limit":1000}));
     // Confirm the hold blocks a different operation both in the current
     // isolate and after reopening the committed database.
@@ -3982,6 +3988,33 @@ async fn persistence_activation_is_fenced_and_default_disabled() {
     }
     assert!(ready);
     assert_eq!(history_preflight()["estimatedRemainingStagingBytes"], 0);
+    {
+        stop_child(&mut server);
+        let damaged = TestDirectory::new();
+        copy_fixture(&persist.0, &damaged.0);
+        let script = r#"
+import pathlib, sqlite3, sys
+for path in pathlib.Path(sys.argv[1], 'v3', 'do').rglob('*.sqlite'):
+    with sqlite3.connect(path) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='marmot_granular'").fetchone():
+            if db.execute("UPDATE marmot_granular SET sealed=zeroblob(length(sealed)) WHERE family='protocol'").rowcount:
+                break
+else:
+    raise RuntimeError('fixture protocol record missing')
+"#;
+        assert!(Command::new("python3").args(["-c", script, damaged.0.to_str().unwrap()]).status().unwrap().success());
+        server = start_phase2a(&worker_dir, &damaged.0, true);
+        guard.0 = server.id();
+        assert_eq!(history_preflight()["error"], "integrity_or_storage_rejected");
+        assert_eq!(request(plan("MWGP", "MWG5", 1, next, "promote"), &secret).1["error"], "integrity_or_storage_rejected");
+        let (status, projection) = phase2a_https(json!({"op":"readiness"}));
+        assert_eq!(status, 200);
+        assert_eq!(projection["storageCapacity"]["committedRevision"], next);
+        assert_ne!(projection["storageFormat"], "granular_publications_v5_outcomes");
+        stop_child(&mut server);
+        server = start_phase2a(&worker_dir, &persist.0, true);
+        guard.0 = server.id();
+    }
     assert_eq!(request(plan("MWGP", "MWG5", 1, next, "promote"), &secret).1["active"], true);
     let verified = phase2a_https(json!({"op":"readiness"}));
     assert_eq!(verified.0, 200);
@@ -4182,6 +4215,31 @@ async fn ambiguous_terminal_d1_delivery_releases_only_safe_do_debt() {
     peer.ingest(serde_json::from_value(pending["message"].clone()).unwrap()).await.unwrap();
     peer.settle(&group_id).await.unwrap();
     assert_eq!(capacity()["unresolvedJournal"]["used"], 0);
+    {
+        let prepared = post(json!({"op":"send","operationId":"audit-race","groupIdHex":group,"text":"fixture"}));
+        let event = prepared["messageEventId"].as_str().unwrap();
+        let mut delayed = start_relay_with(&worker, Some("audit-late-accept"));
+        let relay_url = delayed.url.clone();
+        let publish = std::thread::spawn(move || {
+            let body = json!({"op":"reconcile","operationId":"audit-race","publish":true,"relays":[relay_url]});
+            post_raw(standalone_port(), project, &serde_json::to_vec(&body).unwrap(), true)
+        });
+        let before = Instant::now();
+        while relay_stats(&delayed.http)["attempts"][event].is_null() {
+            assert!(before.elapsed() < std::time::Duration::from_secs(3));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let now = prepared["startedAtMs"].as_u64().unwrap() + 910000;
+        let settled = post(json!({"op":"phase2a_settle_due","message":{"nowMs":now}}));
+        assert_eq!(settled["settled"], 0, "{settled}");
+        let received = publish.join().unwrap();
+        assert_eq!(received.0, 200, "{received:?}");
+        let outcome = post(json!({"op":"reconcile","operationId":"audit-race"}));
+        assert_eq!(outcome["messagePhase"], "relay_accepted");
+        assert_eq!(outcome["messageEventId"], event);
+        assert_eq!(query_relay(&worker, &delayed.url, &json!({"ids":[event]})).len(), 1);
+        stop_child(&mut delayed.child);
+    }
     stop_child(&mut server);
     stop_child(&mut relay.child);
     std::mem::forget(guard);

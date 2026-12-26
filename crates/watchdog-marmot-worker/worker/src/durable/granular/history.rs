@@ -819,6 +819,9 @@ pub(in crate::durable) fn convert(
         if !stage.validation || stage.bucket != 256 {
             return Err("history stage is incomplete".into());
         }
+        if qualification.is_some_and(|config| config["indexedOutcomes"] == true) {
+            store.validate_outcomes_source(&row, &head, &master, project)?;
+        }
         return sql.transaction(|| {
             if count(&store, FACT)? != stage.tree.facts
                 || count(&store, NODE)? != stage.tree.pages

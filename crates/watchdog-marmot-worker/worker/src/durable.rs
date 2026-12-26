@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
+use std::rc::Rc;
 
 use cgka_traits::storage::GroupStorage;
 use cgka_traits::{GroupId, KeyPackage, KeyPackageSource, MessageId, TransportMessage};
@@ -229,6 +231,23 @@ struct Row {
 struct AccountSql {
     sql: SqlStorage,
     raw_storage: JsValue,
+    in_flight_publications: Rc<RefCell<HashMap<String, usize>>>,
+}
+
+struct InFlightPublication<'a> {
+    publications: &'a RefCell<HashMap<String, usize>>,
+    operation: &'a str,
+}
+
+impl Drop for InFlightPublication<'_> {
+    fn drop(&mut self) {
+        let mut publications = self.publications.borrow_mut();
+        let count = publications.get_mut(self.operation).expect("registered publication");
+        *count -= 1;
+        if *count == 0 {
+            publications.remove(self.operation);
+        }
+    }
 }
 
 impl Deref for AccountSql {
@@ -240,6 +259,15 @@ impl Deref for AccountSql {
 }
 
 impl AccountSql {
+    fn track_publication<'a>(&'a self, operation: &'a str) -> InFlightPublication<'a> {
+        *self.in_flight_publications.borrow_mut().entry(operation.to_owned()).or_default() += 1;
+        InFlightPublication { publications: &self.in_flight_publications, operation }
+    }
+
+    fn publication_in_flight(&self, operation: &str) -> bool {
+        self.in_flight_publications.borrow().contains_key(operation)
+    }
+
     fn database_bytes(&self) -> std::result::Result<u64, String> {
         // workers-rs converts databaseSize to usize, which saturates at 4 GiB
         // in WASM. The platform SQLite quota can exceed that envelope.
@@ -278,6 +306,7 @@ impl DurableObject for MarmotSender {
         let sql = AccountSql {
             sql: state.storage().sql(),
             raw_storage: state.as_raw().storage().expect("Durable Object storage").into(),
+            in_flight_publications: Rc::default(),
         };
         sql.exec(
             "CREATE TABLE IF NOT EXISTS marmot_account (
@@ -406,17 +435,24 @@ async fn apply_projection(
     project: &str,
     allow_loopback: bool,
     mut response: Value,
-) -> Result<Value> {
+) -> Result<Response> {
     if let Some(operation_id) = response["operationId"].as_str().map(str::to_owned) {
         let sql_view = sql.clone();
         let project_view = project.to_owned();
+        let operation_view = operation_id.clone();
         let projected = state
             .block_concurrency_while(async move {
-                Ok(project_stored(&sql_view, storage_key, &project_view, &operation_id))
+                Ok(project_stored(&sql_view, storage_key, &project_view, &operation_view))
             })
             .await?;
-        if let Ok(projected) = projected {
-            overlay_projection(&mut response, projected);
+        match projected {
+            Ok(projected) => overlay_projection(&mut response, projected),
+            Err(error) => {
+                let failure = GateFailure::at(Stage::VerifyHistory)(error).classified();
+                if matches!(failure.code, Code::SnapshotIntegrityFailed | Code::HistoricalIndexIntegrityFailed) {
+                    return failure_response(project, Some(&operation_id), 400, failure);
+                }
+            }
         }
     }
     if let Some(map) = response.as_object_mut() {
@@ -427,7 +463,7 @@ async fn apply_projection(
             map.remove("trigger");
         }
     }
-    Ok(response)
+    Response::from_json(&response)
 }
 
 fn project_stored(
@@ -1417,6 +1453,9 @@ async fn publish_and_record(
         return Err(Error::RustError("event id is missing".into()));
     }
     let attempt_id = publication::new_attempt_id();
+    // The relay runs outside the SQLite gate. Keep the operation live until
+    // its acknowledgement has passed that gate or this invocation is dropped.
+    let _publication = sql.track_publication(operation_id);
     let destination = relays.first().cloned().unwrap_or_default();
     let sql_begin = sql.clone();
     let project_begin = project.to_owned();

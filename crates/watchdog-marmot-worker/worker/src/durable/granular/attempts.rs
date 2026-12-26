@@ -22,6 +22,22 @@ pub(super) struct Attempts {
 
 type Branch = [Option<Pointer>; WIDTH];
 
+pub(super) fn validate_inline_migration(records: &[Value]) -> Result<()> {
+    let mut ids = std::collections::BTreeSet::new();
+    for record in records {
+        let id = record.get("attempt_id").and_then(Value::as_str).ok_or_else(corrupt)?;
+        if !valid_name(id) || !ids.insert(id) {
+            return Err("attempt history exceeds the supported indexed envelope".into());
+        }
+    }
+    for page in records.chunks(WIDTH) {
+        if serde_json::to_vec(page).map_err(|_| corrupt())?.len() > LEAF_LIMIT {
+            return Err("attempt history exceeds the supported indexed envelope".into());
+        }
+    }
+    Ok(())
+}
+
 fn slots(height: u8) -> u64 {
     (WIDTH as u64).pow(height as u32)
 }

@@ -16,6 +16,7 @@ pub mod push;
 pub use mdk_do_storage::{
     CapacityReading, HistoryManifest, MAX_DOCUMENT_BYTES, PreparedPublication, RecordCipher, RecordScope, SealBinding, split_sealed, verify_split_protocol,
     verify_tombstone, stamp_tombstone, publication_tombstone, ConversationMigration, OperationTombstone, PublicationChanges, PublicationRecord, ServerRelays, StoredWake,
+    KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY,
 };
 pub use watchdog_core::marmot_conversation::{ConversationConfig, MarmotConversationMode};
 
@@ -1833,9 +1834,6 @@ pub struct AttemptIdentity<'a> {
     pub destination: &'a str,
 }
 
-pub const KEY_PACKAGE_OPERATION: &str = "key-package";
-pub const KEY_PACKAGE_RECOVERY: &str = "key-package:recovery";
-
 pub fn apply_network_attempt(
     existing: &mut PreparedPublication,
     role: &str,
@@ -2634,6 +2632,8 @@ mod tests {
         restored.storage.consult_history(KEY_PACKAGE_OPERATION, Some(fact.clone())).unwrap();
         assert!(restored.ensure_key_package_event().await.is_err(), "recovery identity needs authenticated absence");
         restored.storage.consult_history(KEY_PACKAGE_RECOVERY, None).unwrap();
+        let collision = restored.storage.put_publication(stored_chat(KEY_PACKAGE_RECOVERY, "fixture"));
+        assert!(collision.unwrap_err().to_string().contains("reserved for KeyPackage"));
         let (identity, recovered) = restored.ensure_key_package_publication().await.unwrap();
         assert_eq!(identity, KEY_PACKAGE_RECOVERY);
         assert_ne!(recovered["id"], event["id"]);

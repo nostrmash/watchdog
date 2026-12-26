@@ -102,6 +102,10 @@ sockets.on("connection", (socket) => {
         }, 40);
         return;
       }
+      if (fault === "audit-late-accept") {
+        setTimeout(() => socket.send(JSON.stringify(["OK", event.id, true, ""])), 1800);
+        return;
+      }
       socket.send(JSON.stringify(["OK", event.id, true, ""]));
       for (const client of clients) {
         for (const [sub, filters] of client.subs) {

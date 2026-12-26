@@ -7,6 +7,17 @@ use marmot_worker_runtime::{push_outcome_precedes, PublicationRecord, PushOutcom
 const FAMILY: &str = "push_outcome";
 const LIMIT: usize = 16 * 1024;
 
+pub(super) fn validate_inline_migration(records: &[Value]) -> Result<()> {
+    let events = Outcomes::from_records(records)?;
+    OutcomeSummary::from_events(&events)?;
+    for (id, event) in events {
+        if !valid_name(&id) || serde_json::to_vec(&event).map_err(|_| corrupt())?.len() > LIMIT {
+            return Err("push outcome exceeds the supported indexed envelope".into());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Outcomes {
