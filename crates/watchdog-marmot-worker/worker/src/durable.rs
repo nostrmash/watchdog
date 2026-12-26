@@ -442,7 +442,9 @@ async fn apply_projection(
     allow_loopback: bool,
     mut response: Value,
 ) -> Result<Response> {
-    if let Some(operation_id) = response["operationId"].as_str().map(str::to_owned) {
+    let publication = response.get("publicationOperationId").map(Value::as_str)
+        .unwrap_or_else(|| response["operationId"].as_str());
+    if let Some(operation_id) = publication.map(str::to_owned) {
         let sql_view = sql.clone();
         let project_view = project.to_owned();
         let operation_view = operation_id.clone();
@@ -596,7 +598,9 @@ async fn execute(
             "trace":work.trace, "phase":work.phase, "discover":work.discover})));
     }
     if command.op == "phase2a_attempt_batch" {
-        if !allow_loopback || project != "phase2b-attempts" {
+        let preflight_fixture = project == "workerdtest"
+            && command.message.as_ref().and_then(|value| value["destinationBytes"].as_u64()) == Some(17_000);
+        if !allow_loopback || (project != "phase2b-attempts" && !preflight_fixture) {
             return Err("diagnostic commands are test-only".into());
         }
         let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
@@ -608,7 +612,7 @@ async fn execute(
         }
         let event = payload["eventId"].as_str().ok_or("event ID is required")?;
         let row = load(sql)?.ok_or("account is not initialized")?;
-        let destination = format!("wss://qualification-relay.example/{}", "a".repeat(180));
+        let destination = format!("wss://qualification-relay.example/{}", "a".repeat(if preflight_fixture { 17_000 } else { 180 }));
         let append = |record: &mut marmot_worker_runtime::PreparedPublication| -> std::result::Result<Value, String> {
             use marmot_worker_runtime::{apply_message_receipt, apply_network_attempt, AttemptStart};
             if record.operation_kind != "chat" || !marmot_worker_runtime::event_matches_publication(record, event) {
@@ -957,16 +961,23 @@ async fn execute(
 fn publication_gate(
     session: &Session, command: &Command, mut body: Value, allow_loopback: bool,
 ) -> std::result::Result<Gate, GateFailure> {
-    if command.op == "roster_prepare" && command.publish {
+    if matches!(command.op.as_str(), "roster_cancel" | "roster_commit") {
+        body["publicationOperationId"] = Value::Null;
+        return Ok(response_gate(body));
+    }
+    if command.op == "roster_prepare" {
         let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref())
             .ok_or("operationId is required")?;
+        body["publicationOperationId"] = json!(marmot_worker_runtime::roster_welcome_id(operation));
+        if !command.publish {
+            return Ok(response_gate(body));
+        }
         let relays = if allow_loopback && !command.relays.is_empty() {
             command.relays.clone()
         } else {
             session.binding().map_err(|error| error.to_string())?.relays
         };
         relay::validate_relays(&relays, allow_loopback)?;
-        body["publicationOperationId"] = json!(marmot_worker_runtime::roster_welcome_id(operation));
         body["publicationRelays"] = json!(relays);
         return Ok(response_gate(body));
     }

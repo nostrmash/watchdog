@@ -1141,6 +1141,53 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
             assert_eq!(settled["projection"]["settled"], true, "{settled}");
             assert!(settled["trace"]["readsByFamily"].get("attempt_page").is_none(), "{settled}");
         }
+        let second_server = Keys::new(SecretKey::from_slice(&[7; 32]).unwrap());
+        let second_server_hex = hex::encode(second_server.public_key().to_bytes());
+        let encrypted = push::encrypt_token(Platform::Fcm, b"second-expiry-target", &second_server_hex).unwrap();
+        let mut second_record = token_record(&group_hex, &recipient, leaf, &second_server_hex,
+            "ws://127.0.0.1:9", b"second-expiry-target", &encrypted);
+        second_record.owner_sig = push::sign_owner_proof(native.keys(), &second_record, false).unwrap();
+        let send_gossip = |record: &TokenRecord| json!({"v":"marmot-push-v1","tokens":[gossip_entry(record)]}).to_string();
+        publish_gossip(&worker_dir, &relay_url, &persist, &native, &group, 447, &send_gossip(&second_record)).await;
+        wait_for_recipient_tokens(sender, &relay_url, 2);
+        let id = "expire-multi-target";
+        let chat = prepare(id);
+        let ack = |role, event: &Value, attempt, outcome, reason| post_to(sender, json!({
+            "op":"phase2a_receipt","operationId":id,"message":{
+                "role":role,"eventId":event,"attemptId":attempt,"relay":relay_url,"outcome":outcome,"reason":reason
+            }
+        }));
+        assert_eq!(ack("message", &chat["messageEventId"], "accepted-chat", "relay_accepted", "")["phase"], "relay_accepted");
+        let prepared = post_to(sender, json!({"op":"phase2a_push_preparation","operationId":id}));
+        let sent = prepared["events"].as_array().unwrap();
+        assert_eq!(sent.len(), 2, "{prepared}");
+        ack("push", &sent[0]["id"], "target-a", "completion_unknown", "publication_timeout");
+        ack("push", &sent[1]["id"], "target-b", "rejected", "relay_rejected");
+        let projection = || post_to(sender, json!({"op":"phase2a_live_projection","operationId":id}))["projection"].clone();
+        for _ in 0..16 {
+            if projection()["pushPhase"] == "expired" { break; }
+            let sweep = post_to(sender, json!({"op":"phase2a_settle_due",
+                "message":{"nowMs":chat["startedAtMs"].as_u64().unwrap() + 900_001}}));
+            assert_eq!(sweep["trace"]["readsByFamily"].get("attempt_page"), None, "{sweep}");
+        }
+        assert_eq!(projection()["pushPhase"], "expired");
+        assert_eq!(ack("push", &sent[0]["id"], "target-a", "relay_accepted", "")["phase"], "terminal_failure");
+        let terminal = projection();
+        for outcome in ["rejected", "completion_unknown"] {
+            let stale = ack("push", &sent[1]["id"], "target-b", outcome, "publication_timeout");
+            assert_eq!(stale["phase"], "terminal_failure", "{stale}");
+            assert_eq!(stale["trace"]["recordsWritten"], 0, "{stale}");
+        }
+        let current = projection();
+        for field in ["pushPhase", "targets", "pushAttempts", "settled"] {
+            assert_eq!(current[field], terminal[field], "{field}");
+        }
+        assert_eq!(current["settled"], true, "{current}");
+        second_record.owner_ts += 1;
+        second_record.removed = true;
+        second_record.owner_sig = push::sign_owner_proof(native.keys(), &second_record, true).unwrap();
+        publish_gossip(&worker_dir, &relay_url, &persist, &native, &group, 447, &send_gossip(&second_record)).await;
+        wait_for_recipient_tokens(sender, &relay_url, 1);
     }
     let failed = post_to(
         sender,
@@ -4724,6 +4771,41 @@ else:
     assert_eq!(verified.1["storageFormat"], "granular_publications_v5_outcomes");
     assert_eq!(verified.1["storageCapacity"]["granularAdmissionBytes"]["limit"], 64_000_000);
     stop_child(&mut server);
+
+    let oversized = TestDirectory::new();
+    server = start_phase2a(&worker_dir, &oversized.0, false);
+    guard.0 = server.id();
+    let source = post(json!({"op":"onboard","generateTestIdentity":true,"recipient":peer.public_key_hex(),
+        "operationId":"encodability-fixture","relays":["ws://127.0.0.1:8556"]}));
+    let package = peer.fresh_key_package().await.unwrap();
+    let group = post(json!({"op":"create_group","operationId":"encodability-welcome","relays":["ws://127.0.0.1:8556"],
+        "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"34".repeat(32)}]}));
+    let chat = post(json!({"op":"send","operationId":"encodability-chat","groupIdHex":group["groupIdHex"],"text":"preserve original"}));
+    let batch = post(json!({"op":"phase2a_attempt_batch","operationId":"encodability-chat",
+        "message":{"eventId":chat["messageEventId"],"first":0,"amount":16,"destinationBytes":17000}}));
+    let inline = batch["evidence"]["plainEvidenceBytes"].as_u64().unwrap();
+    assert!(inline > 256 * 1024 && inline < 512 * 1024, "{batch}");
+    let rev = post(json!({"op":"status"}))["revision"].as_u64().unwrap();
+    stop_child(&mut server);
+    server = start_phase2a(&worker_dir, &oversized.0, true);
+    guard.0 = server.id();
+    for action in ["preflight", "stage"] {
+        let mut candidate = plan("MWDO", "MWGP", 0, rev, action);
+        candidate["accountHex"] = source["pubkey"].clone();
+        let response = request(candidate, &secret);
+        assert_eq!(response.0, 409, "{response:?}");
+        assert_eq!(response.1["error"], "publication_attempt_history_not_encodable", "{response:?}");
+    }
+    assert_eq!(phase2a_https(json!({"op":"status"})).1["revision"], rev);
+    assert_eq!(phase2a_https(json!({"op":"readiness"})).1["storageFormat"], Value::Null);
+    stop_child(&mut server);
+    server = start_phase2a(&worker_dir, &oversized.0, false);
+    guard.0 = server.id();
+    assert_eq!(post(json!({"op":"publication","operationId":"encodability-chat"}))["message"], chat["message"]);
+    assert_eq!(post(json!({"op":"phase2a_receipt","operationId":"encodability-chat","message":{
+        "role":"message","eventId":chat["messageEventId"],"attemptId":"late-after-refusal","outcome":"relay_accepted",
+        "relay":"ws://127.0.0.1:8556"}}))["phase"], "relay_accepted");
+    stop_child(&mut server);
     write_dev_vars(&worker_dir);
     std::mem::forget(guard);
 }
@@ -4841,11 +4923,15 @@ async fn alternate_admission_routes_cannot_bypass_settlement_reserve() {
     assert_eq!(retry["groupIdHex"], first["groupIdHex"]);
     let cancelled = post_to(scoped, json!({"op":"roster_cancel","operationId":"scoped-roster","fault":"trace"}));
     assert_eq!(cancelled["cancelled"], true);
+    let colliding = post_to(scoped, json!({"op":"send","operationId":"delayed-roster",
+        "groupIdHex":source["groupIdHex"],"text":"an unrelated chat using the raw transition ID"}));
     publish_key_package(&worker_dir, &relay.url, &persist.0, &replacement).await;
     let host_request = json!({"op":"roster_prepare","operationId":"delayed-roster","fault":"trace",
         "name":"replacement roster","relays":[relay.url],"roster":[replacement.public_key_hex()]});
     let delayed = post_to(scoped, host_request.clone());
     assert_eq!(delayed["messagePhase"], "relay_accepted", "{delayed}");
+    assert_eq!(delayed["operationId"], "delayed-roster");
+    assert_ne!(delayed["messageEventId"], colliding["messageEventId"]);
     let recovered = post_to(scoped, host_request);
     assert_eq!(recovered["welcomes"], delayed["welcomes"]);
     assert_eq!(recovered["messagePhase"], "relay_accepted", "{recovered}");
@@ -4865,6 +4951,27 @@ async fn alternate_admission_routes_cannot_bypass_settlement_reserve() {
     assert_ne!(inspect()["evidence"], "retired");
     let committed = post_to(scoped, json!({"op":"roster_commit","operationId":"delayed-roster","fault":"trace"}));
     assert_eq!(committed["groupIdHex"], delayed["groupIdHex"]);
+    assert_eq!(committed["messageEventId"], Value::Null);
+    let additional = peer.fresh_key_package().await.unwrap();
+    let retained = replacement.fresh_key_package().await.unwrap();
+    let mut multiple = json!({"op":"roster_prepare","operationId":"two-welcomes", "name":"Expanded roster",
+        "roster":[peer.public_key_hex(),replacement.public_key_hex()],"relays":[relay.url],
+        "members":[{"bytesHex":hex::encode(additional.bytes),"protocolProfile":"current","eventIdHex":"51".repeat(32)},
+            {"bytesHex":hex::encode(retained.bytes),"protocolProfile":"current","eventIdHex":"52".repeat(32)}]});
+    let welcomes = post_to(scoped, multiple.clone());
+    assert_eq!(welcomes["welcomes"].as_array().unwrap().len(), 2);
+    let last: TransportMessage = serde_json::from_value(welcomes["welcomes"][1].clone()).unwrap();
+    let last_id = marmot_worker_runtime::Session::message_id_hex(&last);
+    let partial = post_to(scoped, json!({"op":"phase2a_receipt","operationId":"roster-welcome:two-welcomes","message":{
+        "role":"message","eventId":last_id,"attemptId":"accepted-second-welcome","relay":relay.url,"outcome":"relay_accepted"
+    }}));
+    assert_ne!(partial["phase"], "relay_accepted");
+    multiple["publish"] = json!(true);
+    multiple["relays"] = json!(["ws://127.0.0.1:9"]);
+    let retried = post_to(scoped, multiple);
+    assert_eq!(retried["operationId"], "two-welcomes");
+    assert_eq!(retried["messagePhase"], "completion_unknown", "{retried}");
+    assert_eq!(retried["welcomes"], welcomes["welcomes"]);
     for sample in [&first, &retry, &cancelled, &cancelled_migration, &proof, &committed] {
         let trace = &sample["trace"];
         assert_eq!(trace["unrelatedAttemptReads"], 0, "{sample}");

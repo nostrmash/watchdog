@@ -199,6 +199,14 @@ struct Receipt {
     outcomes: Option<outcomes::Outcomes>,
 }
 
+impl Receipt {
+    fn validate_final_inline(&self) -> Result<()> {
+        let records = self.fields.get("publications").and_then(Value::as_array).ok_or_else(corrupt)?;
+        attempts::validate_inline_migration(records)?;
+        outcomes::validate_inline_migration(records)
+    }
+}
+
 #[derive(Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AttemptAcceptance {
@@ -1024,9 +1032,7 @@ impl Store<'_> {
                     return Err(corrupt());
                 }
                 unresolved += usize::from(computed.unresolved_since.is_some());
-                let records = receipt.fields.get("publications").and_then(Value::as_array).ok_or_else(corrupt)?;
-                attempts::validate_inline_migration(records)?;
-                outcomes::validate_inline_migration(records)?;
+                receipt.validate_final_inline()?;
             }
         }
         if active != head.active || unresolved != head.unresolved {
@@ -2123,6 +2129,12 @@ pub(super) fn activation_preflight(
             if receipt_size > RECORD_LIMIT {
                 return Err("receipt exceeds the supported granular envelope".into());
             }
+            if matches!(publication.alert_id.as_str(), KEY_PACKAGE_OPERATION | KEY_PACKAGE_RECOVERY)
+                && publication.operation_kind != "key_package"
+            {
+                return Err("reserved KeyPackage identity occupied by another publication".into());
+            }
+            receipt.validate_final_inline()?;
             sealed += (prepare_size + receipt_size + 60) as u64;
             debt += usize::from(!publication.settled());
         }
@@ -2221,7 +2233,7 @@ fn validate_legacy_history_step(sql: &AccountSql, key: [u8; 32], project: &str, 
             return Err(corrupt());
         }
         let progress = plan.history_validation.get_or_insert_with(Default::default);
-        progress.advance(sql, &row, project, &key, &history, |_| Ok(()))?;
+        progress.advance(sql, &row, project, &key, &history, |fact| history::validate_legacy_encoding(&fact))?;
         let validated = progress.facts;
         let done = progress.done();
         store.write("stage", ACCOUNT, next, &plan, HEAD_LIMIT + 512)?;
@@ -2457,6 +2469,7 @@ fn verify_all_history(
                 return Err(corrupt());
             }
             verify_tombstone(&stone, key, project, account, manifest).map_err(|_| corrupt())?;
+            history::validate_legacy_encoding(&stone)?;
         }
     }
     if count_operations(sql)? != expected as i64 {

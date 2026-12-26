@@ -172,6 +172,14 @@ fn migration_error(error: &str) -> &'static str {
         "prepared_publication_too_large"
     } else if error.starts_with("receipt exceeds") {
         "publication_receipt_too_large"
+    } else if error.starts_with("attempt history exceeds") {
+        "publication_attempt_history_not_encodable"
+    } else if error.starts_with("push outcome exceeds") {
+        "publication_push_outcome_not_encodable"
+    } else if error.starts_with("retired operation exceeds") {
+        "retired_operation_not_encodable"
+    } else if error.starts_with("reserved KeyPackage identity") {
+        "reserved_key_package_identity_conflict"
     } else if error == granular::KEY_PACKAGE_SLOT_CAPACITY {
         "key_package_slot_unavailable"
     } else if error == "granular protocol capacity exhausted" {

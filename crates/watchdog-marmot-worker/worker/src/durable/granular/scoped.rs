@@ -237,6 +237,14 @@ impl AttemptVersion {
         }).transpose()
     }
 
+    fn cutoff_closes_receipt(&self, outcome: &str) -> bool {
+        let Self::Indexed { tree, .. } = self else { return false; };
+        match self.selected() {
+            Some(record) => outcome != "relay_accepted" && tree.predates_expiry(record),
+            None => tree.expiry_revision().is_some(),
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Inline { records, .. } => records.len(),
@@ -1593,7 +1601,9 @@ pub(in crate::durable) async fn mutate_attempt(
                     account.store.trace,
                 )));
             }
-            if marmot_worker_runtime::ignore_expired_push_receipt(&current, outcome, previous.as_ref()) {
+            if prior.cutoff_closes_receipt(outcome)
+                || marmot_worker_runtime::ignore_expired_push_receipt(&current, outcome, previous.as_ref())
+            {
                 return Ok(Some((
                     AttemptMutationResult::Receipt(current.push_phase),
                     account.store.trace,

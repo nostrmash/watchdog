@@ -100,7 +100,11 @@ pub(super) fn validate_inline_migration(records: &[Value]) -> Result<()> {
         }
     }
     for page in records.chunks(WIDTH) {
-        if serde_json::to_vec(page).map_err(|_| corrupt())?.len() > LEAF_LIMIT {
+        let mut stamped = page.to_vec();
+        for record in &mut stamped {
+            stamp(record, (1 << 53) - 1)?;
+        }
+        if serde_json::to_vec(&stamped).map_err(|_| corrupt())?.len() > LEAF_LIMIT {
             return Err("attempt history exceeds the supported indexed envelope".into());
         }
     }
@@ -337,6 +341,10 @@ impl Attempts {
 
     pub(super) fn projection(&self) -> Result<AttemptProjection> {
         self.root.effective_projection(self.push_expired_at_revision)
+    }
+
+    pub(super) fn predates_expiry(&self, record: &Value) -> bool {
+        self.push_expired_at_revision.is_some_and(|revision| record[EDIT_REVISION].as_u64().unwrap_or(0) <= revision)
     }
 
     pub(super) fn expiry_revision(&self) -> Option<u64> {

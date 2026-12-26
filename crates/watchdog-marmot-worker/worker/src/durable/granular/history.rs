@@ -5,6 +5,13 @@ const FACT: &str = "history_fact";
 const NODE: &str = "history_node";
 const STAGE: &str = "history_build";
 const FACT_LIMIT: usize = 64 * 1024;
+
+pub(super) fn validate_legacy_encoding(fact: &OperationTombstone) -> Result<()> {
+    if !valid_name(&fact.alert_id) || serde_json::to_vec(fact).map_err(|_| corrupt())?.len() > FACT_LIMIT {
+        return Err("retired operation exceeds the supported adaptive envelope".into());
+    }
+    Ok(())
+}
 const PAGE_LIMIT: usize = 12 * 1024;
 const LEAF_LIMIT: usize = 16;
 const ROUTE_LIMIT: usize = 64 + 2 * 128 + 1;
