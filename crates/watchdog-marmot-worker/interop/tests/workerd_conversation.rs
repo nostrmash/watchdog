@@ -5080,6 +5080,23 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
             "eventId":event,"attemptId":id,"role":role,"relay":relay_url,"outcome":outcome
         }
     });
+    let hosted_alternate_group = if hosted {
+        use marmot_worker_runtime::Session;
+        let key_package = send(json!({"op":"key_package"}));
+        let identity = key_package["pubkey"].as_str().unwrap();
+        let package = Session::key_package_from_relay_event(&key_package["event"], identity).unwrap();
+        let accepted = settle("key-package", &key_package["event"]["id"], "synthetic-key-package", "message", "relay_accepted");
+        assert_eq!(send(accepted)["phase"], "relay_accepted");
+        let inviter = Session::generate().unwrap();
+        inviter.configure("alternate-pressure-group", identity, &[relay_url.clone()], false).unwrap();
+        let (group, mut welcomes) = inviter.create_group(
+            "pressure-alternate-welcome", "Independent pressure test group", vec![package], vec![relay_url.clone()],
+        ).await.unwrap();
+        assert_eq!(send(json!({"op":"join_welcome","welcome":welcomes.remove(0)}))["joined"], true);
+        Some(hex::encode(group.as_slice()))
+    } else {
+        None
+    };
     let welcome_a = settle("pressure-welcome", &first_welcome_id, "accepted-welcome-a", "message", "relay_accepted");
     assert_ne!(send(welcome_a)["phase"], "relay_accepted");
     assert_eq!(send(json!({"op":"phase2a_migration","text":"stage"}))["staged"], true);
@@ -5127,8 +5144,10 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
         assert_eq!(query_relay(&worker_dir, &relay.url, &json!({"limit":64})), before_events);
         result
     } else {
-        // The disposable hosted fixture denies all external publication.
-        raw(&json!({"op":"send","operationId":"pressure-denied","groupIdHex":group["groupIdHex"],"text":"elective"}))
+        // A separate group with no pending epoch tests admission rather than
+        // tripping the canonical guard against preparing another MLS commit.
+        raw(&json!({"op":"self_update","operationId":"pressure-denied",
+            "groupIdHex":hosted_alternate_group.as_deref().unwrap()}))
     };
     assert_eq!(denied.0, 400, "{denied:?}");
     assert!(denied.1.contains("elective admission capacity"), "{denied:?}");
