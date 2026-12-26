@@ -5,7 +5,31 @@ use super::*;
 // Ordinary alert usefulness follows the D1 outbox settlement window.
 const CHAT_DELIVERY_WINDOW_MS: u64 = 900_000;
 const MAX_CANDIDATES: usize = 8;
+const MAX_CANDIDATE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RETIREMENTS: usize = 2;
+
+#[derive(Default)]
+struct CandidateBudget {
+    examined: usize,
+    bytes: usize,
+}
+
+impl CandidateBudget {
+    fn take(&mut self, entry: &Entry) -> Result<bool> {
+        let prepared = entry.prepared.sealed_bytes;
+        let receipt = entry.receipt.sealed_bytes;
+        if prepared > RECORD_LIMIT + 30 || receipt > RECORD_LIMIT + 30 {
+            return Err(corrupt());
+        }
+        let bytes = self.bytes + prepared + receipt;
+        if self.examined == MAX_CANDIDATES || bytes > MAX_CANDIDATE_BYTES {
+            return Ok(false);
+        }
+        self.examined += 1;
+        self.bytes = bytes;
+        Ok(true)
+    }
+}
 
 struct RetirementCandidate {
     slot: usize,
@@ -143,6 +167,7 @@ pub(super) fn retire_under_pressure(
 ) -> Result<()> {
     let limit = head.active.saturating_sub(TARGET).min(MAX_RETIREMENTS);
     if limit == 0 || head.retirable == 0 {
+        head.pressure_slot = None;
         return Ok(());
     }
     let mut directory = store.directory(head)?;
@@ -151,9 +176,13 @@ pub(super) fn retire_under_pressure(
         .map(|id| store.cipher.operation_key(id).map_err(|_| corrupt()));
     let [canonical, recovery] = package_slots;
     let (canonical, recovery) = (canonical?, recovery?);
+    let start = head.pressure_slot.and_then(|slot| {
+        directory.order.iter().position(|key| directory.slots.get(key).copied() == Some(slot))
+    }).unwrap_or(0);
+    let mut next_slot = None;
     let mut selected = Vec::new();
-    let mut examined = 0;
-    for identity in &directory.order {
+    let mut budget = CandidateBudget::default();
+    for identity in directory.order.iter().skip(start) {
         if identity == protected || identity == &canonical || identity == &recovery {
             continue;
         }
@@ -163,10 +192,10 @@ pub(super) fn retire_under_pressure(
         if entry.unresolved_since.is_some() || entry.welcome_records != 0 {
             continue;
         }
-        if examined == MAX_CANDIDATES {
+        if selected.len() == limit || !budget.take(entry)? {
+            next_slot = Some(slot as u8);
             break;
         }
-        examined += 1;
         let work = open_candidate(store, slot, entry.clone())?;
         let publication = &work.publication;
         if matches!(publication.operation_kind.as_str(), "welcome" | "key_package")
@@ -196,10 +225,8 @@ pub(super) fn retire_under_pressure(
             return Err(corrupt());
         }
         selected.push(work);
-        if selected.len() == limit {
-            break;
-        }
     }
+    head.pressure_slot = next_slot;
     if selected.is_empty() {
         return Ok(());
     }
@@ -277,7 +304,7 @@ pub(in crate::durable) fn settle_due(
         return Err(corrupt());
     }
     let mut selected = Vec::new();
-    let mut examined = 0;
+    let mut budget = CandidateBudget::default();
     let mut cursor = None;
     for offset in 0..ACTIVE {
         let slot = (start + offset) % ACTIVE;
@@ -293,11 +320,10 @@ pub(in crate::durable) fn settle_due(
         {
             continue;
         }
-        if examined == MAX_CANDIDATES || selected.len() == MAX_RETIREMENTS {
+        if selected.len() == MAX_RETIREMENTS || !budget.take(entry)? {
             cursor = Some(slot as u8);
             break;
         }
-        examined += 1;
         store.attempt_owner = Some(entry.key.clone());
         if let Some(work) = expired(&mut store, slot, entry.clone(), now)? {
             selected.push(work);

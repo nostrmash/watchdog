@@ -4083,6 +4083,11 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     let group = post(json!({"op":"create_group","operationId":"welcome","relays":[relay],
         "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"2d".repeat(32)}]}));
     let prepare = |id: &str| post(json!({"op":"send","operationId":id,"groupIdHex":group["groupIdHex"],"text":id}));
+    let blocked = (0..8).map(|index| {
+        let operation = format!("push-pressure-{index}");
+        let prepared = prepare(&operation);
+        (operation, prepared)
+    }).collect::<Vec<_>>();
     let flight = prepare("pressure-in-flight");
     let retiring = prepare("pressure-old");
     let selected = prepare("pressure-selected");
@@ -4102,12 +4107,22 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
         }}));
         assert_eq!(written["phase"], "completion_unknown");
     }
-    for i in 0..64 {
-        assert_eq!(prepare(&format!("pressure-filler-{i}"))["messagePhase"], "accepted_pending");
-    }
     let settle = |id: &str, prepared: &Value, attempt: &str| json!({"op":"phase2a_receipt","operationId":id,"message":{
         "eventId":prepared["messageEventId"],"role":"message","attemptId":attempt,"relay":relay,"outcome":"relay_accepted"
     }});
+    let server_key = peer.public_key_hex();
+    let token = push::encrypt_token(Platform::Fcm, b"pressure-token", &server_key).unwrap();
+    let blocked = blocked.into_iter().map(|(operation, prepared)| {
+        assert_eq!(post(settle(&operation, &prepared, "chat-before-trigger"))["phase"], "relay_accepted");
+        let trigger = post(json!({"op":"stage_push", "operationId":operation,
+            "serverPubkeyHex":server_key, "encryptedTokenHex":hex::encode(&token)}));
+        assert!(trigger["trigger"]["id"].is_string(), "{trigger}");
+        (operation, trigger["trigger"]["id"].clone())
+    }).collect::<Vec<_>>();
+    let next_settlement = prepare("pressure-filler-0");
+    for i in 1..64 {
+        assert_eq!(prepare(&format!("pressure-filler-{i}"))["messagePhase"], "accepted_pending");
+    }
     {
         let event = flight["messageEventId"].as_str().unwrap();
         let mut delayed = start_relay_with(&worker, Some("audit-late-accept"));
@@ -4137,6 +4152,14 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
         stop_child(&mut delayed.child);
         std::mem::forget(delayed_guard);
     }
+    // Eight terminal push receipts must retain their canonical terminal maps.
+    // They fill one bounded scan batch before the next message-only victim.
+    for (operation, trigger) in &blocked {
+        let accepted = post(json!({"op":"phase2a_receipt","operationId":operation,"message":{
+            "eventId":trigger,"role":"push","attemptId":"push-accepted","relay":relay,"outcome":"relay_accepted"
+        }}));
+        assert_eq!(accepted["phase"], "relay_accepted");
+    }
     let mut settle_old = settle("pressure-old", &retiring, "attempt-000000000000000000000000");
     settle_old["message"]["outcome"] = json!("rejected");
     let first = post(settle_old);
@@ -4151,7 +4174,15 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     assert_eq!(post(json!({"op":"publication","operationId":"pressure-old"}))["message"], retiring["message"]);
 
     pressure.as_object_mut().unwrap().remove("fault");
-    let outcome = post(pressure);
+    let limited = post(pressure);
+    assert_eq!(limited["phase"], "relay_accepted");
+    assert_eq!(limited["trace"]["writesByFamily"].get("retired_receipt"), None, "{limited}");
+    assert_eq!(limited["trace"]["readsByFamily"]["prepared"], 9, "{limited}");
+    assert_eq!(limited["trace"]["unrelatedAttemptReads"], 0, "{limited}");
+    stop_child(&mut server);
+    server = start_phase2a(&worker, &persist.0, false);
+    guard.0 = server.id();
+    let outcome = post(settle("pressure-filler-0", &next_settlement, "next-settlement"));
     assert_eq!(outcome["phase"], "relay_accepted");
     assert_eq!(outcome["trace"]["unrelatedAttemptReads"], 0, "{outcome}");
     assert_eq!(outcome["trace"]["readsByFamily"].get("attempt_page"), None, "{outcome}");
@@ -4178,6 +4209,11 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     assert_eq!(post(json!({"op":"phase2a_settlement_evidence","operationId":"pressure-old"}))["message"],
         retiring["message"]);
     assert_eq!(post(json!({"op":"publication","operationId":"pressure-selected"}))["message"], selected["message"]);
+    for (operation, trigger) in blocked {
+        let active = post(json!({"op":"inspect_operation","operationId":operation}));
+        assert_eq!(active["pushEventId"], trigger);
+        assert_ne!(active["evidence"], "retired");
+    }
     println!("phase2b-pressure-archive {}", outcome["trace"]);
     stop_child(&mut server);
     std::mem::forget(guard);

@@ -117,6 +117,8 @@ struct Head {
     committed_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settlement_slot: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pressure_slot: Option<u8>,
     activation: Option<Pointer>,
     // Bound the protocol floor metadata without putting a per-group table in the head.
     floors_digest: String,
@@ -522,6 +524,7 @@ impl<'a> Store<'a> {
             || head.active > ACTIVE
             || head.retirable > head.active
             || head.unresolved > head.active
+            || head.pressure_slot.is_some_and(|slot| usize::from(slot) >= ACTIVE)
             || head.floors_digest != digest(row.floors.as_bytes())
         {
             return Err(corrupt());
@@ -2177,6 +2180,7 @@ pub(super) fn migrate(
             active: 0,
             retirable: 0,
             settlement_slot: None,
+            pressure_slot: None,
             unresolved: 0,
             retired: count_operations(sql)?.try_into().map_err(|_| corrupt())?,
             history_peak: history_peak(sql)?,
