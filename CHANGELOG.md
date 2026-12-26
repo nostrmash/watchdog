@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.5.3 - 2026-12-26
+
+- Repair Marmot KeyPackage publication for legacy accounts with an authenticated canonical retirement. The existing account, conversations, historical tombstone and private bundles are preserved. Subsequent maintenance reuses the same signed recovery event while its private bundle is usable.
+- Reserve the canonical and recovery KeyPackage operation identities so an unrelated publication cannot claim them. A transient history read failure can be retried without an integrity hold.
+
 ## 0.5.1 - 2026-12-23
 
 - Prevent mobile Safari from zooming into the operator token field during sign-in.
