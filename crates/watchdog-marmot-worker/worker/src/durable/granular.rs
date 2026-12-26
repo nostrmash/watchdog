@@ -1453,8 +1453,7 @@ pub(super) fn project(
         if head.indexed_attempts {
             let material: Map<String, Value> = store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
             let mut receipt: Receipt = store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
-            if material.get("operation_kind").and_then(Value::as_str) == Some("chat")
-                && receipt.fields.get("message_phase").and_then(Value::as_str) != Some("completion_unknown")
+            if receipt.fields.get("message_phase").and_then(Value::as_str) != Some("completion_unknown")
                 && receipt.acceptance.as_ref().is_some_and(|summary| !summary.has_push)
                 && receipt.attempts.as_ref().is_some_and(attempts::Attempts::is_indexed)
             {

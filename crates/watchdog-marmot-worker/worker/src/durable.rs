@@ -935,7 +935,16 @@ fn establish_plan(
     if command.fault.is_some() && !allow_loopback {
         return Err("fault injection is test-only".into());
     }
-    let (session, _row) = open_account(sql, storage_key, project)?;
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    let mut scoped = if command.op == "establish" {
+        granular::ScopedAccount::open(sql, storage_key, project, &row)?
+    } else {
+        None
+    };
+    let session = match scoped.as_mut() {
+        Some(scope) => scope.protocol()?,
+        None => open_committed(sql, storage_key, project, &row)?,
+    };
     verify_configured_identity(&session, command)?;
     command.conversation.validate()?;
     let binding = session.binding().map_err(|error| error.to_string())?;
@@ -966,7 +975,14 @@ fn establish_plan(
     let operation = command.operation_id.clone().or(command.operation_id_camel.clone())
         .unwrap_or_else(|| "establish".into());
     if let Some(group) = binding.group_id_hex.as_ref().filter(|_| migration_source.is_none()) {
-        return Ok(response_gate(recovery_response(&session, &operation, group, &binding.welcome_relays)?));
+        let response = match scoped.as_mut() {
+            Some(scope) => {
+                let relays = if binding.welcome_relays.is_empty() { &binding.relays } else { &binding.welcome_relays };
+                scope.recover_welcome(&session, &operation, group, relays)?
+            },
+            None => recovery_response(&session, &operation, group, &binding.welcome_relays)?,
+        };
+        return Ok(response_gate(response));
     }
     let relays = if allow_loopback && !command.relays.is_empty() {
         command.relays.clone()
@@ -2439,17 +2455,24 @@ fn recovery_response(session: &Session, requested_operation: &str, group: &str, 
         .welcome_publication_for_group(group)
         .map_err(|error| error.to_string())?;
     let relays = if welcome_relays.is_empty() { &binding.relays } else { welcome_relays };
-    let operation_id = welcome
-        .as_ref()
-        .map(|row| row.alert_id.clone())
-        .unwrap_or_else(|| requested_operation.to_owned());
-    let ready = view
-        .get("conversationReady")
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false);
+    let welcome = welcome.as_ref().map(|row| {
+        let messages = if row.welcomes.is_empty() { std::slice::from_ref(&row.message) } else { &row.welcomes };
+        (row.alert_id.as_str(), row.message_phase.as_str(), messages)
+    });
+    Ok(recovery_response_view(requested_operation, group, relays, view, welcome))
+}
+
+fn recovery_response_view(
+    requested_operation: &str,
+    group: &str,
+    relays: &[String],
+    view: Value,
+    welcome: Option<(&str, &str, &[TransportMessage])>,
+) -> Value {
+    let ready = view["conversationReady"] == true;
     let mut body = json!({
         "ok": true,
-        "operationId": operation_id,
+        "operationId": welcome.map_or(requested_operation, |(id, _, _)| id),
         "requestedOperationId": requested_operation,
         "groupBound": true,
         "groupIdHex": group,
@@ -2460,23 +2483,17 @@ fn recovery_response(session: &Session, requested_operation: &str, group: &str, 
         "settled": ready,
         "phoneDelivery": false
     });
-    if let Some(row) = welcome {
-        let republish = row.message_phase != "relay_accepted" && row.message_phase != "rejected";
-        if republish {
-            let welcomes = if row.welcomes.is_empty() {
-                vec![row.message.clone()]
-            } else {
-                row.welcomes.clone()
-            };
-            body["welcomes"] = serde_json::to_value(&welcomes).map_err(|error| error.to_string())?;
+    if let Some((_, phase, messages)) = welcome {
+        if !matches!(phase, "relay_accepted" | "rejected") {
+            body["welcomes"] = json!(messages);
         }
-        body["messagePhase"] = json!(row.message_phase);
-        body["messageState"] = json!(row.message_phase);
+        body["messagePhase"] = json!(phase);
+        body["messageState"] = json!(phase);
     } else {
         body["completion"] = json!("unknown");
         body["error"] = json!("onboarding_completion_unknown");
     }
-    Ok(body)
+    body
 }
 
 async fn admit_inboxes(

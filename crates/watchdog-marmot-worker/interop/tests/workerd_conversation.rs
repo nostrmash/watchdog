@@ -58,7 +58,12 @@ async fn cloudflare_sender_talks_to_official_mdk_across_a_workerd_restart() {
     let _ = fs::remove_dir_all(&persist);
     fs::create_dir_all(&persist).expect("persist dir");
 
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+    STANDALONE_PORT.store(occupied_port, Ordering::SeqCst);
     let mut workerd = start_workerd(&worker_dir, &persist);
+    assert_ne!(standalone_port(), occupied_port);
+    drop(occupied);
     let mut workerd_guard = KillProcess(workerd.id());
     let relay_guard = KillProcess(relay.child.id());
     let native = OfficialRecipient::generate().expect("official recipient");
@@ -1628,51 +1633,59 @@ fn start_workerd(worker_dir: &Path, persist: &Path) -> Child {
 }
 
 fn start_workerd_configured(worker_dir: &Path, persist: &Path, compatible_only: bool) -> Child {
-    let log_path = persist.join("wrangler.log");
-    let log = File::create(&log_path).expect("wrangler log");
-    let mut command = Command::new(worker_dir.join("node_modules/.bin/wrangler"));
-    command
-        .current_dir(worker_dir)
-        .env("WRANGLER_SEND_METRICS", "false")
-        .env("CLOUDFLARE_CF_FETCH_ENABLED", "false")
-        .args([
-            "dev",
-            "--config",
-            "wrangler.toml",
-            "--port",
-            &standalone_port().to_string(),
-            "--inspector-port",
-            "0",
-            "--ip",
-            "127.0.0.1",
-            "--persist-to",
-            &persist.display().to_string(),
-            "--var",
-            if compatible_only { "MARMOT_ALLOW_LOOPBACK:0" } else { "MARMOT_ALLOW_LOOPBACK:1" },
-            "--local-protocol",
-            if compatible_only { "https" } else { "http" },
-            "--show-interactive-dev-session",
-            "false",
-        ])
-        .stdout(Stdio::from(log.try_clone().expect("log")))
-        .stderr(Stdio::from(log))
-        .process_group(0);
-    let child = command.spawn().expect("wrangler");
-    let started = Instant::now();
-    loop {
-        if started.elapsed() > Duration::from_secs(60) {
-            panic!("{}", fs::read_to_string(&log_path).unwrap_or_default());
+    'bind: for attempt in 0..3 {
+        let log_path = persist.join("wrangler.log");
+        let log = File::create(&log_path).expect("wrangler log");
+        let mut command = Command::new(worker_dir.join("node_modules/.bin/wrangler"));
+        command
+            .current_dir(worker_dir)
+            .env("WRANGLER_SEND_METRICS", "false")
+            .env("CLOUDFLARE_CF_FETCH_ENABLED", "false")
+            .args([
+                "dev",
+                "--config",
+                "wrangler.toml",
+                "--port",
+                &standalone_port().to_string(),
+                "--inspector-port",
+                "0",
+                "--ip",
+                "127.0.0.1",
+                "--persist-to",
+                &persist.display().to_string(),
+                "--var",
+                if compatible_only { "MARMOT_ALLOW_LOOPBACK:0" } else { "MARMOT_ALLOW_LOOPBACK:1" },
+                "--local-protocol",
+                if compatible_only { "https" } else { "http" },
+                "--show-interactive-dev-session",
+                "false",
+            ])
+            .stdout(Stdio::from(log.try_clone().expect("log")))
+            .stderr(Stdio::from(log))
+            .process_group(0);
+        let mut child = command.spawn().expect("wrangler");
+        let started = Instant::now();
+        loop {
+            let text = fs::read_to_string(&log_path).unwrap_or_default();
+            if text.contains("Ready on") {
+                return child;
+            }
+            let port_busy = text.contains("EADDRINUSE") || text.contains("Address already in use");
+            if port_busy && attempt < 2 {
+                stop_child(&mut child);
+                let port = standalone_port();
+                select_standalone_port();
+                eprintln!("Wrangler could not bind port {port}; retrying on {}", standalone_port());
+                continue 'bind;
+            }
+            if port_busy || text.contains("Build failed") || started.elapsed() > Duration::from_secs(60) {
+                stop_child(&mut child);
+                panic!("{text}");
+            }
+            thread::sleep(Duration::from_millis(200));
         }
-        let text = fs::read_to_string(&log_path).unwrap_or_default();
-        if text.contains("Ready on") {
-            break;
-        }
-        if text.contains("Build failed") || text.contains("EADDRINUSE") || text.contains("Address already in use") {
-            panic!("{text}");
-        }
-        thread::sleep(Duration::from_millis(200));
     }
-    child
+    unreachable!("a Wrangler bind failure on the last attempt reports its log")
 }
 
 fn stop_child(child: &mut Child) {
@@ -1688,9 +1701,13 @@ fn choose_standalone_port() -> MutexGuard<'static, ()> {
     let guard = STANDALONE_FIXTURE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    select_standalone_port();
+    guard
+}
+
+fn select_standalone_port() {
     let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     STANDALONE_PORT.store(socket.local_addr().unwrap().port(), Ordering::SeqCst);
-    guard
 }
 
 fn standalone_port() -> u16 {
@@ -3722,7 +3739,53 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
         "combinedMlsWithUnrelatedHistory":combined,
         "pushWithLongSelectedHistory":selected_push,
     }));
-    if let Some(server) = &mut server { stop_child(server); }
+    if let Some(server) = &mut server {
+        // A scheduled establishment of an existing group consumes the Welcome
+        // commitment. Reading a different operation's missing attempt page
+        // would fail as an integrity error, even if its trace omitted the read.
+        let accepted = post_to(project, json!({"op":"phase2a_receipt","operationId":"indexed-welcome","message":{
+            "eventId":welcome["messageEventId"],"attemptId":"welcome-settlement",
+            "role":"message","outcome":"relay_accepted","relay":relay
+        }}));
+        assert_eq!(accepted["phase"], "relay_accepted", "{accepted}");
+        let established = json!({"op":"establish","operationId":"scheduled-establishment"});
+        let before = post_to(project, established.clone());
+        assert_eq!(before["operationId"], "indexed-welcome");
+        assert_eq!(before["messagePhase"], "relay_accepted");
+        let account = post_to(project, json!({"op":"readiness"}));
+        let storage_key: [u8; 32] = hex::decode("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff").unwrap().try_into().unwrap();
+        let cipher = marmot_worker_runtime::RecordCipher::new(&storage_key, marmot_worker_runtime::SealBinding {
+            project_id: project, account_hex: account["pubkey"].as_str().unwrap(),
+        }).unwrap();
+        let unrelated = cipher.operation_key("indexed-unrelated").unwrap();
+        stop_child(server);
+        let sql = r#"
+import pathlib, sqlite3, sys
+for path in pathlib.Path(sys.argv[1], 'v3', 'do').rglob('*.sqlite'):
+    with sqlite3.connect(path) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='marmot_granular'").fetchone():
+            deleted = db.execute(
+                "DELETE FROM marmot_granular WHERE family='attempt_page' AND name=?",
+                (sys.argv[2] + ':0:0',),
+            ).rowcount
+            if deleted == 1:
+                break
+else:
+    raise RuntimeError('unrelated fixture page missing')
+"#;
+        assert!(Command::new("python3").args(["-c", sql, persist.0.to_str().unwrap(), &unrelated]).status().unwrap().success());
+        *server = start_phase2a(&worker_dir, &persist.0, false);
+        guard.as_mut().unwrap().0 = server.id();
+        let after = post_to(project, established);
+        assert_eq!(after["groupIdHex"], group);
+        assert_eq!(after["operationId"], before["operationId"]);
+        assert_eq!(after["onboarding"], before["onboarding"]);
+        assert_eq!(after["messagePhase"], before["messagePhase"]);
+        let lost = http(&json!({"op":"publication","operationId":"indexed-unrelated"}));
+        assert_eq!(lost.0, 400, "{lost:?}");
+        assert!(lost.1.contains("integrity check failed"), "{lost:?}");
+        stop_child(server);
+    }
     std::mem::forget(guard);
 }
 
@@ -4573,9 +4636,7 @@ async fn qualify_granular_multi_welcome(worker_dir: &Path, persist: &Path, relay
 }
 
 fn start_phase2a(worker: &Path, persist: &Path, compatible_only: bool) -> Child {
-    let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    STANDALONE_PORT.store(socket.local_addr().unwrap().port(), Ordering::SeqCst);
-    drop(socket);
+    select_standalone_port();
     start_workerd_configured(worker, persist, compatible_only)
 }
 

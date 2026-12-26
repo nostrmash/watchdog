@@ -309,6 +309,42 @@ impl<'a> ScopedAccount<'a> {
             .map_err(|error| error.to_string())
     }
 
+    pub(in crate::durable) fn recover_welcome(
+        &mut self,
+        session: &Session,
+        requested_operation: &str,
+        group: &str,
+        relays: &[String],
+    ) -> Result<Value> {
+        let evidence = self.publication_readiness(None)?;
+        let welcome = evidence.welcomes.get(group);
+        let view = session.onboarding_with_welcome(group, welcome.map(|(id, accepted)| (id.as_str(), *accepted)))
+            .map_err(|error| error.to_string())?;
+        let Some((id, _)) = welcome else {
+            return Ok(recovery_response_view(requested_operation, group, relays, view, None));
+        };
+        let (selected, _) = find_operation(
+            &mut self.store, self.row, &self.head, self.project, &self.key, id,
+        )?;
+        let (slot, page) = selected.ok_or_else(corrupt)?;
+        let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
+        let receipt: Receipt = self.store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+        let phase = receipt.fields["message_phase"].as_str().ok_or_else(corrupt)?;
+        let messages: Vec<TransportMessage> = if matches!(phase, "relay_accepted" | "rejected") {
+            Vec::new()
+        } else {
+            let material: Map<String, Value> = self.store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+            preparation_schema(&material)?;
+            let welcomes: Vec<TransportMessage> = serde_json::from_value(material["welcomes"].clone()).map_err(|_| corrupt())?;
+            if welcomes.is_empty() {
+                vec![serde_json::from_value(material["message"].clone()).map_err(|_| corrupt())?]
+            } else {
+                welcomes
+            }
+        };
+        Ok(recovery_response_view(requested_operation, group, relays, view, Some((id, phase, &messages))))
+    }
+
     pub(in crate::durable) fn prepare_push(
         mut self,
         operation: &str,
