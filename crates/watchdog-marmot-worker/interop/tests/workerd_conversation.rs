@@ -4009,7 +4009,7 @@ macro_rules! statements {
 mod d1_settlement_sql;
 
 fn exercise_d1_settlement(worker: &Path, directory: &Path, started: u64, event: &Value) {
-    use d1_settlement_sql::{SETTLE, SETTLEMENT_IDS};
+    use d1_settlement_sql::{CLAIM, FINISH_DELIVERY, SETTLE, SETTLEMENT_IDS};
     let initial = include_str!("../../../../migrations/0001_init.sql")
         .split("CREATE TABLE alert_outbox (").nth(1).unwrap()
         .split_once(';').unwrap().0;
@@ -4022,7 +4022,8 @@ fn exercise_d1_settlement(worker: &Path, directory: &Path, started: u64, event: 
         include_str!("../../../../migrations/0012_transport_evidence.sql"),
     ].into_iter().flat_map(str::lines).filter(|line| line.starts_with("ALTER TABLE alert_outbox ")).collect::<Vec<_>>();
     let input = json!({"create":format!("CREATE TABLE alert_outbox ({initial}"),"changes":changes,
-        "started":started,"event":event,"select":SETTLEMENT_IDS,"settle":SETTLE});
+        "started":started,"event":event,"select":SETTLEMENT_IDS,"settle":SETTLE,
+        "claim":CLAIM,"finishDelivery":FINISH_DELIVERY});
     let mut child = Command::new("node").current_dir(worker)
         .arg(worker.join("settlement-fixture.mjs")).arg(directory)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
@@ -4077,6 +4078,11 @@ async fn ambiguous_terminal_d1_delivery_releases_only_safe_do_debt() {
 
     let started = uncertain["startedAtMs"].as_u64().unwrap();
     exercise_d1_settlement(&worker, &d1.0, started, &prepared["messageEventId"]);
+    let before_deadline = post(json!({"op":"phase2a_settle_due","message":{"nowMs":started+900000}}));
+    assert_eq!(before_deadline["settled"], 0);
+    assert_eq!(capacity()["committedRevision"], before["committedRevision"]);
+    assert_eq!(post(json!({"op":"inspect_operation","operationId":"ambiguous"}))["messageEventId"],
+        prepared["messageEventId"]);
     stop_child(&mut server);
     server = start_phase2a(&worker, &persist.0, false);
     guard.0 = server.id();
@@ -4104,6 +4110,11 @@ async fn ambiguous_terminal_d1_delivery_releases_only_safe_do_debt() {
     assert_eq!(closed["messageEventId"], prepared["messageEventId"]);
     assert_eq!(post(json!({"op":"phase2a_settlement_evidence","operationId":"ambiguous"}))["message"], prepared["message"]);
     assert!(query_relay(&worker, &relay.url, &json!({"ids":[prepared["messageEventId"]]})).is_empty());
+    let late = accept("ambiguous", &prepared["messageEventId"]);
+    let (status, error) = post_raw(standalone_port(), project, &serde_json::to_vec(&late).unwrap(), true);
+    assert_eq!(status, 400, "{error}");
+    assert!(error.contains("publication is retired"), "{error}");
+    assert_eq!(capacity()["committedRevision"], after["committedRevision"]);
     assert_eq!(post(accept("pending-update", &pending["messageEventId"]))["phase"], "relay_accepted");
     peer.ingest(serde_json::from_value(pending["message"].clone()).unwrap()).await.unwrap();
     peer.settle(&group_id).await.unwrap();
