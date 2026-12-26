@@ -1356,19 +1356,49 @@ impl Session {
         Ok(project_live_publication(&row, &project_id, operation_id))
     }
 
+    pub fn active_key_package(&self) -> Result<Option<PreparedPublication>, SessionError> {
+        let canonical = self.storage.publication(KEY_PACKAGE_OPERATION).map_err(map_storage)?;
+        let recovery = self.storage.publication(KEY_PACKAGE_RECOVERY).map_err(map_storage)?;
+        if canonical.is_some() && recovery.is_some() {
+            return Err(SessionError::Engine("multiple active KeyPackage publications".into()));
+        }
+        let active = canonical.or(recovery);
+        if active.as_ref().is_some_and(|row| row.operation_kind != "key_package") {
+            return Err(SessionError::Engine("invalid active KeyPackage publication".into()));
+        }
+        Ok(active)
+    }
+
     pub async fn ensure_key_package_event(&self) -> Result<serde_json::Value, SessionError> {
-        if let Some(existing) = self.storage.publication("key-package").map_err(map_storage)? {
-            if existing.operation_kind == "key_package" {
-                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&existing.message.payload) {
-                    return Ok(value);
-                }
+        let (_, event) = self.ensure_key_package_publication().await?;
+        Ok(event)
+    }
+
+    pub async fn ensure_key_package_publication(&self) -> Result<(String, serde_json::Value), SessionError> {
+        let retired = self.storage.tombstone(KEY_PACKAGE_OPERATION).map_err(map_storage)?;
+        if retired.as_ref().is_some_and(|fact| fact.operation_kind != "key_package") {
+            return Err(SessionError::Engine("invalid canonical KeyPackage history".into()));
+        }
+        if let Some(active) = self.active_key_package()? {
+            if retired.is_some() != (active.alert_id == KEY_PACKAGE_RECOVERY) {
+                return Err(SessionError::Engine("KeyPackage publication conflicts with history".into()));
             }
+            let event = serde_json::from_slice(&active.message.payload)
+                .map_err(|error| SessionError::Engine(error.to_string()))?;
+            return Ok((active.alert_id, event));
+        }
+        let operation = if retired.is_some() { KEY_PACKAGE_RECOVERY } else { KEY_PACKAGE_OPERATION };
+        self.storage.require_history_consulted(operation).map_err(map_storage)?;
+        if self.storage.tombstone(operation).map_err(map_storage)?.is_some() {
+            return Err(SessionError::Retired(operation.to_owned()));
         }
         let package = self.fresh_key_package().await?;
         let event = self.signed_key_package_event(&package)?;
+        let event_id = event["id"].as_str().ok_or_else(|| SessionError::Engine("signed KeyPackage is missing its event id".into()))?;
+        let event_id = hex::decode(event_id).map_err(|error| SessionError::Engine(error.to_string()))?;
         let payload = serde_json::to_vec(&event).map_err(|error| SessionError::Engine(error.to_string()))?;
         let message = cgka_traits::TransportMessage {
-            id: cgka_traits::MessageId::new(vec![1, 2, 3, 4]),
+            id: cgka_traits::MessageId::new(event_id),
             payload,
             timestamp: cgka_traits::Timestamp(unix_now()),
             causal_deps: Vec::new(),
@@ -1379,9 +1409,9 @@ impl Session {
         };
         self.storage
             .put_publication(blank_publication(
-                "key-package",
+                operation,
                 "key_package",
-                hash_text("key-package"),
+                hash_text(operation),
                 GroupId::new(vec![0; 16]),
                 message,
                 None,
@@ -1390,7 +1420,7 @@ impl Session {
                 "not_required",
             ))
             .map_err(map_storage)?;
-        Ok(event)
+        Ok((operation.to_owned(), event))
     }
 
     pub fn note_sync_page(
@@ -1749,6 +1779,9 @@ pub enum AttemptStart {
     Conflict,
 }
 
+pub const KEY_PACKAGE_OPERATION: &str = "key-package";
+pub const KEY_PACKAGE_RECOVERY: &str = "key-package:recovery";
+
 pub fn apply_network_attempt(
     existing: &mut PreparedPublication,
     role: &str,
@@ -1756,7 +1789,8 @@ pub fn apply_network_attempt(
     event_id: &str,
     destination: &str,
 ) -> AttemptStart {
-    if existing.publications.iter().any(|record| {
+    // Maintenance can republish the already accepted, exact signed KeyPackage.
+    if existing.operation_kind != "key_package" && existing.publications.iter().any(|record| {
         record.event_id == event_id && record.phase == "relay_accepted"
     }) {
         return AttemptStart::Accepted;
@@ -1806,16 +1840,19 @@ pub fn apply_message_receipt(
             "acknowledgement does not match the prepared event".into(),
         ));
     }
-    if existing
+    let previous = existing.publications.iter().find(|record| record.attempt_id == attempt_id);
+    if previous.is_some_and(|record| record.event_id != event_id || record.role == "push") {
+        return Err(SessionError::Engine("acknowledgement conflicts with the stored attempt".into()));
+    }
+    let accepted = existing
         .publications
         .iter()
-        .any(|record| record.event_id == event_id && record.phase == "relay_accepted")
-    {
+        .any(|record| record.event_id == event_id && record.phase == "relay_accepted");
+    // A republish can settle its own recorded attempt without replacing
+    // earlier acceptance or admitting an unrecorded attempt.
+    if accepted && (existing.operation_kind != "key_package"
+        || previous.is_none_or(|record| record.phase == "relay_accepted")) {
         return Ok(None);
-    }
-    if existing.publications.iter().any(|record| record.attempt_id == attempt_id
-        && (record.event_id != event_id || record.role == "push")) {
-        return Err(SessionError::Engine("acknowledgement conflicts with the stored attempt".into()));
     }
     let now = clock::unix_ms();
     let reason = match reason {
@@ -2517,6 +2554,32 @@ mod tests {
         assert!(done[0].caught_up);
         assert_eq!(done[0].since, 30);
         assert!(done[0].until.is_none());
+    }
+
+    #[tokio::test]
+    async fn canonical_key_package_survives_pressure_and_reuses_the_signed_event() {
+        let session = Session::generate().unwrap();
+        let event = session.ensure_key_package_event().await.unwrap();
+        let id = event["id"].as_str().unwrap();
+        session.note_message_outcome(KEY_PACKAGE_OPERATION, "relay_accepted", id, "first", "initial", "").await.unwrap();
+        for index in 0..65 {
+            let mut row = stored_chat(&format!("pressure-{index}"), "fixture");
+            row.push_phase = "not_required".into();
+            session.storage.put_publication(row).unwrap();
+        }
+        let restored = Session::open(&[27; 32], "pressure", &session.public_key_hex(),
+            &session.seal(&[27; 32], "pressure").unwrap()).unwrap();
+        assert!(restored.storage.tombstone(KEY_PACKAGE_OPERATION).unwrap().is_none());
+        assert_eq!(restored.ensure_key_package_event().await.unwrap(), event);
+        assert!(restored.begin_network_attempt(KEY_PACKAGE_OPERATION, "message", "maintenance", id, "second").unwrap());
+        assert!(restored.begin_network_attempt(KEY_PACKAGE_OPERATION, "message", "maintenance", id, "second").unwrap());
+        restored.note_message_outcome(KEY_PACKAGE_OPERATION, "rejected", id, "second", "maintenance", "relay_rejected").await.unwrap();
+        let publication = restored.active_key_package().unwrap().unwrap();
+        assert_eq!(publication.message_phase, "relay_accepted");
+        assert_eq!(publication.publications.len(), 2);
+        assert_eq!(publication.publications[0].phase, "relay_accepted");
+        assert_eq!(publication.publications[1].phase, "rejected");
+        assert_eq!(restored.ensure_key_package_event().await.unwrap(), event);
     }
 
     #[tokio::test]

@@ -121,7 +121,7 @@ if [ "$integration" = 1 ]; then
       step "workerd: build both production bundles" sh scripts/build-production-workers.sh
       step "workerd: Marmot conversation" \
         cargo test --locked --manifest-path "$marmot_worker" -p marmot-worker-interop \
-        --test workerd_conversation -- --ignored --test-threads=1 --skip public
+        --test workerd_conversation -- --ignored --test-threads=1 --skip legacy_key_package_repairs_real_retirement_across_distinct_builds --skip public
     else
       skip "workerd: Marmot conversation" "run npm ci --prefix crates/watchdog-marmot-worker/worker"
     fi

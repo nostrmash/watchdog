@@ -1449,6 +1449,122 @@ fn gift_wraps(worker_dir: &Path, relay_url: &str) -> Vec<Value> {
     )
 }
 
+#[tokio::test]
+#[ignore = "requires workerd bundles for both the current worker and the deployed legacy baseline"]
+async fn legacy_key_package_repairs_real_retirement_across_distinct_builds() {
+    use marmot_worker_runtime::Session;
+
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    let baseline = PathBuf::from(std::env::var_os("MARMOT_LEGACY_KEY_PACKAGE_WORKER")
+        .expect("set MARMOT_LEGACY_KEY_PACKAGE_WORKER to the built v0.5.1 worker directory"));
+    assert_ne!(baseline.canonicalize().unwrap(), worker_dir.canonicalize().unwrap());
+    write_dev_vars(&baseline);
+    write_dev_vars(&worker_dir);
+    let persist = TestDirectory::new();
+    let relay = start_relay(&worker_dir);
+    let _relay = KillProcess(relay.child.id());
+    let recovery_relay = start_relay(&worker_dir);
+    let _recovery_relay = KillProcess(recovery_relay.child.id());
+    let repeat_relay = start_relay(&worker_dir);
+    let _repeat_relay = KillProcess(repeat_relay.child.id());
+    let mut workerd = start_workerd(&baseline, &persist.0);
+    let mut guard = KillProcess(workerd.id());
+    let peer = OfficialRecipient::generate().unwrap();
+    let onboard = post(json!({"op":"onboard", "generateTestIdentity":true, "projectId":SENDER,
+        "operationId":"onboard", "recipient":peer.public_key_hex(), "relays":[relay.url]}));
+    let pubkey = onboard["pubkey"].as_str().unwrap();
+    let first = post(json!({"op":"key_package", "publish":true, "relays":[relay.url]}));
+    let first_event = &first["event"];
+    assert_eq!(query_relay(&worker_dir, &relay.url, &json!({"kinds":[30443]})), [first_event.clone()]);
+    assert_eq!(post(json!({"op":"readiness"}))["keyPackagePublished"], true);
+
+    // Keep an undelivered Welcome created from the original public KeyPackage.
+    let historical_package = Session::key_package_from_relay_event(first_event, pubkey).unwrap();
+    let inviter = Session::generate().unwrap();
+    inviter.configure("delayed-peer", pubkey, std::slice::from_ref(&relay.url), false).unwrap();
+    let (later_group, mut delayed) = inviter.create_group(
+        "delayed-welcome", "delayed welcome", vec![historical_package], vec![relay.url.clone()],
+    ).await.unwrap();
+    let delayed_welcome = serde_json::to_value(delayed.remove(0)).unwrap();
+
+    let member = peer.fresh_key_package().await.unwrap();
+    let group = post(json!({"op":"create_group", "operationId":"initial-group", "relays":[relay.url],
+        "members":[{"bytesHex":hex::encode(&member.bytes), "protocolProfile":"current", "eventIdHex":"44".repeat(32)}]}));
+    let group_id = group["groupIdHex"].as_str().unwrap();
+    let welcome = serde_json::from_value(group["welcomes"][0].clone()).unwrap();
+    peer.join_welcome(welcome).await.unwrap();
+    for index in 0..65 {
+        let operation = format!("retirement-pressure-{index}");
+        let prepared = post(json!({"op":"send","operationId":operation,"groupIdHex":group_id,"text":"fixture"}));
+        let receipt = post(json!({"op":"phase2a_receipt","operationId":operation,"message":{
+            "eventId":prepared["messageEventId"], "outcome":"rejected", "relay":relay.url, "attemptId":operation, "role":"message"}}));
+        assert_eq!(receipt["phase"], "rejected");
+    }
+    let inspect = |operation| post(json!({"op":"inspect_operation", "operationId":operation}));
+    let canonical_fact = || {
+        let mut view = inspect("key-package");
+        view.as_object_mut().unwrap().remove("checkedAt");
+        view
+    };
+    let retired = canonical_fact();
+    assert_eq!(retired["evidence"], "retired", "{retired}");
+    assert_eq!(retired["messagePhase"], "relay_accepted");
+    assert_eq!(inspect("key-package:recovery")["admission"], "absent");
+    assert_eq!(post(json!({"op":"readiness"}))["keyPackagePublished"], false);
+    let maintenance = |url: &str| json!({"op":"maintain", "publish":true, "relays":[url]});
+    let (status, error) = post_status(maintenance(&recovery_relay.url));
+    assert_eq!(status, 400, "{error}");
+    assert!(error.contains("retired"), "{error}");
+
+    stop_child(&mut workerd);
+    assert!(port_closed(standalone_port()));
+    workerd = start_workerd(&worker_dir, &persist.0);
+    guard.0 = workerd.id();
+    let rolled_back = post_status(json!({"op":"maintain","publish":true,"relays":[recovery_relay.url],"fault":"before_store"}));
+    assert_eq!(rolled_back.0, 400, "{rolled_back:?}");
+    assert_eq!(inspect("key-package:recovery")["admission"], "absent");
+    assert!(query_relay(&worker_dir, &recovery_relay.url, &json!({"kinds":[30443]})).is_empty());
+    let recovery = post(maintenance(&recovery_relay.url));
+    let recovered_event = &recovery["event"];
+    assert_eq!(recovery["operationId"], "key-package:recovery");
+    assert_eq!(recovery["pubkey"], pubkey);
+    assert_ne!(first_event["id"], recovered_event["id"]);
+    assert_eq!(query_relay(&worker_dir, &recovery_relay.url, &json!({"kinds":[30443]})), [recovered_event.clone()]);
+    assert_eq!(canonical_fact(), retired);
+    let readiness = post(json!({"op":"readiness"}));
+    assert_eq!(readiness["keyPackagePublished"], true, "{readiness}");
+    assert_eq!(readiness["storageCapacity"]["sealedSnapshotBytes"]["limit"], 1_500_000);
+    assert_eq!(readiness["groupIdHex"], group_id);
+    assert_eq!(readiness["pubkey"], pubkey);
+
+    stop_child(&mut workerd);
+    assert!(port_closed(standalone_port()));
+    workerd = start_workerd(&worker_dir, &persist.0);
+    guard.0 = workerd.id();
+    let repeat = post(maintenance(&repeat_relay.url));
+    assert_eq!(&repeat["event"], recovered_event);
+    assert_eq!(query_relay(&worker_dir, &repeat_relay.url, &json!({"kinds":[30443]})), [recovered_event.clone()]);
+    assert_eq!(post(json!({"op":"join_welcome","welcome":delayed_welcome}))["joined"], true);
+    let delayed_chat = inviter.send_chat("delayed-chat", &later_group, "delayed bundle still works").await.unwrap();
+    assert_eq!(post(json!({"op":"ingest","message":delayed_chat}))["chats"], json!(["delayed bundle still works"]));
+
+    // The original binary opens current MWDO state and still talks to the
+    // established peer. Its readiness and trim rules predate this repair.
+    stop_child(&mut workerd);
+    assert!(port_closed(standalone_port()));
+    workerd = start_workerd(&baseline, &persist.0);
+    guard.0 = workerd.id();
+    assert_eq!(canonical_fact(), retired);
+    assert_eq!(inspect("key-package:recovery")["messageEventId"], recovered_event["id"]);
+    let after_rollback = post(json!({"op":"send","operationId":"after-code-rollback",
+        "groupIdHex":group_id,"text":"existing conversation after rollback"}));
+    let message = serde_json::from_value(after_rollback["message"].clone()).unwrap();
+    assert_eq!(peer.ingest(message).await.unwrap(), ["existing conversation after rollback"]);
+    drop(guard);
+    let _ = workerd.wait();
+}
+
 fn query_relay(worker_dir: &Path, relay_url: &str, filter: &Value) -> Vec<Value> {
     let script = r#"
 import { WebSocket } from "ws";

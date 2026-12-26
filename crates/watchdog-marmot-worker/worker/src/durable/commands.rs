@@ -14,6 +14,11 @@ pub(super) async fn dispatch(
         .operation_id
         .clone()
         .or(command.operation_id_camel.clone());
+    if matches!(command.op.as_str(), "onboard" | "init" | "create_group" | "send" | "deliver" | "self_update")
+        && matches!(operation_id.as_deref(), Some(KEY_PACKAGE_OPERATION | KEY_PACKAGE_RECOVERY))
+    {
+        return Err("operation id is reserved for KeyPackage maintenance".into());
+    }
     let project_field = command
         .project_id
         .clone()
@@ -87,14 +92,14 @@ fn op_onboard(session: &Session, project: &str, allow_loopback: bool, command: &
 
 /// Returns the stored key package event for publication.
 async fn op_key_package(session: &Session) -> std::result::Result<Value, String> {
-    let event = session
-        .ensure_key_package_event()
+    let (operation, event) = session
+        .ensure_key_package_publication()
         .await
         .map_err(|error| error.to_string())?;
     let bytes_hex = Session::encoded_package_hex(&event).map_err(|error| error.to_string())?;
     Ok(json!({
         "ok": true,
-        "operationId": "key-package",
+        "operationId": operation,
         "bytesHex": bytes_hex,
         "protocolProfile": "current",
         "pubkey": session.public_key_hex(),
@@ -497,7 +502,7 @@ pub(super) fn readiness_snapshot(session: &Session, project: &str, conversation:
         }
         view
     });
-    let key_package_ready = session.storage().publication("key-package")
+    let key_package_ready = session.active_key_package()
         .map_err(|error| error.to_string())?.is_some_and(|row| row.message_phase == "relay_accepted");
     Ok((json!({
         "ok": true,

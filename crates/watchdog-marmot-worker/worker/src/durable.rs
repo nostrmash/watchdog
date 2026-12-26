@@ -8,7 +8,7 @@ use marmot_worker_runtime::marmot_failure::{Admission, Code, Failure, Stage};
 use marmot_worker_runtime::publication::{self, revalidate_trigger_envelope};
 use marmot_worker_runtime::push::{capability_identity, notification_gift_wrap, CapabilityId, Platform, TokenRecord};
 use marmot_worker_runtime::{
-    CapacityReading, ConversationConfig, ConversationMigration, HistoryManifest, MAX_DOCUMENT_BYTES, OperationTombstone, ServerRelays, Session, StoredWake,
+    CapacityReading, ConversationConfig, ConversationMigration, HistoryManifest, KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY, MAX_DOCUMENT_BYTES, OperationTombstone, ServerRelays, Session, StoredWake,
     stamp_tombstone, verify_tombstone,
 };
 use serde::Deserialize;
@@ -575,8 +575,12 @@ async fn execute(
             &session,
             project,
             &storage_key,
-            "key-package",
+            KEY_PACKAGE_OPERATION,
         ).map_err(GateFailure::at(Stage::VerifyHistory))?;
+        if session.storage().tombstone(KEY_PACKAGE_OPERATION).map_err(|error| error.to_string())?.is_some() {
+            consult_operation(sql, &session, project, &storage_key, KEY_PACKAGE_RECOVERY)
+                .map_err(GateFailure::at(Stage::VerifyHistory))?;
+        }
     }
     if matches!(command.op.as_str(), "deliver" | "send" | "reconcile" | "maintain" | "migrate_test" | "migrate_commit" | "migrate_cancel") {
         session.storage().expire_overdue_pushes(marmot_worker_runtime::clock::unix_ms(), MAX_PUSH_AGE_MS)

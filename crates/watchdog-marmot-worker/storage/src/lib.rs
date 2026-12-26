@@ -437,6 +437,16 @@ impl MemoryMdkStorage {
         })
     }
 
+    /// Require an authenticated indexed lookup before preparing a new operation.
+    pub fn require_history_consulted(&self, operation: &str) -> StorageResult<()> {
+        let bag = self.lock()?;
+        let state = &bag.state;
+        if state.tombstones_indexed && !state.history_consulted.iter().any(|id| id == operation) {
+            return Err(StorageError::Backend("deduplication state was not consulted".into()));
+        }
+        Ok(())
+    }
+
     /// Record the result of one indexed lookup. `None` means the id is absent.
     pub fn consult_history(
         &self,
@@ -2146,7 +2156,10 @@ fn trim_journal(state: &mut state::State, protected: &str) -> StorageResult<()> 
     let mut index = 0;
     while state.journal.len() > state::MAX_JOURNAL && index < state.journal.len() {
         let row = &state.journal[index];
-        if row.alert_id != protected && row.operation_kind != "welcome" && row.settled() {
+        if row.alert_id != protected
+            && !matches!(row.operation_kind.as_str(), "welcome" | "key_package")
+            && row.settled()
+        {
             let row = state.journal.remove(index);
             remember_tombstone(state, &row);
         } else {
