@@ -41,6 +41,8 @@ The `MWG3` marker protects the new receipt representation from readers that only
 
 Phase 2A was released through the protected deployment workflow as Worker `a08a02f4-03cd-4b3a-ad17-e272f5f6ae86`, Git `4954d915070a805d69b8d9194a54d7896ab57d54`. The deployment verified a successful scheduler cycle on that revision. Read-only follow-up confirmed both accounts still used the legacy guardrail, had no unresolved publications, retained the same identity and current group, and had healthy Marmot synchronization and NIP-17 fallback. This establishes the deployed floor for the Phase 2A representation. It gives no production compatibility evidence for the adaptive markers. [Protected deployment](https://github.com/nostrmash/watchdog/actions/runs/50918170551), [sanitized rollout evidence](../probes/marmot-phase2b/closure-workerd-e80af21.json).
 
+The `rollback-indexed` rehearsal used three distinct builds. The synthetic writer advanced MLS and published an event that the pinned peer decrypted. The `v0.5.1` build refused both read and write against a copy of the `MWG4` authority. Local reader `a7548a83867e3e748c861beda36a9ad3ab322f78` opened the writer's existing database at revision 761, recovered the exact publication and accepted a peer message in the current epoch with activation disabled. This establishes local reader compatibility for the tested `MWG4` contract. The compatible build has never served production. [Indexed rollback evidence](../probes/marmot-phase2b/scoped-closure-evidence.json).
+
 Release `v0.5.1` is the current deployed Phase 2A reader. It serves 100% of production traffic at Git `b12f4d125c8bcc360a4f263a43c2f79c459617e0`, Worker `6998701c-4531-4aec-a0bb-100477c00f1a`. It supports `MWDO` and `MWGP`. The experimental `MWG2`, `MWG3`, and `MWG4` readers are covered by the draft family and isolated qualification. Neither the published release nor any other deployed version is a rollback floor for an adaptive format. [Production deployment](https://github.com/nostrmash/watchdog/actions/runs/51349597299).
 
 Once the release gates pass, use the [published-release process](deployment.md#build-and-deploy). Qualify the exact protected `main` revision, tag it, verify the release draft with `scripts/finish-pinned-draft.sh`, then verify the protected production workflow for the immutable published release ID. A tag, draft or successful dispatch does not verify a deployment. Confirm the live Worker version and legacy account continuity before enabling purpose-bound activation on the exact final representation. Record the deployed rollback version and current D1 ledger compatibility before the first promotion.
@@ -79,6 +81,7 @@ sh probes/marmot-phase2b/run.sh layout
 sh probes/marmot-phase2b/run.sh max-legacy
 sh probes/marmot-phase2b/run.sh rollback
 sh probes/marmot-phase2b/run.sh rollback-segmented
+sh probes/marmot-phase2b/run.sh rollback-indexed
 sh probes/marmot-phase2b/run.sh indexed-large
 sh probes/marmot-phase2b/run.sh indexed-extended
 sh probes/marmot-phase2b/run.sh indexed-combined

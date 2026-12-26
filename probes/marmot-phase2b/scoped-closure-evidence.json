@@ -5,6 +5,7 @@
     "combined": "sh probes/marmot-phase2b/run.sh indexed-combined",
     "extended": "sh probes/marmot-phase2b/run.sh indexed-extended",
     "hosted": "MARMOT_ISOLATED_WARMUP_SECONDS=60 MARMOT_HOSTED_INDEXED=1 MARMOT_INTEROP_INDEXED_PROTOCOL_LOAD=1 sh probes/marmot-phase2b/hosted.sh /path/to/aggregate-output",
+    "indexedRollback": "sh probes/marmot-phase2b/run.sh rollback-indexed",
     "large": "sh probes/marmot-phase2b/run.sh indexed-large"
   },
   "environment": {
@@ -1042,6 +1043,26 @@
       "unrelatedAttempts": 16320
     },
     "indexedAutonomousPass": true,
+    "indexedRollback": {
+      "activationDisabledInRollbackReader": true,
+      "authoritativeMarker": "MWG4",
+      "compatibleReaderAcceptedPeerMessageAndAdvancedRevision": true,
+      "compatibleReaderRevision": "a7548a83867e3e748c861beda36a9ad3ab322f78",
+      "exactPreparedEventReadBack": true,
+      "historyFacts": 65536,
+      "incompatibleReadAndWriteRejected": true,
+      "incompatibleReaderRelease": "v0.5.1",
+      "incompatibleReaderRevision": "b12f4d125c8bcc360a4f263a43c2f79c459617e0",
+      "legacySealedBytes": 1403593,
+      "limitations": [
+        "Local workerd used distinct bundles and synthetic current state. The compatible build has never served production."
+      ],
+      "peerDecryptedAfterWriterAdvancedMls": true,
+      "readerOpenedRevision": 761,
+      "sameCurrentDatabaseReopened": true,
+      "testRevision": "a9ebd89ed18f914669e00ea9f24a465917cf6c8d",
+      "testWallSeconds": 169.2
+    },
     "large": {
       "appendAfter64": {
         "authorityBytes": 1212,
