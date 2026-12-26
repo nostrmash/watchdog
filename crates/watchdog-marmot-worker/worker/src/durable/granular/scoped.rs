@@ -58,6 +58,10 @@ enum ReceiptEvidence {
         push_outcomes: Option<PointOutcomes>,
         previous_logical_bytes: usize,
     },
+    FirstPush {
+        previous: Receipt,
+        previous_logical_bytes: usize,
+    },
     CompleteSelected(Receipt),
 }
 
@@ -365,7 +369,17 @@ impl<'a> ScopedAccount<'a> {
             return Ok(None);
         }
         self.store.attempt_owner = Some(entry.key.clone());
-        let (material, prior, current) = self.store.journal_row(&entry)?;
+        let first_push = if self.head.indexed_outcomes {
+            self.first_push_evidence(&entry)?
+        } else {
+            None
+        };
+        let (material, evidence, current) = if let Some(first_push) = first_push {
+            first_push
+        } else {
+            let (material, prior, current) = self.store.journal_row(&entry)?;
+            (material, ReceiptEvidence::CompleteSelected(prior), current)
+        };
         if current.alert_id != operation || current.settled() == was_unresolved {
             return Err(corrupt());
         }
@@ -382,7 +396,7 @@ impl<'a> ScopedAccount<'a> {
             entry,
             material,
             current,
-            evidence: ReceiptEvidence::CompleteSelected(prior),
+            evidence,
             was_retirable,
             was_unresolved,
             allow_trigger_change: true,
@@ -394,6 +408,36 @@ impl<'a> ScopedAccount<'a> {
                 edit,
             },
         )))
+    }
+
+    /// Initial push preparation needs complete push evidence only. If its
+    /// authenticated index proves there is none, keep the message attempt tree
+    /// outside the session. The scoped writer appends only the new push records.
+    fn first_push_evidence(
+        &mut self,
+        entry: &Entry,
+    ) -> Result<Option<(Map<String, Value>, ReceiptEvidence, PreparedPublication)>> {
+        let mut previous: Receipt = self.store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+        let Some(tree) = previous.attempts.as_ref() else { return Ok(None); };
+        let acceptance = previous.acceptance.as_ref().ok_or_else(corrupt)?;
+        let outcomes = previous.outcomes.as_ref().ok_or_else(corrupt)?;
+        outcomes.validate()?;
+        if !tree.is_indexed() || acceptance.has_push != (outcomes.summary.tally.targets > 0) {
+            return Err(corrupt());
+        }
+        if acceptance.has_push {
+            return Ok(None);
+        }
+
+        let material = self.store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+        if previous.fields.insert("publications".into(), json!([])).is_some() {
+            return Err(corrupt());
+        }
+        let current = join(&material, &previous)?;
+        previous.fields.remove("publications").ok_or_else(corrupt)?;
+        let previous_logical_bytes = serde_json::to_vec(&current).map_err(|_| corrupt())?.len();
+        let evidence = ReceiptEvidence::FirstPush { previous, previous_logical_bytes };
+        Ok(Some((material, evidence, current)))
     }
 
     fn entry_phase(&mut self, entry: &Entry) -> Result<bool> {
@@ -670,6 +714,32 @@ impl ReceiptEdit {
                 }
                 receipt.acceptance = Some(acceptance);
                 store.write("receipt", &self.entry.key, next, &receipt, limit)?
+            }
+            ReceiptEvidence::FirstPush { mut previous, previous_logical_bytes } => {
+                let mut tree = previous.attempts.take().ok_or_else(corrupt)?;
+                let mut outcomes = previous.outcomes.take().ok_or_else(corrupt)?;
+                let mut acceptance = previous.acceptance.take().ok_or_else(corrupt)?;
+                let owner = &self.entry.key;
+                let shared_separator = usize::from(tree.len() != 0 && !self.current.publications.is_empty());
+                self.entry.logical_bytes = self.entry.logical_bytes.checked_sub(previous_logical_bytes)
+                    .ok_or_else(corrupt)?
+                    + serde_json::to_vec(&self.current).map_err(|_| corrupt())?.len()
+                    + shared_separator;
+                for record in &self.current.publications {
+                    let position = tree.len();
+                    let proof = outcomes.event(store, owner, &record.event_id, position)?;
+                    let prior = proof.as_ref().map(|proof| proof.event.clone());
+                    let event = outcomes::EventOutcome::observe(prior, position, record.clone(), true)?;
+                    tree.append(store, owner, next, serde_json::to_value(record).map_err(|_| corrupt())?)?;
+                    outcomes.put(store, owner, next, proof, event)?;
+                }
+                acceptance.has_push = outcomes.summary.tally.targets != 0;
+                settled = outcomes.summary.tally.settled(&self.current);
+                receipt.fields.remove("publications").ok_or_else(corrupt)?;
+                receipt.attempts = Some(tree);
+                receipt.acceptance = Some(acceptance);
+                receipt.outcomes = Some(outcomes);
+                store.write("receipt", owner, next, &receipt, limit)?
             }
             ReceiptEvidence::CompleteSelected(previous) => {
                 self.entry.set_summary(&self.current)?;

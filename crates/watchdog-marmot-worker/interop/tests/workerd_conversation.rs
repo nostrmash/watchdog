@@ -3920,7 +3920,7 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
         let cipher = marmot_worker_runtime::RecordCipher::new(&storage_key, marmot_worker_runtime::SealBinding {
             project_id: project, account_hex: account["pubkey"].as_str().unwrap(),
         }).unwrap();
-        let unrelated = cipher.operation_key("indexed-unrelated").unwrap();
+        let unrelated_identity = cipher.operation_key("indexed-unrelated").unwrap();
         stop_child(server);
         let sql = r#"
 import pathlib, sqlite3, sys
@@ -3936,7 +3936,7 @@ for path in pathlib.Path(sys.argv[1], 'v3', 'do').rglob('*.sqlite'):
 else:
     raise RuntimeError('unrelated fixture page missing')
 "#;
-        assert!(Command::new("python3").args(["-c", sql, persist.0.to_str().unwrap(), &unrelated]).status().unwrap().success());
+        assert!(Command::new("python3").args(["-c", sql, persist.0.to_str().unwrap(), &unrelated_identity]).status().unwrap().success());
         *server = start_phase2a(&worker_dir, &persist.0, false);
         guard.as_mut().unwrap().0 = server.id();
         let after = post_to(project, established);
@@ -3960,6 +3960,13 @@ else:
         stop_child(&mut reconciliation_relay.child);
         std::mem::forget(relay_guard);
 
+        // For this publication the authenticated outcome index has no push
+        // evidence. Token discovery may still advance its receipt without
+        // restoring the selected publication's missing message attempt page.
+        let token_wait = post_to(project, json!({"op":"reconcile","operationId":"indexed-unrelated"}));
+        assert_eq!(token_wait["messagePhase"], "relay_accepted");
+        assert_eq!(token_wait["messageEventId"], unrelated["messageEventId"]);
+        assert_eq!(token_wait["pushPhase"], "token_unavailable");
         let lost = http(&json!({"op":"publication","operationId":"indexed-unrelated"}));
         assert_eq!(lost.0, 400, "{lost:?}");
         assert!(lost.1.contains("integrity check failed"), "{lost:?}");
