@@ -75,5 +75,70 @@
   "limitations": [
     "Local synthetic fixture with one measured retirement and no hosted resource counters.",
     "The before-head failure is injected. Process termination is separately tested after external relay acceptance, before a response."
-  ]
+  ],
+  "followUp": {
+    "mergeRevision": "43c8bca9b61742d7650ea8be92ce4d20c111e55f",
+    "legacyBaseline": "b12f4d125c8bcc360a4f263a43c2f79c459617e0",
+    "nativeAtMerge": {
+      "runtimePassed": 39,
+      "storagePassed": 14
+    },
+    "localWorkerdAtMerge": [
+      "legacy_key_package_repairs_real_retirement_across_distinct_builds",
+      "accepted_canonical_key_package_is_reused_without_reannouncement",
+      "indexed_chat_attempts_append_and_settle_without_a_history_scan",
+      "journal_pressure_transfers_attempt_archive_without_hydrating_it",
+      "persistence_activation_is_fenced_and_default_disabled",
+      "ambiguous_terminal_d1_delivery_releases_only_safe_do_debt"
+    ],
+    "mwg5RecoveryAfterLegacyRollback": true,
+    "genericInFlightProtectionRevision": "4773c826ab1358a6ab58335f9dddf78ef02de47b",
+    "nativeInFlightPressureTestPassed": 1,
+    "localWorkerdAtInFlightRevision": [
+      "journal_pressure_transfers_attempt_archive_without_hydrating_it",
+      "ambiguous_terminal_d1_delivery_releases_only_safe_do_debt"
+    ],
+    "pressureTransactionWithInFlightFixture": {
+      "authorityBytes": 2223,
+      "payloadRead": 61659,
+      "payloadWritten": 25230,
+      "pointAbsenceChecks": 12,
+      "preparedWrites": 0,
+      "protocolHydrations": 0,
+      "protocolSerializations": 0,
+      "protocolWrites": 0,
+      "readBytesByFamily": {
+        "activation": 31,
+        "directory": 18988,
+        "head": 2111,
+        "page": 30711,
+        "prepared": 8295,
+        "receipt": 1523
+      },
+      "readsByFamily": {
+        "activation": 1,
+        "directory": 2,
+        "head": 1,
+        "page": 10,
+        "prepared": 2,
+        "receipt": 2
+      },
+      "recordReads": 18,
+      "recordsWritten": 12,
+      "unrelatedAttemptReads": 0,
+      "writesByFamily": {
+        "attempt_index": 1,
+        "attempt_index_node": 1,
+        "attempt_page": 1,
+        "directory": 1,
+        "head": 1,
+        "history_fact": 1,
+        "history_node": 1,
+        "page": 2,
+        "receipt": 1,
+        "retired_prepared": 1,
+        "retired_receipt": 1
+      }
+    }
+  }
 }
