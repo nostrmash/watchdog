@@ -1,4 +1,4 @@
-/* global Response -- Provided by the isolated Cloudflare Worker runtime. */
+/* global Response, URL -- Provided by the isolated Cloudflare Worker runtime. */
 import { MarmotSender as ApplicationSender } from "./worker/index.js";
 
 export class MarmotSender {

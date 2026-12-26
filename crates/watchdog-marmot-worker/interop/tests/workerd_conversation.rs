@@ -5428,7 +5428,7 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
         if send(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true { break; }
         assert!(step < 95);
     }
-    let budget = if combined { 32_000_000 } else { 21_000_000 };
+    let budget = if combined { 27_500_000 } else { 21_000_000 };
     assert_eq!(send(json!({"op":"phase2a_history","text":"promote","message":{
         "admissionBudgetBytes":budget,"indexedAttempts":true,"indexedOutcomes":true,"segmentedAttempts":true
     }}))["active"], true);
@@ -5497,9 +5497,12 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
     let used = loaded["granularAdmissionBytes"]["used"].as_u64().unwrap();
     println!("phase2b-pressure-setup {}", json!({"protocol":protocol_fixture, "attemptsPerChat":attempts,
         "usedBytes":used,"budgetBytes":budget,"reservePerOperation":new_debt,"storageBytes":loaded["sqliteDatabaseBytes"]}));
-    assert!(used < budget && used + new_debt > budget, "{loaded}");
-    assert_eq!(loaded["remainingElectiveBytes"], budget - used);
-    assert_eq!(loaded["settlementReserveDeficitBytes"], 0);
+    assert!(used + new_debt > budget, "{loaded}");
+    // Growing evidence for already-admitted work can cross the elective
+    // budget. The deficit must be visible and cannot deny mandatory writes.
+    assert_eq!(loaded["remainingElectiveBytes"], budget.saturating_sub(used));
+    assert_eq!(loaded["settlementReserveDeficitBytes"], used.saturating_sub(budget));
+    assert_eq!(prepared["settlementReserveDeficitBytes"], 0);
     if combined {
         assert!(loaded["activeJournal"]["used"].as_u64().unwrap() >= 60, "{loaded}");
         assert!(loaded["retiredOperations"].as_u64().unwrap() > 0, "{loaded}");
