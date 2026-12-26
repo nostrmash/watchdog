@@ -1,0 +1,79 @@
+{
+  "revision": "e24dd07c841407e91809f741eeecc673c6dec79b",
+  "environment": "Standalone optimized WASM Worker on local Wrangler/workerd with a disposable loopback relay and local SQLite",
+  "optimizedWasmBytes": 12225842,
+  "workload": "Selected message receipt settlement above the 64-publication journal target. The retirement candidate holds 256 ordered attempts.",
+  "traceScope": "Scoped receipt and retirement transaction with authenticated directory and history access. Does not cover HTTP preprocessing, relay I/O or final response projection.",
+  "trace": {
+    "authorityBytes": 2223,
+    "payloadRead": 60343,
+    "payloadWritten": 24951,
+    "pointAbsenceChecks": 12,
+    "preparedWrites": 0,
+    "protocolHydrations": 0,
+    "protocolSerializations": 0,
+    "protocolWrites": 0,
+    "readBytesByFamily": {
+      "activation": 31,
+      "directory": 18440,
+      "head": 2111,
+      "page": 29933,
+      "prepared": 8305,
+      "receipt": 1523
+    },
+    "readsByFamily": {
+      "activation": 1,
+      "directory": 2,
+      "head": 1,
+      "page": 10,
+      "prepared": 2,
+      "receipt": 2
+    },
+    "recordReads": 18,
+    "recordsWritten": 12,
+    "unrelatedAttemptReads": 0,
+    "writesByFamily": {
+      "attempt_index": 1,
+      "attempt_index_node": 1,
+      "attempt_page": 1,
+      "directory": 1,
+      "head": 1,
+      "history_fact": 1,
+      "history_node": 1,
+      "page": 2,
+      "receipt": 1,
+      "retired_prepared": 1,
+      "retired_receipt": 1
+    }
+  },
+  "tests": [
+    {
+      "name": "persistence_activation_is_fenced_and_default_disabled",
+      "executed": 1,
+      "passed": 1
+    },
+    {
+      "name": "ambiguous_terminal_d1_delivery_releases_only_safe_do_debt",
+      "executed": 1,
+      "passed": 1
+    },
+    {
+      "name": "journal_pressure_transfers_attempt_archive_without_hydrating_it",
+      "executed": 1,
+      "passed": 1
+    },
+    {
+      "name": "granular_publications_migrate_and_commit_canonical_receipts",
+      "executed": 1,
+      "passed": 1
+    }
+  ],
+  "reproduction": [
+    "./crates/watchdog-marmot-worker/worker/build-release.sh",
+    "MARMOT_INTEROP_GRANULAR=1 MARMOT_INTEROP_ADAPTIVE=1 MARMOT_INTEROP_PRESSURE=1 cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml -p marmot-worker-interop --test workerd_conversation <test-name> -- --exact --ignored --nocapture"
+  ],
+  "limitations": [
+    "Local synthetic fixture with one measured retirement and no hosted resource counters.",
+    "The before-head failure is injected. Process termination is separately tested after external relay acceptance, before a response."
+  ]
+}
