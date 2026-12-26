@@ -1688,7 +1688,26 @@
     ],
     "limitations": [
       "This is a local rehearsal with historical code and no deployed adaptive-compatible Worker."
-    ]
+    ],
+    "fencedReaderFollowUp": {
+      "candidate": "c467cb0d70cb46b8987227491c3aa9f83ce2c71b",
+      "verified": [
+        "The incompatible v0.5.1 read and write each returned the legacy reader\u2019s explicit granular integrity rejection.",
+        "The compatible reader reopened the same copy after the rejected writes and verified the current revision, retained and live publication evidence, and native inbound progress."
+      ],
+      "testResults": [
+        {
+          "name": "outcome_format_preserves_multiple_settlements_under_admission_pressure",
+          "executed": 1,
+          "passed": 1
+        },
+        {
+          "name": "journal_pressure_transfers_attempt_archive_without_hydrating_it",
+          "executed": 1,
+          "passed": 1
+        }
+      ]
+    }
   },
   "nativeSqliteQuota": {
     "revision": "b83d4fea1291f5236eb674c8e98cf4d41b968d9a",
@@ -1702,5 +1721,204 @@
     "rejectedPayloadBytes": 20480,
     "verified": "An uncommitted revision change preceded the write that failed at the native max_page_count. On an independent reopened connection, the authority and every granular row matched the original copy.",
     "limitations": "The native test executes real SQLite quota behavior against a copy. The actual workerd writer separately receives an injected SQLITE_FULL. Hosted physical quota exhaustion is not exercised."
+  },
+  "finalRuntimeIndexedScaling": {
+    "revision": "9217c9c742dbe0bcdbbf3f7bd5ee0fa0af329bd0",
+    "command": "sh probes/marmot-phase2b/run.sh indexed-extended",
+    "test": "indexed_chat_attempts_append_and_settle_without_a_history_scan",
+    "executed": 1,
+    "passed": 1,
+    "fixtureSeconds": 108.11,
+    "scope": "Mutation and authenticated record lookups. Push preparation and response projection are not included in the point mutation trace.",
+    "trace": {
+      "combinedMlsWithoutUnrelatedHistory": {
+        "authorityBytes": 1235,
+        "payloadRead": 76829,
+        "payloadWritten": 40629,
+        "pointAbsenceChecks": 7,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {
+          "activation": 31,
+          "directory": 1462,
+          "head": 1235,
+          "history": 101,
+          "page": 4006,
+          "prepared": 41819,
+          "protocol": 26988,
+          "receipt": 1187
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history": 1,
+          "page": 2,
+          "prepared": 2,
+          "protocol": 1,
+          "receipt": 2
+        },
+        "recordReads": 12,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "protocol": 1,
+          "readiness": 1,
+          "receipt": 1
+        }
+      },
+      "combinedMlsWith1024UnrelatedAttempts": {
+        "authorityBytes": 1239,
+        "payloadRead": 91299,
+        "payloadWritten": 55351,
+        "pointAbsenceChecks": 7,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {
+          "activation": 31,
+          "directory": 1734,
+          "head": 1239,
+          "history": 101,
+          "page": 4782,
+          "prepared": 41807,
+          "protocol": 40418,
+          "receipt": 1187
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history": 1,
+          "page": 2,
+          "prepared": 2,
+          "protocol": 1,
+          "receipt": 2
+        },
+        "recordReads": 12,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "protocol": 1,
+          "readiness": 1,
+          "receipt": 1
+        }
+      },
+      "combinedMlsWith4096UnrelatedAttempts": {
+        "authorityBytes": 1244,
+        "payloadRead": 105387,
+        "payloadWritten": 75506,
+        "pointAbsenceChecks": 7,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {
+          "activation": 31,
+          "directory": 2006,
+          "head": 1244,
+          "history": 101,
+          "page": 5554,
+          "prepared": 41823,
+          "protocol": 53441,
+          "receipt": 1187
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history": 1,
+          "page": 2,
+          "prepared": 2,
+          "protocol": 1,
+          "receipt": 2
+        },
+        "recordReads": 12,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "protocol": 1,
+          "readiness": 1,
+          "receipt": 1
+        }
+      },
+      "combinedMlsWithUnrelatedHistory": {
+        "authorityBytes": 1244,
+        "payloadRead": 126927,
+        "payloadWritten": 94868,
+        "pointAbsenceChecks": 7,
+        "preparedWrites": 0,
+        "protocolHydrations": 1,
+        "protocolSerializations": 1,
+        "protocolWrites": 1,
+        "readBytesByFamily": {
+          "activation": 31,
+          "directory": 2278,
+          "head": 1244,
+          "history": 101,
+          "page": 6318,
+          "prepared": 41822,
+          "protocol": 73946,
+          "receipt": 1187
+        },
+        "readsByFamily": {
+          "activation": 1,
+          "directory": 2,
+          "head": 1,
+          "history": 1,
+          "page": 2,
+          "prepared": 2,
+          "protocol": 1,
+          "receipt": 2
+        },
+        "recordReads": 12,
+        "recordsWritten": 8,
+        "unrelatedAttemptReads": 0,
+        "writesByFamily": {
+          "attempt_index": 1,
+          "attempt_index_node": 1,
+          "attempt_page": 1,
+          "head": 1,
+          "page": 1,
+          "protocol": 1,
+          "readiness": 1,
+          "receipt": 1
+        }
+      },
+      "primaryAttempts": 16410,
+      "unrelatedAttempts": 16320,
+      "sqliteBefore": 42250240,
+      "sqliteAfter": 42274816,
+      "appendLatency": {
+        "maxMs": 17,
+        "p50Ms": 11,
+        "p95Ms": 13,
+        "samples": 24
+      },
+      "unknownLatency": {
+        "maxMs": 23,
+        "p50Ms": 11,
+        "p95Ms": 12,
+        "samples": 24
+      }
+    }
   }
 }
