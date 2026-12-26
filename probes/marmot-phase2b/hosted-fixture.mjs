@@ -1,7 +1,19 @@
 /* global Response -- Provided by the isolated Cloudflare Worker runtime. */
-import { MarmotSender } from "./worker/index.js";
+import { MarmotSender as ApplicationSender } from "./worker/index.js";
 
-export { MarmotSender };
+export class MarmotSender {
+  constructor(state, env) {
+    this.state = state;
+    this.application = new ApplicationSender(state, env);
+  }
+
+  fetch(request) {
+    if (new URL(request.url).pathname === "/qualification-restart") {
+      this.state.abort("qualification requested a cold restart");
+    }
+    return this.application.fetch(request);
+  }
+}
 
 const operations = new Set([
   "onboard",
@@ -25,6 +37,8 @@ const operations = new Set([
   "phase2a_push_index_integrity",
   "phase2a_receipt",
   "phase2a_storage_envelope",
+  "phase2a_settle_due",
+  "qualification_restart",
 ]);
 
 export default {
@@ -41,9 +55,10 @@ export default {
       return new Response("outside the synthetic workload", { status: 403 });
     }
     const sender = env.QUALIFICATION.idFromName("phase2b-attempts");
+    const path = body.op === "qualification_restart" ? "qualification-restart" : "marmot";
     try {
       return await env.QUALIFICATION.get(sender).fetch(
-        "http://localhost/marmot?sender=phase2b-attempts",
+        `http://localhost/${path}?sender=phase2b-attempts`,
         {
           method: "POST",
           headers: {
