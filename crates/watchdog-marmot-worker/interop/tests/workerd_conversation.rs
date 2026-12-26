@@ -5209,7 +5209,7 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
         "combinedWrite":update_result["trace"],"pushWrite":push_result["trace"],
     }));
     if let Some(reader) = std::env::var_os("MARMOT_HISTORY_READER_WORKER").map(PathBuf::from) {
-        let server = server.as_mut().expect("distinct build qualification requires local workerd");
+        let mut writer = server.take().expect("distinct build qualification requires local workerd");
         assert_ne!(reader.canonicalize().unwrap(), worker_dir.canonicalize().unwrap());
         let prepare = |id| send(json!({"op":"send","operationId":id,"groupIdHex":group["groupIdHex"],"text":id}));
         let retired = prepare("rollback-retired");
@@ -5224,22 +5224,26 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
         assert_eq!(send(pending_ack)["phase"], "completion_unknown");
         let push = send(json!({"op":"publication","operationId":"pressure-chat"}));
         let current = send(json!({"op":"status"}));
-        stop_child(server);
+        stop_child(&mut writer);
+        let copy = TestDirectory::new();
+        copy_fixture(&persist.0, &copy.0);
         if let Some(old) = std::env::var_os("MARMOT_PHASE2A_READER_WORKER").map(PathBuf::from) {
             write_dev_vars(&old);
-            let copy = TestDirectory::new();
-            copy_fixture(&persist.0, &copy.0);
             let mut older = start_phase2a(&old, &copy.0, false);
             let older_guard = KillProcess(older.id());
-            assert_eq!(raw(&json!({"op":"status"})).0, 400);
-            assert_eq!(raw(&json!({"op":"send","operationId":"incompatible-writer",
-                "groupIdHex":group["groupIdHex"],"text":"must be fenced"})).0, 400);
+            for command in [json!({"op":"status"}), json!({"op":"send","operationId":"incompatible-writer",
+                "groupIdHex":group["groupIdHex"],"text":"must be fenced"})] {
+                let refused = raw(&command);
+                assert_eq!(refused.0, 400, "{refused:?}");
+                assert!(refused.1.contains("granular account integrity check failed"), "{refused:?}");
+            }
             stop_child(&mut older);
             std::mem::forget(older_guard);
         }
+        // Reopen the very copy the incompatible reader tried to mutate.
         write_dev_vars(&reader);
-        *server = start_phase2a(&reader, &persist.0, true);
-        guard.as_mut().unwrap().0 = server.id();
+        let mut reader_server = start_phase2a(&reader, &copy.0, true);
+        guard.as_mut().unwrap().0 = reader_server.id();
         let reopen = |command| {
             let (status, response) = phase2a_https_for(project, command);
             assert_eq!(status, 200, "{response}");
@@ -5266,6 +5270,7 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
         let incoming = peer.send_chat(&group_id, "peer after MWG5 application rollback").await.unwrap();
         assert_eq!(reopen(json!({"op":"ingest","message":incoming}))["chats"][0], "peer after MWG5 application rollback");
         assert!(reopen(json!({"op":"status"}))["revision"].as_u64().unwrap() > current["revision"].as_u64().unwrap());
+        stop_child(&mut reader_server);
     }
     if let Some(server) = &mut server { stop_child(server); }
     if let Some(relay) = &mut relay { stop_child(&mut relay.child); }

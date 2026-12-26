@@ -98,3 +98,5 @@ cargo test --manifest-path "$repo/crates/watchdog-marmot-worker/Cargo.toml" --lo
   -p marmot-worker-interop --test workerd_conversation "$test_name" \
   -- --ignored --exact --nocapture --test-threads=1 > "$out/workload.log" 2>&1 || { cat "$out/workload.log"; exit 1; }
 cat "$out/workload.log"
+grep -Fx "running 1 test" "$out/workload.log" > /dev/null
+grep -E "^test result: ok\. 1 passed; 0 failed;" "$out/workload.log" > /dev/null
