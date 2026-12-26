@@ -1736,7 +1736,9 @@ fn commit_account_traced(
         .map_err(|error| error.to_string())?;
     let mut trace = granular::Trace::default();
     let mut sealed_candidate_bytes = None;
+    let mut history_corruption = false;
     let result = sql.transaction(|| {
+        granular::verify_history_hold(sql)?;
         // The snapshot and index advance in one transaction. An exception from
         // this callback rolls back both, including writes made before a lost CAS.
         if fault == Some("before_index_insert") {
@@ -1753,7 +1755,11 @@ fn commit_account_traced(
             return Ok(());
         }
         let mut manifest = original.clone().unwrap_or_default();
-        let touched_bucket_peak = write_pending_operations(sql, &stamped, &mut manifest)?;
+        let touched_bucket_peak = write_pending_operations(sql, &stamped, &mut manifest)
+            .map_err(|error| {
+                history_corruption = matches!(error, HistoryReadError::Corrupt(_));
+                String::from(error)
+            })?;
         if fault == Some("after_index_insert") {
             return Err("crash_injected:after_index_insert".into());
         }
@@ -1781,6 +1787,9 @@ fn commit_account_traced(
         trace = granular::Trace::legacy_write(sealed.len());
         store(sql, expected, next, &writer, &account, &floors, &sealed)
     });
+    if history_corruption {
+        hold_history_integrity(sql)?;
+    }
     if let Err(error) = &result {
         if let Some((kind, classification)) = capacity_failure_kind(error, sealed_candidate_bytes) {
             console_warn!("{}", json!({
@@ -2278,11 +2287,10 @@ fn open_committed(
     let manifest = session.storage().history_manifest().map_err(|error| error.to_string())?
         .ok_or("legacy operation history requires recovery")?;
     if manifest.revision != row.revision as u64 || manifest.writer != row.writer
-        || sql.exec("SELECT 1 FROM marmot_history_bucket WHERE bucket = -1", None)
-            .map_err(|error| error.to_string())?.raw().next().is_some()
     {
         return Err("account history integrity check failed".into());
     }
+    granular::verify_history_hold(sql)?;
     if parse_floors(&row.floors)? != floor_map(&session)? {
         return Err("epoch floor metadata is corrupt".into());
     }
@@ -2297,6 +2305,47 @@ fn hydrate(session: &Session) -> std::result::Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+// Keep failed authentication distinct from a failed SQL operation. Only
+// a verified inconsistency in committed history can latch the account hold.
+enum HistoryReadError {
+    Corrupt(&'static str),
+    Storage(String),
+}
+
+impl HistoryReadError {
+    fn storage(error: impl std::fmt::Display) -> Self {
+        Self::Storage(error.to_string())
+    }
+
+    fn from_granular(error: String) -> Self {
+        // The granular reader emits this sentinel only after record validation.
+        if error == granular::INTEGRITY {
+            Self::Corrupt(granular::INTEGRITY)
+        } else {
+            Self::Storage(error)
+        }
+    }
+}
+
+impl From<HistoryReadError> for String {
+    fn from(error: HistoryReadError) -> Self {
+        match error {
+            HistoryReadError::Corrupt(reason) => reason.to_owned(),
+            HistoryReadError::Storage(reason) => reason,
+        }
+    }
+}
+
+fn guard_history_lookup<T>(
+    sql: &AccountSql,
+    verified: std::result::Result<T, HistoryReadError>,
+) -> std::result::Result<T, String> {
+    if matches!(verified, Err(HistoryReadError::Corrupt(_))) {
+        hold_history_integrity(sql)?;
+    }
+    verified.map_err(String::from)
+}
+
 fn consult_operation(
     sql: &AccountSql,
     session: &Session,
@@ -2306,11 +2355,8 @@ fn consult_operation(
 ) -> std::result::Result<(), String> {
     let manifest = session.storage().history_manifest().map_err(|error| error.to_string())?
         .unwrap_or_default();
-    let found = authoritative_retired_operation(sql, &session.public_key_hex(), project, storage_key, operation_id, &manifest);
-    if found.is_err() {
-        hold_history_integrity(sql)?;
-    }
-    session.storage().consult_history(operation_id, found?).map_err(|error| error.to_string())
+    let found = authoritative_retired_operation(sql, &session.public_key_hex(), project, storage_key, operation_id, &manifest)?;
+    session.storage().consult_history(operation_id, found).map_err(|error| error.to_string())
 }
 
 fn hold_history_integrity(sql: &AccountSql) -> std::result::Result<(), String> {
@@ -2325,7 +2371,7 @@ fn authoritative_retired_operation(
 ) -> std::result::Result<Option<OperationTombstone>, String> {
     match granular::lookup_adaptive(sql, storage_key, project, operation_id)? {
         Some(found) => Ok(found),
-        None => verified_operation(sql, account, project, storage_key, operation_id, manifest),
+        None => guard_history_lookup(sql, verified_operation(sql, account, project, storage_key, operation_id, manifest)),
     }
 }
 
@@ -2336,22 +2382,22 @@ fn verified_operation(
     storage_key: &[u8; 32],
     operation_id: &str,
     manifest: &HistoryManifest,
-) -> std::result::Result<Option<OperationTombstone>, String> {
+) -> std::result::Result<Option<OperationTombstone>, HistoryReadError> {
     let bucket = history_bucket(sql, manifest, bucket_for(operation_id))?;
     let record = read_operation(sql, operation_id)?;
     match (bucket.get(operation_id), record) {
         (None, None) => Ok(None),
         (Some(digest), Some(record)) if *digest == history_digest(&record) => {
             let stone = serde_json::from_str::<OperationTombstone>(&record)
-                .map_err(|_| "corrupted historical record")?;
+                .map_err(|_| HistoryReadError::Corrupt("corrupted historical record"))?;
             if stone.alert_id != operation_id {
-                return Err("historical record is bound to another operation".into());
+                return Err(HistoryReadError::Corrupt("historical record is bound to another operation"));
             }
             verify_tombstone(&stone, storage_key, project, account, manifest)
-                .map_err(|error| error.to_string())?;
+                .map_err(|_| HistoryReadError::Corrupt("corrupted historical record"))?;
             Ok(Some(stone))
         }
-        _ => Err("historical operation index is incomplete or corrupt".into()),
+        _ => Err(HistoryReadError::Corrupt("historical operation index is incomplete or corrupt")),
     }
 }
 
@@ -2478,13 +2524,14 @@ async fn admit_inboxes(
     Ok(())
 }
 
-fn read_operation(sql: &AccountSql, alert_id: &str) -> std::result::Result<Option<String>, String> {
+fn read_operation(sql: &AccountSql, alert_id: &str) -> std::result::Result<Option<String>, HistoryReadError> {
     let cursor = sql
         .exec("SELECT record FROM marmot_operation WHERE alert_id = ?", vec![alert_id.into()])
-        .map_err(|error| error.to_string())?;
+        .map_err(HistoryReadError::storage)?;
     cursor.raw().next().map(|values| {
-        let values = values.map_err(|error| error.to_string())?;
-        sql_string(values.first().ok_or("historical record is corrupt")?)
+        let values = values.map_err(HistoryReadError::storage)?;
+        let malformed = || HistoryReadError::Corrupt("corrupted historical record");
+        sql_string(values.first().ok_or_else(malformed)?).map_err(|_| malformed())
     }).transpose()
 }
 
@@ -2498,27 +2545,28 @@ fn history_digest(record: &str) -> String {
 
 fn history_bucket(
     sql: &AccountSql, manifest: &HistoryManifest, bucket: u8,
-) -> std::result::Result<BTreeMap<String, String>, String> {
+) -> std::result::Result<BTreeMap<String, String>, HistoryReadError> {
     let cursor = sql.exec(
         "SELECT entries FROM marmot_history_bucket WHERE bucket = ?",
         vec![(bucket as i64).into()],
-    ).map_err(|error| error.to_string())?;
-    let row = cursor.raw().next().transpose().map_err(|error| error.to_string())?;
+    ).map_err(HistoryReadError::storage)?;
+    let row = cursor.raw().next().transpose().map_err(HistoryReadError::storage)?;
     match (manifest.buckets.get(&bucket), row) {
         (None, None) => Ok(BTreeMap::new()),
         (Some(expected), Some(row)) => {
-            let entries = sql_string(row.first().ok_or("history bucket is malformed")?)?;
+            let malformed = || HistoryReadError::Corrupt("history bucket is malformed");
+            let entries = sql_string(row.first().ok_or_else(malformed)?).map_err(|_| malformed())?;
             if history_digest(&entries) != *expected {
-                return Err("history bucket commitment mismatch".into());
+                return Err(HistoryReadError::Corrupt("history bucket commitment mismatch"));
             }
             let entries: BTreeMap<String, String> = serde_json::from_str(&entries)
-                .map_err(|_| "malformed history bucket")?;
+                .map_err(|_| malformed())?;
             if entries.len() > MAX_HISTORY_BUCKET {
-                return Err("history bucket exceeds capacity".into());
+                return Err(HistoryReadError::Corrupt("history bucket exceeds capacity"));
             }
             Ok(entries)
         }
-        _ => Err("history bucket missing or uncommitted".into()),
+        _ => Err(HistoryReadError::Corrupt("history bucket missing or uncommitted")),
     }
 }
 
@@ -2536,30 +2584,30 @@ fn count_operations(sql: &AccountSql) -> std::result::Result<i64, String> {
 
 fn write_pending_operations(
     sql: &AccountSql, stones: &[OperationTombstone], manifest: &mut HistoryManifest,
-) -> std::result::Result<usize, String> {
+) -> std::result::Result<usize, HistoryReadError> {
     let mut peak = 0;
     for stone in stones {
         let bucket = bucket_for(&stone.alert_id);
         let mut entries = history_bucket(sql, manifest, bucket)?;
         if entries.len() >= MAX_HISTORY_BUCKET {
-            return Err("history capacity exhausted".into());
+            return Err(HistoryReadError::Storage("history capacity exhausted".into()));
         }
-        let record = serde_json::to_string(stone).map_err(|error| error.to_string())?;
+        let record = serde_json::to_string(stone).map_err(HistoryReadError::storage)?;
         if entries.insert(stone.alert_id.clone(), history_digest(&record)).is_some() {
-            return Err("operation already retired".into());
+            return Err(HistoryReadError::Storage("operation already retired".into()));
         }
         sql.exec(
             "INSERT INTO marmot_operation (alert_id, record) VALUES (?, ?)",
             vec![stone.alert_id.clone().into(), record.into()],
-        ).map_err(|error| error.to_string())?;
+        ).map_err(HistoryReadError::storage)?;
         peak = peak.max(entries.len());
-        let serialized = serde_json::to_string(&entries).map_err(|error| error.to_string())?;
+        let serialized = serde_json::to_string(&entries).map_err(HistoryReadError::storage)?;
         manifest.buckets.insert(bucket, history_digest(&serialized));
         sql.exec(
             "INSERT INTO marmot_history_bucket (bucket, entries) VALUES (?, ?)
              ON CONFLICT(bucket) DO UPDATE SET entries = excluded.entries",
             vec![(bucket as i64).into(), serialized.into()],
-        ).map_err(|error| error.to_string())?;
+        ).map_err(HistoryReadError::storage)?;
     }
     Ok(peak)
 }

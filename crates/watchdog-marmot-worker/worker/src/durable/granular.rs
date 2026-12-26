@@ -33,7 +33,7 @@ const DIRECTORY_LIMIT: usize = 24 * 1024;
 const HISTORY_LIMIT: usize = 32 * 1024;
 const RECORD_LIMIT: usize = 512 * 1024;
 const PROTOCOL_LIMIT: usize = 1_900_000;
-const INTEGRITY: &str = "granular account integrity check failed";
+pub(super) const INTEGRITY: &str = "granular account integrity check failed";
 // Everything outside these two explicit sets requires a format decision.
 const PREPARATION_FIELDS: &[&str] = &[
     "alert_id",
@@ -650,6 +650,7 @@ impl<'a> Store<'a> {
     }
 
     fn set_head(&mut self, previous: &Row, next: u64, floors: &str, head: &Head) -> Result<()> {
+        verify_history_hold(self.sql)?;
         let mut bytes = if head.indexed_outcomes {
             OUTCOMES_MAGIC
         } else if head.indexed_attempts {
@@ -703,7 +704,7 @@ fn publication_envelope_error(error: String) -> String {
     }
 }
 
-fn verify_history_hold(sql: &AccountSql) -> Result<()> {
+pub(super) fn verify_history_hold(sql: &AccountSql) -> Result<()> {
     if sql
         .exec("SELECT 1 FROM marmot_history_bucket WHERE bucket=-1", None)
         .map_err(|error| error.to_string())?
@@ -1199,27 +1200,27 @@ fn retired_fact(
     operation: &str,
 ) -> Result<Option<OperationTombstone>> {
     if let Some(tree) = &head.adaptive {
-        let retired = tree.lookup(store, operation)?;
-        if let Some(fact) = &retired {
-            let authority = HistoryManifest {
-                revision: row.revision as u64,
-                writer: head.writer.clone(),
-                ..HistoryManifest::default()
-            };
-            verify_tombstone(fact, key, project, &row.account_hex, &authority)
-                .map_err(|_| corrupt())?;
-        }
-        Ok(retired)
+        let verified = (|| {
+            let retired = tree.lookup(store, operation)
+                .map_err(HistoryReadError::from_granular)?;
+            if let Some(fact) = &retired {
+                let authority = HistoryManifest {
+                    revision: row.revision as u64,
+                    writer: head.writer.clone(),
+                    ..HistoryManifest::default()
+                };
+                verify_tombstone(fact, key, project, &row.account_hex, &authority)
+                    .map_err(|_| HistoryReadError::Corrupt(INTEGRITY))?;
+            }
+            Ok(retired)
+        })();
+        guard_history_lookup(store.sql, verified)
     } else {
-        let history = store.history(head)?;
-        verified_operation(
-            store.sql,
-            &row.account_hex,
-            project,
-            key,
-            operation,
-            &history,
-        )
+        let history = store.history(head).map_err(HistoryReadError::from_granular);
+        let verified = history.and_then(|history| {
+            verified_operation(store.sql, &row.account_hex, project, key, operation, &history)
+        });
+        guard_history_lookup(store.sql, verified)
     }
 }
 
@@ -1379,15 +1380,17 @@ fn find_operation(
     key: &[u8; 32],
     operation: &str,
 ) -> Result<(Option<(usize, Page)>, Option<OperationTombstone>)> {
-    let directory = store.directory(head)?;
+    let directory = store.directory(head).map_err(HistoryReadError::from_granular);
+    let directory = guard_history_lookup(store.sql, directory)?;
     let identity = store
         .cipher
         .operation_key(operation)
         .map_err(|_| corrupt())?;
-    let selected = store.slot(head, &directory, &identity)?;
+    let selected = store.slot(head, &directory, &identity).map_err(HistoryReadError::from_granular);
+    let selected = guard_history_lookup(store.sql, selected)?;
     let retired = retired_fact(store, account, head, project, key, operation)?;
     if retired.is_some() && selected.is_some() {
-        return Err(corrupt());
+        return guard_history_lookup(store.sql, Err(HistoryReadError::Corrupt(INTEGRITY)));
     }
     Ok((selected, retired))
 }
@@ -1408,11 +1411,7 @@ pub(super) fn reconcile_ended(
     let id = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
     let mut store = Store::new(sql, &key, project, row)?;
     let head = store.head(row)?;
-    let lookup = find_operation(&mut store, row, &head, project, &key, id);
-    if lookup.as_ref().err().is_some_and(|error| error == INTEGRITY) {
-        hold_history_integrity(sql)?;
-    }
-    let (active, retired) = lookup?;
+    let (active, retired) = find_operation(&mut store, row, &head, project, &key, id)?;
     if active.is_some() { return Ok(None); }
     let mut body = if let Some(fact) = &retired {
         match command.op.as_str() {
@@ -2307,6 +2306,20 @@ pub(super) fn qualify_corruption(
         return Err(corrupt());
     }
     results.insert("protocolCiphertextOutsideReadinessScope".into(), json!(scoped_integrity));
+    if head.adaptive.is_none() {
+        let mut no_hold = false;
+        let rollback: Result<()> = sql.transaction(|| {
+            sql.exec("ALTER TABLE marmot_operation RENAME TO fixture_unavailable_history", None)
+                .map_err(|error| error.to_string())?;
+            let failure = retired_fact(&mut store, &row, &head, project_id, &key, operation);
+            no_hold = failure.is_err() && verify_history_hold(sql).is_ok();
+            Err("rollback history storage fault qualification".into())
+        });
+        if rollback.err().as_deref() != Some("rollback history storage fault qualification") {
+            return Err(corrupt());
+        }
+        results.insert("historyStorageErrorDidNotLatchHold".into(), json!(no_hold));
+    }
     let incompatible = Session::open(&key, project_id, &row.account_hex, &row.sealed).is_err();
     results.insert("legacyReaderRejected".into(), json!(incompatible));
     for (name, revision, writer) in [

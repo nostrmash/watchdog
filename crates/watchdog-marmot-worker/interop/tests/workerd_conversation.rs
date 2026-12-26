@@ -1145,15 +1145,29 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
     );
     assert_eq!(failure.0, 400, "{failure:?}");
     assert!(failure.1.contains(if adaptive { "granular account integrity" } else { "index is incomplete" }), "{failure:?}");
-    let new_alert = json!({"op": "deliver", "operationId": "after-integrity-failure", "text": "blocked", "publish": true});
-    let blocked = post_raw(
-        standalone_port(),
-        sender,
-        &serde_json::to_vec(&new_alert).unwrap(),
-        true,
-    );
-    assert_eq!(blocked.0, 400, "{blocked:?}");
-    assert!(blocked.1.contains("integrity check failed"), "{blocked:?}");
+    let relay_before = query_relay(&worker_dir, &relay_url, &json!({"kinds":[445],"limit":1000}));
+    // Confirm the hold blocks a different operation both in the current
+    // isolate and after reopening the committed database.
+    for after_restart in [false, true] {
+        if after_restart {
+            stop_child(&mut workerd);
+            assert!(port_closed(standalone_port()));
+            workerd = start_workerd(&worker_dir, &persist);
+            workerd_guard.0 = workerd.id();
+        }
+        let new_alert = json!({"op": "deliver", "operationId": format!("after-integrity-failure-{after_restart}"),
+            "text": "blocked", "publish": true});
+        let blocked = post_raw(
+            standalone_port(),
+            sender,
+            &serde_json::to_vec(&new_alert).unwrap(),
+            true,
+        );
+        assert_eq!(blocked.0, 400, "{blocked:?}");
+        assert!(blocked.1.contains("integrity check failed"), "{blocked:?}");
+    }
+    let relay_after = query_relay(&worker_dir, &relay_url, &json!({"kinds":[445],"limit":1000}));
+    assert_eq!(relay_after.len(), relay_before.len(), "a held account must publish nothing");
 
     stop_child(&mut workerd);
     stop_child(&mut relay.child);
@@ -3102,6 +3116,9 @@ async fn granular_publications_migrate_and_commit_canonical_receipts() {
     assert_eq!(stored("phase2a-chat")["message"], pending["message"]);
     assert_eq!(stored("phase2a-update")["message"], pending_protocol_update["message"]);
     let integrity = post(json!({"op":"phase2a_integrity", "operationId":"phase2a-chat"}));
+    if !combined {
+        assert_eq!(integrity["historyStorageErrorDidNotLatchHold"], true, "{integrity}");
+    }
     assert_eq!(integrity["protocolCiphertextOutsideReadinessScope"], true, "{integrity}");
     assert!(integrity.as_object().unwrap().values().all(|value| *value == true), "{integrity}");
     assert_eq!(post_status(receipt("phase2a-chat", &json!("00".repeat(32)), "relay_accepted", "")).0, 400);
