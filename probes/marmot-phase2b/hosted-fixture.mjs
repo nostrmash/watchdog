@@ -10,6 +10,7 @@ const operations = new Set([
   "self_update",
   "ingest",
   "publication",
+  "inspect_operation",
   "readiness",
   "status",
   "stage_push",

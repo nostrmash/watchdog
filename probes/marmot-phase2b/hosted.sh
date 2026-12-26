@@ -89,7 +89,9 @@ while :; do
   sleep 5
 done
 test_name=long_lived_attempts_settle_without_a_single_receipt_blob
-if [ "${MARMOT_HOSTED_INDEXED:-0}" = 1 ]; then
+if [ "${MARMOT_HOSTED_PRESSURE:-0}" = 1 ]; then
+  test_name=outcome_format_preserves_multiple_settlements_under_admission_pressure
+elif [ "${MARMOT_HOSTED_INDEXED:-0}" = 1 ]; then
   test_name=indexed_chat_attempts_append_and_settle_without_a_history_scan
 fi
 cargo test --manifest-path "$repo/crates/watchdog-marmot-worker/Cargo.toml" --locked --release \

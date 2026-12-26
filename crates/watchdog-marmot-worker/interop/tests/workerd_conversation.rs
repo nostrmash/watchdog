@@ -5016,12 +5016,16 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
     let _standalone = choose_standalone_port();
     let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
     let persist = TestDirectory::new();
-    write_dev_vars(&worker_dir);
-    let mut server = start_phase2a(&worker_dir, &persist.0, false);
-    let mut guard = KillProcess(server.id());
-    let mut relay = start_relay(&worker_dir);
-    let relay_guard = KillProcess(relay.child.id());
-    let project = "phase2b-multi-settlement";
+    let hosted = std::env::var_os("MARMOT_ISOLATED_QUALIFICATION_URL").is_some();
+    let mut server = (!hosted).then(|| {
+        write_dev_vars(&worker_dir);
+        start_phase2a(&worker_dir, &persist.0, false)
+    });
+    let mut guard = server.as_ref().map(|server| KillProcess(server.id()));
+    let mut relay = (!hosted).then(|| start_relay(&worker_dir));
+    let relay_guard = relay.as_ref().map(|relay| KillProcess(relay.child.id()));
+    let relay_url = relay.as_ref().map_or_else(|| "ws://127.0.0.1:8556".to_owned(), |relay| relay.url.clone());
+    let project = if hosted { "phase2b-attempts" } else { "phase2b-multi-settlement" };
     let peer = OfficialRecipient::generate().unwrap();
     let second = OfficialRecipient::generate().unwrap();
     let send = |command| post_to(project, command);
@@ -5029,10 +5033,10 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
     let state = || send(json!({"op":"readiness"}))["storageCapacity"].clone();
     assert_eq!(send(json!({"op":"onboard","generateTestIdentity":true,"recipient":peer.public_key_hex(),
         "extraRecipients":[second.public_key_hex()],"conversation":{"mode":"group","name":"Reserve fixture"},
-        "operationId":"pressure-bootstrap","relays":[relay.url]}))["ok"], true);
+        "operationId":"pressure-bootstrap","relays":[relay_url]}))["ok"], true);
     let first_package = peer.fresh_key_package().await.unwrap();
     let second_package = second.fresh_key_package().await.unwrap();
-    let group = send(json!({"op":"create_group","operationId":"pressure-welcome","relays":[relay.url],
+    let group = send(json!({"op":"create_group","operationId":"pressure-welcome","relays":[relay_url],
         "members":[{"bytesHex":hex::encode(first_package.bytes),"protocolProfile":"current","eventIdHex":"30".repeat(32)},
             {"bytesHex":hex::encode(second_package.bytes),"protocolProfile":"current","eventIdHex":"31".repeat(32)}]}));
     let group_id = group_from_hex(group["groupIdHex"].as_str().unwrap());
@@ -5045,7 +5049,7 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
     let second_welcome_id = json!(marmot_worker_runtime::Session::message_id_hex(&second_welcome));
     let settle = |op: &str, event: &Value, id: &str, role: &str, outcome: &str| json!({
         "op":"phase2a_receipt","operationId":op,"message":{
-            "eventId":event,"attemptId":id,"role":role,"relay":relay.url,"outcome":outcome
+            "eventId":event,"attemptId":id,"role":role,"relay":relay_url,"outcome":outcome
         }
     });
     let welcome_a = settle("pressure-welcome", &first_welcome_id, "accepted-welcome-a", "message", "relay_accepted");
@@ -5067,12 +5071,14 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
     let chat = send(request.clone());
     let before_fault = state()["committedRevision"].clone();
     let interrupted = raw(&json!({"op":"send","operationId":"pressure-interrupted","text":"before head",
-        "groupIdHex":group["groupIdHex"], "publish":true, "fault":"before_head"}));
+        "groupIdHex":group["groupIdHex"], "publish":!hosted, "fault":"before_head"}));
     assert_eq!(interrupted.0, 400, "{interrupted:?}");
     assert!(interrupted.1.contains("crash_injected:before_head"), "{interrupted:?}");
     assert_eq!(state()["committedRevision"], before_fault);
     assert_eq!(send(json!({"op":"inspect_operation","operationId":"pressure-interrupted"}))["admission"], "absent");
-    assert_eq!(relay_stats(&relay.http)["counts"].get("445"), None);
+    if let Some(relay) = &relay {
+        assert_eq!(relay_stats(&relay.http)["counts"].get("445"), None);
+    }
     let update = send(json!({"op":"self_update","operationId":"pressure-update","groupIdHex":group["groupIdHex"]}));
     let loaded = state();
     assert_eq!(loaded["unresolvedJournal"]["used"], 3, "{loaded}");
@@ -5084,18 +5090,24 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
     assert_eq!(state()["committedRevision"], loaded["committedRevision"]);
 
     let before = send(json!({"op":"status"}));
-    publish_key_package(&worker_dir, &relay.url, &persist.0, &peer).await;
-    publish_key_package(&worker_dir, &relay.url, &persist.0, &second).await;
-    let before_events = query_relay(&worker_dir, &relay.url, &json!({"limit":64})).len();
-    let (status, error) = raw(&json!({"op":"migrate_prepare","operationId":"pressure-denied",
-        "conversation":{"mode":"group","name":"Denied elective conversation"},"relays":[relay.url]}));
-    assert_eq!(status, 400, "{error}");
-    assert!(error.contains("elective admission capacity"), "{error}");
+    let denied = if let Some(relay) = &relay {
+        publish_key_package(&worker_dir, &relay.url, &persist.0, &peer).await;
+        publish_key_package(&worker_dir, &relay.url, &persist.0, &second).await;
+        let before_events = query_relay(&worker_dir, &relay.url, &json!({"limit":64}));
+        let result = raw(&json!({"op":"migrate_prepare","operationId":"pressure-denied",
+            "conversation":{"mode":"group","name":"Denied elective conversation"},"relays":[relay_url]}));
+        assert_eq!(query_relay(&worker_dir, &relay.url, &json!({"limit":64})), before_events);
+        result
+    } else {
+        // The disposable hosted fixture denies all external publication.
+        raw(&json!({"op":"send","operationId":"pressure-denied","groupIdHex":group["groupIdHex"],"text":"elective"}))
+    };
+    assert_eq!(denied.0, 400, "{denied:?}");
+    assert!(denied.1.contains("elective admission capacity"), "{denied:?}");
     let after = send(json!({"op":"status"}));
     for field in ["revision", "pubkey", "groups", "historicalOperations"] {
         assert_eq!(before[field], after[field], "{field}");
     }
-    assert_eq!(query_relay(&worker_dir, &relay.url, &json!({"limit":64})).len(), before_events);
 
     let chat_ack = settle("pressure-chat", &chat["messageEventId"], "chat-accepted", "message", "relay_accepted");
     assert_eq!(send(chat_ack)["phase"], "relay_accepted");
@@ -5111,9 +5123,11 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
     assert!(raw(&full).1.contains("SQLITE_FULL"));
     assert_eq!(send(json!({"op":"status"}))["revision"], before_full);
 
-    stop_child(&mut server);
-    server = start_phase2a(&worker_dir, &persist.0, false);
-    guard.0 = server.id();
+    if let Some(server) = &mut server {
+        stop_child(server);
+        *server = start_phase2a(&worker_dir, &persist.0, false);
+        guard.as_mut().unwrap().0 = server.id();
+    }
     assert_eq!(state()["settlementReserveBytes"], loaded["settlementReserveBytes"]);
     assert_eq!(send(json!({"op":"publication","operationId":"pressure-update"}))["message"], update["message"]);
     let update_result = send(update_ack);
@@ -5147,6 +5161,7 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
         "combinedWrite":update_result["trace"],"pushWrite":push_result["trace"],
     }));
     if let Some(reader) = std::env::var_os("MARMOT_HISTORY_READER_WORKER").map(PathBuf::from) {
+        let server = server.as_mut().expect("distinct build qualification requires local workerd");
         assert_ne!(reader.canonicalize().unwrap(), worker_dir.canonicalize().unwrap());
         let prepare = |id| send(json!({"op":"send","operationId":id,"groupIdHex":group["groupIdHex"],"text":id}));
         let retired = prepare("rollback-retired");
@@ -5161,7 +5176,7 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
         assert_eq!(send(pending_ack)["phase"], "completion_unknown");
         let push = send(json!({"op":"publication","operationId":"pressure-chat"}));
         let current = send(json!({"op":"status"}));
-        stop_child(&mut server);
+        stop_child(server);
         if let Some(old) = std::env::var_os("MARMOT_PHASE2A_READER_WORKER").map(PathBuf::from) {
             write_dev_vars(&old);
             let copy = TestDirectory::new();
@@ -5175,8 +5190,8 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
             std::mem::forget(older_guard);
         }
         write_dev_vars(&reader);
-        server = start_phase2a(&reader, &persist.0, true);
-        guard.0 = server.id();
+        *server = start_phase2a(&reader, &persist.0, true);
+        guard.as_mut().unwrap().0 = server.id();
         let reopen = |command| {
             let (status, response) = phase2a_https_for(project, command);
             assert_eq!(status, 200, "{response}");
@@ -5204,8 +5219,8 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
         assert_eq!(reopen(json!({"op":"ingest","message":incoming}))["chats"][0], "peer after MWG5 application rollback");
         assert!(reopen(json!({"op":"status"}))["revision"].as_u64().unwrap() > current["revision"].as_u64().unwrap());
     }
-    stop_child(&mut server);
-    stop_child(&mut relay.child);
+    if let Some(server) = &mut server { stop_child(server); }
+    if let Some(relay) = &mut relay { stop_child(&mut relay.child); }
     std::mem::forget(guard);
     std::mem::forget(relay_guard);
 }
