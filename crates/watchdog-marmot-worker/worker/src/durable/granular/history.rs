@@ -1050,7 +1050,9 @@ fn qualify(
         let (_, second) = tree.archive_page(store, &id, 1)?.ok_or_else(corrupt)?;
         if length != 17
             || first[0]["attempt_id"] != "archive-0"
+            || first[0]["phase"] != "rejected"
             || second[0]["attempt_id"] != "archive-16"
+            || second[0]["phase"] != "relay_accepted"
         {
             return Err(corrupt());
         }
@@ -1171,11 +1173,29 @@ fn qualify(
         let next = next_revision(row)?;
         let writer = writer_id()?;
         for next_index in index..index + records {
-            let fact = stamp_tombstone(fixture_fact(next_index)?, master, project, &row.account_hex, next, &writer)
+            let create_archive = parameters.is_some_and(|body| body["archive"] == true) && head.indexed_attempts;
+            let mut fact = fixture_fact(next_index)?;
+            if create_archive {
+                fact.message_attempts = 17;
+                fact.message_publication_attempts = 17;
+            }
+            let fact = stamp_tombstone(fact, master, project, &row.account_hex, next, &writer)
                 .map_err(|error| error.to_string())?;
-            if parameters.is_some_and(|body| body["archive"] == true) && head.indexed_attempts {
+            if create_archive {
                 let owner = store.cipher.operation_key(&fact.alert_id).map_err(|_| corrupt())?;
-                let records: Vec<_> = (0..17).map(|pos| json!({"attempt_id":format!("archive-{pos}")})).collect();
+                let records = (0..17).map(|pos| {
+                    serde_json::to_value(marmot_worker_runtime::PublicationRecord {
+                        attempt_id: format!("archive-{pos}"),
+                        event_id: fact.message_event_id.clone(),
+                        role: "message".into(),
+                        destination: "ws://127.0.0.1:8556".into(),
+                        phase: if pos == 16 { "relay_accepted" } else { "rejected" }.into(),
+                        server: String::new(),
+                        reason: String::new(),
+                        started_at_ms: 10,
+                        finished_at_ms: 15,
+                    }).map_err(|_| corrupt())
+                }).collect::<Result<Vec<_>>>()?;
                 let archive = attempts::Attempts::write(store, &owner, next, None, &[], &records, true)?.ok_or_else(corrupt)?;
                 history::check_absent(store, "retired_receipt", &owner)?;
                 let point = store.write("retired_receipt", &owner, next, &archive, attempts::ARCHIVE_LIMIT)?;

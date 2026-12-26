@@ -17,6 +17,17 @@
       "workerDeleted": true,
       "workerLookupAfterDeletionStatus": 404
     },
+    "durableObjectCpuSample": {
+      "limitations": "Mixed fixture setup, migration, inbound and settlement invocations; no attribution to a single operation class.",
+      "maxMs": 913,
+      "p50Ms": 189,
+      "p95Ms": 625,
+      "p99Ms": 757,
+      "sampleEndUtc": "2026-12-26T19:16:00Z",
+      "sampleStartUtc": "2026-12-26T19:07:45Z",
+      "samples": 998,
+      "source": "Cloudflare Workers Observability, cf-worker-event invocation records and durableObject execution model"
+    },
     "elapsedSeconds": 420.34,
     "environment": "Disposable Cloudflare Worker and SQLite Durable Object; no production bindings or external relay effects",
     "measurement": {
@@ -241,7 +252,7 @@
     "reproduction": "MARMOT_HOSTED_COMBINED_PRESSURE=1 sh probes/marmot-phase2b/hosted.sh /path/to/evidence",
     "revision": "f2956fc3e1b33dbef16b0cdf1ce3f946dd383680",
     "scopeLimits": [
-      "Provider telemetry is for the outer Worker, not for the Durable Object.",
+      "The initial GraphQL CPU sample covers the outer Worker only. Separate Observability metrics explicitly select Durable Object invocations.",
       "No direct peak isolate memory or billing sample.",
       "Hosted SQLITE_FULL is simulated. A separate local fixture tests actual SQLite quota rejection.",
       "The 32 MB admission budget is synthetic. The test did not consume the full platform quota."
@@ -300,6 +311,15 @@
     },
     "readerRevision": "80f153243f833ff2f1e17d1d614c226bf844c78a",
     "reproduction": "sh probes/marmot-phase2b/run.sh rollback-outcome",
+    "requalifiedAt": {
+      "readerRevision": "f2956fc3e1b33dbef16b0cdf1ce3f946dd383680",
+      "reproduction": "MARMOT_COMPATIBLE_READER_REVISION=f2956fc3e1b33dbef16b0cdf1ce3f946dd383680 sh probes/marmot-phase2b/run.sh rollback-outcome",
+      "testElapsedSeconds": {
+        "journal_pressure_transfers_attempt_archive_without_hydrating_it": 16.57,
+        "outcome_format_preserves_multiple_settlements_under_admission_pressure": 9.49
+      },
+      "writerRevision": "c8bae173d474175608ece92603c9c0c0c362ca38"
+    },
     "retirementTrace": {
       "authorityBytes": 3009,
       "payloadRead": 138482,
@@ -744,7 +764,469 @@
     },
     "passed": 1,
     "reproduction": "sh probes/marmot-phase2b/run.sh outcome-combined",
+    "requalifiedAt": {
+      "adaptive": {
+        "importSteps": 2049,
+        "importWallMs": 44898,
+        "maxStepMs": 60,
+        "validateSteps": 2049,
+        "validateWallMs": 31010
+      },
+      "adaptivePromotionWallMs": 65,
+      "elapsedSeconds": 222.74,
+      "factsVerified": 65536,
+      "legacySealedBytes": 1401969,
+      "legacyValidation": {
+        "maxStepMs": 20,
+        "protocolBytesRead": 0,
+        "protocolHydrations": 0,
+        "steps": 2049,
+        "wallMs": 24393
+      },
+      "revision": "01ce1b68ca8530b7488db4b2fcb5f015f408b368"
+    },
     "test": "granular_publications_migrate_and_commit_canonical_receipts",
     "writerRevision": "ed6698b7241432f547254d6b81ea9027e4520652"
+  },
+  "proposedBudget": {
+    "assertions": [
+      "Fresh optional admission was refused while preserving the previous committed state.",
+      "The deficit was visible and four previously admitted obligations remained settleable after restart."
+    ],
+    "hosted": {
+      "appendLatencyMs": {
+        "max": 203,
+        "median": 182.0,
+        "min": 168,
+        "observations": [190, 171, 168, 203, 178, 200, 186, 171],
+        "samples": 8
+      },
+      "cleanup": {
+        "matchingNamespacesAfterDeletion": 0,
+        "workerDeleted": true,
+        "workerLookupAfterDeletionStatus": 404
+      },
+      "elapsedSeconds": 339.47,
+      "measurement": {
+        "afterPush": {
+          "active": 64,
+          "electiveCapacity": {
+            "limit": 27500000,
+            "used": 13648762
+          },
+          "protocolBytes": 1821927,
+          "reserveBytes": 8569722,
+          "sqliteBytes": 5079040,
+          "unresolved": 1
+        },
+        "afterUpdate": {
+          "active": 64,
+          "electiveCapacity": {
+            "limit": 27500000,
+            "used": 23167726
+          },
+          "protocolBytes": 1821906,
+          "reserveBytes": 18092782,
+          "sqliteBytes": 5074944,
+          "unresolved": 3
+        },
+        "afterWelcome": {
+          "active": 64,
+          "electiveCapacity": {
+            "limit": 27500000,
+            "used": 18410292
+          },
+          "protocolBytes": 1821927,
+          "reserveBytes": 13331252,
+          "sqliteBytes": 5079040,
+          "unresolved": 2
+        },
+        "append": {
+          "payloadRead": 38590,
+          "payloadWritten": 14988,
+          "preparedWrites": 0,
+          "protocolHydrations": 0,
+          "protocolReadBytes": 0,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "recordReads": 21,
+          "recordsWritten": 10,
+          "selectedAttemptPageReads": 5,
+          "unrelatedAttemptReads": 0
+        },
+        "combinedWrite": {
+          "payloadRead": 1940354,
+          "payloadWritten": 1830539,
+          "preparedWrites": 0,
+          "protocolHydrations": 1,
+          "protocolReadBytes": 1808593,
+          "protocolSerializations": 1,
+          "protocolWrites": 1,
+          "recordReads": 21,
+          "recordsWritten": 8,
+          "selectedAttemptPageReads": 0,
+          "unrelatedAttemptReads": 0
+        },
+        "final": {
+          "active": 63,
+          "electiveCapacity": {
+            "limit": 27500000,
+            "used": 8883136
+          },
+          "protocolBytes": 1821927,
+          "reserveBytes": 3808192,
+          "sqliteBytes": 5074944,
+          "unresolved": 0
+        },
+        "initial": {
+          "active": 64,
+          "electiveCapacity": {
+            "limit": 27500000,
+            "used": 10896250
+          },
+          "protocolBytes": 1799604,
+          "reserveBytes": 8569722,
+          "sqliteBytes": 2326528,
+          "unresolved": 1
+        },
+        "loaded": {
+          "active": 64,
+          "electiveCapacity": {
+            "limit": 27500000,
+            "used": 27880104
+          },
+          "protocolBytes": 1808542,
+          "reserveBytes": 22854312,
+          "sqliteBytes": 5025792,
+          "unresolved": 4
+        },
+        "pushWrite": {
+          "payloadRead": 60574,
+          "payloadWritten": 11740,
+          "preparedWrites": 0,
+          "protocolHydrations": 0,
+          "protocolReadBytes": 0,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "recordReads": 19,
+          "recordsWritten": 8,
+          "selectedAttemptPageReads": 5,
+          "unrelatedAttemptReads": 0
+        },
+        "welcomeWrite": {
+          "payloadRead": 2022535,
+          "payloadWritten": 1831257,
+          "preparedWrites": 0,
+          "protocolHydrations": 1,
+          "protocolReadBytes": 1821906,
+          "protocolSerializations": 1,
+          "protocolWrites": 1,
+          "recordReads": 21,
+          "recordsWritten": 10,
+          "selectedAttemptPageReads": 0,
+          "unrelatedAttemptReads": 0
+        }
+      },
+      "providerCpuMs": {
+        "durableObject": {
+          "max": 657,
+          "p50": 121,
+          "p95": 377,
+          "p99": 535,
+          "samples": 986
+        },
+        "limitations": "Mixed workload, without direct isolate-memory data or per-operation CPU attribution.",
+        "outerWorker": {
+          "max": 6,
+          "p50": 1,
+          "p95": 2,
+          "p99": 3,
+          "samples": 140
+        },
+        "source": "Cloudflare Workers Observability cf-worker-event invocation records with CPU present",
+        "windowEndUtc": "2026-12-26T19:27:30Z",
+        "windowStartUtc": "2026-12-26T19:20:00Z"
+      },
+      "reserveDeficitAtLoadedBytes": 380104,
+      "setup": {
+        "attemptsPerChat": 1024,
+        "budgetBytes": 27500000,
+        "protocol": {
+          "decoded": 5171746,
+          "groups": 2,
+          "inboundMessages": 600,
+          "sealed": 1799604
+        },
+        "reservePerOperation": 4761530,
+        "storageBytes": 5025792,
+        "usedBytes": 27880104
+      },
+      "workerVersion": "a6e05e4d-62a6-47ce-819d-abe360987294"
+    },
+    "local": {
+      "appendLatencyMs": {
+        "max": 14,
+        "median": 12.0,
+        "min": 11,
+        "observations": [13, 12, 11, 12, 11, 14, 11, 13],
+        "samples": 8
+      },
+      "elapsedSeconds": 121.41,
+      "measurement": {
+        "afterPush": {
+          "active": 64,
+          "electiveCapacity": {
+            "limit": 27500000,
+            "used": 13640570
+          },
+          "protocolBytes": 1820141,
+          "reserveBytes": 8569722,
+          "sqliteBytes": 5070848,
+          "unresolved": 1
+        },
+        "afterUpdate": {
+          "active": 64,
+          "electiveCapacity": {
+            "limit": 27500000,
+            "used": 23159534
+          },
+          "protocolBytes": 1820118,
+          "reserveBytes": 18092782,
+          "sqliteBytes": 5066752,
+          "unresolved": 3
+        },
+        "afterWelcome": {
+          "active": 64,
+          "electiveCapacity": {
+            "limit": 27500000,
+            "used": 18402100
+          },
+          "protocolBytes": 1820141,
+          "reserveBytes": 13331252,
+          "sqliteBytes": 5070848,
+          "unresolved": 2
+        },
+        "append": {
+          "payloadRead": 38143,
+          "payloadWritten": 14841,
+          "preparedWrites": 0,
+          "protocolHydrations": 0,
+          "protocolReadBytes": 0,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "recordReads": 21,
+          "recordsWritten": 10,
+          "selectedAttemptPageReads": 5,
+          "unrelatedAttemptReads": 0
+        },
+        "combinedWrite": {
+          "payloadRead": 1937404,
+          "payloadWritten": 1828752,
+          "preparedWrites": 0,
+          "protocolHydrations": 1,
+          "protocolReadBytes": 1805615,
+          "protocolSerializations": 1,
+          "protocolWrites": 1,
+          "recordReads": 21,
+          "recordsWritten": 8,
+          "selectedAttemptPageReads": 0,
+          "unrelatedAttemptReads": 0
+        },
+        "final": {
+          "active": 63,
+          "electiveCapacity": {
+            "limit": 27500000,
+            "used": 8874944
+          },
+          "protocolBytes": 1820141,
+          "reserveBytes": 3808192,
+          "sqliteBytes": 5066752,
+          "unresolved": 0
+        },
+        "initial": {
+          "active": 64,
+          "electiveCapacity": {
+            "limit": 27500000,
+            "used": 10892154
+          },
+          "protocolBytes": 1796701,
+          "reserveBytes": 8569722,
+          "sqliteBytes": 2322432,
+          "unresolved": 1
+        },
+        "loaded": {
+          "active": 64,
+          "electiveCapacity": {
+            "limit": 27500000,
+            "used": 27871912
+          },
+          "protocolBytes": 1805502,
+          "reserveBytes": 22854312,
+          "sqliteBytes": 5017600,
+          "unresolved": 4
+        },
+        "pushWrite": {
+          "payloadRead": 60746,
+          "payloadWritten": 11743,
+          "preparedWrites": 0,
+          "protocolHydrations": 0,
+          "protocolReadBytes": 0,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "recordReads": 19,
+          "recordsWritten": 8,
+          "selectedAttemptPageReads": 5,
+          "unrelatedAttemptReads": 0
+        },
+        "welcomeWrite": {
+          "payloadRead": 2020865,
+          "payloadWritten": 1829473,
+          "preparedWrites": 0,
+          "protocolHydrations": 1,
+          "protocolReadBytes": 1820118,
+          "protocolSerializations": 1,
+          "protocolWrites": 1,
+          "recordReads": 21,
+          "recordsWritten": 10,
+          "selectedAttemptPageReads": 0,
+          "unrelatedAttemptReads": 0
+        }
+      },
+      "nativeQuota": {
+        "pageBytes": 4096,
+        "pages": 1667,
+        "rejectedBytes": 1789952,
+        "reusablePages": 433,
+        "sqlite": "3.54.0"
+      },
+      "reserveDeficitAtLoadedBytes": 371912,
+      "setup": {
+        "attemptsPerChat": 1024,
+        "budgetBytes": 27500000,
+        "protocol": {
+          "decoded": 5165031,
+          "groups": 2,
+          "inboundMessages": 600,
+          "sealed": 1796701
+        },
+        "reservePerOperation": 4761530,
+        "storageBytes": 5017600,
+        "usedBytes": 27871912
+      }
+    },
+    "reproduction": {
+      "hosted": "MARMOT_HOSTED_COMBINED_PRESSURE=1 sh probes/marmot-phase2b/hosted.sh /path/to/evidence",
+      "local": "sh probes/marmot-phase2b/run.sh combined-pressure"
+    },
+    "revision": "c8bae173d474175608ece92603c9c0c0c362ca38",
+    "test": "outcome_format_preserves_multiple_settlements_under_admission_pressure"
+  },
+  "pushLifecycleScaling": {
+    "cases": [
+      {
+        "prepare": {
+          "payloadRead": 233381,
+          "payloadWritten": 47463,
+          "preparedWrites": 1,
+          "protocolHydrations": 1,
+          "protocolReadBytes": 198757,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "recordReads": 20,
+          "recordsWritten": 11,
+          "selectedAttemptPageReads": 3,
+          "unrelatedAttemptReads": 0
+        },
+        "projection": {
+          "payloadRead": 53138,
+          "payloadWritten": 0,
+          "preparedWrites": 0,
+          "protocolHydrations": 0,
+          "protocolReadBytes": 0,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "recordReads": 9,
+          "recordsWritten": 0,
+          "selectedAttemptPageReads": 0,
+          "unrelatedAttemptReads": 0
+        },
+        "retry": {
+          "payloadRead": 255320,
+          "payloadWritten": 6662,
+          "preparedWrites": 0,
+          "protocolHydrations": 1,
+          "protocolReadBytes": 198757,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "recordReads": 14,
+          "recordsWritten": 3,
+          "selectedAttemptPageReads": 0,
+          "unrelatedAttemptReads": 0
+        },
+        "selectedAttempts": 64,
+        "unrelatedAttempts": 16320
+      },
+      {
+        "prepare": {
+          "payloadRead": 262458,
+          "payloadWritten": 57068,
+          "preparedWrites": 1,
+          "protocolHydrations": 1,
+          "protocolReadBytes": 200527,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "recordReads": 32,
+          "recordsWritten": 15,
+          "selectedAttemptPageReads": 7,
+          "unrelatedAttemptReads": 0
+        },
+        "projection": {
+          "payloadRead": 53292,
+          "payloadWritten": 0,
+          "preparedWrites": 0,
+          "protocolHydrations": 0,
+          "protocolReadBytes": 0,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "recordReads": 9,
+          "recordsWritten": 0,
+          "selectedAttemptPageReads": 0,
+          "unrelatedAttemptReads": 0
+        },
+        "retry": {
+          "payloadRead": 261622,
+          "payloadWritten": 6691,
+          "preparedWrites": 0,
+          "protocolHydrations": 1,
+          "protocolReadBytes": 200527,
+          "protocolSerializations": 0,
+          "protocolWrites": 0,
+          "recordReads": 16,
+          "recordsWritten": 3,
+          "selectedAttemptPageReads": 0,
+          "unrelatedAttemptReads": 0
+        },
+        "selectedAttempts": 16320,
+        "unrelatedAttempts": 16320
+      }
+    ],
+    "elapsedSeconds": 112.49,
+    "environment": "Local workerd, controlled relay and pinned native MDK",
+    "expiry": {
+      "payloadRead": 73917,
+      "payloadWritten": 10504,
+      "preparedWrites": 1,
+      "protocolHydrations": 0,
+      "protocolReadBytes": 0,
+      "protocolSerializations": 0,
+      "protocolWrites": 0,
+      "recordReads": 14,
+      "recordsWritten": 4,
+      "selectedAttemptPageReads": 0,
+      "unrelatedAttemptReads": 0
+    },
+    "reproduction": "sh probes/marmot-phase2b/run.sh push-lifecycle",
+    "revision": "01ce1b68ca8530b7488db4b2fcb5f015f408b368",
+    "test": "autonomous_delivery_discovers_tokens_and_publishes_the_trigger"
   }
 }
