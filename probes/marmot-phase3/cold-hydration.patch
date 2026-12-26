@@ -1,0 +1,70 @@
+--- a/crates/cgka-engine/src/engine.rs
++++ b/crates/cgka-engine/src/engine.rs
+@@ -32,7 +32,9 @@
+ use cgka_traits::maintenance::{MaintenanceRandom, MonotonicClock, WallClock};
+ use cgka_traits::message::{MessageState, StoredMessagePayload};
+ use cgka_traits::peeler::TransportPeeler;
+-use cgka_traits::storage::{LeaveRequest, RosterTagKey, StorageError, StorageProvider};
++use cgka_traits::storage::{
++    LeaveRequest, OpenMlsContentFilter, RosterTagKey, StorageError, StorageProvider,
++};
+ use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage};
+ use cgka_traits::types::MessageId;
+ use cgka_traits::types::{EpochId, GroupId, MemberId};
+@@ -2844,14 +2846,39 @@
+                 });
+         }
+ 
+-        // The one full message scan for this hydration (mdk#1161): the
+-        // leave-request probe, the convergence-input gate, the deferred-peel
+-        // check, and the self-remove schedule restore below all classify
+-        // subsets of the same rows, so they share this fetch instead of each
+-        // re-reading the whole group message table.
+-        let stored_message_records = self
++        // Keep the relative arrival order of locally sent proposals. The
++        // remaining consumers test for wakeups or rebuild schedules by id.
++        // Read all three selectors from one view, as the full scan did.
++        let (stored_message_records, has_deferred_peels) = self
+             .storage
+-            .list_messages(group_id, EpochId(0))
++            .with_read_snapshot(|storage| {
++                let mut records = storage.list_openmls_messages_in_states(
++                    group_id,
++                    &[MessageState::Sent],
++                    EpochId(0),
++                    OpenMlsContentFilter::CommitsAndProposalsBetween {
++                        from: EpochId(0),
++                        through: EpochId(u64::MAX),
++                    },
++                )?;
++                records.extend(storage.list_openmls_messages_in_states(
++                    group_id,
++                    &[
++                        MessageState::Created,
++                        MessageState::Retryable,
++                        MessageState::ConvergenceDeferred,
++                        MessageState::Processed,
++                    ],
++                    EpochId(0),
++                    OpenMlsContentFilter::WithoutProcessedApplications,
++                )?);
++                let has_deferred = storage.has_messages_in_states(
++                    group_id,
++                    &[MessageState::PeelDeferred],
++                    EpochId(0),
++                )?;
++                Ok::<_, StorageError>((records, has_deferred))
++            })
+             .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
+ 
+         let provider = crate::provider::EngineOpenMlsProvider::<S>::new(
+@@ -2885,9 +2912,6 @@
+             && stored_message_records.iter().any(|record| {
+                 Self::canonical_application_from_record(record, group.epoch.0).is_some()
+             });
+-        let has_deferred_peels = stored_message_records
+-            .iter()
+-            .any(|record| record.state == MessageState::PeelDeferred);
+         // The MLS state is final here, and nothing below changes its
+         // membership; the roster can still fail closed before any recovered
+         // state is exposed. A Disbanded group that has not settled takes its

@@ -1,0 +1,971 @@
+{
+  "archivedBaseline": "09cb6818f57367d7902c38e929687cafaeb6b5b0",
+  "probeSourceSha256": {
+    "cold-hydration.patch": "8e3ffa33e68f38162162bb9b763683c43596dd376d8a1b106f221ffe16641259",
+    "install.py": "957234a60c190d7110e31603a46fb347077ca2ef5362f3107f39650cf0204eb0",
+    "provider_trace.rs": "aa84dc9b18ec05576d6ad0a2644b816ea3a340c223f23653f7973d40d25b4b08",
+    "run.sh": "44275dbd87376b62be950bf4041453c85d428e03c3182db9a97a753953b9cfd9",
+    "verify-experiment-lock.py": "f49a4569a29263d9c90476a24ba0c59342f0acbad302c6b593a340caba3c9b16",
+    "vertical.rs": "340caac0287ed402f68ed805d43c09b24181e9dc2196cf955faffd96b3a5c15e",
+    "workerd-test.rs": "891b830ea390326653bd67be2a37f6e63c2cbad6fb0a30420eaf1888be3c2779"
+  },
+  "environment": {
+    "platform": "Darwin arm64",
+    "rust": "1.100.0",
+    "node": "24.9.0",
+    "workerBuild": "0.9.0",
+    "wrangler": "4.176.0",
+    "workerd": "1.20261216.1"
+  },
+  "suite": {
+    "executed": 1,
+    "passed": 1,
+    "externalRelayWrites": 0,
+    "test": "granular_records_in_workerd_survive_restart_and_reject_corruption"
+  },
+  "fixture": {
+    "selectedRealGroups": 1,
+    "unrelatedSentinels": 1,
+    "nativeMdkSqlCipherPeers": 1,
+    "epochBeforeConfirmation": 1,
+    "epochAfterConfirmation": 2
+  },
+  "nativeStorageWasmCheck": {
+    "status": "failed",
+    "dependency": "errno 0.3.15",
+    "reason": "Unsupported target OS unknown"
+  },
+  "transitions": {
+    "probe_interrupt": {
+      "rowsRead": 19,
+      "rowsWritten": 7,
+      "sealedBytesRead": 119057,
+      "sealedBytesWritten": 75354,
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 1130,
+          "sealedBytesWritten": 0
+        },
+        "mls-item": {
+          "plainBytesWritten": 8607,
+          "rowsDeleted": 0,
+          "rowsRead": 13,
+          "rowsWritten": 1,
+          "sealedBytesRead": 26931,
+          "sealedBytesWritten": 8637
+        },
+        "prepared": {
+          "plainBytesWritten": 4527,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 36991,
+          "sealedBytesWritten": 4557
+        },
+        "protocol-account": {
+          "plainBytesWritten": 1839,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1435,
+          "sealedBytesWritten": 1869
+        },
+        "protocol-group": {
+          "plainBytesWritten": 29335,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 29163,
+          "sealedBytesWritten": 29365
+        },
+        "protocol-messages": {
+          "plainBytesWritten": 25895,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 18473,
+          "sealedBytesWritten": 25925
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 4903,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 4934,
+          "sealedBytesWritten": 4933
+        },
+        "receipt": {
+          "plainBytesWritten": 38,
+          "rowsDeleted": 0,
+          "rowsRead": 0,
+          "rowsWritten": 1,
+          "sealedBytesRead": 0,
+          "sealedBytesWritten": 68
+        }
+      },
+      "hooksRun": 0,
+      "rolledBack": true
+    },
+    "probe_send": {
+      "rowsRead": 19,
+      "rowsWritten": 8,
+      "sealedBytesRead": 119057,
+      "sealedBytesWritten": 76821,
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 1420,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1130,
+          "sealedBytesWritten": 1450
+        },
+        "mls-item": {
+          "plainBytesWritten": 8607,
+          "rowsDeleted": 0,
+          "rowsRead": 13,
+          "rowsWritten": 1,
+          "sealedBytesRead": 26931,
+          "sealedBytesWritten": 8637
+        },
+        "prepared": {
+          "plainBytesWritten": 4522,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 36991,
+          "sealedBytesWritten": 4552
+        },
+        "protocol-account": {
+          "plainBytesWritten": 1839,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1435,
+          "sealedBytesWritten": 1869
+        },
+        "protocol-group": {
+          "plainBytesWritten": 29335,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 29163,
+          "sealedBytesWritten": 29365
+        },
+        "protocol-messages": {
+          "plainBytesWritten": 25906,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 18473,
+          "sealedBytesWritten": 25936
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 4914,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 4934,
+          "sealedBytesWritten": 4944
+        },
+        "receipt": {
+          "plainBytesWritten": 38,
+          "rowsDeleted": 0,
+          "rowsRead": 0,
+          "rowsWritten": 1,
+          "sealedBytesRead": 0,
+          "sealedBytesWritten": 68
+        }
+      },
+      "calls": {
+        "get_message": 2,
+        "list_messages": 5,
+        "put_message": 2
+      },
+      "revision": 2,
+      "hooksRun": 1
+    },
+    "probe_ack": {
+      "rowsRead": 3,
+      "rowsWritten": 2,
+      "sealedBytesRead": 6070,
+      "sealedBytesWritten": 1518,
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 1421,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1450,
+          "sealedBytesWritten": 1451
+        },
+        "prepared": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 4552,
+          "sealedBytesWritten": 0
+        },
+        "receipt": {
+          "plainBytesWritten": 37,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 68,
+          "sealedBytesWritten": 67
+        }
+      }
+    },
+    "probe_unloaded_send": {
+      "rowsRead": 19,
+      "rowsWritten": 0,
+      "sealedBytesRead": 106803,
+      "sealedBytesWritten": 0,
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 1451,
+          "sealedBytesWritten": 0
+        },
+        "mls-item": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 13,
+          "rowsWritten": 0,
+          "sealedBytesRead": 27631,
+          "sealedBytesWritten": 0
+        },
+        "prepared": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 2,
+          "rowsWritten": 0,
+          "sealedBytesRead": 41543,
+          "sealedBytesWritten": 0
+        },
+        "protocol-account": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 1869,
+          "sealedBytesWritten": 0
+        },
+        "protocol-group": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 29365,
+          "sealedBytesWritten": 0
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 4944,
+          "sealedBytesWritten": 0
+        }
+      },
+      "calls": {
+        "list_messages": 2,
+        "unloaded": 2
+      },
+      "blocked": true,
+      "revision": 3
+    },
+    "probe_unloaded_hydrate": {
+      "rowsRead": 19,
+      "rowsWritten": 0,
+      "sealedBytesRead": 106803,
+      "sealedBytesWritten": 0,
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 1451,
+          "sealedBytesWritten": 0
+        },
+        "mls-item": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 13,
+          "rowsWritten": 0,
+          "sealedBytesRead": 27631,
+          "sealedBytesWritten": 0
+        },
+        "prepared": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 2,
+          "rowsWritten": 0,
+          "sealedBytesRead": 41543,
+          "sealedBytesWritten": 0
+        },
+        "protocol-account": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 1869,
+          "sealedBytesWritten": 0
+        },
+        "protocol-group": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 29365,
+          "sealedBytesWritten": 0
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 4944,
+          "sealedBytesWritten": 0
+        }
+      },
+      "calls": {
+        "list_messages": 1,
+        "unloaded": 1
+      },
+      "nominalEngineHydration": true,
+      "blocked": true,
+      "revision": 3
+    },
+    "probe_update_confirm": {
+      "rowsRead": 22,
+      "rowsWritten": 16,
+      "sealedBytesRead": 167296,
+      "sealedBytesWritten": 191114,
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 1739,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1774,
+          "sealedBytesWritten": 1769
+        },
+        "mls-item": {
+          "plainBytesWritten": 30766,
+          "rowsDeleted": 1,
+          "rowsRead": 13,
+          "rowsWritten": 10,
+          "sealedBytesRead": 45443,
+          "sealedBytesWritten": 31066
+        },
+        "prepared": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 3,
+          "rowsWritten": 0,
+          "sealedBytesRead": 47173,
+          "sealedBytesWritten": 0
+        },
+        "protocol-account": {
+          "plainBytesWritten": 1839,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1869,
+          "sealedBytesWritten": 1869
+        },
+        "protocol-group": {
+          "plainBytesWritten": 114717,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 29992,
+          "sealedBytesWritten": 114747
+        },
+        "protocol-messages": {
+          "plainBytesWritten": 36634,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 36036,
+          "sealedBytesWritten": 36664
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 4907,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 4946,
+          "sealedBytesWritten": 4937
+        },
+        "receipt": {
+          "plainBytesWritten": 32,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 63,
+          "sealedBytesWritten": 62
+        }
+      },
+      "calls": {
+        "get_message": 3,
+        "list_messages": 3,
+        "put_message": 1
+      },
+      "revision": 5,
+      "epochBefore": 1,
+      "epochAfter": 2
+    }
+  },
+  "independentlyReviewedInitialCommit": "fdc8c1e828247925c7bba70307620a46661a42b5",
+  "wasmBytes": 13818832,
+  "nativeScaling": {
+    "test": "pinned_native_history_lookups_and_chat_beyond_snapshot_limit",
+    "fixture": "Two real groups with repeated, classified Sent and Processed application row representations and terminal Failed raw rows. Each cold send emits a fresh message that the existing Watchdog peer decrypts.",
+    "unit": "microseconds",
+    "samplesPerScalePoint": 8,
+    "limitations": "Sequential local in-memory SQLCipher fixture, no isolate metrics. These are native provider experiments. The full selected ledger read is a separately timed control.",
+    "pinned": [
+      {
+        "coldSendUs": [
+          499,
+          624,
+          498,
+          517,
+          461,
+          446,
+          450,
+          455
+        ],
+        "completeLedgerQueryUs": [
+          16,
+          16,
+          18,
+          19,
+          17,
+          18,
+          19,
+          20
+        ],
+        "pointLookupUs": null,
+        "selectedFixtureRows": 0,
+        "selectedLedgerPayloadBytes": 22407,
+        "selectedLedgerRows": 18,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 479.5,
+        "coldSendP95Us": 624
+      },
+      {
+        "coldSendUs": [
+          615,
+          633,
+          585,
+          592,
+          608,
+          640,
+          598,
+          620
+        ],
+        "completeLedgerQueryUs": [
+          65,
+          55,
+          54,
+          61,
+          69,
+          56,
+          57,
+          60
+        ],
+        "pointLookupUs": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "selectedFixtureRows": 64,
+        "selectedLedgerPayloadBytes": 91219,
+        "selectedLedgerRows": 98,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 611.5,
+        "coldSendP95Us": 640
+      },
+      {
+        "coldSendUs": [
+          3054,
+          2702,
+          2631,
+          2623,
+          2781,
+          2670,
+          2943,
+          2703
+        ],
+        "completeLedgerQueryUs": [
+          799,
+          597,
+          596,
+          587,
+          608,
+          580,
+          645,
+          594
+        ],
+        "pointLookupUs": [
+          6,
+          3,
+          2,
+          2,
+          2,
+          2,
+          6,
+          2
+        ],
+        "selectedFixtureRows": 1024,
+        "selectedLedgerPayloadBytes": 879091,
+        "selectedLedgerRows": 1074,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 2702.5,
+        "coldSendP95Us": 3054
+      },
+      {
+        "coldSendUs": [
+          9986,
+          10129,
+          9582,
+          9822,
+          9559,
+          9396,
+          9775,
+          9528
+        ],
+        "completeLedgerQueryUs": [
+          2998,
+          2569,
+          2697,
+          3378,
+          2621,
+          2776,
+          3057,
+          2826
+        ],
+        "pointLookupUs": [
+          6,
+          7,
+          6,
+          11,
+          5,
+          5,
+          11,
+          10
+        ],
+        "selectedFixtureRows": 4096,
+        "selectedLedgerPayloadBytes": 3363611,
+        "selectedLedgerRows": 4162,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 9678.5,
+        "coldSendP95Us": 10129
+      },
+      {
+        "coldSendUs": [
+          39968,
+          38598,
+          39896,
+          38258,
+          38222,
+          38805,
+          38874,
+          38892
+        ],
+        "completeLedgerQueryUs": [
+          13421,
+          14046,
+          13903,
+          12689,
+          12318,
+          12064,
+          12423,
+          12557
+        ],
+        "pointLookupUs": [
+          22,
+          19,
+          22,
+          23,
+          19,
+          32,
+          26,
+          21
+        ],
+        "selectedFixtureRows": 16384,
+        "selectedLedgerPayloadBytes": 13251665,
+        "selectedLedgerRows": 16466,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 38839.5,
+        "coldSendP95Us": 39968
+      },
+      {
+        "coldSendUs": [
+          76509,
+          76036,
+          75959,
+          76597,
+          75763,
+          75681,
+          76280,
+          77221
+        ],
+        "completeLedgerQueryUs": [
+          12301,
+          12446,
+          12459,
+          12405,
+          12392,
+          12765,
+          12738,
+          12468
+        ],
+        "pointLookupUs": [
+          20,
+          22,
+          23,
+          24,
+          26,
+          22,
+          22,
+          26
+        ],
+        "selectedFixtureRows": 16384,
+        "selectedLedgerPayloadBytes": 13268445,
+        "selectedLedgerRows": 16482,
+        "unrelatedFixtureRows": 16384,
+        "coldSendP50Us": 76158.0,
+        "coldSendP95Us": 77221
+      }
+    ],
+    "readSnapshotExperiment": [
+      {
+        "coldSendUs": [
+          763,
+          736,
+          714,
+          1056,
+          879,
+          734,
+          1058,
+          813
+        ],
+        "completeLedgerQueryUs": [
+          19,
+          18,
+          18,
+          39,
+          30,
+          24,
+          50,
+          28
+        ],
+        "pointLookupUs": null,
+        "selectedFixtureRows": 0,
+        "selectedLedgerPayloadBytes": 22407,
+        "selectedLedgerRows": 18,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 788.0,
+        "coldSendP95Us": 1058
+      },
+      {
+        "coldSendUs": [
+          1189,
+          887,
+          772,
+          726,
+          710,
+          947,
+          992,
+          801
+        ],
+        "completeLedgerQueryUs": [
+          85,
+          76,
+          67,
+          64,
+          62,
+          61,
+          84,
+          81
+        ],
+        "pointLookupUs": [
+          2,
+          2,
+          1,
+          1,
+          1,
+          1,
+          2,
+          2
+        ],
+        "selectedFixtureRows": 64,
+        "selectedLedgerPayloadBytes": 91219,
+        "selectedLedgerRows": 98,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 844.0,
+        "coldSendP95Us": 1189
+      },
+      {
+        "coldSendUs": [
+          1272,
+          890,
+          749,
+          761,
+          756,
+          756,
+          918,
+          766
+        ],
+        "completeLedgerQueryUs": [
+          779,
+          633,
+          590,
+          572,
+          599,
+          595,
+          727,
+          608
+        ],
+        "pointLookupUs": [
+          6,
+          3,
+          2,
+          2,
+          2,
+          2,
+          4,
+          2
+        ],
+        "selectedFixtureRows": 1024,
+        "selectedLedgerPayloadBytes": 879091,
+        "selectedLedgerRows": 1074,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 763.5,
+        "coldSendP95Us": 1272
+      },
+      {
+        "coldSendUs": [
+          998,
+          1349,
+          1162,
+          1260,
+          1102,
+          1150,
+          1171,
+          1086
+        ],
+        "completeLedgerQueryUs": [
+          3228,
+          2803,
+          2786,
+          2727,
+          2578,
+          2697,
+          2485,
+          2789
+        ],
+        "pointLookupUs": [
+          7,
+          12,
+          9,
+          12,
+          7,
+          6,
+          7,
+          7
+        ],
+        "selectedFixtureRows": 4096,
+        "selectedLedgerPayloadBytes": 3363611,
+        "selectedLedgerRows": 4162,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 1156.0,
+        "coldSendP95Us": 1349
+      },
+      {
+        "coldSendUs": [
+          1340,
+          1257,
+          1425,
+          1214,
+          1222,
+          1348,
+          1426,
+          1276
+        ],
+        "completeLedgerQueryUs": [
+          14268,
+          13711,
+          13029,
+          12483,
+          12571,
+          12967,
+          12658,
+          12812
+        ],
+        "pointLookupUs": [
+          22,
+          20,
+          23,
+          21,
+          24,
+          31,
+          23,
+          24
+        ],
+        "selectedFixtureRows": 16384,
+        "selectedLedgerPayloadBytes": 13251665,
+        "selectedLedgerRows": 16466,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 1308.0,
+        "coldSendP95Us": 1426
+      },
+      {
+        "coldSendUs": [
+          1375,
+          1316,
+          1386,
+          1281,
+          1287,
+          1265,
+          1416,
+          1357
+        ],
+        "completeLedgerQueryUs": [
+          12290,
+          13055,
+          12578,
+          12853,
+          12638,
+          12883,
+          12571,
+          12981
+        ],
+        "pointLookupUs": [
+          46,
+          24,
+          26,
+          23,
+          25,
+          20,
+          34,
+          27
+        ],
+        "selectedFixtureRows": 16384,
+        "selectedLedgerPayloadBytes": 13268445,
+        "selectedLedgerRows": 16482,
+        "unrelatedFixtureRows": 16384,
+        "coldSendP50Us": 1336.5,
+        "coldSendP95Us": 1416
+      }
+    ]
+  },
+  "productionReadOnly": {
+    "observedAt": "2026-12-26T21:34:17.545756+00:00",
+    "earlierObservation": "2026-12-26T21:15:09.995050+00:00",
+    "release": "v0.5.4",
+    "productionRevision": "09cb6818f57367d7902c38e929687cafaeb6b5b0",
+    "workerVersion": "0e96b42f-0ed4-4fb0-b06e-46691671cf77",
+    "allocationPercent": 100,
+    "ready": true,
+    "scheduler": "fresh",
+    "pendingRecovery": 0,
+    "nip17": "ready",
+    "accounts": {
+      "nostrmash": {
+        "storageFormat": "granular_publications_v5_outcomes",
+        "activeGeneration": 1,
+        "committedRevision": 78620,
+        "granularProtocolSealedBytes": {
+          "limit": 1900000,
+          "used": 386812
+        },
+        "granularPreparedSealedBytes": 2314752,
+        "granularReceiptsSealedBytes": 95883,
+        "sqliteDatabaseBytes": 3354624,
+        "activeJournal": {
+          "limit": 128,
+          "used": 64
+        },
+        "unresolvedJournal": {
+          "limit": 128,
+          "used": 0
+        },
+        "retiredOperations": 69,
+        "groups": {
+          "limit": 64,
+          "used": 2
+        },
+        "welcomeRecords": 2,
+        "settlementReserveBytes": 3808192,
+        "settlementReserveDeficitBytes": 0,
+        "remainingElectiveBytes": 20337184,
+        "keyPackageReady": true,
+        "lastSuccessfulSync": "2026-12-26T21:32:31.846Z",
+        "lastSyncError": null,
+        "capacityReadiness": {
+          "health": "healthy",
+          "independentChannel": "NIP-17",
+          "integrityScope": "head, readiness, publication pages and protocol row metadata"
+        },
+        "identityAndConversationFingerprintsUnchanged": true
+      },
+      "smartflowsocial": {
+        "storageFormat": "granular_publications_v5_outcomes",
+        "activeGeneration": 1,
+        "committedRevision": 78101,
+        "granularProtocolSealedBytes": {
+          "limit": 1900000,
+          "used": 223612
+        },
+        "granularPreparedSealedBytes": 2127460,
+        "granularReceiptsSealedBytes": 88459,
+        "sqliteDatabaseBytes": 2691072,
+        "activeJournal": {
+          "limit": 128,
+          "used": 59
+        },
+        "unresolvedJournal": {
+          "limit": 128,
+          "used": 0
+        },
+        "retiredOperations": 0,
+        "groups": {
+          "limit": 64,
+          "used": 2
+        },
+        "welcomeRecords": 2,
+        "settlementReserveBytes": 3808192,
+        "settlementReserveDeficitBytes": 0,
+        "remainingElectiveBytes": 21000736,
+        "keyPackageReady": true,
+        "lastSuccessfulSync": "2026-12-26T21:32:31.579Z",
+        "lastSyncError": null,
+        "capacityReadiness": {
+          "health": "healthy",
+          "independentChannel": "NIP-17",
+          "integrityScope": "head, readiness, publication pages and protocol row metadata"
+        },
+        "identityAndConversationFingerprintsUnchanged": true
+      }
+    }
+  }
+}
