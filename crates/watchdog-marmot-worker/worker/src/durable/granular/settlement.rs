@@ -163,9 +163,10 @@ pub(super) fn retire_under_pressure(
     key: &[u8; 32],
     next: u64,
     protected: &str,
+    incoming: usize,
     fault: Option<&str>,
 ) -> Result<()> {
-    let limit = head.active.saturating_sub(TARGET).min(MAX_RETIREMENTS);
+    let limit = (head.active + incoming).saturating_sub(TARGET).min(MAX_RETIREMENTS);
     if limit == 0 || head.retirable == 0 {
         head.pressure_slot = None;
         return Ok(());

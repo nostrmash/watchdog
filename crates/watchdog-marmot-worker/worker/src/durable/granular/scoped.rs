@@ -17,6 +17,11 @@ pub(in crate::durable) struct ScopedAccount<'a> {
     head: Head,
 }
 
+enum PublicationChange {
+    Receipt(ReceiptEdit),
+    Admit(PreparedPublication),
+}
+
 struct ReceiptEdit {
     slot: usize,
     page: Page,
@@ -45,7 +50,7 @@ impl ScopedPush<'_> {
             return Err(corrupt());
         }
         self.edit.current = row;
-        self.account.commit(None, Some(self.edit), None)?;
+        self.account.commit(None, Some(PublicationChange::Receipt(self.edit)), None)?;
         Ok(())
     }
 }
@@ -279,6 +284,63 @@ impl<'a> ScopedAccount<'a> {
             project,
             head,
         }))
+    }
+
+    pub(in crate::durable) fn supports_scoped_delivery(&self) -> bool {
+        self.head.indexed_outcomes
+    }
+
+    /// The canonical chat path checks existing IDs against the exact
+    /// preparation and receipt. Creating a chat only needs protocol state and
+    /// authenticated absence of the requested identity. Neither path uses a
+    /// selected or unrelated attempt array to authorize publication.
+    pub(in crate::durable) async fn deliver(
+        mut self, command: &Command, allow_loopback: bool,
+    ) -> std::result::Result<Gate, GateFailure> {
+        let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref())
+            .ok_or("operationId is required")?;
+        let (active, retired) = find_operation(
+            &mut self.store, self.row, &self.head, self.project, &self.key, operation,
+        ).map_err(GateFailure::at(Stage::VerifyHistory))?;
+        let existing = active.as_ref().map(|(slot, page)| -> Result<_> {
+            let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
+            let prepared: Map<String, Value> = self.store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+            let mut receipt: Receipt = self.store.read("receipt", &entry.key, &entry.receipt, RECORD_LIMIT)?;
+            if let Some(tree) = &receipt.attempts {
+                if !tree.is_indexed() || receipt.fields.insert("publications".into(), json!([])).is_some() {
+                    return Err(corrupt());
+                }
+            }
+            let publication = join(&prepared, &receipt)?;
+            if publication.alert_id != operation {
+                return Err(corrupt());
+            }
+            Ok(publication)
+        }).transpose().map_err(GateFailure::at(Stage::OpenAccount))?;
+        let new = existing.is_none() && retired.is_none();
+        let session = self.store.open_protocol(self.row, &self.head, &self.key, self.project,
+            existing.into_iter().collect(),
+        ).map_err(GateFailure::at(Stage::OpenAccount))?;
+        verify_configured_identity(&session, command).map_err(GateFailure::at(Stage::AuthorizeConversation))?;
+        session.storage().consult_history(operation, retired).map_err(|error| error.to_string())?;
+        let response = dispatch(&session, self.project, allow_loopback, command).await?;
+        if command.fault.as_deref() == Some("before_store") {
+            return Err("crash_injected:before_store".into());
+        }
+        if new {
+            let mut journal = session.storage().publications().map_err(|error| error.to_string())?;
+            let publication = journal.pop().filter(|row| row.alert_id == operation
+                && row.operation_kind == "chat" && row.publications.is_empty()).ok_or_else(corrupt)?;
+            if !journal.is_empty() {
+                return Err(corrupt().into());
+            }
+            self.commit(Some(&session), Some(PublicationChange::Admit(publication)), command.fault.as_deref())
+                .map_err(GateFailure::at(Stage::PersistAdmission))?;
+        }
+        if command.fault.as_deref() == Some("after_store") {
+            return Ok(Gate { response: json!({"ok":false}), publish: None, pull: None, hide: true, follow_push: false });
+        }
+        publication_gate(&session, command, response, allow_loopback)
     }
 
     pub(in crate::durable) fn protocol(&mut self) -> Result<Session> {
@@ -543,7 +605,7 @@ impl<'a> ScopedAccount<'a> {
     fn commit(
         mut self,
         protocol: Option<&Session>,
-        edit: Option<ReceiptEdit>,
+        change: Option<PublicationChange>,
         fault: Option<&str>,
     ) -> Result<Trace> {
         let next = if let Some(session) = protocol {
@@ -555,13 +617,14 @@ impl<'a> ScopedAccount<'a> {
         if !(1..(1u64 << 53)).contains(&next) {
             return Err("account revision exhausted".into());
         }
+        let admission = matches!(change, Some(PublicationChange::Admit(_)));
         let update = protocol
             .map(|session| -> Result<_> {
                 if session
                     .storage()
                     .journal_len()
                     .map_err(|error| error.to_string())?
-                    != 0
+                    != usize::from(admission)
                     || !session
                         .storage()
                         .take_pending_tombstones()
@@ -577,7 +640,11 @@ impl<'a> ScopedAccount<'a> {
                     return Err("granular protocol capacity exhausted".into());
                 }
                 self.store.trace.protocol_serializations += 1;
-                let sides = self.publication_readiness(session, edit.as_ref())?;
+                let edit = match change.as_ref() {
+                    Some(PublicationChange::Receipt(edit)) => Some(edit),
+                    _ => None,
+                };
+                let sides = self.publication_readiness(session, edit)?;
                 let readiness =
                     self.store
                         .compute_readiness(session, self.project, Some(&sides))?;
@@ -595,15 +662,39 @@ impl<'a> ScopedAccount<'a> {
             if fault == Some("before_index_insert") {
                 return Err("crash_injected:before_index_insert".into());
             }
-            if let Some(edit) = edit {
-                let protected = edit.entry.key.clone();
-                edit.persist(&mut self.store, &mut self.head, next, fault)?;
-                if self.head.indexed_outcomes {
+            match change {
+                Some(PublicationChange::Receipt(edit)) => {
+                    let protected = edit.entry.key.clone();
+                    edit.persist(&mut self.store, &mut self.head, next, fault)?;
+                    if self.head.indexed_outcomes {
+                        settlement::retire_under_pressure(
+                            &mut self.store, &mut self.head, self.row, self.project, &self.key,
+                            next, &protected, 0, fault,
+                        )?;
+                    }
+                }
+                Some(PublicationChange::Admit(publication)) => {
+                    let identity = self.store.cipher.operation_key(&publication.alert_id).map_err(|_| corrupt())?;
                     settlement::retire_under_pressure(
                         &mut self.store, &mut self.head, self.row, self.project, &self.key,
-                        next, &protected, fault,
+                        next, &identity, 1, fault,
                     )?;
+                    let directory = self.store.directory(&self.head)?;
+                    if directory.slots.contains_key(&identity) || directory.order.len() >= ACTIVE {
+                        return Err(ELECTIVE_CAPACITY.into());
+                    }
+                    let mut assigned: Vec<_> = directory.order.iter().map(|key| (key.clone(), None)).collect();
+                    self.head.unresolved += usize::from(!publication.settled());
+                    self.head.retirable += usize::from(retirable(&publication));
+                    assigned.push((identity, Some(publication)));
+                    if !self.store.write_journal_by_key(&mut self.head, next, assigned, Some(directory))? {
+                        return Err(corrupt());
+                    }
+                    if fault == Some("after_index_insert") {
+                        return Err("crash_injected:after_index_insert".into());
+                    }
                 }
+                None => {}
             }
             let floors = if let Some((sealed, readiness, floors)) = update {
                 self.head.protocol = self.store.write_raw("protocol", ACCOUNT, next, sealed)?;
@@ -624,7 +715,14 @@ impl<'a> ScopedAccount<'a> {
             if fault == Some("lose_history_cas") {
                 return Err("revision_conflict".into());
             }
-            self.store.set_head(self.row, next, &floors, &self.head)
+            self.store.set_head(self.row, next, &floors, &self.head)?;
+            if let Some(budget) = self.head.admission_budget.filter(|_| admission) {
+                let (used, reserve) = resources(sql, &self.head)?;
+                if used.saturating_add(reserve) > budget {
+                    return Err(ELECTIVE_CAPACITY.into());
+                }
+            }
+            Ok(())
         })?;
         if let Some(session) = protocol {
             for hook in session.take_commit_hooks() {
@@ -1241,7 +1339,7 @@ impl ScopedAccount<'_> {
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        let trace = self.commit(protocol.as_ref(), Some(edit), fault)?;
+        let trace = self.commit(protocol.as_ref(), Some(PublicationChange::Receipt(edit)), fault)?;
         Ok(Some((result, trace)))
     }
 }

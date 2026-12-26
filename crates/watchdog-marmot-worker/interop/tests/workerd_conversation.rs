@@ -3964,6 +3964,15 @@ else:
         stop_child(&mut reconciliation_relay.child);
         std::mem::forget(relay_guard);
 
+        let admit = json!({"op":"send","operationId":"admitted-without-journal-hydration",
+            "groupIdHex":group, "text":"scoped admission with unrelated history unavailable"});
+        let admitted = post_to(project, admit.clone());
+        assert_eq!(admitted["messagePhase"], "accepted_pending");
+        let revision = post_to(project, json!({"op":"readiness"}))["storageCapacity"]["committedRevision"].clone();
+        let retry = post_to(project, admit);
+        assert_eq!(retry["message"], admitted["message"]);
+        assert_eq!(post_to(project, json!({"op":"readiness"}))["storageCapacity"]["committedRevision"], revision);
+
         // For this publication the authenticated outcome index has no push
         // evidence. Token discovery may still advance its receipt without
         // restoring the selected publication's missing message attempt page.
@@ -4140,9 +4149,11 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
         let mut rejected = settle("pressure-in-flight", &flight, "another-attempt");
         rejected["message"]["outcome"] = json!("rejected");
         assert_eq!(post(rejected)["phase"], "rejected");
-        // Fresh admission still uses the generic journal writer. It must not
-        // discard the settled row while the real relay response is in flight.
-        assert_eq!(prepare("pressure-concurrent-admission")["messagePhase"], "accepted_pending");
+        // This protocol preparation still uses the generic journal writer.
+        // It must keep the settled row while the relay response is in flight.
+        let update = post(json!({"op":"self_update","operationId":"pressure-concurrent-update",
+            "groupIdHex":group["groupIdHex"]}));
+        assert_eq!(update["messagePhase"], "accepted_pending");
         let retained = post(json!({"op":"inspect_operation","operationId":"pressure-in-flight"}));
         assert_eq!(retained["admission"], "admitted");
         assert_ne!(retained["evidence"], "retired");
@@ -4844,8 +4855,17 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
     }}))["active"], true);
     let initial = state();
     assert_eq!(initial["unresolvedJournal"]["used"], 1, "{initial}");
-    let chat = send(json!({"op":"send","operationId":"pressure-chat","text":"reserve test",
-        "groupIdHex":group["groupIdHex"]}));
+    let request = json!({"op":"send","operationId":"pressure-chat","text":"reserve test",
+        "groupIdHex":group["groupIdHex"]});
+    let chat = send(request.clone());
+    let before_fault = state()["committedRevision"].clone();
+    let interrupted = raw(&json!({"op":"send","operationId":"pressure-interrupted","text":"before head",
+        "groupIdHex":group["groupIdHex"], "publish":true, "fault":"before_head"}));
+    assert_eq!(interrupted.0, 400, "{interrupted:?}");
+    assert!(interrupted.1.contains("crash_injected:before_head"), "{interrupted:?}");
+    assert_eq!(state()["committedRevision"], before_fault);
+    assert_eq!(send(json!({"op":"inspect_operation","operationId":"pressure-interrupted"}))["admission"], "absent");
+    assert_eq!(relay_stats(&relay.http)["counts"].get("445"), None);
     let update = send(json!({"op":"self_update","operationId":"pressure-update","groupIdHex":group["groupIdHex"]}));
     let loaded = state();
     assert_eq!(loaded["unresolvedJournal"]["used"], 3, "{loaded}");
@@ -4853,6 +4873,8 @@ async fn outcome_format_preserves_multiple_settlements_under_admission_pressure(
     let new_debt = (loaded["settlementReserveBytes"].as_u64().unwrap()
         - initial["settlementReserveBytes"].as_u64().unwrap()) / 2;
     assert!(used < BUDGET && used + new_debt > BUDGET, "{loaded}");
+    assert_eq!(send(request)["message"], chat["message"]);
+    assert_eq!(state()["committedRevision"], loaded["committedRevision"]);
 
     let before = send(json!({"op":"status"}));
     publish_key_package(&worker_dir, &relay.url, &persist.0, &peer).await;

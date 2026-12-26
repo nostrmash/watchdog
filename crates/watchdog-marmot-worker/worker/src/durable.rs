@@ -798,6 +798,16 @@ async fn execute(
             }
         }
     }
+    if matches!(command.op.as_str(), "send" | "deliver") && command.sender_secret_hex.is_none() {
+        if let Some(row) = &loaded {
+            if let Some(scope) = granular::ScopedAccount::open(sql, storage_key, project, row)
+                .map_err(GateFailure::at(Stage::OpenAccount))? {
+                if scope.supports_scoped_delivery() {
+                    return scope.deliver(&command, allow_loopback).await;
+                }
+            }
+        }
+    }
     let session = open_session(sql, &loaded, storage_key, project, allow_loopback, &command)
         .map_err(GateFailure::at(Stage::OpenAccount))?;
     verify_configured_identity(&session, &command)
@@ -878,12 +888,17 @@ async fn execute(
             follow_push: false,
         });
     }
+    publication_gate(&session, &command, body, allow_loopback)
+}
+
+fn publication_gate(
+    session: &Session, command: &Command, mut body: Value, allow_loopback: bool,
+) -> std::result::Result<Gate, GateFailure> {
     let publish = publish_job(
         || session.binding().map_err(|error| error.to_string()).map(|binding| binding.relays),
-        &command, &body, allow_loopback,
+        command, &body, allow_loopback,
     ).map_err(GateFailure::at(Stage::PublishMessage))?;
     let follow_push = matches!(command.op.as_str(), "deliver" | "reconcile" | "migrate_test") && body["retired"] != true && body["operationId"].is_string();
-    let mut body = body;
     if matches!(command.op.as_str(), "deliver" | "reconcile" | "migrate_test") {
         if let Some(map) = body.as_object_mut() {
             map.remove("message");

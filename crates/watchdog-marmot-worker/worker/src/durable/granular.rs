@@ -1010,7 +1010,27 @@ impl Store<'_> {
         mut changes: marmot_worker_runtime::PublicationChanges,
         previous: Option<Directory>,
     ) -> Result<bool> {
-        if changes.order.len() > ACTIVE {
+        let mut assigned = Vec::with_capacity(changes.order.len());
+        for operation in changes.order {
+            let key = self.cipher.operation_key(&operation).map_err(|_| corrupt())?;
+            assigned.push((key, changes.edited.remove(&operation)));
+        }
+        if !changes.edited.is_empty() {
+            return Err(corrupt());
+        }
+        head.retirable = changes.retirable;
+        head.unresolved = changes.unresolved;
+        self.write_journal_by_key(head, revision, assigned, previous)
+    }
+
+    fn write_journal_by_key(
+        &mut self,
+        head: &mut Head,
+        revision: u64,
+        assigned: Vec<(String, Option<PreparedPublication>)>,
+        previous: Option<Directory>,
+    ) -> Result<bool> {
+        if assigned.len() > ACTIVE {
             return Err("publication journal exceeded its bound".into());
         }
         let mut pages = Vec::with_capacity(PAGES);
@@ -1018,19 +1038,10 @@ impl Store<'_> {
             pages.push(self.page(head, index)?);
         }
         let before = pages.clone();
-        let mut directory = Directory::default();
-        let mut assigned = Vec::with_capacity(changes.order.len());
-        for operation in changes.order {
-            let key = self
-                .cipher
-                .operation_key(&operation)
-                .map_err(|_| corrupt())?;
-            directory.order.push(key.clone());
-            assigned.push((key, changes.edited.remove(&operation)));
-        }
-        if !changes.edited.is_empty() {
-            return Err(corrupt());
-        }
+        let mut directory = Directory {
+            order: assigned.iter().map(|(key, _)| key.clone()).collect(),
+            slots: BTreeMap::new(),
+        };
         let mut occupied = [false; ACTIVE];
         if let Some(previous) = &previous {
             for (key, slot) in &previous.slots {
@@ -1075,8 +1086,6 @@ impl Store<'_> {
             return Err(KEY_PACKAGE_SLOT_CAPACITY.into());
         }
         head.active = assigned.len();
-        head.retirable = changes.retirable;
-        head.unresolved = changes.unresolved;
         for (key, publication) in assigned {
             let existing_slot = directory.slots.get(&key).copied().map(usize::from);
             let Some(publication) = publication else {
