@@ -286,8 +286,24 @@ impl<'a> ScopedAccount<'a> {
         }))
     }
 
-    pub(in crate::durable) fn supports_scoped_publications(&self) -> bool {
-        self.head.indexed_outcomes
+    pub(in crate::durable) fn supports_scoped_publications(&mut self, command: &Command) -> Result<bool> {
+        if !self.head.indexed_outcomes {
+            return Ok(false);
+        }
+        // Scheduled maintenance still owns expiry of overdue push evidence.
+        // Keep the existing behavior for aged debt until scoped expiry can
+        // preserve the same terminal outcomes and ordered archive.
+        if command.op == "maintain" && self.head.unresolved != 0 {
+            let now = marmot_worker_runtime::clock::unix_ms();
+            for index in 0..PAGES {
+                let page = self.store.page(&self.head, index)?;
+                if page.iter().flatten().any(|entry| entry.unresolved_since
+                    .is_some_and(|started| now.saturating_sub(started) >= MAX_PUSH_AGE_MS)) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// The canonical chat and KeyPackage commands check existing identities

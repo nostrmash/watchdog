@@ -1917,6 +1917,8 @@ fn post_raw(port: u16, sender: &str, body: &[u8], authorized: bool) -> (u16, Str
     if sender == "phase2b-attempts" {
         if let Ok(url) = std::env::var("MARMOT_ISOLATED_QUALIFICATION_URL") {
             assert!(url.starts_with("https://marmot-qualification-") && url.ends_with(".workers.dev"));
+            static HOSTED_REQUESTS: AtomicU64 = AtomicU64::new(0);
+            assert!(HOSTED_REQUESTS.fetch_add(1, Ordering::SeqCst) < 1_500, "hosted qualification request budget");
             use std::io::Write as _;
             let token = std::env::var("MARMOT_ISOLATED_QUALIFICATION_TOKEN").unwrap();
             assert!(token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()));
@@ -3616,6 +3618,27 @@ async fn long_lived_attempts_settle_without_a_single_receipt_blob() {
     std::mem::forget(guard);
 }
 
+async fn fill_scoped_protocol(
+    peer: &OfficialRecipient, group: &cgka_traits::GroupId, project: &str,
+    incoming: &mut u32, reading: &str, target: u64, message_limit: u32,
+) -> Value {
+    loop {
+        for _ in 0..4 {
+            *incoming += 1;
+            assert!(*incoming <= message_limit, "protocol fixture did not reach {target} sealed bytes");
+            let text = (0..24u32).map(|part| {
+                hex::encode(sha2::Sha256::digest([incoming.to_le_bytes(), part.to_le_bytes()].concat()))
+            }).collect::<String>();
+            let message = peer.send_chat(group, &text).await.unwrap();
+            assert_eq!(post_to(project, json!({"op":"ingest","message":message}))["chats"][0], text);
+        }
+        let capacity = post_to(project, json!({"op":"readiness"}))["storageCapacity"].clone();
+        if capacity[reading]["used"].as_u64().unwrap() >= target {
+            return capacity;
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "qualifies indexed attempt and push outcome persistence in isolated workerd"]
 async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
@@ -3634,32 +3657,33 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
     let package = peer.fresh_key_package().await.unwrap();
     assert_eq!(post_to(project, json!({"op":"onboard","generateTestIdentity":true,
         "operationId":"indexed-onboard","recipient":peer.public_key_hex(),"relays":[relay]}))["ok"], true);
+    let near_envelope = std::env::var_os("MARMOT_INTEROP_INDEXED_NEAR_ENVELOPE").is_some();
     let welcome = post_to(project, json!({"op":"create_group","operationId":"indexed-welcome","relays":[relay],
         "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"83".repeat(32)}]}));
     let group = welcome["groupIdHex"].as_str().unwrap();
     let group_id = group_from_hex(group);
     assert_eq!(peer.join_welcome(serde_json::from_value(welcome["welcomes"][0].clone()).unwrap()).await.unwrap(), group_id);
-    if std::env::var_os("MARMOT_INTEROP_INDEXED_PROTOCOL_LOAD").is_some() {
-        let mut size = 0;
-        let mut count = 0u32;
-        while size < 1_420_000 && count < 560 {
-            for _ in 0..4 {
-                count += 1;
-                let text = (0..24u32).map(|part| {
-                    hex::encode(sha2::Sha256::digest([count.to_le_bytes(), part.to_le_bytes()].concat()))
-                }).collect::<String>();
-                let message = peer.send_chat(&group_id, &text).await.unwrap();
-                assert_eq!(post_to(project, json!({"op":"ingest","message":message}))["chats"][0], text);
-            }
-            let capacity = post_to(project, json!({"op":"readiness"}))["storageCapacity"].clone();
-            size = capacity["sealedSnapshotBytes"]["used"].as_u64().unwrap();
-            if size >= 1_420_000 {
-                println!("phase2b-indexed-protocol {}", json!({
-                    "sealedBytes":size,"plainBytes":capacity["plainSnapshotBytes"]["used"],"incomingMessages":count
-                }));
-            }
-        }
-        assert!(size >= 1_420_000, "only reached {size} bytes");
+    if near_envelope {
+        use marmot_worker_runtime::Session;
+        let account_package = post_to(project, json!({"op":"key_package"}));
+        let identity = account_package["pubkey"].as_str().unwrap();
+        let package = Session::key_package_from_relay_event(&account_package["event"], identity).unwrap();
+        let inviter = Session::generate().unwrap();
+        inviter.configure("hosted-envelope-peer", identity, &[relay.to_owned()], false).unwrap();
+        let (_, mut welcomes) = inviter.create_group(
+            "capacity-second-group", "second synthetic group", vec![package], vec![relay.to_owned()],
+        ).await.unwrap();
+        let joined = post_to(project, json!({"op":"join_welcome","welcome":welcomes.remove(0)}));
+        assert_eq!(joined["joined"], true);
+    }
+    let mut incoming = 0u32;
+    if near_envelope || std::env::var_os("MARMOT_INTEROP_INDEXED_PROTOCOL_LOAD").is_some() {
+        let target = if near_envelope { 1_465_000 } else { 1_420_000 };
+        let capacity = fill_scoped_protocol(&peer, &group_id, project, &mut incoming, "sealedSnapshotBytes", target, 560).await;
+        println!("phase2b-indexed-protocol {}", json!({
+            "sealedBytes":capacity["sealedSnapshotBytes"]["used"],
+            "plainBytes":capacity["plainSnapshotBytes"]["used"],"incomingMessages":incoming
+        }));
     }
     let prepare = |id| post_to(project,json!({"op":"send","operationId":id,"groupIdHex":group,"text":id}));
     let primary = prepare("indexed-primary");
@@ -3677,6 +3701,23 @@ async fn indexed_chat_attempts_append_and_settle_without_a_history_scan() {
     assert_eq!(post_to(project,json!({"op":"phase2a_history","text":"promote","message":{
         "indexedAttempts":true,"indexedOutcomes":true,"segmentedAttempts":true}}))["active"], true);
     assert_eq!(post_to(project,json!({"op":"readiness"}))["storageFormat"], "granular_publications_v5_outcomes");
+    if near_envelope {
+        let capacity = fill_scoped_protocol(&peer, &group_id, project, &mut incoming,
+            "granularProtocolSealedBytes", 1_790_000, 780).await;
+        let reopened = post_to(project, json!({"op":"status"}));
+        assert_eq!(reopened["groups"], 2);
+        let decoded = reopened["decodedProtocolBytes"].as_u64().unwrap();
+        assert!(decoded > 4_070_000, "{decoded}");
+        let maintenance = post_to(project, json!({"op":"maintain"}));
+        assert_eq!(maintenance["operationId"], "key-package");
+        assert!(maintenance["event"]["id"].is_string());
+        println!("phase2b-indexed-near-envelope {}", json!({
+            "sealedBytes":capacity["granularProtocolSealedBytes"]["used"],
+            "applicationLimitBytes":capacity["granularProtocolSealedBytes"]["limit"],
+            "decodedProtocolBytes":decoded,"sqliteDatabaseBytes":capacity["sqliteDatabaseBytes"],
+            "groups":reopened["groups"], "incomingMessages":incoming,
+        }));
+    }
     async fn confirm_update(
         project: &str, group: &str, group_id: &cgka_traits::GroupId, relay: &str,
         peer: &OfficialRecipient, operation: &str, inject_failure: bool,
@@ -4165,9 +4206,21 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
         let received = publish.join().unwrap();
         assert_eq!(received.0, 200, "{received:?}");
         assert_eq!(serde_json::from_str::<Value>(&received.1).unwrap()["messagePhase"], "relay_accepted");
+        let commit = settle("pressure-concurrent-update", &update, "settle-after-race");
+        assert_eq!(post(commit)["phase"], "relay_accepted");
         stop_child(&mut delayed.child);
         std::mem::forget(delayed_guard);
     }
+    let capacity = || post(json!({"op":"readiness"}))["storageCapacity"].clone();
+    for index in 0..64 {
+        if capacity()["activeJournal"]["used"] == 127 {
+            break;
+        }
+        let admitted = prepare(&format!("pressure-hard-slot-{index}"));
+        assert_eq!(admitted["messagePhase"], "accepted_pending");
+    }
+    assert_eq!(capacity()["activeJournal"]["used"], 127);
+
     // Eight terminal push receipts must retain their canonical terminal maps.
     // They fill one bounded scan batch before the next message-only victim.
     for (operation, trigger) in &blocked {
@@ -4180,26 +4233,49 @@ async fn journal_pressure_transfers_attempt_archive_without_hydrating_it() {
     settle_old["message"]["outcome"] = json!("rejected");
     let first = post(settle_old);
     assert_eq!(first["phase"], "rejected");
-    let previous = post(json!({"op":"status"}))["revision"].clone();
-    let mut pressure = settle("pressure-selected", &selected, "selected-attempt");
-    pressure["fault"] = json!("before_head");
-    let (status, error) = post_raw(standalone_port(), project, &serde_json::to_vec(&pressure).unwrap(), true);
-    assert_eq!(status, 400, "{error}");
-    assert!(error.contains("crash_injected:before_head"), "{error}");
-    assert_eq!(post(json!({"op":"status"}))["revision"], previous);
-    assert_eq!(post(json!({"op":"publication","operationId":"pressure-old"}))["message"], retiring["message"]);
-
-    pressure.as_object_mut().unwrap().remove("fault");
-    let limited = post(pressure);
-    assert_eq!(limited["phase"], "relay_accepted");
-    assert_eq!(limited["trace"]["writesByFamily"].get("retired_receipt"), None, "{limited}");
-    assert_eq!(limited["trace"]["readsByFamily"]["prepared"], 9, "{limited}");
-    assert_eq!(limited["trace"]["unrelatedAttemptReads"], 0, "{limited}");
-    stop_child(&mut server);
-    server = start_phase2a(&worker, &persist.0, false);
-    guard.0 = server.id();
-    let outcome = post(settle("pressure-filler-0", &next_settlement, "next-settlement"));
-    assert_eq!(outcome["phase"], "relay_accepted");
+    let previous = capacity()["committedRevision"].clone();
+    let denied = json!({"op":"send","operationId":"pressure-denied-admission",
+        "groupIdHex":group["groupIdHex"],"text":"no admission before the reserved slot is available"});
+    for _ in 0..2 {
+        let (status, error) = post_raw(standalone_port(), project, &serde_json::to_vec(&denied).unwrap(), true);
+        assert_eq!(status, 400, "{error}");
+        assert!(error.contains("KeyPackage slot reserved"), "{error}");
+        assert_eq!(capacity()["committedRevision"], previous);
+    }
+    let raw = |command: &Value| post_raw(standalone_port(), project, &serde_json::to_vec(command).unwrap(), true);
+    let sweep = json!({"op":"settle_due"});
+    let interrupted = raw(&json!({"op":"phase2a_settle_due","fault":"before_head",
+        "message":{"nowMs":retiring["startedAtMs"]}}));
+    assert_eq!(interrupted.0, 400, "{interrupted:?}");
+    assert!(interrupted.1.contains("crash_injected:before_head"), "{interrupted:?}");
+    assert_eq!(capacity()["committedRevision"], previous);
+    let mut resumed = false;
+    let mut outcome = Value::Null;
+    for _ in 0..4 {
+        let step = post(sweep.clone());
+        assert_eq!(step["settled"], 0, "{step}");
+        assert_eq!(step["trace"]["unrelatedAttemptReads"], 0, "{step}");
+        assert!(step["trace"]["readsByFamily"]["prepared"].as_u64().unwrap_or(0) <= 8, "{step}");
+        if resumed && step["pressureRetired"].as_u64().unwrap() != 0
+            && post(json!({"op":"inspect_operation","operationId":"pressure-old"}))["evidence"] == "retired"
+        {
+            outcome = step;
+            break;
+        }
+        if !resumed && step["morePressure"] == true {
+            assert_eq!(step["pressureRetired"], 0, "{step}");
+            stop_child(&mut server);
+            server = start_phase2a(&worker, &persist.0, false);
+            guard.0 = server.id();
+            resumed = true;
+        }
+    }
+    assert!(resumed && outcome.is_object(), "bounded scheduler pressure did not resume");
+    assert!(capacity()["activeJournal"]["used"].as_u64().unwrap() < 127);
+    let admitted = post(denied);
+    assert_eq!(admitted["messagePhase"], "accepted_pending");
+    assert!(capacity()["activeJournal"]["used"].as_u64().unwrap() <= 127);
+    assert_eq!(post(settle("pressure-filler-0", &next_settlement, "next-settlement"))["phase"], "relay_accepted");
     assert_eq!(outcome["trace"]["unrelatedAttemptReads"], 0, "{outcome}");
     assert_eq!(outcome["trace"]["readsByFamily"].get("attempt_page"), None, "{outcome}");
     assert_eq!(outcome["trace"]["writesByFamily"]["retired_receipt"], 1, "{outcome}");

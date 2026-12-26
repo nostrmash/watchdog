@@ -802,9 +802,9 @@ async fn execute(
         && command.sender_secret_hex.is_none()
     {
         if let Some(row) = &loaded {
-            if let Some(scope) = granular::ScopedAccount::open(sql, storage_key, project, row)
+            if let Some(mut scope) = granular::ScopedAccount::open(sql, storage_key, project, row)
                 .map_err(GateFailure::at(Stage::OpenAccount))? {
-                if scope.supports_scoped_publications() {
+                if scope.supports_scoped_publications(&command).map_err(GateFailure::at(Stage::OpenAccount))? {
                     return scope.prepare_publication(&command, allow_loopback).await;
                 }
             }
@@ -2822,6 +2822,7 @@ fn status(sql: &AccountSql, storage_key: [u8; 32], project: &str) -> std::result
         "historicalOperations": historical,
         "historicalCapacityRemaining": (adaptive.is_none()).then_some(remaining),
         "authenticatedHistory": adaptive,
+        "decodedProtocolBytes": granular::is_granular(&row).then(|| session.committed_plain_bytes()).flatten(),
         "databaseBytes": sql.database_bytes()?
     }))
 }

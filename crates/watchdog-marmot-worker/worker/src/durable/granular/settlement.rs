@@ -332,7 +332,13 @@ pub(in crate::durable) fn settle_due(
     }
 
     let count = selected.len();
-    if count != 0 || cursor != head.settlement_slot {
+    let settlement_changed = count != 0 || cursor != head.settlement_slot;
+    // A denied admission cannot publish a cursor or advance the authority.
+    // The existing per-project scheduler can continue a pressure scan
+    // independently when this invocation did not settle aged debt.
+    let pressure_due = count == 0 && head.active > TARGET && head.retirable > 0;
+    let mut pressure_retired = 0;
+    if settlement_changed || pressure_due {
         head.settlement_slot = cursor;
         let next = next_revision(row)?;
         head.writer = writer_id()?;
@@ -365,10 +371,25 @@ pub(in crate::durable) fn settle_due(
             if count != 0 {
                 head.directory = store.write("directory", ACCOUNT, next, &directory, DIRECTORY_LIMIT)?;
             }
-            store.set_head(row, next, &row.floors, &head)
+            let pressure_before = head.pressure_slot;
+            if pressure_due {
+                let active = head.active;
+                retire_under_pressure(
+                    &mut store, &mut head, row, project, &key, next, "", 0, fault,
+                )?;
+                pressure_retired = active.checked_sub(head.active).ok_or_else(corrupt)?;
+            }
+            if settlement_changed || pressure_retired != 0 || pressure_before != head.pressure_slot {
+                if fault == Some("before_head") {
+                    return Err("crash_injected:before_head".into());
+                }
+                store.set_head(row, next, &row.floors, &head)?;
+            }
+            Ok(())
         })?;
     }
-    Ok(json!({"ok":true,"settled":count,"moreDue":cursor.is_some(),"trace":store.trace}))
+    Ok(json!({"ok":true,"settled":count,"moreDue":cursor.is_some(),
+        "pressureRetired":pressure_retired,"morePressure":head.pressure_slot.is_some(),"trace":store.trace}))
 }
 
 pub(in crate::durable) fn settled_preparation(
