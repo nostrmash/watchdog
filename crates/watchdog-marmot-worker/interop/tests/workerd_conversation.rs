@@ -4279,10 +4279,12 @@ async fn granular_admission_leaves_a_live_slot_for_key_package_maintenance() {
     }}))["active"], true);
     let capacity = || post(json!({"op":"readiness"}))["storageCapacity"].clone();
     let active = capacity()["activeJournal"]["used"].as_u64().unwrap();
+    let mut newest_start = 0;
     for index in active..127 {
         let prepared = post(json!({"op":"send","operationId":format!("slot-{index}"),
             "groupIdHex":group["groupIdHex"],"text":"unresolved slot fixture"}));
         assert_eq!(prepared["messagePhase"], "accepted_pending");
+        newest_start = newest_start.max(prepared["startedAtMs"].as_u64().unwrap());
     }
     let before = capacity();
     assert_eq!(before["activeJournal"]["used"], 127);
@@ -4301,6 +4303,44 @@ async fn granular_admission_leaves_a_live_slot_for_key_package_maintenance() {
     assert_eq!(post(json!({"op":"readiness"}))["keyPackagePublished"], true);
     assert_eq!(capacity()["activeJournal"]["used"], 128);
     assert_eq!(query_relay(&worker, &relay.url, &json!({"kinds":[30443]})), [maintained["event"].clone()]);
+
+    let now = newest_start + 900_001;
+    let sweep = || post(json!({"op":"phase2a_settle_due","message":{"nowMs":now}}));
+    let due = 127 - active;
+    let first = sweep();
+    assert_eq!(first["settled"], 2, "{first}");
+    assert_eq!(first["moreDue"], true, "{first}");
+    let previous = capacity();
+    stop_child(&mut server);
+    server = start_phase2a(&worker, &persist.0, false);
+    let mut guard = guard;
+    guard.0 = server.id();
+    assert_eq!(capacity()["committedRevision"], previous["committedRevision"]);
+    let mut retired = 2;
+    for iteration in 0..(due + 1) {
+        if iteration < 4 {
+            let fresh = post(json!({"op":"send","operationId":format!("fresh-slot-{iteration}"),
+                "groupIdHex":group["groupIdHex"],"text":"fresh publication during bounded settlement"}));
+            assert_eq!(fresh["messagePhase"], "accepted_pending");
+            assert!(fresh["startedAtMs"].as_u64().unwrap() > newest_start);
+        }
+        let progressed = sweep();
+        let count = progressed["settled"].as_u64().unwrap();
+        assert!(count <= 2, "{progressed}");
+        retired += count;
+        assert!(retired <= due, "{progressed}");
+        if progressed["moreDue"] == false {
+            break;
+        }
+    }
+    assert_eq!(retired, due);
+    assert_eq!(capacity()["activeJournal"]["used"], active + 5);
+    assert_eq!(post(json!({"op":"inspect_operation","operationId":format!("slot-{active}")}))["evidence"], "retired");
+    assert_eq!(post(json!({"op":"inspect_operation","operationId":"slot-126"}))["evidence"], "retired");
+    assert_ne!(post(json!({"op":"inspect_operation","operationId":"fresh-slot-0"}))["evidence"], "retired");
+    assert_eq!(post(json!({"op":"readiness"}))["keyPackagePublished"], true);
+    assert_eq!(sweep()["settled"], 0);
+    assert_eq!(relay_stats(&relay.http)["counts"].get("445"), None);
     stop_child(&mut server);
     stop_child(&mut relay.child);
     std::mem::forget(guard);
