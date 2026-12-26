@@ -1,6 +1,6 @@
 # Legacy Marmot KeyPackage repair
 
-The retired canonical operation still owns its historical identity. Scheduled maintenance authenticates that fact and verifies absence of `key-package:recovery` before generating a new KeyPackage under the existing account identity. It retains the private bundle of the original KeyPackage, existing groups and the authenticated tombstone. The repair commits through the ordinary legacy transaction before sending to a relay.
+The retired canonical operation still owns its historical identity. Scheduled maintenance authenticates that fact and verifies absence of `key-package:recovery` before generating a new KeyPackage under the existing account identity. It retains the private bundle of the original KeyPackage, existing groups and the authenticated tombstone. The repair commits through the ordinary legacy transaction before sending to a relay. The shared journal insertion boundary rejects newly created non-KeyPackage publications at either reserved identity, including generated Welcomes.
 
 After a recovery publication is accepted, subsequent maintenance republishes the same signed event. Each attempt settles independently, with earlier acceptance preserved. Journal trim protects the canonical or recovery publication. The 1,500,000-byte legacy snapshot limit and the 128-entry journal ceiling still apply. Repair can fail safely if the account has exhausted those limits and no safely retireable slot is available.
 

@@ -58,6 +58,9 @@ pub use state::{
     RosterTransition, ServerRelays, StoredWake, SyncCursor,
 };
 
+pub const KEY_PACKAGE_OPERATION: &str = "key-package";
+pub const KEY_PACKAGE_RECOVERY: &str = "key-package:recovery";
+
 const KEY_PACKAGE_LABEL: &[u8] = b"KeyPackage";
 
 struct Frame {
@@ -322,6 +325,14 @@ impl MemoryMdkStorage {
                 .journal
                 .iter()
                 .any(|row| row.alert_id == publication.alert_id);
+            if !in_journal
+                && matches!(publication.alert_id.as_str(), KEY_PACKAGE_OPERATION | KEY_PACKAGE_RECOVERY)
+                && publication.operation_kind != "key_package"
+            {
+                return Err(StorageError::Backend(
+                    "operation id is reserved for KeyPackage maintenance".into(),
+                ));
+            }
             let consulted = state
                 .history_consulted
                 .iter()

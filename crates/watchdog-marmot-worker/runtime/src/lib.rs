@@ -13,6 +13,7 @@ pub mod publication;
 pub mod push;
 
 pub use mdk_do_storage::{
+    KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY,
     CapacityReading, HistoryManifest, MAX_DOCUMENT_BYTES, PreparedPublication, RecordCipher, RecordScope, SealBinding, split_sealed, verify_split_protocol,
     verify_tombstone, stamp_tombstone, ConversationMigration, OperationTombstone, ServerRelays, StoredWake,
 };
@@ -1779,9 +1780,6 @@ pub enum AttemptStart {
     Conflict,
 }
 
-pub const KEY_PACKAGE_OPERATION: &str = "key-package";
-pub const KEY_PACKAGE_RECOVERY: &str = "key-package:recovery";
-
 pub fn apply_network_attempt(
     existing: &mut PreparedPublication,
     role: &str,
@@ -2559,6 +2557,11 @@ mod tests {
     #[tokio::test]
     async fn canonical_key_package_survives_pressure_and_reuses_the_signed_event() {
         let session = Session::generate().unwrap();
+        for identity in [KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY] {
+            let error = session.storage.put_publication(stored_chat(identity, "fixture")).unwrap_err();
+            assert!(error.to_string().contains("reserved for KeyPackage"));
+            assert!(session.storage.publication(identity).unwrap().is_none());
+        }
         let event = session.ensure_key_package_event().await.unwrap();
         let id = event["id"].as_str().unwrap();
         session.note_message_outcome(KEY_PACKAGE_OPERATION, "relay_accepted", id, "first", "initial", "").await.unwrap();
