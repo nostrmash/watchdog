@@ -60,10 +60,100 @@ pub struct RetainedImageRecord {
     image: SavedImage,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RetainedImageMember {
+    pub entry: RetainedImageEntry,
+    pub pointer: crate::RecordCommitment,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct RetainedImageDirectory {
     pub group: GroupId,
-    pub entries: Vec<RetainedImageEntry>,
+    pub entries: Vec<RetainedImageMember>,
+}
+
+pub struct VerifiedRetainedImageDirectory(RetainedImageDirectory);
+pub struct VerifiedRetainedImageRecord {
+    member: RetainedImageMember,
+    record: RetainedImageRecord,
+}
+
+impl RetainedImageDirectory {
+    // At most the existing per-group snapshot and checkpoint inventories,
+    // with an explicit byte cap for the encrypted directory record.
+    const MAX_BYTES: usize = 32 * 1024;
+
+    fn scope<'a>(generation: u64, revision: u64, identity: &'a str) -> crate::RecordScope<'a> {
+        crate::RecordScope {
+            generation,
+            revision,
+            identity,
+            family: "protocol_retained_directory_v1",
+        }
+    }
+
+    pub fn seal(
+        &self,
+        cipher: &crate::RecordCipher,
+        generation: u64,
+        revision: u64,
+    ) -> Result<Vec<u8>, PersistError> {
+        self.validate()?;
+        let identity = hex::encode(self.group.as_slice());
+        cipher.seal(
+            Self::scope(generation, revision, &identity),
+            self,
+            Self::MAX_BYTES,
+        )
+    }
+
+    /// The caller obtains this group pointer from the current authenticated
+    /// DO authority. A SQL row alone is insufficient to attest completeness.
+    pub fn open(
+        cipher: &crate::RecordCipher,
+        generation: u64,
+        group: &GroupId,
+        expected: &crate::RecordCommitment,
+        bytes: &[u8],
+    ) -> Result<VerifiedRetainedImageDirectory, PersistError> {
+        if bytes.len() > Self::MAX_BYTES + 30 || !expected.matches(expected.revision, bytes) {
+            return Err(PersistError::Corrupt);
+        }
+        let identity = hex::encode(group.as_slice());
+        let directory: Self = cipher.open(
+            Self::scope(generation, expected.revision, &identity),
+            bytes,
+            Self::MAX_BYTES,
+        )?;
+        if directory.group != *group
+            || directory
+                .entries
+                .iter()
+                .any(|entry| entry.pointer.revision > expected.revision)
+        {
+            return Err(PersistError::Corrupt);
+        }
+        directory.validate()?;
+        Ok(VerifiedRetainedImageDirectory(directory))
+    }
+
+    fn validate(&self) -> Result<(), PersistError> {
+        let mut count = [0; 2];
+        let mut seen = HashSet::new();
+        for RetainedImageMember { entry, .. } in &self.entries {
+            let is_checkpoint = entry.id.kind == RetainedImageKind::Checkpoint;
+            let count = &mut count[usize::from(is_checkpoint)];
+            *count += 1;
+            if *count > MAX_SNAPSHOTS_PER_GROUP
+                || entry.id.group != self.group
+                || entry.checkpoint_epoch.is_some() != is_checkpoint
+                || !seen.insert(&entry.id)
+            {
+                return Err(PersistError::Corrupt);
+            }
+        }
+        Ok(())
+    }
 }
 
 pub enum RetainedImageEdit {
@@ -145,20 +235,26 @@ impl RetainedImageRecord {
     pub fn open(
         cipher: &crate::RecordCipher,
         generation: u64,
-        revision: u64,
-        expected: &RetainedImageEntry,
+        expected: &RetainedImageMember,
         bytes: &[u8],
-    ) -> Result<Self, PersistError> {
-        let identity = expected.id.identity()?;
+    ) -> Result<VerifiedRetainedImageRecord, PersistError> {
+        let point = &expected.pointer;
+        if bytes.len() > crate::MAX_DOCUMENT_BYTES + 30 || !point.matches(point.revision, bytes) {
+            return Err(PersistError::Corrupt);
+        }
+        let identity = expected.entry.id.identity()?;
         let record: Self = cipher.open_compressed(
-            image_scope(generation, revision, &identity),
+            image_scope(generation, point.revision, &identity),
             bytes,
             crate::MAX_DOCUMENT_BYTES,
         )?;
-        if record.entry != *expected {
+        if record.entry != expected.entry {
             return Err(PersistError::Corrupt);
         }
-        Ok(record)
+        Ok(VerifiedRetainedImageRecord {
+            member: expected.clone(),
+            record,
+        })
     }
 
     fn new(id: RetainedImageId, image: &GroupImage) -> Result<Self, PersistError> {
@@ -263,8 +359,8 @@ impl MemoryMdkStorage {
     /// bodies must be read from the same authority revision by the host.
     pub fn from_retained_image_base(
         base: RetainedImageBase,
-        directories: Vec<RetainedImageDirectory>,
-        records: Vec<RetainedImageRecord>,
+        directories: Vec<VerifiedRetainedImageDirectory>,
+        records: Vec<VerifiedRetainedImageRecord>,
         journal: Vec<crate::PreparedPublication>,
     ) -> Result<Self, PersistError> {
         let mut document = base.protocol_without_retained_images;
@@ -279,37 +375,31 @@ impl MemoryMdkStorage {
         {
             let mut bag = storage.lock().map_err(|_| PersistError::Busy)?;
             let mut overlay = Overlay::default();
-            for RetainedImageDirectory { group, entries } in directories {
-                if entries.len() > MAX_SNAPSHOTS_PER_GROUP * 2
-                    || !overlay.scopes.insert(group.clone())
-                {
+            let mut committed_images = HashMap::new();
+            for VerifiedRetainedImageDirectory(RetainedImageDirectory { group, entries }) in
+                directories
+            {
+                if !overlay.scopes.insert(group) {
                     return Err(PersistError::Corrupt);
                 }
-                let mut count = [0; 2];
-                for entry in entries {
-                    let is_checkpoint = entry.id.kind == RetainedImageKind::Checkpoint;
-                    let count = &mut count[usize::from(is_checkpoint)];
-                    *count += 1;
-                    if *count > MAX_SNAPSHOTS_PER_GROUP
-                        || entry.id.group != group
-                        || entry.checkpoint_epoch.is_some() != is_checkpoint
-                        || slots_mut(&mut bag.state, entry.id.kind)
-                            .insert(
-                                entry.id.key(),
-                                ImageSlot {
-                                    checkpoint_epoch: entry.checkpoint_epoch,
-                                    image: None,
-                                },
-                            )
-                            .is_some()
-                    {
-                        return Err(PersistError::Corrupt);
-                    }
+                for member in entries {
+                    let entry = &member.entry;
+                    slots_mut(&mut bag.state, entry.id.kind).insert(
+                        entry.id.key(),
+                        ImageSlot {
+                            checkpoint_epoch: entry.checkpoint_epoch,
+                            image: None,
+                        },
+                    );
+                    committed_images.insert(entry.id.clone(), member);
                 }
             }
-            for record in records {
+            for VerifiedRetainedImageRecord { member, record } in records {
                 let epoch = record.entry.checkpoint_epoch;
                 let (id, image) = record.decode()?;
+                if committed_images.remove(&id).as_ref() != Some(&member) {
+                    return Err(PersistError::Corrupt);
+                }
                 let slot = slots_mut(&mut bag.state, id.kind)
                     .get_mut(&id.key())
                     .ok_or(PersistError::Corrupt)?;

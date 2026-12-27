@@ -1,7 +1,7 @@
 //! Phase 2A. `marmot_account` remains the only write authority.
 use super::*;
 use marmot_worker_runtime::{
-    split_sealed, verify_split_protocol, PreparedPublication, RecordCipher, RecordScope,
+    split_sealed, verify_split_protocol, PreparedPublication, RecordCipher, RecordCommitment, RecordScope,
     SealBinding,
 };
 use serde::{de::DeserializeOwned, Serialize};
@@ -87,12 +87,7 @@ const RECEIPT_FIELDS: &[&str] = &[
 
 type Result<T> = std::result::Result<T, String>;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Pointer {
-    revision: u64,
-    digest: String,
-    sealed_bytes: usize,
-}
+type Pointer = RecordCommitment;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Head {
@@ -448,10 +443,7 @@ impl<'a> Store<'a> {
         limit: usize,
     ) -> Result<Vec<u8>> {
         let (revision, bytes) = self.raw(family, name, limit)?.ok_or_else(corrupt)?;
-        if point.revision != revision
-            || point.digest != digest(&bytes)
-            || point.sealed_bytes != bytes.len()
-        {
+        if !point.matches(revision, &bytes) {
             return Err(corrupt());
         }
         Ok(bytes)
@@ -477,11 +469,7 @@ impl<'a> Store<'a> {
         revision: u64,
         bytes: Vec<u8>,
     ) -> Result<Pointer> {
-        let point = Pointer {
-            revision,
-            digest: digest(&bytes),
-            sealed_bytes: bytes.len(),
-        };
+        let point = Pointer::from_sealed(revision, &bytes);
         self.trace.payload_written += bytes.len();
         self.trace.records_written += 1;
         *self.trace.writes_by_family.entry(family.into()).or_default() += 1;

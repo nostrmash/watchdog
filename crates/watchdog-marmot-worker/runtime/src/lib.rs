@@ -10,7 +10,8 @@ use roster::Admission;
 pub use roster::{test_id as roster_test_id, welcome_id as roster_welcome_id};
 pub use mdk_do_storage::{
     RetainedImageBase, RetainedImageCommit, RetainedImageDirectory, RetainedImageEdit,
-    RetainedImageEntry, RetainedImageId, RetainedImageKind, RetainedImageRecord,
+    RetainedImageEntry, RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
+    VerifiedRetainedImageDirectory, VerifiedRetainedImageRecord,
 };
 pub use watchdog_core::marmot_failure;
 pub mod inbox;
@@ -18,7 +19,7 @@ pub mod publication;
 pub mod push;
 
 pub use mdk_do_storage::{
-    CapacityReading, HistoryManifest, MAX_DOCUMENT_BYTES, PreparedPublication, RecordCipher, RecordScope, SealBinding, split_sealed, verify_split_protocol,
+    CapacityReading, HistoryManifest, MAX_DOCUMENT_BYTES, PreparedPublication, RecordCipher, RecordCommitment, RecordScope, SealBinding, split_sealed, verify_split_protocol,
     verify_tombstone, stamp_tombstone, publication_tombstone, is_terminal_push_target, ConversationMigration, OperationTombstone, PublicationChanges, PublicationRecord, ServerRelays, StoredWake,
     KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY,
 };
@@ -169,8 +170,8 @@ impl Session {
     pub fn open_retained_image_view(
         account_hex: &str,
         base: RetainedImageBase,
-        directories: Vec<RetainedImageDirectory>,
-        records: Vec<RetainedImageRecord>,
+        directories: Vec<VerifiedRetainedImageDirectory>,
+        records: Vec<VerifiedRetainedImageRecord>,
         journal: Vec<PreparedPublication>,
     ) -> Result<Self, SessionError> {
         let storage = MemoryMdkStorage::from_retained_image_base(base, directories, records, journal)

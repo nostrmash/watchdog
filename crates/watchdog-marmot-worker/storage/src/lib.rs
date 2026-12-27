@@ -48,7 +48,7 @@ use openmls_traits::storage::CURRENT_VERSION;
 use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
 use zeroize::Zeroizing;
 
-pub use persist::{Document, RecordCipher, RecordScope, MAX_DOCUMENT_BYTES, PersistError, SealBinding, open_sealed, open_sealed_with_size, seal, split_sealed, verify_split_protocol};
+pub use persist::{Document, RecordCipher, RecordCommitment, RecordScope, MAX_DOCUMENT_BYTES, PersistError, SealBinding, open_sealed, open_sealed_with_size, seal, split_sealed, verify_split_protocol};
 
 use state::{
     Forgotten, GroupImage, ImageSlot, SnapKey, State, export_mls, import_mls, is_key_package_storage_key,
@@ -56,7 +56,8 @@ use state::{
 
 pub use retained_images::{
     RetainedImageBase, RetainedImageCommit, RetainedImageDirectory, RetainedImageEdit,
-    RetainedImageEntry, RetainedImageId, RetainedImageKind, RetainedImageRecord,
+    RetainedImageEntry, RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
+    VerifiedRetainedImageDirectory, VerifiedRetainedImageRecord,
 };
 
 pub use state::{

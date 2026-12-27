@@ -2,7 +2,7 @@ use cgka_traits::{EpochId, GroupId, KeyPackageSource, MessageId};
 use cgka_traits::storage::{GroupStateCheckpointRef, MessageStorage, StorageError, StorageProvider};
 use marmot_worker_interop::OfficialRecipient;
 use marmot_worker_runtime::{
-    RecordCipher, RetainedImageDirectory, RetainedImageEdit, RetainedImageKind,
+    RecordCipher, RecordCommitment, RetainedImageDirectory, RetainedImageEdit, RetainedImageKind, RetainedImageMember,
     RetainedImageRecord, SealBinding, Session,
 };
 use storage_sqlite::SqliteAccountStorage;
@@ -964,7 +964,9 @@ async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_im
             group
         );
         let store = owner.storage();
-        store.put_message(&welcome_source(&group, 90 + index)).unwrap();
+        store
+            .put_message(&welcome_source(&group, 90 + index))
+            .unwrap();
         peer.storage()
             .put_message(&welcome_source(&group, 90 + index))
             .unwrap();
@@ -1015,19 +1017,34 @@ async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_im
         group: group.clone(),
         entries: records
             .iter()
-            .filter(|entry| &entry.entry.id.group == group)
-            .map(|record| record.entry.clone())
+            .filter(|row| &row.entry.id.group == group)
+            .map(|row| RetainedImageMember {
+                entry: row.entry.clone(),
+                pointer: RecordCommitment::from_sealed(7, &encoded[&row.entry.id]),
+            })
             .collect(),
+    };
+    let open_directory = |directory: RetainedImageDirectory, revision| {
+        let bytes = directory.seal(&cipher, 1, revision).unwrap();
+        let pointer = RecordCommitment::from_sealed(revision, &bytes);
+        RetainedImageDirectory::open(&cipher, 1, &directory.group, &pointer, &bytes).unwrap()
     };
     let reopen_base = |base: &[u8]| serde_json::from_slice(base).unwrap();
     let base = serde_json::to_vec(&base).unwrap();
 
     let selected = &groups[0];
     let other = &groups[1];
+    let complete = directory(selected).seal(&cipher, 1, 7).unwrap();
+    let pointer = RecordCommitment::from_sealed(7, &complete);
+    let mut omitted = directory(selected);
+    omitted.entries.pop().unwrap();
+    let partial = omitted.seal(&cipher, 1, 7).unwrap();
+    assert!(RetainedImageDirectory::open(&cipher, 1, selected, &pointer, &partial).is_err());
+    assert!(RetainedImageDirectory::open(&cipher, 1, other, &pointer, &complete).is_err());
     let missing = Session::open_retained_image_view(
         &account,
         reopen_base(&base),
-        vec![directory(selected)],
+        vec![open_directory(directory(selected), 7)],
         Vec::new(),
         Vec::new(),
     )
@@ -1075,12 +1092,12 @@ async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_im
 
     let foreign = directory(other).entries.pop().unwrap();
     let foreign_body =
-        RetainedImageRecord::open(&cipher, 1, 7, &foreign, &encoded[&foreign.id]).unwrap();
+        RetainedImageRecord::open(&cipher, 1, &foreign, &encoded[&foreign.entry.id]).unwrap();
     assert!(
         Session::open_retained_image_view(
             &account,
             reopen_base(&base),
-            vec![directory(selected)],
+            vec![open_directory(directory(selected), 7)],
             vec![foreign_body],
             Vec::new(),
         )
@@ -1089,7 +1106,7 @@ async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_im
     let unchecked_scope = Session::open_retained_image_view(
         &account,
         reopen_base(&base),
-        vec![directory(selected)],
+        vec![open_directory(directory(selected), 7)],
         Vec::new(),
         Vec::new(),
     )
@@ -1105,25 +1122,35 @@ async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_im
     let selected_records = directory(selected)
         .entries
         .into_iter()
-        .map(|entry| {
-            let wrong_group = directory(other)
+        .map(|member| {
+            let bytes = &encoded[&member.entry.id];
+            let same_scope = records
+                .iter()
+                .find(|row| row.entry.id == member.entry.id)
+                .unwrap()
+                .seal(&cipher, 1, 7)
+                .unwrap();
+            assert!(RetainedImageRecord::open(&cipher, 1, &member, &same_scope).is_err());
+            if let Some(wrong_group) = directory(other)
                 .entries
                 .into_iter()
-                .find(|other| other.id.name == entry.id.name);
-            if let Some(wrong_group) = wrong_group {
-                assert!(
-                    RetainedImageRecord::open(&cipher, 1, 7, &wrong_group, &encoded[&entry.id])
-                        .is_err()
-                );
+                .find(|other| other.entry.id.name == member.entry.id.name)
+            {
+                assert!(RetainedImageRecord::open(&cipher, 1, &wrong_group, bytes).is_err());
             }
-            assert!(RetainedImageRecord::open(&cipher, 1, 8, &entry, &encoded[&entry.id]).is_err());
-            RetainedImageRecord::open(&cipher, 1, 7, &entry, &encoded[&entry.id]).unwrap()
+            let mut stale = member.clone();
+            stale.pointer.revision += 1;
+            assert!(RetainedImageRecord::open(&cipher, 1, &stale, bytes).is_err());
+            RetainedImageRecord::open(&cipher, 1, &member, bytes).unwrap()
         })
         .collect();
     let view = Session::open_retained_image_view(
         &account,
         reopen_base(&base),
-        vec![directory(selected), directory(other)],
+        vec![
+            open_directory(directory(selected), 7),
+            open_directory(directory(other), 7),
+        ],
         selected_records,
         source_journal.clone(),
     )
@@ -1237,11 +1264,14 @@ async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_im
     let mut selected_directory = directory(selected);
     selected_directory
         .entries
-        .retain(|entry| entry.id.name != "state");
+        .retain(|entry| entry.entry.id.name != "state");
     let reopened = Session::open_retained_image_view(
         &account,
         commit.base,
-        vec![selected_directory, directory(other)],
+        vec![
+            open_directory(selected_directory, 8),
+            open_directory(directory(other), 7),
+        ],
         Vec::new(),
         journal,
     )

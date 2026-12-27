@@ -354,6 +354,27 @@ pub struct RecordScope<'a> {
     pub revision: u64,
 }
 
+/// Authenticated-authority pointer to one sealed record. The enclosing
+/// authority must supply the expected pointer from its current revision.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RecordCommitment {
+    pub revision: u64,
+    pub digest: String,
+    pub sealed_bytes: usize,
+}
+
+impl RecordCommitment {
+    pub fn from_sealed(revision: u64, bytes: &[u8]) -> Self {
+        use sha2::Digest;
+        Self { revision, digest: hex::encode(sha2::Sha256::digest(bytes)), sealed_bytes: bytes.len() }
+    }
+
+    pub fn matches(&self, revision: u64, bytes: &[u8]) -> bool {
+        revision == self.revision && bytes.len() == self.sealed_bytes
+            && Self::from_sealed(revision, bytes).digest == self.digest
+    }
+}
+
 pub struct RecordCipher(Zeroizing<[u8; 32]>);
 
 impl RecordCipher {
