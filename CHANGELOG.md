@@ -2,7 +2,10 @@
 
 ## Unreleased
 
-- Update the native Linux and BSD Marmot Secret Service dependency to the patched D-Bus release for RUSTSEC-2026-0724.
+## 0.5.5 - 2026-12-27
+
+- Fix Marmot relay synchronization so a recoverable ingress or relay failure preserves the unresolved query window. Historical catch-up keeps its high-water mark across restarts. A saturated one-second window remains visible in diagnostics, and other synchronization streams continue independently.
+- Update the native Linux and BSD Marmot Secret Service dependency to `zbus` 6.9.0 for RUSTSEC-2026-0724.
 
 ## 0.5.4 - 2026-12-26
 
