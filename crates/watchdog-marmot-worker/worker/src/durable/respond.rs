@@ -155,6 +155,7 @@ impl MarmotSender {
                 .unwrap_or_else(|| format!("sync-{index}"));
             let sql = self.sql.clone();
             let project_for_sync = project.to_owned();
+            let stream_for_sync = stream.clone();
             let ingested = self
                 .state
                 .block_concurrency_while(async move {
@@ -163,12 +164,16 @@ impl MarmotSender {
                         storage_key,
                         &project_for_sync,
                         found,
-                        &stream,
+                        &stream_for_sync,
                     )
                     .await)
                 })
                 .await?;
-            let ingested = ingested.map_err(|error| Error::RustError(sanitize(&error)))?;
+            let ingested = match ingested {
+                Ok(result) => result,
+                Err(error) => json!({"stream":stream,"ingested":0,"chats":[],
+                    "failed":true,"error":sanitize(&error)}),
+            };
             if let Some(found) = ingested.get("chats").and_then(|value| value.as_array()) {
                 chats.extend(found.clone());
             }

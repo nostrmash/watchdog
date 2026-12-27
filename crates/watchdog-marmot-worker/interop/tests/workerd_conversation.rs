@@ -6049,3 +6049,71 @@ fn copy_fixture(source: &Path, target: &Path) {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "runs the isolated Worker and a loopback relay"]
+async fn sync_cursor_ignores_invalid_relay_timestamp_after_restart() {
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    let persist = TestDirectory::new();
+    write_dev_vars(&worker_dir);
+    let mut server = start_phase2a(&worker_dir, &persist.0, false);
+    let mut guard = KillProcess(server.id());
+    let mut relay = start_relay(&worker_dir);
+    let _relay_guard = KillProcess(relay.child.id());
+    let peer = OfficialRecipient::generate().unwrap();
+    let package = peer.fresh_key_package().await.unwrap();
+    let onboard = post(json!({"op":"onboard", "generateTestIdentity":true, "operationId":"cursor-onboard",
+        "recipient":peer.public_key_hex(), "relays":[relay.url]}));
+    assert_eq!(onboard["ok"], true);
+    let created = post(json!({"op":"create_group", "operationId":"cursor-welcome", "relays":[relay.url],
+        "members":[{"bytesHex":hex::encode(package.bytes), "protocolProfile":"current", "eventIdHex":"34".repeat(32)}]}));
+    let group = group_from_hex(created["groupIdHex"].as_str().unwrap());
+    let welcome: TransportMessage = serde_json::from_value(created["welcomes"][0].clone()).unwrap();
+    assert_eq!(peer.join_welcome(welcome).await.unwrap(), group);
+    let migrate = |step| post(json!({"op":"phase2a_migration","text":step}));
+    assert_eq!(migrate("stage")["staged"], true);
+    assert!((0..96).any(|_| migrate("validate_history")["historyReady"] == true));
+    assert_eq!(migrate("promote")["format"], "granular");
+    assert!((0..96).any(|_| post(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true));
+    assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
+        "segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true
+    }}))["active"], true);
+    assert_eq!(post(json!({"op":"readiness"}))["storageFormat"], "granular_publications_v5_outcomes");
+    let publish = |event: &Value| {
+        let path = persist.0.join("sync-event.json");
+        fs::write(&path, serde_json::to_vec(event).unwrap()).unwrap();
+        let published = Command::new("node").current_dir(&worker_dir)
+            .arg(worker_dir.join("publish-event.mjs"))
+            .arg(&relay.url).arg(&path).output().unwrap();
+        assert!(published.status.success(), "{}", String::from_utf8_lossy(&published.stderr));
+    };
+    let first = peer.send_chat(&group, "first verified chat").await.unwrap();
+    let first: Value = serde_json::from_slice(&first.payload).unwrap();
+    publish(&first);
+    let mut malformed = first.clone();
+    malformed["id"] = json!("f1".repeat(32));
+    malformed["created_at"] = json!(first["created_at"].as_u64().unwrap() + 3600);
+    publish(&malformed);
+    let sync = || post(json!({"op":"sync","relays":[relay.url]}));
+    let page = sync();
+    assert_eq!(page["ok"], true, "{page}");
+    assert_eq!(page["chats"], json!(["first verified chat"]));
+
+    stop_child(&mut server);
+    server = start_phase2a(&worker_dir, &persist.0, false);
+    guard.0 = server.id();
+    while marmot_worker_runtime::clock::unix_secs() <= first["created_at"].as_u64().unwrap() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let second = peer.send_chat(&group, "second verified chat").await.unwrap();
+    let second: Value = serde_json::from_slice(&second.payload).unwrap();
+    assert!(second["created_at"].as_u64().unwrap() > first["created_at"].as_u64().unwrap());
+    publish(&second);
+    let page = sync();
+    assert_eq!(page["ok"], true, "{page}");
+    assert_eq!(page["chats"], json!(["second verified chat"]));
+    assert_eq!(sync()["chats"], json!([]));
+    stop_child(&mut server);
+    stop_child(&mut relay.child);
+}

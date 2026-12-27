@@ -1427,27 +1427,31 @@ async fn ingest_pulled(
         None => open_committed(sql, storage_key, project, &row)?,
     };
     let mut chats = Vec::new();
-    let mut processed = Vec::new();
-    let mut failed = false;
+    const PAGE_LIMIT: usize = 20;
+    let potentially_full = events.len() >= PAGE_LIMIT;
+    let mut positions = Vec::new();
+    let mut retry = false;
     for event in events {
-        let stamp = event.get("created_at").and_then(|value| value.as_u64()).unwrap_or(0);
-        let event_id = event.get("id").and_then(|value| value.as_str()).unwrap_or("").to_owned();
-        if event_id.is_empty() {
-            failed = true;
-        }
-        match session.ingest_event(event).await {
-            Ok(mut found) => {
-                chats.append(&mut found);
-                processed.push((stamp, event_id));
+        let ingress = match session.ingest_relay_event(event).await {
+            Ok(ingress) => ingress,
+            Err(error) => {
+                // Ingress can fail after tentative changes. Discard its
+                // entire page and clear readiness from committed state only.
+                drop(session);
+                drop(scoped);
+                clear_sync_ready(sql, storage_key, project, stream)?;
+                return Err(error.to_string());
             }
-            Err(_) => {
-                failed = true;
-                processed.push((stamp, event_id));
-            }
-        }
+        };
+        retry |= ingress.needs_relay_retry;
+        positions.extend(ingress.position);
+        chats.extend(ingress.chats);
     }
+    // A saturated result with too few verified positions cannot establish
+    // either a historical boundary or that the stream has been exhausted.
+    retry |= potentially_full && positions.len() < PAGE_LIMIT;
     session
-        .note_sync_page(stream, &processed, 20, !failed)
+        .note_sync_page(stream, &positions, PAGE_LIMIT, !retry)
         .map_err(|error| error.to_string())?;
     if let Some(scope) = scoped {
         scope.commit_protocol(&session)?;
@@ -1458,8 +1462,29 @@ async fn ingest_pulled(
         "stream": stream,
         "chats": chats,
         "ingested": chats.len(),
-        "failed": failed
+        "failed": retry
     }))
+}
+
+fn clear_sync_ready(
+    sql: &AccountSql,
+    storage_key: [u8; 32],
+    project: &str,
+    stream: &str,
+) -> std::result::Result<(), String> {
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
+    let session = match scoped.as_mut() {
+        Some(scope) => scope.protocol()?,
+        None => open_committed(sql, storage_key, project, &row)?,
+    };
+    session.note_sync_page(stream, &[], 20, false).map_err(|error| error.to_string())?;
+    if let Some(scope) = scoped {
+        scope.commit_protocol(&session)?;
+    } else {
+        commit_account(sql, storage_key, project, &session, Some(row.revision as u64), None)?;
+    }
+    Ok(())
 }
 
 struct CursorView {
