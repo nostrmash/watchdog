@@ -2598,6 +2598,12 @@ new_sqlite_classes = ["MarmotSender"]
             .unwrap(),
         [later["payload_text"].as_str().unwrap()]
     );
+    let earlier_test = worker_json(
+        &format!("{worker_url}/v1/diagnostics/test-alert"),
+        Some(&json!({"projectId": "orders", "transport": "marmot", "dispatch": "scheduled"})),
+    );
+    assert_eq!(earlier_test["queueStatus"], "queued", "{earlier_test}");
+    let earlier_id = earlier_test["alertId"].as_str().unwrap();
     let test_alert = worker_json(
         &format!("{worker_url}/v1/diagnostics/test-alert"),
         Some(&json!({
@@ -2605,6 +2611,15 @@ new_sqlite_classes = ["MarmotSender"]
         })),
     );
     assert_eq!(test_alert["queueStatus"], "queued", "{test_alert}");
+    let waiting_id = test_alert["alertId"].as_str().unwrap();
+    // Both rows are due. The older alert has already lost a turn to a
+    // temporary refusal. Reproduce its reschedule without a relay outage.
+    query(&format!(
+        "UPDATE alert_outbox SET state = 'retrying', message_state = 'completion_unknown',
+         created_at = created_at - 60000,
+         next_attempt_at = (SELECT next_attempt_at FROM alert_outbox WHERE id = '{waiting_id}') + 1
+         WHERE id = '{earlier_id}'"
+    ));
     tick();
     let test_delivery = query(
         "SELECT id, message_state, push_state, auth_message_submissions FROM alert_outbox
@@ -2614,6 +2629,14 @@ new_sqlite_classes = ["MarmotSender"]
     assert_eq!(test_delivery[0]["message_state"], "relay_accepted", "{test_delivery}");
     assert_eq!(test_delivery[0]["push_state"], "relay_accepted", "{test_delivery}");
     assert_eq!(test_delivery[0]["auth_message_submissions"], 1);
+    let earlier = || query(&format!(
+        "SELECT message_state, message_event_id, auth_message_submissions FROM alert_outbox WHERE id = '{earlier_id}'"
+    ));
+    assert_eq!(earlier()[0]["message_state"], "completion_unknown");
+    assert!(earlier()[0]["message_event_id"].is_null());
+    tick();
+    assert_eq!(earlier()[0]["message_state"], "relay_accepted");
+    assert_eq!(earlier()[0]["auth_message_submissions"], 1);
     let direct = hex::encode(other_group.as_slice());
     let original_config = fs::read_to_string(operational).unwrap();
     let restart = |worker: &mut WatchdogWorkerd| {
