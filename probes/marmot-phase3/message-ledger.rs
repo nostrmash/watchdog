@@ -8,12 +8,14 @@ use cgka_traits::{GroupId, MessageId};
 use marmot_worker_runtime::{message_content, MessageContent, MessageQuery};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const WIDTH: u8 = 16;
 const DEPTH: u8 = 16;
 const SEAL_OVERHEAD: usize = 30;
 const NODE_BYTES: usize = 16 * 1024;
+const MAX_LINK_JSON_BYTES: usize = 800;
+const _: () = assert!(16 * (MAX_LINK_JSON_BYTES + 8) + 2 < NODE_BYTES);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,7 +24,7 @@ struct Link {
     bytes: usize,
     replay: bool,
     refused_epoch: Option<u64>,
-    summary: Vec<Summary>,
+    summary: Summary,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -51,56 +53,122 @@ fn depth_for(ordinal: u64) -> u8 {
 
 type Children = BTreeMap<u8, Link>;
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+// Keep branch encoding bounded independently of mixed state/content history.
+// The per-state record interval and per-class wire interval are conservative
+// when combined. A false positive opens another authenticated branch, never
+// omits a matching leaf.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Summary {
-    state: MessageState,
-    content: MessageContent,
-    from_record: u64,
-    through_record: u64,
-    from_wire: u64,
-    through_wire: u64,
+    state_epochs: [Option<(u64, u64)>; 8],
+    state_content: [u8; 8],
+    application_epochs: Option<(u64, u64)>,
+    convergence_epochs: Option<(u64, u64)>,
+}
+
+const STATES: [MessageState; 8] = [
+    MessageState::Sent,
+    MessageState::Created,
+    MessageState::Processed,
+    MessageState::Failed,
+    MessageState::Retryable,
+    MessageState::ConvergenceDeferred,
+    MessageState::PeelDeferred,
+    MessageState::EpochInvalidated,
+];
+const CONTENTS: [MessageContent; 5] = [
+    MessageContent::Unclassified,
+    MessageContent::Other,
+    MessageContent::Application,
+    MessageContent::Proposal,
+    MessageContent::Commit,
+];
+
+fn union(target: &mut Option<(u64, u64)>, source: Option<(u64, u64)>) {
+    if let Some((from, through)) = source {
+        *target = Some(target.map_or((from, through), |(low, high)| {
+            (from.min(low), through.max(high))
+        }));
+    }
 }
 
 impl Summary {
     fn row(row: &MessageRecord) -> Self {
         let (content, epoch) = message_content(row);
-        Self {
-            state: row.state,
-            content,
-            from_record: row.epoch.0,
-            through_record: row.epoch.0,
-            from_wire: epoch,
-            through_wire: epoch,
+        let mut summary = Self::default();
+        summary.state_epochs[row.state as usize] = Some((row.epoch.0, row.epoch.0));
+        summary.state_content[row.state as usize] = 1 << (content as u8);
+        match content {
+            MessageContent::Application => summary.application_epochs = Some((epoch, epoch)),
+            MessageContent::Commit | MessageContent::Proposal => {
+                summary.convergence_epochs = Some((epoch, epoch))
+            }
+            _ => (),
         }
+        summary
     }
 
     fn could_match(&self, query: &MessageQuery) -> bool {
-        query.could_match(
-            self.state,
-            self.through_record,
-            self.from_record,
-            self.content,
-            self.from_wire,
-            self.through_wire,
-        )
+        STATES.into_iter().any(|state| {
+            let Some((from, through)) = self.state_epochs[state as usize] else {
+                return false;
+            };
+            CONTENTS.into_iter().any(|content| {
+                if self.state_content[state as usize] & (1 << (content as u8)) == 0 {
+                    return false;
+                }
+                let (low, high) = match content {
+                    MessageContent::Application => self.application_epochs,
+                    MessageContent::Commit | MessageContent::Proposal => self.convergence_epochs,
+                    _ => None,
+                }
+                .unwrap_or((0, u64::MAX));
+                query.could_match(state, through, from, content, low, high)
+            })
+        })
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for state in 0..STATES.len() {
+            union(&mut self.state_epochs[state], other.state_epochs[state]);
+            self.state_content[state] |= other.state_content[state];
+        }
+        union(&mut self.application_epochs, other.application_epochs);
+        union(&mut self.convergence_epochs, other.convergence_epochs);
     }
 }
 
-fn summarize(children: &Children) -> Vec<Summary> {
-    let mut ranges: BTreeMap<_, Summary> = BTreeMap::new();
-    for summary in children.values().flat_map(|child| &child.summary) {
-        ranges
-            .entry((summary.state as u8, summary.content))
-            .and_modify(|range| {
-                range.from_record = range.from_record.min(summary.from_record);
-                range.through_record = range.through_record.max(summary.through_record);
-                range.from_wire = range.from_wire.min(summary.from_wire);
-                range.through_wire = range.through_wire.max(summary.through_wire);
-            })
-            .or_insert_with(|| summary.clone());
+fn summarize(children: &Children) -> Summary {
+    let mut result = Summary::default();
+    for child in children.values() {
+        result.merge(&child.summary);
     }
-    ranges.into_values().collect()
+    result
+}
+
+pub(super) fn maximum_node_encoding() -> Fallible<usize> {
+    let epochs = Some((u64::MAX, u64::MAX));
+    let largest = Link {
+        point: Pointer {
+            revision: i64::MAX,
+            digest: [u8::MAX; 32],
+        },
+        bytes: LIMIT + SEAL_OVERHEAD,
+        replay: false,
+        refused_epoch: Some(u64::MAX),
+        summary: Summary {
+            state_epochs: [epochs; 8],
+            state_content: [31; 8],
+            application_epochs: epochs,
+            convergence_epochs: epochs,
+        },
+    };
+    let children: Children = (0..WIDTH).map(|digit| (digit, largest.clone())).collect();
+    let bytes = serde_json::to_vec(&children).map_err(display)?.len();
+    if bytes > NODE_BYTES {
+        return Err("largest mixed message selector node exceeds its envelope".into());
+    }
+    Ok(bytes)
 }
 
 fn eligible(record: &MessageRecord) -> bool {
@@ -118,7 +186,7 @@ fn check_leaf(row: &MessageRecord, link: &Link, group: &GroupId) -> Fallible<()>
     if &row.group_id != group
         || eligible(row) != link.replay
         || refused_raw_epoch(row) != link.refused_epoch
-        || link.summary != [Summary::row(row)]
+        || link.summary != Summary::row(row)
     {
         return Err("message differs from the selector commitment".into());
     }
@@ -168,7 +236,7 @@ fn write<T: Serialize>(
     replay: bool,
     refused_epoch: Option<u64>,
     limit: usize,
-    summary: Vec<Summary>,
+    summary: Summary,
 ) -> Fallible<Link> {
     let size = serde_json::to_vec(value).map_err(display)?.len();
     if size > limit {
@@ -345,6 +413,7 @@ impl Ledger {
                 bytes: window.bytes,
                 refused_floor: None,
                 message_query: None,
+                excluded: None,
             },
         )
     }
@@ -373,6 +442,7 @@ impl Ledger {
                 bytes: window.bytes,
                 refused_floor: Some(window.floor.0),
                 message_query: None,
+                excluded: None,
             },
         )
     }
@@ -396,6 +466,7 @@ impl Ledger {
                 bytes: LIMIT + SEAL_OVERHEAD,
                 refused_floor: None,
                 message_query: None,
+                excluded: None,
             },
         )?;
         Ok(!page.records.is_empty())
@@ -416,11 +487,34 @@ impl Ledger {
                 bytes: 512 * 1024 + SEAL_OVERHEAD,
                 refused_floor: None,
                 message_query: Some(query),
+                excluded: None,
             },
         )?;
         if page.more {
             return Err("complete MDK selector exceeds its operation envelope".into());
         }
+        Ok(page.records)
+    }
+
+    pub(super) fn witness(
+        &self,
+        db: &mut Store<'_>,
+        query: &MessageQuery,
+        excluded: &BTreeSet<u64>,
+    ) -> Fallible<Vec<(u64, MessageRecord)>> {
+        let page = self.select(
+            db,
+            &query.group,
+            QueryBounds {
+                first: 1,
+                last: self.last,
+                rows: 1,
+                bytes: LIMIT + SEAL_OVERHEAD,
+                refused_floor: None,
+                message_query: Some(query),
+                excluded: Some(excluded),
+            },
+        )?;
         Ok(page.records)
     }
 
@@ -539,7 +633,7 @@ impl Change<'_> {
                 self.replacement.is_some_and(eligible),
                 self.replacement.and_then(refused_raw_epoch),
                 LIMIT,
-                self.replacement.into_iter().map(Summary::row).collect(),
+                self.replacement.map(Summary::row).unwrap_or_default(),
             );
         }
         let mut children = match link {
@@ -580,7 +674,7 @@ impl Change<'_> {
         replay: bool,
         refused_epoch: Option<u64>,
         limit: usize,
-        summary: Vec<Summary>,
+        summary: Summary,
     ) -> Fallible<Option<Link>> {
         if let Some(value) = value {
             return write(
@@ -614,6 +708,7 @@ struct QueryBounds<'a> {
     bytes: usize,
     refused_floor: Option<u64>,
     message_query: Option<&'a MessageQuery>,
+    excluded: Option<&'a BTreeSet<u64>>,
 }
 
 struct Query<'a> {
@@ -629,7 +724,7 @@ impl Query<'_> {
     fn visit(&mut self, db: &mut Store<'_>, link: &Link, base: u64, depth: u8) -> Fallible<()> {
         let width = 1u128 << (4 * (DEPTH - depth));
         let eligible = if let Some(query) = self.bounds.message_query {
-            link.summary.iter().any(|entry| entry.could_match(query))
+            link.summary.could_match(query)
         } else if let Some(floor) = self.bounds.refused_floor {
             link.refused_epoch.is_some_and(|epoch| epoch >= floor)
         } else {
@@ -644,6 +739,13 @@ impl Query<'_> {
         }
         let name = path(self.owner, base, depth);
         if depth == DEPTH {
+            if self
+                .bounds
+                .excluded
+                .is_some_and(|excluded| excluded.contains(&base))
+            {
+                return Ok(());
+            }
             let single_large_row = self.bounds.message_query.is_none()
                 && self.result.records.is_empty()
                 && link.bytes <= LIMIT + SEAL_OVERHEAD;

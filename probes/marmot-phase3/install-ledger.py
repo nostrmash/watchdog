@@ -37,12 +37,13 @@ pub use mdk_do_storage::{message_content, with_message_reader, MessageContent, M
 for method, code in {
     "put_message": "return self.scoped_message_write(&record.id, Some(record));",
     "get_message": "return self.scoped_message_point(id)?.map(|(_, row)| row).ok_or(StorageError::NotFound);",
-    "delete_message": "return self.scoped_message_write(id, None);",
+    "delete_message": "return self.scoped_message_delete(id);",
     "update_message_state": """let Some((_, mut row)) = self.scoped_message_point(id)? else {
                 self.shared.probe_trace.call("update_absent_message")?;
                 return Err(StorageError::NotFound);
             };
             row.state = new_state;
+            if new_state != MessageState::PeelDeferred { row.deferred_peel = None; }
             return self.scoped_message_write(id, Some(&row));""",
     "list_messages": """return self.scoped_message_select(MessageQuery {
                 group: group_id.clone(), states: Vec::new(), after_epoch: at_or_after_epoch,
@@ -85,6 +86,16 @@ replace(provider, """        _filter: OpenMlsContentFilter,
                 states: states.to_vec(), after_epoch: epoch, through_epoch: None, content: None });
         }
         Ok(self.list_messages(group_id, epoch)?.into_iter().filter(|row| states.contains(&row.state)).collect())
+    }
+
+    fn has_messages_in_states(&self, group_id: &GroupId, states: &[MessageState],
+        epoch: EpochId) -> StorageResult<bool> {
+        if states.is_empty() { return Ok(false); }
+        if self.probe_message_ledger_bound()? {
+            return self.scoped_message_exists(MessageQuery { group: group_id.clone(),
+                states: states.to_vec(), after_epoch: epoch, through_epoch: None, content: None });
+        }
+        Ok(self.list_messages_in_states(group_id, states, epoch)?.len() != 0)
     }
 
     fn list_messages_in_states_at_epoch(&self, group_id: &GroupId, states: &[MessageState],
@@ -163,9 +174,73 @@ replace(provider, """        .ok_or_else(|| StorageError::SnapshotMissing(name.t
         bag.state
             .restore_image""")
 
+runtime_path = workspace / "runtime/src/lib.rs"
+replace(runtime_path, """        let parsed: transport_nostr_peeler::NostrTransportEvent = serde_json::from_value(event)
+            .map_err(|error| SessionError::Engine(error.to_string()))?;
+        let message = parsed
+            .to_transport_message()
+            .map_err(|error| SessionError::Engine(error.to_string()))?;
+        self.ingest(message).await
+    }
+
+    pub async fn ingest(&self, message: TransportMessage) -> Result<Vec<String>, SessionError> {
+        let mut engine = self.engine()?;
+        let prior = engine.drain_events();
+        engine.ingest(message).await.map_err(map_engine)?;""", """        self.ingest_observed(Self::probe_parse_transport_event(event)?).await.map(|(_, chats)| chats)
+    }
+
+    pub fn probe_parse_transport_event(event: serde_json::Value) -> Result<TransportMessage, SessionError> {
+        let parsed: transport_nostr_peeler::NostrTransportEvent = serde_json::from_value(event)
+            .map_err(|error| SessionError::Engine(error.to_string()))?;
+        parsed.to_transport_message().map_err(|error| SessionError::Engine(error.to_string()))
+    }
+
+    pub async fn ingest(&self, message: TransportMessage) -> Result<Vec<String>, SessionError> {
+        self.ingest_observed(message).await.map(|(_, chats)| chats)
+    }
+
+    pub async fn probe_ingest_released(&self, event: serde_json::Value)
+        -> Result<(cgka_traits::ingest::IngestOutcome, Vec<String>), SessionError> {
+        self.ingest_observed(Self::probe_parse_transport_event(event)?).await
+    }
+
+    async fn ingest_observed(&self, message: TransportMessage)
+        -> Result<(cgka_traits::ingest::IngestOutcome, Vec<String>), SessionError> {
+        let mut engine = self.engine()?;
+        let prior = engine.drain_events();
+        let outcome = engine.ingest(message).await.map_err(map_engine)?;""")
+replace(runtime_path, """        let _ = self.storage.bump_revision().map_err(map_storage)?;
+        Ok(chats)
+    }
+
+    fn record_group_events""", """        let _ = self.storage.bump_revision().map_err(map_storage)?;
+        Ok((outcome, chats))
+    }
+
+    fn record_group_events""")
+
 directory = workspace / "worker/src/durable/vertical"
 shutil.copyfile(fixtures / "message-identities.rs", directory / "message_identities.rs")
 vertical = directory.with_suffix(".rs")
+replace(vertical, "    io: BTreeMap<String, Counts>,\n}", "    io: BTreeMap<String, Counts>,\n    read_budget: Option<usize>,\n}")
+vertical.write_text(vertical.read_text().replace("io: BTreeMap::new(),", "io: BTreeMap::new(),\n        read_budget: None,"))
+replace(vertical, """        let found = self
+            .sql
+            .exec(
+                "SELECT revision, CASE WHEN length(sealed) <= ? THEN sealed END FROM probe_record WHERE name = ?",
+                vec![i64::try_from(max_sealed).map_err(display)?.into(), name.into()],""", """        let upper = self.read_budget.map_or(max_sealed, |remaining| remaining.min(max_sealed));
+        let found = self
+            .sql
+            .exec(
+                "SELECT revision, CASE WHEN length(sealed) <= ? THEN sealed END FROM probe_record WHERE name = ?",
+                vec![i64::try_from(upper).map_err(display)?.into(), name.into()],""")
+replace(vertical, """                let blob = sql_blob(&row[1])?;
+                let count = self.io.entry""", """                if upper < max_sealed && !matches!(&row[1], SqlStorageValue::Blob(_)) {
+                    return Err("message operation exceeded its sealed proof allowance".into());
+                }
+                let blob = sql_blob(&row[1])?;
+                if let Some(remaining) = self.read_budget.as_mut() { *remaining -= blob.len(); }
+                let count = self.io.entry""")
 replace(vertical, "mod message_ledger;", "mod message_ledger;\nmod message_identities;")
 replace(vertical, "struct Authority {\n    group: String,", """struct Authority {
     group: String,
@@ -178,6 +253,8 @@ replace(vertical, """            let journal = db.save_protocol(&mut root, 1, &s
                 dynamic::import_messages(&mut db, &mut root, 1, &group, &sender)?;
             }
             let journal = db.save_protocol(&mut root, 1, &sender, MlsIndex::default(), &[])?;""")
+replace(vertical, '        for name in ["welcome", "alert", "update"] {',
+        '        for name in ["welcome", "alert", "alert-scale", "update"] {')
 replace(vertical, """        let history: Vec<Value> = if omit_history {""", """        if root.message_ledger && root.expected.contains_key("protocol-messages/selected") {
             return Err("message authority contains a compatibility snapshot".into());
         }

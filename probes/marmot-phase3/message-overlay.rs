@@ -1,14 +1,16 @@
 //! Owned MDK message state for one revision-fenced operation.
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::{poll_fn, Future},
     rc::Rc,
 };
 
 use super::MemoryMdkStorage;
 use cgka_traits::message::{MessageRecord, MessageState, StoredMessagePayload};
-use cgka_traits::storage::{OpenMlsContentFilter, StorageError, StorageProvider, StorageResult};
+use cgka_traits::storage::{
+    MessageStorage, OpenMlsContentFilter, StorageError, StorageProvider, StorageResult,
+};
 use cgka_traits::{EpochId, GroupId, MessageId};
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::{ContentType, MlsMessageBodyIn, MlsMessageIn, ProtocolMessage};
@@ -19,6 +21,10 @@ pub type OrderedMessage = (u64, MessageRecord);
 pub enum MessageRead {
     Point(MessageId),
     Select(MessageQuery),
+    Exists {
+        query: MessageQuery,
+        excluded: BTreeSet<u64>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -134,7 +140,7 @@ pub async fn with_message_reader<T>(
     storage: &MemoryMdkStorage,
     reader: impl Fn(MessageRead) -> StorageResult<Vec<OrderedMessage>> + 'static,
     future: impl Future<Output = T>,
-) -> T {
+) -> StorageResult<T> {
     struct ClearReadScope;
     impl Drop for ClearReadScope {
         fn drop(&mut self) {
@@ -148,13 +154,23 @@ pub async fn with_message_reader<T>(
     let reader = Rc::new(reader);
     let mut future = std::pin::pin!(future);
     poll_fn(|context| {
-        READER.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            assert!(slot.is_none(), "overlapping MDK message read scopes");
+        let entered = READER.with(|slot| {
+            let Ok(mut slot) = slot.try_borrow_mut() else {
+                return false;
+            };
+            if slot.is_some() {
+                return false;
+            }
             *slot = Some((owner, reader.clone()));
+            true
         });
+        if !entered {
+            return std::task::Poll::Ready(
+                storage.refuse_message_operation("overlapping message read scopes"),
+            );
+        }
         let _scope = ClearReadScope;
-        future.as_mut().poll(context)
+        future.as_mut().poll(context).map(Ok)
     })
     .await
 }
@@ -249,7 +265,7 @@ impl MemoryMdkStorage {
             return self
                 .refuse_message_operation("release does not match the retained message record");
         }
-        self.scoped_message_write(&row.id, None)?;
+        self.scoped_message_delete(&row.id)?;
         self.mutate(|state| {
             state
                 .message_overlay
@@ -258,6 +274,16 @@ impl MemoryMdkStorage {
                 .released
                 .push(row.clone());
             Ok(())
+        })
+    }
+
+    pub(super) fn scoped_message_delete(&self, id: &MessageId) -> StorageResult<()> {
+        self.with_transaction(|store| {
+            match store.scoped_message_write(id, None) {
+                Ok(()) | Err(StorageError::NotFound) => (),
+                Err(error) => return Err(error),
+            }
+            store.delete_pending_application_events(std::slice::from_ref(id))
         })
     }
 
@@ -431,6 +457,49 @@ impl MemoryMdkStorage {
             }
         }
         Ok(rows.into_values().collect())
+    }
+
+    pub(super) fn scoped_message_exists(&self, query: MessageQuery) -> StorageResult<bool> {
+        let excluded = {
+            let bag = self.lock()?;
+            let overlay = bag
+                .state
+                .message_overlay
+                .as_ref()
+                .expect("active message overlay");
+            if overlay.group != query.group {
+                return self.refuse_message_operation(
+                    "message existence selector outside the bound group",
+                );
+            }
+            if overlay
+                .changes
+                .values()
+                .filter_map(|change| change.current.as_ref())
+                .any(|(_, row)| query.matches(row))
+            {
+                return Ok(true);
+            }
+            overlay
+                .changes
+                .values()
+                .filter_map(|change| change.previous.as_ref())
+                .map(|(ordinal, _)| *ordinal)
+                .collect::<BTreeSet<_>>()
+        };
+        let rows = self.read_message_records(MessageRead::Exists {
+            query: query.clone(),
+            excluded: excluded.clone(),
+        })?;
+        if rows.len() > 1
+            || rows
+                .first()
+                .is_some_and(|(ordinal, row)| excluded.contains(ordinal) || !query.matches(row))
+        {
+            return self
+                .refuse_message_operation("message existence proof returned an invalid witness");
+        }
+        Ok(!rows.is_empty())
     }
 
     pub(super) fn with_probe_read_snapshot<T, E, F>(&self, read: F) -> Result<T, E>

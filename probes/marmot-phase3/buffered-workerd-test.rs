@@ -173,10 +173,42 @@ async fn canonical_mdk_buffered_replay_restarts_through_authenticated_pages() {
     drop(relay_guard);
     let _ = relay.child.wait();
 
+    let fence = post(json!({"op":"probe_dynamic_scope_fence","text":wrapper_ids[1]}));
+    assert_eq!(fence["nestedRefused"], true, "{fence}");
+    assert_eq!(fence["staleRefused"], true, "{fence}");
+    assert_eq!(fence["separateScope"], true, "{fence}");
+    let cold_before = post(json!({"op":"probe_dynamic_cold_send","text":"alert"}));
+    assert_ne!(cold_before["ok"], false, "{cold_before}");
+    let terminal_rows = std::env::var("WATCHDOG_PHASE3_HISTORY_ROWS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|rows| (96..=16_384).contains(rows))
+        .unwrap_or(96);
+    for offset in (0..terminal_rows).step_by(64) {
+        let amount = (terminal_rows - offset).min(64);
+        let seed = post(json!({"op":"probe_dynamic_history","text":amount.to_string()}));
+        assert_eq!(seed["seeded"], amount, "{seed}");
+    }
+    let cold_after = post(json!({"op":"probe_dynamic_cold_send","text":"alert-scale"}));
+    assert_ne!(cold_after["ok"], false, "{cold_after}");
+    for cold in [&cold_before, &cold_after] {
+        assert!(cold["trace"].get("protocol-messages").is_none(), "{cold}");
+        assert!(
+            cold["maxSelectorNodeJsonBytes"].as_u64().unwrap() <= 16 * 1024,
+            "{cold}"
+        );
+        assert!(
+            cold["trace"]["mdk-message"]["rowsRead"]
+                .as_u64()
+                .unwrap_or(0)
+                < 16,
+            "{cold}"
+        );
+    }
     println!(
         "phase3_mdk_buffered_replay {}",
         json!({
-            "pages":[first,second,third],"reopened":recovered,"abortedPage":aborted_page,"complete":complete,"olderBecameEligible":true,"idleWake":from_idle,"rediscovery":found,"missingBeforePublication":missing
+            "pages":[first,second,third],"reopened":recovered,"abortedPage":aborted_page,"complete":complete,"olderBecameEligible":true,"idleWake":from_idle,"rediscovery":found,"missingBeforePublication":missing,"terminalHistoryRows":terminal_rows,"coldBefore":cold_before,"coldAfter":cold_after,"scopeFence":fence
         })
     );
     drop(guard);
@@ -366,9 +398,14 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
         .note_sync_page("group-445", &[(cursor, "ab".repeat(32))], 20, true)
         .unwrap();
     let source = member.seal_protocol_state(&freeze_key, SENDER).unwrap();
+    assert!(
+        source.len() * 2 + 1024 < 256 * 1024,
+        "source sealed bytes: {}",
+        source.len()
+    );
     let initial = post(json!({
         "op":"probe_seed_removed",
-        "text":json!({"sealed":source,"account":member.public_key_hex(),"group":group}).to_string()
+        "text":json!({"sealed_hex":hex::encode(&source),"account":member.public_key_hex(),"group":group}).to_string()
     }));
     assert_eq!(initial["revision"], 1, "{initial}");
     assert_eq!(initial["removed"], true);
@@ -454,7 +491,8 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
     let missing = post(json!({"op":"probe_dynamic_rediscover","text":relay.url}));
     assert_eq!(missing["releasePending"], true, "{missing}");
     assert_eq!(missing["behindCursor"], true, "{missing}");
-    for (number, event) in release_events.iter().enumerate() {
+    assert_eq!(missing["deferred"], true, "{missing}");
+    for (number, event) in release_events.iter().enumerate().rev() {
         let id = event["id"].as_str().unwrap();
         let absent = post(json!({"op":"probe_dynamic_point", "text":id}));
         assert_eq!(absent["present"], false, "{absent}");
@@ -479,6 +517,80 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
         json!({"abortedCommit":interrupted,"installed":installed,"abortedRepair":aborted,
             "reopened":reopened,"released":released,"remaining":remaining,"delivered":output.len(),
             "oldestReleasedRediscovered":release_events.len(),"missingBeforeRelayPublication":missing})
+    );
+    drop(guard);
+    let _ = server.wait();
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated authoritative ledger WASM build"]
+async fn authoritative_replay_completes_previously_admitted_large_record() {
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    write_dev_vars(&worker_dir);
+    let persist = TestDirectory::new();
+    let mut server = start_workerd(&worker_dir, &persist.0);
+    let guard = KillProcess(server.id());
+    let native = OfficialRecipient::generate().unwrap();
+    let mut package = native.fresh_key_package().await.unwrap();
+    package.source = Some(cgka_traits::KeyPackageSource {
+        event_id: MessageId::new([42; 32]),
+    });
+    let seed = post(json!({
+        "op":"probe_seed_ledger",
+        "text":serde_json::to_string(&(native.public_key_hex(), package)).unwrap()
+    }));
+    assert_eq!(seed["revision"], 1, "{seed}");
+    let group = native
+        .join_welcome(serde_json::from_value(seed["welcome"].clone()).unwrap())
+        .await
+        .unwrap();
+    let pending = post(json!({"op":"probe_update_stage"}));
+    assert_ne!(pending["ok"], false, "{pending}");
+    let large = "m".repeat(60_000);
+    let mut sealed = Vec::new();
+    for content in [large.as_str(), "ordinary following message"] {
+        let native_event = native.send_chat(&group, content).await.unwrap();
+        let event = String::from_utf8(native_event.payload).unwrap();
+        let result = post(json!({"op":"probe_dynamic_ingest_event","text":event}));
+        sealed.push(
+            result["trace"]["mdk-message"]["sealedBytesWritten"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{result}")),
+        );
+    }
+    assert!(
+        sealed[0] > 256 * 1024 && sealed[0] <= 512 * 1024 + 30,
+        "{sealed:?}"
+    );
+    let confirmed = post(json!({"op":"probe_dynamic_confirm"}));
+    assert_eq!(confirmed["epochAfter"], 2, "{confirmed}");
+    let ack = |page: &Value| {
+        let revision = page["output"]["revision"].as_i64().unwrap();
+        let result = post(json!({"op":"probe_dynamic_ack","text":revision.to_string()}));
+        assert_ne!(result["ok"], false, "{result}");
+    };
+    let first = post(json!({"op":"probe_dynamic_step"}));
+    let recovered = first["output"]["chats"].as_array().unwrap_or_else(|| {
+        panic!("qualifying larger row did not make replay progress");
+    });
+    assert_eq!(recovered.len(), 1);
+    assert!(recovered[0].as_str() == Some(large.as_str()));
+    assert_eq!(first["workPending"], true);
+    assert!(first["trace"].get("protocol-messages").is_none());
+    ack(&first);
+    let second = post(json!({"op":"probe_dynamic_step"}));
+    assert_eq!(
+        second["output"]["chats"],
+        json!(["ordinary following message"])
+    );
+    ack(&second);
+    let complete = post(json!({"op":"probe_dynamic_step"}));
+    assert_eq!(complete["complete"], true, "{complete}");
+    println!(
+        "phase3_large_replay {}",
+        json!({"sealedRecordBytes":sealed[0],
+        "ordinaryPageBytes":256 * 1024,"applied":true,"nextInputApplied":true})
     );
     drop(guard);
     let _ = server.wait();

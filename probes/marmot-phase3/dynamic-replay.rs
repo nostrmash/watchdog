@@ -5,17 +5,19 @@ use super::{
     message_ledger::Ledger,
     AccountSql, Authority, Fallible, MlsIndex, Pointer, Session, Store,
 };
+use cgka_traits::ingest::IngestOutcome;
 use cgka_traits::message::{MessageState, StoredMessagePayload};
 use cgka_traits::storage::{
     BufferedReplayProgress, BufferedReplayWindow, GroupStorage, MessageStorage,
-    RefusedRepairWindow, BUFFERED_REPLAY_STATES,
+    OpenMlsContentFilter, RefusedRepairWindow, BUFFERED_REPLAY_STATES,
 };
 use cgka_traits::{
     EpochId, GroupId, MessageId, StorageError, StorageProvider, StorageResult, TransportMessage,
 };
-use marmot_worker_runtime::{with_message_reader, MessageRead, OrderedMessage};
+use marmot_worker_runtime::{with_message_reader, MessageQuery, MessageRead, OrderedMessage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{cell::RefCell, future::Future, rc::Rc};
 
 const DRIVER: &str = "mdk-replay/control";
@@ -57,6 +59,7 @@ pub(super) struct Control {
     pass: Option<Pass>,
     repair: Option<Repair>,
     released: Option<ReleasePointer>,
+    deferred_release: Option<ReleasePointer>,
     release_next: u64,
 }
 
@@ -94,7 +97,7 @@ struct Repair {
 struct RemovedSource {
     account: String,
     group: GroupId,
-    sealed: Vec<u8>,
+    sealed_hex: String,
 }
 
 pub(super) fn seed_removed(
@@ -105,9 +108,14 @@ pub(super) fn seed_removed(
 ) -> Fallible<Value> {
     let source: RemovedSource =
         serde_json::from_str(input.ok_or("missing sealed removed copy")?).map_err(display)?;
-    let session =
-        Session::open_publications(master, project, &source.account, &source.sealed, Vec::new())
-            .map_err(display)?;
+    let session = Session::open_publications(
+        master,
+        project,
+        &source.account,
+        &hex::decode(&source.sealed_hex).map_err(display)?,
+        Vec::new(),
+    )
+    .map_err(display)?;
     let record = session
         .storage()
         .get_group(&source.group)
@@ -127,6 +135,7 @@ pub(super) fn seed_removed(
         account: source.account,
         generation: 1,
         io: Default::default(),
+        read_budget: None,
     };
     let mut messages = 0;
     sql.transaction(|| {
@@ -294,20 +303,47 @@ pub(super) fn commit_messages(
         }
     }
     for row in session.storage().message_releases().map_err(display)? {
-        let ticket = release_ticket(&row)?;
-        let position = control
-            .release_next
-            .checked_add(1)
-            .ok_or("exact release queue exhausted")?;
-        let entry = ReleaseEntry {
-            ticket,
-            previous: control.released.take(),
-        };
-        let point = db.write(&release_name(position), revision, &entry)?;
-        control.released = Some(ReleasePointer { position, point });
-        control.release_next = position;
+        queue_released(db, revision, control, release_ticket(&row)?, false)?;
     }
     control.ledger.advance_to(last)
+}
+
+fn queue_released(
+    db: &mut Store<'_>,
+    revision: i64,
+    control: &mut Control,
+    ticket: Released,
+    deferred: bool,
+) -> Fallible<()> {
+    let position = control
+        .release_next
+        .checked_add(1)
+        .ok_or("exact release queue exhausted")?;
+    let head = if deferred {
+        &mut control.deferred_release
+    } else {
+        &mut control.released
+    };
+    let entry = ReleaseEntry {
+        ticket,
+        previous: head.take(),
+    };
+    let point = db.write(&release_name(position), revision, &entry)?;
+    *head = Some(ReleasePointer { position, point });
+    control.release_next = position;
+    Ok(())
+}
+
+fn delete_release_node(db: &mut Store<'_>, path: &str) -> Fallible<()> {
+    let rows = db
+        .sql
+        .exec("DELETE FROM probe_record WHERE name=?", vec![path.into()])
+        .map_err(display)?
+        .rows_written();
+    if rows != 1 {
+        return Err("missing committed rediscovery obligation".into());
+    }
+    Ok(())
 }
 
 struct MessageReader {
@@ -322,6 +358,7 @@ struct MessageReader {
     identities: IdIndex,
     reads: usize,
     decoded_bytes: usize,
+    remaining_proof_bytes: usize,
     io: std::collections::BTreeMap<String, super::Counts>,
 }
 
@@ -352,11 +389,16 @@ impl MessageScope {
             identities: control.identities.clone(),
             reads: 0,
             decoded_bytes: 0,
+            remaining_proof_bytes: 8 * 1024 * 1024,
             io: Default::default(),
         }))))
     }
 
-    pub(super) async fn run<T>(&self, session: &Session, future: impl Future<Output = T>) -> T {
+    pub(super) async fn run<T, E: std::fmt::Display>(
+        &self,
+        session: &Session,
+        future: impl Future<Output = Result<T, E>>,
+    ) -> Fallible<T> {
         let reader = self.0.clone();
         with_message_reader(
             session.storage(),
@@ -369,6 +411,8 @@ impl MessageScope {
             future,
         )
         .await
+        .map_err(display)?
+        .map_err(display)
     }
 
     pub(super) fn collect(&self, db: &mut Store<'_>) -> Fallible<()> {
@@ -410,6 +454,7 @@ impl MessageReader {
             account: self.account.clone(),
             generation: self.generation,
             io: std::mem::take(&mut self.io),
+            read_budget: Some(self.remaining_proof_bytes),
         };
         let result = (|| {
             db.check_message_revision(self.revision)?;
@@ -430,6 +475,16 @@ impl MessageReader {
                     }
                     Ok(vec![(at.ordinal, row)])
                 }
+                MessageRead::Exists { query, excluded } => {
+                    if query.group != self.group {
+                        return Err(
+                            "message existence query outside its authenticated scope".into()
+                        );
+                    }
+                    let witness = self.ledger.witness(&mut db, &query, &excluded)?;
+                    verify_selected(&self.identities, &mut db, &self.group, &witness)?;
+                    Ok(witness)
+                }
                 MessageRead::Select(query) => {
                     if query.group != self.group {
                         return Err("message query outside its authenticated scope".into());
@@ -440,6 +495,7 @@ impl MessageReader {
                 }
             }
         })();
+        self.remaining_proof_bytes = db.read_budget.expect("bound message proof budget");
         self.io = db.io;
         let result: Vec<OrderedMessage> = result.map_err(StorageError::Backend)?;
         self.decoded_bytes = self.decoded_bytes.saturating_add(
@@ -448,12 +504,7 @@ impl MessageReader {
                 .map(|(_, row)| row.payload.len())
                 .sum::<usize>(),
         );
-        let proof_bytes = self
-            .io
-            .values()
-            .map(|counts| counts.sealed_bytes_read)
-            .sum::<usize>();
-        if self.decoded_bytes > 2 * 1024 * 1024 || proof_bytes > 8 * 1024 * 1024 {
+        if self.decoded_bytes > 2 * 1024 * 1024 {
             return Err(StorageError::Capacity(
                 "message operation exceeded its verified working-set allowance".into(),
             ));
@@ -510,6 +561,80 @@ pub(super) async fn run(
         })?;
         return Ok(json!({"revision":next}));
     }
+    if action == "scope_fence" {
+        use std::{
+            future::poll_fn,
+            task::{Context, Poll, Waker},
+        };
+        let id =
+            MessageId::new(hex::decode(input.ok_or("missing scope fixture ID")?).map_err(display)?);
+        let fresh = MessageId::new([251; 32]);
+        let (first, _, _) = db.hydrate(root, false)?;
+        let (second, _, _) = db.hydrate(root, false)?;
+        let (third, _, _) = db.hydrate(root, false)?;
+        let first_scope = MessageScope::bind(db, root, revision, &control, &first)?;
+        let second_scope = MessageScope::bind(db, root, revision, &control, &second)?;
+        let third_scope = MessageScope::bind(db, root, revision, &control, &third)?;
+        let mut started = false;
+        let mut future = std::pin::pin!(first_scope.run(
+            &first,
+            poll_fn(|_| {
+                if started {
+                    return Poll::Ready(first.storage().get_message(&fresh));
+                }
+                if let Err(error) = first.storage().get_message(&id) {
+                    return Poll::Ready(Err(error));
+                }
+                started = true;
+                Poll::Pending
+            })
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        if !matches!(future.as_mut().poll(&mut cx), Poll::Pending) {
+            return Err("message read scope did not suspend after its first proof".into());
+        }
+        let other = second_scope
+            .run(&second, async { second.storage().get_message(&id) })
+            .await?;
+        if other.id != id {
+            return Err("independent provider returned another identity".into());
+        }
+        let nested = second_scope
+            .run(&second, async {
+                let refused = third_scope
+                    .run(&third, async { third.storage().get_message(&id) })
+                    .await;
+                if !refused
+                    .as_ref()
+                    .is_err_and(|error| error.contains("overlapping message read scopes"))
+                {
+                    return Err("overlapping scope was not refused".to_owned());
+                }
+                second.storage().get_message(&id).map_err(display)
+            })
+            .await?;
+        if nested.id != id || third.storage().require_probe_coverage().is_ok() {
+            return Err("nested scope disrupted the owning provider or escaped refusal".into());
+        }
+        first.storage().require_probe_coverage().map_err(display)?;
+
+        // Separate overlap from stale proof refusal. The pending scope now
+        // wakes after a newer authority was committed by another operation.
+        db.sql.transaction(|| db.activate(revision, root))?;
+        let stale = future.as_mut().poll(&mut cx);
+        if !matches!(stale, Poll::Ready(Err(error)) if error.contains("message authority changed during execution"))
+        {
+            return Err("an older read proof survived the authority advance".into());
+        }
+        if db.check_message_revision(revision).is_ok()
+            || first.storage().require_probe_coverage().is_ok()
+        {
+            return Err("the older operation could still commit".into());
+        }
+        return Ok(
+            json!({"revision":next,"separateScope":true,"nestedRefused":true,"staleRefused":true}),
+        );
+    }
     if matches!(
         action,
         "point" | "missing_identity_proof" | "overlay_checks"
@@ -557,23 +682,116 @@ pub(super) async fn run(
                 .map_err(display)?;
             return Ok(json!({"revision":revision,"rolledBack":true,"sticky":true}));
         }
-        let point = scope
-            .run(&session, async { storage.get_message(&id) })
-            .await;
+        let state = scope
+            .run(&session, async {
+                match storage.get_message(&id) {
+                    Ok(row) => Ok(Some(row.state)),
+                    Err(StorageError::NotFound) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })
+            .await?;
         storage.require_probe_coverage().map_err(display)?;
-        let state = match point {
-            Ok(row) => Some(row.state),
-            Err(StorageError::NotFound) => None,
-            Err(error) => return Err(display(error)),
-        };
         scope.collect(db)?;
         return Ok(
             json!({"revision":revision,"present":state.is_some(),"state":state,"trace":db.io}),
         );
     }
-    if action == "ingest" {
-        let message: TransportMessage =
-            serde_json::from_str(input.ok_or("missing native peer input")?).map_err(display)?;
+    if action == "history" {
+        let amount = input
+            .and_then(|number| number.parse::<u64>().ok())
+            .filter(|number| (1..=64).contains(number))
+            .ok_or("invalid synthetic history batch")?;
+        let source = control
+            .ledger
+            .witness(
+                db,
+                &MessageQuery {
+                    group: group.clone(),
+                    states: vec![MessageState::Processed],
+                    after_epoch: EpochId(0),
+                    through_epoch: None,
+                    content: Some(OpenMlsContentFilter::ApplicationsAt(EpochId(1))),
+                },
+                &Default::default(),
+            )?
+            .pop()
+            .ok_or("synthetic history requires a real processed application")?
+            .1;
+        db.sql.transaction(|| {
+            for number in 0..amount {
+                let mut row = source.clone();
+                let mut digest = Sha256::new();
+                digest.update(b"workerd-terminal-history");
+                digest.update(revision.to_be_bytes());
+                digest.update(number.to_be_bytes());
+                row.id = MessageId::new(digest.finalize().to_vec());
+                let ordinal = control.ledger.append(db, next, &group, &row)?;
+                control.identities.edit(
+                    db,
+                    next,
+                    &row.id,
+                    None,
+                    Some(Location {
+                        group: group.clone(),
+                        ordinal,
+                    }),
+                )?;
+            }
+            write_control(db, root, next, &control)?;
+            db.activate(revision, root)
+        })?;
+        return Ok(
+            json!({"revision":next,"seeded":amount,"databaseBytes":db.sql.database_bytes()?}),
+        );
+    }
+    if action == "cold_send" {
+        let operation = input
+            .filter(|name| matches!(*name, "alert" | "alert-scale"))
+            .ok_or("invalid isolated cold-send operation")?;
+        let (session, index, before) = db.hydrate(root, false)?;
+        let scope = MessageScope::bind(db, root, revision, &control, &session)?;
+        scope
+            .run(
+                &session,
+                session.send_chat(operation, &group, "isolated authority cold send"),
+            )
+            .await?;
+        scope.collect(db)?;
+        db.sql.transaction(|| {
+            commit_messages(db, next, &group, &mut control, &session)?;
+            write_control(db, root, next, &control)?;
+            let journal = db.save_protocol(root, next, &session, index, &before)?;
+            let prepared = journal
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["alert_id"] == operation))
+                .ok_or("missing canonical cold-send preparation")?;
+            db.put(root, &format!("prepared/{operation}"), next, prepared)?;
+            db.put(
+                root,
+                &format!("receipt/{operation}"),
+                next,
+                &json!({"operation":operation,"accepted":false}),
+            )?;
+            db.activate(revision, root)
+        })?;
+        for hook in session.take_commit_hooks() {
+            hook();
+        }
+        return Ok(
+            json!({"revision":next,"databaseBytes":db.sql.database_bytes()?,"maxSelectorNodeJsonBytes":super::message_ledger::maximum_node_encoding()?,"trace":db.io}),
+        );
+    }
+    if matches!(action, "ingest" | "ingest_event") {
+        let input = input.ok_or("missing native peer input")?;
+        let message: TransportMessage = if action == "ingest_event" {
+            // The test sends the signed event itself to fit the ordinary HTTP
+            // envelope. MDK receives the same native transport bytes.
+            Session::probe_parse_transport_event(serde_json::from_str(input).map_err(display)?)
+                .map_err(display)?
+        } else {
+            serde_json::from_str(input).map_err(display)?
+        };
         let id = message.id.clone();
         let (session, index, before) = db.hydrate(root, false)?;
         let scope = MessageScope::bind(db, root, revision, &control, &session)?;
@@ -1024,6 +1242,9 @@ async fn rediscover(
         }
         return Err("finish the earlier committed replay output first".into());
     }
+    if control.released.is_none() {
+        control.released = control.deferred_release.take();
+    }
     let Some(pointer) = control.released.take() else {
         return Ok(json!({"complete":true,"revision":revision}));
     };
@@ -1074,14 +1295,37 @@ async fn rediscover(
         .into_iter()
         .find(|event| event["id"].as_str() == Some(ticket.id.as_str()))
     else {
+        let next_candidate = entry.previous.or_else(|| control.deferred_release.take());
+        if let Some(next_candidate) = next_candidate {
+            let next = revision
+                .checked_add(1)
+                .ok_or("rediscovery revision exhausted")?;
+            control.released = Some(next_candidate);
+            db.sql.transaction(|| {
+                db.check_message_revision(revision)?;
+                queue_released(db, next, &mut control, ticket, true)?;
+                write_control(db, root, next, &control)?;
+                delete_release_node(db, &path)?;
+                db.activate(revision, root)
+            })?;
+            return Ok(
+                json!({"releasePending":true,"revision":next,"behindCursor":true,"deferred":true}),
+            );
+        }
         return Ok(json!({"releasePending":true,"revision":revision,"behindCursor":true}));
     };
     let scope = MessageScope::bind(db, root, revision, &control, &session)?;
-    let chats = scope
-        .run(&session, session.ingest_event(event))
-        .await
-        .map_err(display)?;
+    let (disposition, chats) = scope
+        .run(&session, session.probe_ingest_released(event))
+        .await?;
     scope.collect(db)?;
+    // Only the canonical engine may determine that an input applied. Zero
+    // application chats is normal for an applied protocol transition.
+    // Keep ownership on deferred/blocked input until a durable wake can be
+    // transferred to the appropriate canonical convergence scheduler.
+    if disposition != IngestOutcome::Processed {
+        return Ok(json!({"releasePending":true,"revision":revision,"disposition":disposition}));
+    }
     let group = GroupId::new(hex::decode(&root.group).map_err(display)?);
     if chats.len() != 1 {
         return Err(
@@ -1091,28 +1335,20 @@ async fn rediscover(
     let next = revision
         .checked_add(1)
         .ok_or("rediscovery revision exhausted")?;
-    let output = Output {
+    let output = (!chats.is_empty()).then_some(Output {
         revision: next,
         chats,
         rediscovered: true,
-    };
+    });
     control.released = entry.previous;
     db.sql.transaction(|| {
         commit_messages(db, next, &group, &mut control, &session)?;
         write_control(db, root, next, &control)?;
         db.save_protocol(root, next, &session, index, &before)?;
-        db.put(root, OUTPUT, next, &output)?;
-        let rows = db
-            .sql
-            .exec(
-                "DELETE FROM probe_record WHERE name=?",
-                vec![path.as_str().into()],
-            )
-            .map_err(display)?
-            .rows_written();
-        if rows != 1 {
-            return Err("missing committed rediscovery obligation".into());
+        if let Some(output) = &output {
+            db.put(root, OUTPUT, next, output)?;
         }
+        delete_release_node(db, &path)?;
         db.activate(revision, root)
     })?;
     for hook in session.take_commit_hooks() {

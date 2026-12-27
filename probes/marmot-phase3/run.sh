@@ -129,7 +129,7 @@ case "$mode" in
   workerd-buffered)
     python3 "$fixtures/install-buffered.py"
     python3 "$fixtures/install-ledger.py"
-    qualified_test="canonical_mdk_buffered_replay_restarts_through_authenticated_pages typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer replacement_welcome_commits_a_bounded_refused_repair_wake"
+    qualified_test="canonical_mdk_buffered_replay_restarts_through_authenticated_pages typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer replacement_welcome_commits_a_bounded_refused_repair_wake authoritative_replay_completes_previously_admitted_large_record"
     ;;
 
   *) printf 'usage: %s [native|native-query-experiment|native-upstream|native-upstream-patched|workerd|workerd-buffered]\n' "$0" >&2; exit 2 ;;
