@@ -111,9 +111,11 @@ case "$mode" in
     native_test deferred_peel_lifecycle terminal_group_releases_its_account_byte_budget_across_restart
     native_test deferred_peel_lifecycle quarantined_group_does_not_charge_the_account_byte_budget
     native_test deferred_peel_lifecycle deferred_peel_restart_resumes_first_uncompleted_row_not_numeric_offset
-    if [ "$selected_test" = superseded_invite_retains_recovery_material_after_reporting ]; then
-      native_test distributed_convergence superseded_invite_retains_recovery_material_after_reporting
-    fi
+    case "$selected_test" in
+      superseded_invite_retains_recovery_material_after_reporting|phase3_explicit_consent_supersedes_newer_copy_without_fencing_new_ingress)
+        native_test distributed_convergence "$selected_test"
+        ;;
+    esac
     if [ "${WATCHDOG_PHASE3_BUFFERED:-0}" = 1 ]; then
       native_test publish_lifecycle phase3_canonical_buffered_replay_pages_resume_after_native_reopen
       native_test publish_lifecycle phase3_paged_removal_preserves_the_applied_row_and_retained_suffix
