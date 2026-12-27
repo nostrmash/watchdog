@@ -222,6 +222,29 @@ impl MemoryMdkStorage {
         self.document(false)
     }
 
+    /// Consume only the versions the host projected in this transaction.
+    /// The engine can upgrade a pending event after the host reads it.
+    pub fn acknowledge_projected_application_events(
+        &self,
+        events: &[GroupEvent],
+    ) -> StorageResult<()> {
+        let mut projected = HashMap::<_, Vec<_>>::new();
+        for (id, event) in events.iter().filter_map(|event| pending_event_id(event).map(|id| (id, event))) {
+            projected.entry(id).or_default().push(event);
+        }
+        if projected.is_empty() {
+            return Ok(());
+        }
+        self.mutate(|state| {
+            state.pending_events.retain(|pending| {
+                !pending_event_id(pending)
+                    .and_then(|id| projected.get(id))
+                    .is_some_and(|versions| versions.contains(&pending))
+            });
+            Ok(())
+        })
+    }
+
     fn document(&self, include_journal: bool) -> Result<Document, PersistError> {
         let bag = self.lock().map_err(|_| PersistError::Busy)?;
         if !bag.frames.is_empty() {
@@ -2405,13 +2428,16 @@ fn upsert<T>(rows: &mut Vec<T>, id: &MessageId, row: T, id_of: impl Fn(&T) -> &M
     }
 }
 
+fn pending_event_id(event: &GroupEvent) -> Option<&MessageId> {
+    match event {
+        GroupEvent::MessageReceived { message_id, .. } => Some(message_id),
+        GroupEvent::GroupJoined { via_welcome, .. } => Some(via_welcome),
+        _ => None,
+    }
+}
+
 fn event_matches(event: &GroupEvent, ids: &[MessageId]) -> bool {
-    let id = match event {
-        GroupEvent::MessageReceived { message_id, .. } => message_id,
-        GroupEvent::GroupJoined { via_welcome, .. } => via_welcome,
-        _ => return false,
-    };
-    ids.iter().any(|candidate| candidate == id)
+    pending_event_id(event).is_some_and(|id| ids.contains(id))
 }
 
 fn checkpoint_same(left: &GroupImage, right: &GroupImage) -> bool {
@@ -2489,8 +2515,17 @@ mod tests {
         let resolved = output(Some(AppMessageAuthority { source_context: [3; 32], moderation_grant: true }));
         reopened.put_pending_application_event(&resolved).unwrap();
         assert!(requests().is_empty());
-        assert_eq!(reopened.list_pending_application_events().unwrap(), [resolved]);
-        reopened.delete_pending_application_events(std::slice::from_ref(&source.id)).unwrap();
+        reopened.acknowledge_projected_application_events(&[output(None)]).unwrap();
+        assert_eq!(reopened.list_pending_application_events().unwrap(), [resolved.clone()]);
+        let result = reopened.with_transaction(|store| {
+            store.acknowledge_projected_application_events(std::slice::from_ref(&resolved))?;
+            assert!(store.list_pending_application_events()?.is_empty());
+            Err::<(), _>(StorageError::NotFound)
+        });
+        assert!(result.is_err());
+        assert_eq!(reopened.list_pending_application_events().unwrap(), [resolved.clone()]);
+        reopened.acknowledge_projected_application_events(&[resolved]).unwrap();
+        assert!(reopened.list_pending_application_events().unwrap().is_empty());
         reopened.put_pending_application_event(&output(None)).unwrap();
         reopened.delete_message(&source.id).unwrap();
         assert!(requests().is_empty());

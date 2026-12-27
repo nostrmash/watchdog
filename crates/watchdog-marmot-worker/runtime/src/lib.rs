@@ -41,7 +41,7 @@ use cgka_traits::app_components::{
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::ingest::IngestOutcome;
 use cgka_traits::maintenance::PeriodicMaintenancePolicy;
-use cgka_traits::storage::{CommittedRosterStorage, GroupStorage, MaintenanceStorage, MessageStorage};
+use cgka_traits::storage::{CommittedRosterStorage, GroupStorage, MaintenanceStorage};
 use cgka_traits::{
     CgkaEngine, CreateGroupRequest, EpochId, GroupEvent, GroupId, KeyPackage, MemberId,
     PendingStateRef, SendIntent, SendResult, TransportMessage,
@@ -622,9 +622,8 @@ impl Session {
     }
 
     fn record_group_events(&self, events: Vec<GroupEvent>) -> Result<Vec<String>, SessionError> {
-        let ids = application_event_ids(&events);
         let mut chats = Vec::new();
-        for event in events {
+        for event in &events {
             match event {
                 GroupEvent::GroupMemberLeavesRemoved {
                     group_id, leaves, ..
@@ -654,23 +653,23 @@ impl Session {
                             .observe_leaf(
                                 &hex::encode(group_id.as_slice()),
                                 &sender_hex,
-                                leaf,
+                                *leaf,
                                 epoch.0,
                             )
                             .map_err(map_storage)?;
                     }
-                    if let Ok(app) = MarmotAppEvent::decode(&payload) {
+                    if let Ok(app) = MarmotAppEvent::decode(payload) {
                         if app.kind == MARMOT_APP_EVENT_KIND_CHAT {
                             chats.push(app.content.clone());
                         }
                         if matches!(app.kind, 447 | 448 | 449) {
                             self.observe_gossip(
-                                &group_id,
+                                group_id,
                                 app.kind,
                                 &app.content,
-                                sender_leaf_index,
+                                *sender_leaf_index,
                                 &sender_hex,
-                                epoch,
+                                *epoch,
                             )?;
                         }
                     }
@@ -679,7 +678,7 @@ impl Session {
             }
         }
         self.storage
-            .delete_pending_application_events(&ids)
+            .acknowledge_projected_application_events(&events)
             .map_err(map_storage)?;
         Ok(chats)
     }
@@ -1786,17 +1785,6 @@ fn supported_components() -> Vec<cgka_traits::app_components::AppComponentId> {
     components.into_iter().collect()
 }
 
-fn application_event_ids(events: &[GroupEvent]) -> Vec<cgka_traits::MessageId> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            GroupEvent::MessageReceived { message_id, .. } => Some(message_id.clone()),
-            GroupEvent::GroupJoined { via_welcome, .. } => Some(via_welcome.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
 fn hash_text(text: &str) -> [u8; 32] {
     Sha256::digest(text.as_bytes()).into()
 }
@@ -2722,6 +2710,53 @@ fn _epoch(epoch: EpochId) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_host_projection_does_not_acknowledge_a_newer_same_id_output() {
+        use cgka_traits::app_event::{AppMessageAuthority, MARMOT_APP_EVENT_KIND_REVIEW};
+        use cgka_traits::message::{MessageRecord, MessageState};
+        use cgka_traits::storage::MessageStorage;
+
+        let session = Session::import([8; 32]).unwrap();
+        let group = GroupId::new(vec![2; 32]);
+        let id = cgka_traits::MessageId::new(vec![3; 32]);
+        let epoch = EpochId(1);
+        session.storage().put_message(&MessageRecord {
+            id: id.clone(),
+            group_id: group.clone(),
+            epoch,
+            state: MessageState::Processed,
+            payload: vec![4],
+            deferred_peel: None,
+        }).unwrap();
+        let actor = vec![5; 32];
+        let payload = MarmotAppEvent::new(hex::encode(&actor), 1, MARMOT_APP_EVENT_KIND_REVIEW, vec![], "review")
+            .encode().unwrap();
+        let output = |authority| GroupEvent::MessageReceived {
+            group_id: group.clone(),
+            message_id: id.clone(),
+            sender: cgka_traits::MemberId::new(actor.clone()),
+            sender_leaf_index: None,
+            epoch,
+            payload: payload.clone(),
+            retention: None,
+            authority,
+            encrypted_media_secret: None,
+        };
+        session.storage().put_pending_application_event(&output(None)).unwrap();
+        let prior = session.storage().list_pending_application_events().unwrap();
+        let resolved = output(Some(AppMessageAuthority { source_context: [6; 32], moderation_grant: true }));
+        session.storage().put_pending_application_event(&resolved).unwrap();
+        assert!(session.record_group_events(prior).unwrap().is_empty());
+
+        let key = [7; 32];
+        let bytes = session.seal(&key, "output-reopen").unwrap();
+        let reopened = Session::open(&key, "output-reopen", &session.public_key_hex(), &bytes).unwrap();
+        let pending = reopened.storage().list_pending_application_events().unwrap();
+        assert_eq!(pending, [resolved]);
+        assert!(reopened.record_group_events(pending).unwrap().is_empty());
+        assert!(reopened.storage().list_pending_application_events().unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn an_empty_account_generates_a_key_package_and_restores() {
