@@ -1389,9 +1389,23 @@ pub(in crate::durable) async fn mutate_attempt(
     push: bool,
     fault: Option<&str>,
 ) -> Result<Option<(AttemptMutationResult, Trace)>> {
-    let Some(mut account) = ScopedAccount::open(sql, key, project, row)? else {
+    let Some(account) = ScopedAccount::open(sql, key, project, row)? else {
         return Ok(None);
     };
+    mutate_open_attempt(account, operation, attempt, action, push, fault).await
+}
+
+async fn mutate_open_attempt(
+    mut account: ScopedAccount<'_>,
+    operation: &str,
+    attempt: AttemptIdentity<'_>,
+    action: AttemptMutation<'_>,
+    push: bool,
+    fault: Option<&str>,
+) -> Result<Option<(AttemptMutationResult, Trace)>> {
+    let row = account.row;
+    let project = account.project;
+    let key = account.key;
     let (selected, retired) = find_operation(
         &mut account.store,
         row,
@@ -1833,10 +1847,15 @@ impl ScopedAccount<'_> {
             edit.current.operation_kind.as_str(),
             "key_package" | "welcome"
         );
-        let protocol = if confirm || needs_readiness {
-            Some(self.protocol()?)
+        let (protocol, image_write) = if confirm || needs_readiness {
+            if self.head.retained_images.is_some() {
+                let (session, directories) = retained::open_view(&mut self, None, Vec::new())?;
+                (Some(session), Some(retained::ProtocolWrite::Update(directories)))
+            } else {
+                (Some(self.protocol()?), None)
+            }
         } else {
-            None
+            (None, None)
         };
         if confirm {
             protocol
@@ -1846,7 +1865,9 @@ impl ScopedAccount<'_> {
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        let trace = self.commit(protocol.as_ref(), Some(PublicationChange::Receipt(edit)), fault)?;
+        let trace = self.commit_protocol_change(
+            protocol.as_ref(), Some(PublicationChange::Receipt(edit)), fault, image_write,
+        )?;
         Ok(Some((result, trace)))
     }
 }

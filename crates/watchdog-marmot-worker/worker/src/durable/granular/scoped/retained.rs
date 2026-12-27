@@ -95,6 +95,40 @@ pub(in crate::durable) async fn retained_rehearsal(
         .operation_id
         .as_deref()
         .or(command.operation_id_camel.as_deref());
+    if action == "ack" {
+        let event = input
+            .get("eventId")
+            .and_then(Value::as_str)
+            .ok_or("eventId required")?;
+        let id = input
+            .get("attemptId")
+            .and_then(Value::as_str)
+            .ok_or("attemptId required")?;
+        let destination = input
+            .get("relay")
+            .and_then(Value::as_str)
+            .ok_or("relay required")?;
+        let result = mutate_open_attempt(
+            scope,
+            operation.ok_or("operationId required")?,
+            AttemptIdentity {
+                event,
+                id,
+                destination,
+            },
+            AttemptMutation::Receipt {
+                outcome: "relay_accepted",
+                reason: "",
+            },
+            false,
+            command.fault.as_deref(),
+        )
+        .await?;
+        let Some((AttemptMutationResult::Receipt(phase), trace)) = result else {
+            return Err(corrupt());
+        };
+        return Ok(json!({"phase":phase,"trace":trace}));
+    }
     let (active, retired) = if let Some(operation) = operation {
         find_operation(
             &mut scope.store,
@@ -112,21 +146,36 @@ pub(in crate::durable) async fn retained_rehearsal(
         let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
         journal.push(scope.preparation_and_receipt(entry, operation)?);
     }
-    let restore = (action == "restore")
-        .then(|| image.map(|name| (group.clone(), name)))
-        .flatten();
+    let restore_kind = match action {
+        "restore" | "restore_full" => Some(RetainedImageKind::Snapshot),
+        "restore_checkpoint" => Some(RetainedImageKind::Checkpoint),
+        _ => None,
+    };
+    let restore = restore_kind
+        .map(|kind| {
+            image
+                .map(|name| (group.clone(), name, kind))
+                .ok_or("image name required")
+        })
+        .transpose()?;
     let (session, directories) = open_view(&mut scope, restore.as_ref(), journal)?;
     match action {
         "inspect" => Ok(json!({
             "revision":row.revision,
             "snapshots":session.storage().list_group_snapshots(&group).map_err(|error| error.to_string())?,
+            "checkpoints":session.storage().list_group_state_checkpoints(&group).map_err(|error| error.to_string())?,
+            "epoch":session.epoch(&group).map_err(|error| error.to_string())?,
             "trace":scope.store.trace
         })),
-        "restore" => {
-            session
-                .storage()
-                .rollback_group_state_to_snapshot(&group, image.ok_or("image name required")?)
-                .map_err(|error| error.to_string())?;
+        "restore" | "restore_full" | "restore_checkpoint" => {
+            let name = image.ok_or("image name required")?;
+            let storage = session.storage();
+            match action {
+                "restore_full" => storage.rollback_group_to_snapshot(&group, name),
+                "restore_checkpoint" => storage.restore_group_state_checkpoint(&group, name),
+                _ => storage.rollback_group_state_to_snapshot(&group, name),
+            }
+            .map_err(|error| error.to_string())?;
             let trace = scope.commit_protocol_change(
                 Some(&session),
                 None,
@@ -135,7 +184,7 @@ pub(in crate::durable) async fn retained_rehearsal(
             )?;
             Ok(json!({"restored":true,"trace":trace}))
         }
-        "chat" => {
+        "chat" | "self_update" => {
             let operation = operation.ok_or("operationId required")?;
             session
                 .storage()
@@ -146,19 +195,30 @@ pub(in crate::durable) async fn retained_rehearsal(
                 .publication(operation)
                 .map_err(|error| error.to_string())?
                 .is_some();
-            let text = command.text.as_deref().ok_or("chat text required")?;
-            let message = session
-                .send_chat(operation, &group, text)
-                .await
-                .map_err(|error| error.to_string())?;
+            let message = if action == "self_update" {
+                session
+                    .self_update(operation, &group)
+                    .await
+                    .map(|(message, _)| message)
+            } else {
+                let text = command.text.as_deref().ok_or("chat text required")?;
+                session.send_chat(operation, &group, text).await
+            }
+            .map_err(|error| error.to_string())?;
+            let event_id = Session::message_id_hex(&message);
             if retry {
-                return Ok(json!({"message":message,"retry":true,"trace":scope.store.trace}));
+                return Ok(
+                    json!({"message":message,"messageEventId":event_id,"retry":true,"trace":scope.store.trace}),
+                );
             }
             if let Some(name) = image {
-                session
-                    .storage()
-                    .create_group_state_snapshot(&group, name)
-                    .map_err(|error| error.to_string())?;
+                let storage = session.storage();
+                if input.get("fullImage").and_then(Value::as_bool) == Some(true) {
+                    storage.create_group_snapshot(&group, name)
+                } else {
+                    storage.create_group_state_snapshot(&group, name)
+                }
+                .map_err(|error| error.to_string())?;
             }
             let prepared = session
                 .storage()
@@ -171,7 +231,7 @@ pub(in crate::durable) async fn retained_rehearsal(
                 command.fault.as_deref(),
                 Some(ProtocolWrite::Update(directories)),
             )?;
-            Ok(json!({"message":message,"retry":false,"trace":trace}))
+            Ok(json!({"message":message,"messageEventId":event_id,"retry":false,"trace":trace}))
         }
         _ => Err("unsupported retained image rehearsal action".into()),
     }
@@ -185,9 +245,9 @@ fn parse_group_hex(text: &str) -> Result<cgka_traits::GroupId> {
     Ok(cgka_traits::GroupId::new(bytes))
 }
 
-fn open_view(
+pub(super) fn open_view(
     scope: &mut ScopedAccount<'_>,
-    restore: Option<&(cgka_traits::GroupId, &str)>,
+    restore: Option<&(cgka_traits::GroupId, &str, RetainedImageKind)>,
     journal: Vec<PreparedPublication>,
 ) -> Result<(Session, ImageDirectories)> {
     let root: ImageRoot = scope.store.read(
@@ -218,7 +278,7 @@ fn open_view(
                 .bytes(DIRECTORY, name, pointer, DIRECTORY_BYTES)?,
         ));
     }
-    let selected = if let Some((group, name)) = restore {
+    let selected = if let Some((group, name, kind)) = restore {
         let group_tag = group_key(&scope.store.cipher, group)?;
         let (_, pointer, bytes) = directory_bytes
             .iter()
@@ -232,9 +292,7 @@ fn open_view(
             .directory()
             .entries
             .iter()
-            .find(|member| {
-                member.entry.id.kind == RetainedImageKind::Snapshot && member.entry.id.name == *name
-            })
+            .find(|member| member.entry.id.kind == *kind && member.entry.id.name == *name)
             .cloned()
             .ok_or("retained image not found")?;
         let path = body_key(&scope.store.cipher, &member.entry.id)?;
@@ -362,7 +420,8 @@ impl ProtocolWrite {
                                 .edited
                                 .get(&row.alert_id)
                                 .is_some_and(|current| current == row) => {}
-                    None if commit.publications.edited.is_empty() => {}
+                    Some(PublicationChange::Receipt(_)) | None
+                        if commit.publications.edited.is_empty() => {}
                     _ => return Err("retained image commit has unbound publication changes".into()),
                 }
                 (

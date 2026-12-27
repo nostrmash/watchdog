@@ -6177,6 +6177,65 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     }));
     assert!(!other_images["snapshots"].as_array().unwrap().iter().any(|name| name == "retained-atomic-image"));
     assert_eq!(other_images["trace"]["readsByFamily"]["retained_body_rehearsal"].as_u64().unwrap_or(0), 0);
+    let full = post(json!({
+        "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"retained-full-chat",
+        "text":"full retained image","message":{"action":"chat","image":"retained-full-image","fullImage":true}
+    }));
+    assert_eq!(peer.ingest(serde_json::from_value(full["message"].clone()).unwrap()).await.unwrap(),
+        ["full retained image"]);
+    let full_restore = post(json!({
+        "op":"phase3_retained_rehearsal","groupIdHex":group,
+        "message":{"action":"restore_full","image":"retained-full-image"}
+    }));
+    assert_eq!(full_restore["trace"]["readsByFamily"]["retained_body_rehearsal"], 1);
+
+    let update = post(json!({
+        "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"retained-mls-update",
+        "message":{"action":"self_update"}
+    }));
+    let acknowledgement = |operation, event: &Value, id| json!({
+        "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":operation,
+        "message":{"action":"ack","eventId":event,"attemptId":id,"relay":relay.url}
+    });
+    let ack = || acknowledgement("retained-mls-update", &update["messageEventId"], "retained-update-attempt");
+    let before_update = post(inspect());
+    for fault in ["before_head", "sqlite_full", "lose_history_cas"] {
+        let mut interrupted = ack();
+        interrupted["fault"] = json!(fault);
+        assert_eq!(post_status(interrupted).0, 400, "{fault}");
+        let after = post(inspect());
+        for field in ["revision", "epoch", "checkpoints"] {
+            assert_eq!(after[field], before_update[field], "{fault} {field}");
+        }
+    }
+    let updated = post(ack());
+    assert_eq!(updated["phase"], "relay_accepted");
+    assert_eq!(updated["trace"]["protocolWrites"], 1);
+    let after_update = post(inspect());
+    assert_eq!(after_update["epoch"].as_u64().unwrap(), before_update["epoch"].as_u64().unwrap() + 1);
+    let checkpoints = after_update["checkpoints"].as_array().unwrap();
+    let latest = checkpoints.iter().find(|checkpoint| checkpoint["resulting_epoch"] == after_update["epoch"]).unwrap();
+    let checkpoint = post(json!({
+        "op":"phase3_retained_rehearsal","groupIdHex":group,
+        "message":{"action":"restore_checkpoint","image":latest["id"]}
+    }));
+    assert_eq!(checkpoint["trace"]["readsByFamily"]["retained_body_rehearsal"], 1);
+    let group_id = group_from_hex(group);
+    peer.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
+    peer.settle(&group_id).await.unwrap();
+    assert_eq!(peer.epoch(&group_id).unwrap(), after_update["epoch"].as_u64().unwrap());
+    let acknowledgement_only = post(acknowledgement("retained-full-chat", &full["messageEventId"], "retained-chat-attempt"));
+    assert_eq!(acknowledgement_only["phase"], "relay_accepted");
+    for field in ["protocolHydrations", "protocolSerializations", "protocolWrites"] {
+        assert_eq!(acknowledgement_only["trace"][field], 0, "{field}");
+    }
+    let after_checkpoint = post(json!({
+        "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"retained-checkpoint-peer",
+        "text":"peer exchange after checkpoint restore","message":{"action":"chat"}
+    }));
+    assert_eq!(peer.ingest(serde_json::from_value(after_checkpoint["message"].clone()).unwrap()).await.unwrap(),
+        ["peer exchange after checkpoint restore"]);
+
     if let Some(reader) = std::env::var_os("MARMOT_HISTORY_READER_WORKER").map(PathBuf::from) {
         assert_ne!(reader.canonicalize().unwrap(), worker_dir.canonicalize().unwrap());
         let before_rollback = post(inspect());
