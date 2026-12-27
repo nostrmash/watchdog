@@ -4,6 +4,11 @@ title = "nostr-watchdog"
 useDefault = true
 
 [allowlist]
-description = "Synthetic NIP-19 prefix used to test redaction. It is not a key."
+description = "Synthetic NIP-19 prefix and two exact public fixture source digests."
 regexTarget = "line"
-regexes = ['''nsec1q{10,}''']
+regexes = [
+  '''nsec1q{10,}''',
+  # Verified against the files in commit 7969c455606fe6c8c6d6f98e559bf53b0861a5c4.
+  '''^\s*"probes/marmot-phase3/epoch-key-test\.rs"\s*:\s*"fedb180163038bae07010eeea5ba684fd305166ec77eb795db306293c324b54a"[,]?\s*$''',
+  '''^\s*"probes/marmot-phase3/openmls-keys\.rs"\s*:\s*"309150e69e7d15be4f38518200253defa774d0f46f62d5777dced426c9de0c4a"[,]?\s*$''',
+]
