@@ -121,6 +121,7 @@ struct Repair {
     remaining: usize,
     installed_epoch: EpochId,
     admission_generation: [u8; 32],
+    source_revision: i64,
     welcome_id: MessageId,
 }
 
@@ -1357,6 +1358,7 @@ pub(super) async fn run(
             remaining: 64,
             installed_epoch,
             admission_generation: admission.generation,
+            source_revision: revision,
             welcome_id,
         });
         let result = db.sql.transaction(|| {
@@ -1382,6 +1384,44 @@ pub(super) async fn run(
             json!({"revision":next,"epoch":installed_epoch.0,"repairPending":control.repair.is_some(),"supersessionPending":control.ledger.cutover_pending(),"floor":floor.map(|floor| floor.0)}),
         );
     }
+    if matches!(
+        action,
+        "repair_fixture_remove" | "repair_fixture_key_package"
+    ) {
+        let (session, index, before) = db.hydrate(root, false)?;
+        let scope = MessageScope::bind(db, root, revision, &control, &session)?;
+        let package = scope
+            .run(&session, async {
+                if action == "repair_fixture_remove" {
+                    let commit =
+                        serde_json::from_str(input.ok_or("missing native removal commit")?)
+                            .map_err(display)?;
+                    session
+                        .probe_realize_removal(&group, commit)
+                        .await
+                        .map_err(display)?;
+                    Ok::<_, String>(None)
+                } else {
+                    session.fresh_key_package().await.map(Some).map_err(display)
+                }
+            })
+            .await?;
+        scope.collect(db)?;
+        let installed = session.storage().get_group(&group).map_err(display)?;
+        db.sql.transaction(|| {
+            commit_messages(db, next, &group, &mut control, &session)?;
+            db.save_protocol(root, next, &session, index, &before)?;
+            write_control(db, root, next, &control)?;
+            db.activate(revision, root)
+        })?;
+        for hook in session.take_commit_hooks() {
+            hook();
+        }
+        return Ok(
+            json!({"revision":next,"keyPackage":package,"removed":installed.removed,
+            "epoch":installed.epoch.0,"oldRepairPending":control.repair.is_some()}),
+        );
+    }
     if matches!(action, "repair" | "repair_abort") {
         let Some(mut repair) = control.repair.take() else {
             return Ok(json!({"revision":revision,"complete":true}));
@@ -1394,7 +1434,9 @@ pub(super) async fn run(
             bytes: BYTES,
             reopen_remaining: repair.remaining,
         };
-        let page = control.ledger.refused_page(db, &group, window)?;
+        let page = control
+            .ledger
+            .refused_page(db, &group, window, Some(repair.source_revision))?;
         verify_selected(&control.account.identities, db, &group, &page.records)?;
         let (session, index, before) = db.hydrate(root, false)?;
         let installed = session.storage().get_group(&group).map_err(display)?;
@@ -1402,9 +1444,10 @@ pub(super) async fn run(
             .storage()
             .invitation_admission(&group)
             .map_err(display)?;
-        if installed.removed
-            || installed.unrecoverable
-            || installed.local_copy_install_epoch != repair.installed_epoch
+        // This continuation only resolves the authenticated inventory owed by
+        // the prior install. Removal parks application replay independently.
+        if installed.local_copy_install_epoch != repair.installed_epoch
+            || repair.source_revision >= revision
             || !admission.is_some_and(|admission| {
                 admission.generation == repair.admission_generation
                     && admission.via_welcome.as_ref() == Some(&repair.welcome_id)
@@ -1450,7 +1493,7 @@ pub(super) async fn run(
         }
         return Ok(json!({
             "revision":next,"reopened":progress.reopened,"before":progress.before,
-            "remaining":progress.reopen_remaining,"repairPending":control.repair.is_some(),"released":progress.released,"releasePending":control.released.is_some()
+            "remaining":progress.reopen_remaining,"repairPending":control.repair.is_some(),"released":progress.released,"releasePending":control.released.is_some(),"copyRemoved":installed.removed
         }));
     }
     if matches!(action, "rediscover" | "rediscover_abort") {
@@ -1507,7 +1550,7 @@ pub(super) async fn run(
                 bytes: BYTES,
                 reopen_remaining: if release { 0 } else { 64 },
             };
-            let page = control.ledger.refused_page(db, &group, window)?;
+            let page = control.ledger.refused_page(db, &group, window, None)?;
             if page.records.len() != 1 || page.records[0].0 != ordinal {
                 return Err("wrong refused fixture row selected".into());
             }

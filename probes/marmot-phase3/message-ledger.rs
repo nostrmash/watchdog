@@ -506,6 +506,7 @@ impl Ledger {
                 rows: 4,
                 bytes: 256 * 1024,
                 refused_floor: None,
+                refused_source_revision: None,
                 message_query: None,
                 excluded: None,
             },
@@ -687,6 +688,7 @@ impl Ledger {
                 rows: window.rows,
                 bytes: window.bytes,
                 refused_floor: None,
+                refused_source_revision: None,
                 message_query: None,
                 excluded: None,
             },
@@ -698,6 +700,7 @@ impl Ledger {
         db: &mut Store<'_>,
         group: &GroupId,
         window: RefusedRepairWindow,
+        source_revision: Option<i64>,
     ) -> Fallible<BufferedReplayPage> {
         if window.before == 0
             || window.through > self.last
@@ -716,6 +719,7 @@ impl Ledger {
                 rows: window.rows,
                 bytes: window.bytes,
                 refused_floor: Some(window.floor.0),
+                refused_source_revision: source_revision,
                 message_query: None,
                 excluded: None,
             },
@@ -740,6 +744,7 @@ impl Ledger {
                 rows: 1,
                 bytes: LIMIT + SEAL_OVERHEAD,
                 refused_floor: None,
+                refused_source_revision: None,
                 message_query: None,
                 excluded: None,
             },
@@ -764,6 +769,7 @@ impl Ledger {
                 rows: 64,
                 bytes: 512 * 1024 + SEAL_OVERHEAD,
                 refused_floor: None,
+                refused_source_revision: None,
                 message_query: Some(query),
                 excluded: None,
             },
@@ -789,6 +795,7 @@ impl Ledger {
                 rows: 1,
                 bytes: LIMIT + SEAL_OVERHEAD,
                 refused_floor: None,
+                refused_source_revision: None,
                 message_query: Some(query),
                 excluded: Some(excluded),
             },
@@ -978,6 +985,7 @@ struct QueryBounds<'a> {
     rows: usize,
     bytes: usize,
     refused_floor: Option<u64>,
+    refused_source_revision: Option<i64>,
     message_query: Option<&'a MessageQuery>,
     excluded: Option<&'a BTreeSet<u64>>,
 }
@@ -1053,6 +1061,11 @@ impl<'a> Query<'a> {
                         .could_match(query))
         } else if let Some(floor) = self.bounds.refused_floor {
             link.refused_epoch.is_some_and(|epoch| epoch >= floor)
+                && (depth != DEPTH
+                    || self
+                        .bounds
+                        .refused_source_revision
+                        .map_or(true, |source| link.point.revision <= source))
         } else {
             // A monotone branch revision commits every occupied descendant.
             // The interval and summary together exclude post-cutover rows,

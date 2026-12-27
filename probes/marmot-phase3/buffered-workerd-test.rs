@@ -280,6 +280,16 @@ async fn typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer() 
 #[tokio::test]
 #[ignore = "requires isolated replacement-Welcome qualification"]
 async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
+    phase3_replacement_fixture(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated replacement-Welcome qualification"]
+async fn authoritative_prior_repair_progresses_after_a_second_real_removal() {
+    phase3_replacement_fixture(true).await;
+}
+
+async fn phase3_replacement_fixture(repeat_replacement: bool) {
     use cgka_traits::message::MessageState;
     use cgka_traits::storage::{GroupStorage, MessageStorage};
     use cgka_traits::{EpochId, MemberId, SendIntent};
@@ -503,6 +513,91 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
     let first = post(json!({"op":"probe_dynamic_repair"}));
     assert_eq!(first["remaining"], 62, "{first}");
     assert_eq!(first["reopened"], 2);
+    if repeat_replacement {
+        let identity = MemberId::new(hex::decode(member.public_key_hex()).unwrap());
+        let (removal, _) = owner
+            .probe_evolve_membership(SendIntent::RemoveMembers {
+                group_id: group.clone(),
+                members: vec![identity],
+            })
+            .await
+            .unwrap();
+        let removed = post(
+            json!({"op":"probe_dynamic_repair_fixture_remove","text":serde_json::to_string(&removal).unwrap()}),
+        );
+        assert_eq!(removed["removed"], true, "{removed}");
+        assert_eq!(removed["oldRepairPending"], true);
+        let prepared = post(json!({"op":"probe_dynamic_repair_fixture_key_package"}));
+        let mut package: cgka_traits::KeyPackage =
+            serde_json::from_value(prepared["keyPackage"].clone()).unwrap();
+        package.source = Some(KeyPackageSource {
+            event_id: MessageId::new([93; 32]),
+        });
+        let (_, mut welcomes) = owner
+            .probe_evolve_membership(SendIntent::Invite {
+                group_id: group.clone(),
+                key_packages: vec![package],
+                initial_admins: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let second = serde_json::to_string(&welcomes.pop().unwrap()).unwrap();
+        let deferred = post(json!({"op":"probe_dynamic_replace","text":second}));
+        assert_eq!(deferred["ok"], false, "{deferred}");
+        stop_child(&mut server);
+        server = start_workerd(&worker_dir, &persist.0);
+        guard.0 = server.id();
+        for _ in 0..32 {
+            let page = post(json!({"op":"probe_dynamic_supersession_materialize"}));
+            assert_ne!(page["ok"], false, "{page}");
+            if page["pending"] == false {
+                break;
+            }
+        }
+        let mut reopened = 0;
+        let mut released = 0;
+        for _ in 0..34 {
+            let page = post(json!({"op":"probe_dynamic_repair"}));
+            assert_eq!(page["copyRemoved"], true, "{page}");
+            reopened += page["reopened"].as_u64().unwrap();
+            released += page["released"].as_u64().unwrap();
+            if page["repairPending"] == false {
+                assert_eq!(page["remaining"], 0);
+                assert_eq!(page["releasePending"], true);
+                break;
+            }
+        }
+        assert_eq!((reopened, released), (62, 2));
+        let installed = post(json!({"op":"probe_dynamic_replace","text":second}));
+        assert_eq!(installed["epoch"], 5, "{installed}");
+        assert_eq!(post(json!({"op":"probe_dynamic_repair"}))["reopened"], 0);
+        let outgoing = owner
+            .send_chat(
+                "post-second-replacement",
+                &group,
+                "live after successive replacement",
+            )
+            .await
+            .unwrap();
+        let seed = post(
+            json!({"op":"probe_dynamic_native_output_seed","text":serde_json::to_string(&outgoing).unwrap()}),
+        );
+        assert_ne!(seed["ok"], false, "{seed}");
+        let delivered = post(json!({"op":"probe_dynamic_native_output_project"}));
+        assert_eq!(
+            delivered["output"]["chats"],
+            json!(["live after successive replacement"]),
+            "{delivered}"
+        );
+        println!(
+            "phase3_repeat_replacement {}",
+            json!({"firstEpoch":3,"secondEpoch":5,
+            "reopenedWithRemovedCopy":reopened,"priorReleaseTickets":released,"secondSignedRetry":true,"peerDelivered":true})
+        );
+        drop(guard);
+        let _ = server.wait();
+        return;
+    }
     let tail = post(json!({"op":"probe_dynamic_supersession_replay_tail"}));
     assert_eq!(tail["any"], true, "{tail}");
     assert_eq!(
