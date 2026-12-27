@@ -121,6 +121,7 @@ struct Repair {
     remaining: usize,
     installed_epoch: EpochId,
     admission_generation: [u8; 32],
+    source_revision: i64,
     welcome_id: MessageId,
 }
 
@@ -1012,6 +1013,105 @@ pub(super) async fn run(
         }
         return Ok(json!({"revision":next,"ordinal":ordinal,"state":row.state,"trace":db.io}));
     }
+    if action == "group_payload_sizes" {
+        let fields: std::collections::BTreeMap<String, Value> =
+            db.read(root, &format!("protocol-group/{}", root.group))?;
+        let plain = serde_json::to_vec(&fields).map_err(display)?.len();
+        let sizes = fields
+            .iter()
+            .map(|(name, value)| {
+                let bytes = serde_json::to_vec(value).map_err(display)?.len();
+                Ok((name, bytes))
+            })
+            .collect::<Fallible<std::collections::BTreeMap<_, _>>>()?;
+        return Ok(json!({"revision":revision,"plainBytes":plain,"byField":sizes,"trace":db.io}));
+    }
+    if action == "supersession_scale_seed" {
+        let (start, count): (u32, u32) =
+            serde_json::from_str(input.ok_or("missing isolated scale limits")?).map_err(display)?;
+        if count == 0 || count > 64 || start.checked_add(count).map_or(true, |end| end > 3970) {
+            return Err("invalid synthetic cutover scale batch".into());
+        }
+        let source = control
+            .ledger
+            .witness(
+                db,
+                &MessageQuery {
+                    group: group.clone(),
+                    states: vec![MessageState::Sent],
+                    after_epoch: EpochId(0),
+                    through_epoch: None,
+                    content: Some(OpenMlsContentFilter::Commits),
+                },
+                &Default::default(),
+            )?
+            .pop()
+            .ok_or("isolated scale fixture lacks a retained native commit")?
+            .1;
+        db.sql.transaction(|| {
+            for number in start..start + count {
+                let mut row = source.clone();
+                let mut synthetic = [100u8; 32];
+                synthetic[..4].copy_from_slice(&number.to_be_bytes());
+                row.id = MessageId::new(synthetic);
+                row.epoch = EpochId(50 + u64::from(number));
+                row.state = if number % 2 == 0 {
+                    MessageState::Created
+                } else {
+                    MessageState::Retryable
+                };
+                control.account.last += 1;
+                let ordinal = control.account.last;
+                control
+                    .ledger
+                    .edit(db, next, &group, ordinal, None, Some(&row))?;
+                control.ledger.advance_to(ordinal)?;
+                control.account.identities.edit(
+                    db,
+                    next,
+                    &row.id,
+                    None,
+                    Some(Location {
+                        group: group.clone(),
+                        ordinal,
+                    }),
+                )?;
+            }
+            write_control(db, root, next, &control)?;
+            db.activate(revision, root)
+        })?;
+        return Ok(json!({"revision":next,"seeded":count}));
+    }
+    if action == "supersession_scale_move_raw" {
+        let id = MessageId::new(
+            hex::decode(input.ok_or("missing exact refused input")?).map_err(display)?,
+        );
+        let (session, _, _) = db.hydrate(root, false)?;
+        let scope = MessageScope::bind(db, root, revision, &control, &session)?;
+        scope
+            .run(&session, async {
+                let row = session.storage().get_message(&id)?;
+                if row.state != MessageState::Failed
+                    || !StoredMessagePayload::decode(&row.payload).is_ok_and(|payload| {
+                        payload.as_raw_transport().is_some_and(|wire| wire.id == id)
+                    })
+                {
+                    return Err(StorageError::Backend(
+                        "fixture requires a refused native wrapper".into(),
+                    ));
+                }
+                session.storage().delete_message(&id)?;
+                session.storage().put_message(&row)
+            })
+            .await?;
+        scope.collect(db)?;
+        db.sql.transaction(|| {
+            commit_messages(db, next, &group, &mut control, &session)?;
+            write_control(db, root, next, &control)?;
+            db.activate(revision, root)
+        })?;
+        return Ok(json!({"revision":next}));
+    }
     if action == "supersession_replay_tail" {
         let page = control.ledger.page(
             db,
@@ -1030,7 +1130,39 @@ pub(super) async fn run(
             .iter()
             .map(|(_, row)| hex::encode(row.id.as_slice()))
             .collect::<Vec<_>>();
-        return Ok(json!({"ids":ids,"any":any,"more":page.more,"trace":db.io}));
+        let replay_trace = serde_json::to_value(&db.io).map_err(display)?;
+        let (session, _, _) = db.hydrate(root, false)?;
+        let scope = MessageScope::bind(db, root, revision, &control, &session)?;
+        let (typed_exists, typed_selection, typed_absent) = scope
+            .run(&session, async {
+                let storage = session.storage();
+                let present =
+                    storage.has_messages_in_states(&group, &BUFFERED_REPLAY_STATES, EpochId(0))?;
+                let rows =
+                    storage.list_messages_in_states(&group, &BUFFERED_REPLAY_STATES, EpochId(0))?;
+                let absent = !storage.has_messages_in_states(
+                    &group,
+                    &[MessageState::Created],
+                    EpochId(50),
+                )?;
+                Ok::<_, StorageError>((present, rows, absent))
+            })
+            .await?;
+        scope.collect(db)?;
+        let typed_ids = typed_selection
+            .iter()
+            .map(|row| hex::encode(row.id.as_slice()))
+            .collect::<Vec<_>>();
+        return Ok(
+            json!({"ids":ids,"any":any,"more":page.more,"trace":replay_trace,
+            "typedExists":typed_exists,"typedIds":typed_ids,"typedAbsent":typed_absent,"combinedTrace":db.io}),
+        );
+    }
+    if action == "replay_owner" {
+        return Ok(
+            json!({"revision":revision,"replayOwns":control.pass.is_some(),
+            "releasePending":control.released.is_some() || control.deferred_release.is_some()}),
+        );
     }
     if action == "supersession_status" {
         return Ok(
@@ -1252,6 +1384,7 @@ pub(super) async fn run(
             remaining: 64,
             installed_epoch,
             admission_generation: admission.generation,
+            source_revision: revision,
             welcome_id,
         });
         let result = db.sql.transaction(|| {
@@ -1277,6 +1410,44 @@ pub(super) async fn run(
             json!({"revision":next,"epoch":installed_epoch.0,"repairPending":control.repair.is_some(),"supersessionPending":control.ledger.cutover_pending(),"floor":floor.map(|floor| floor.0)}),
         );
     }
+    if matches!(
+        action,
+        "repair_fixture_remove" | "repair_fixture_key_package"
+    ) {
+        let (session, index, before) = db.hydrate(root, false)?;
+        let scope = MessageScope::bind(db, root, revision, &control, &session)?;
+        let package = scope
+            .run(&session, async {
+                if action == "repair_fixture_remove" {
+                    let commit =
+                        serde_json::from_str(input.ok_or("missing native removal commit")?)
+                            .map_err(display)?;
+                    session
+                        .probe_realize_removal(&group, commit)
+                        .await
+                        .map_err(display)?;
+                    Ok::<_, String>(None)
+                } else {
+                    session.fresh_key_package().await.map(Some).map_err(display)
+                }
+            })
+            .await?;
+        scope.collect(db)?;
+        let installed = session.storage().get_group(&group).map_err(display)?;
+        db.sql.transaction(|| {
+            commit_messages(db, next, &group, &mut control, &session)?;
+            db.save_protocol(root, next, &session, index, &before)?;
+            write_control(db, root, next, &control)?;
+            db.activate(revision, root)
+        })?;
+        for hook in session.take_commit_hooks() {
+            hook();
+        }
+        return Ok(
+            json!({"revision":next,"keyPackage":package,"removed":installed.removed,
+            "epoch":installed.epoch.0,"oldRepairPending":control.repair.is_some()}),
+        );
+    }
     if matches!(action, "repair" | "repair_abort") {
         let Some(mut repair) = control.repair.take() else {
             return Ok(json!({"revision":revision,"complete":true}));
@@ -1289,7 +1460,9 @@ pub(super) async fn run(
             bytes: BYTES,
             reopen_remaining: repair.remaining,
         };
-        let page = control.ledger.refused_page(db, &group, window)?;
+        let page = control
+            .ledger
+            .refused_page(db, &group, window, Some(repair.source_revision))?;
         verify_selected(&control.account.identities, db, &group, &page.records)?;
         let (session, index, before) = db.hydrate(root, false)?;
         let installed = session.storage().get_group(&group).map_err(display)?;
@@ -1297,9 +1470,10 @@ pub(super) async fn run(
             .storage()
             .invitation_admission(&group)
             .map_err(display)?;
-        if installed.removed
-            || installed.unrecoverable
-            || installed.local_copy_install_epoch != repair.installed_epoch
+        // This continuation only resolves the authenticated inventory owed by
+        // the prior install. Removal parks application replay independently.
+        if installed.local_copy_install_epoch != repair.installed_epoch
+            || repair.source_revision >= revision
             || !admission.is_some_and(|admission| {
                 admission.generation == repair.admission_generation
                     && admission.via_welcome.as_ref() == Some(&repair.welcome_id)
@@ -1345,15 +1519,24 @@ pub(super) async fn run(
         }
         return Ok(json!({
             "revision":next,"reopened":progress.reopened,"before":progress.before,
-            "remaining":progress.reopen_remaining,"repairPending":control.repair.is_some(),"released":progress.released,"releasePending":control.released.is_some()
+            "remaining":progress.reopen_remaining,"repairPending":control.repair.is_some(),"released":progress.released,"releasePending":control.released.is_some(),"copyRemoved":installed.removed
         }));
     }
-    if action == "rediscover" {
-        return rediscover(db, root, revision, input, control).await;
+    if matches!(action, "rediscover" | "rediscover_abort") {
+        return rediscover(
+            db,
+            root,
+            revision,
+            input,
+            control,
+            action == "rediscover_abort",
+            None,
+        )
+        .await;
     }
     if matches!(
         action,
-        "fixture_refuse" | "fixture_reopen" | "fixture_release"
+        "fixture_refuse" | "fixture_reopen" | "fixture_release" | "fixture_release_keep_cursor"
     ) {
         // Only the qualification harness can inject a refused legacy input.
         // This is a raw wrapper MDK retained before opening any payload.
@@ -1365,7 +1548,7 @@ pub(super) async fn run(
             .point(db, &group, ordinal)?
             .ok_or("fixture row absent")?;
         let raw = StoredMessagePayload::decode(&old.payload).map_err(display)?;
-        let release = action == "fixture_release";
+        let release = matches!(action, "fixture_release" | "fixture_release_keep_cursor");
         let expected = if action == "fixture_refuse" {
             MessageState::Retryable
         } else {
@@ -1393,7 +1576,7 @@ pub(super) async fn run(
                 bytes: BYTES,
                 reopen_remaining: if release { 0 } else { 64 },
             };
-            let page = control.ledger.refused_page(db, &group, window)?;
+            let page = control.ledger.refused_page(db, &group, window, None)?;
             if page.records.len() != 1 || page.records[0].0 != ordinal {
                 return Err("wrong refused fixture row selected".into());
             }
@@ -1425,7 +1608,7 @@ pub(super) async fn run(
                 .map_err(display)?;
         }
         scope.collect(db)?;
-        if release {
+        if action == "fixture_release" {
             let ticket = release_ticket(&old)?;
             let beyond = ticket
                 .stamp
@@ -1591,12 +1774,210 @@ pub(super) async fn run(
     }))
 }
 
+fn read_release(
+    db: &mut Store<'_>,
+    group: &GroupId,
+    control: &Control,
+    pointer: &ReleasePointer,
+) -> Fallible<ReleaseEntry> {
+    let entry: ReleaseEntry =
+        db.read_point(&pointer.point, &release_name(db, group, pointer.position)?)?;
+    if pointer.position > control.release_next
+        || entry.previous.as_ref().is_some_and(|previous| {
+            previous.position >= pointer.position
+                || previous.point.revision > pointer.point.revision
+        })
+        || entry.ticket.group != hex::encode(group.as_slice())
+        || entry.ticket.id.len() != 64
+        || !entry.ticket.id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("invalid exact release continuation or scope".into());
+    }
+    Ok(entry)
+}
+
+pub(super) fn planned_recovery(
+    db: &mut Store<'_>,
+    root: &Authority,
+    group: &GroupId,
+) -> Fallible<Option<(u64, String)>> {
+    let control = read(db, root, group)?;
+    let Some(pointer) = control
+        .released
+        .as_ref()
+        .or(control.deferred_release.as_ref())
+    else {
+        return Ok(None);
+    };
+    let entry = read_release(db, group, &control, pointer)?;
+    Ok(Some((pointer.position, entry.ticket.id)))
+}
+
+pub(super) async fn ingest_planned_recovery(
+    db: &mut Store<'_>,
+    root: &mut Authority,
+    revision: i64,
+    group: &GroupId,
+    position: u64,
+    events: Vec<Value>,
+) -> Fallible<Value> {
+    let control = read(db, root, group)?;
+    rediscover(
+        db,
+        root,
+        revision,
+        None,
+        control,
+        false,
+        Some((position, events)),
+    )
+    .await
+}
+
+fn rearm_raw_replay(control: &mut Control, revision: i64) {
+    if let Some(pass) = control.pass.as_mut() {
+        pass.revisit = true;
+    } else {
+        control.pass = Some(Pass {
+            after: 0,
+            through: control.ledger.last(),
+            wake_revision: revision,
+            revisit: false,
+            parked: false,
+        });
+    }
+}
+
+async fn apply_signed_ingress(
+    session: &Session,
+    group: &GroupId,
+    id: &MessageId,
+    event: Value,
+) -> Fallible<(IngestOutcome, Vec<String>, bool)> {
+    let (disposition, chats) = session
+        .probe_ingest_released(event, group)
+        .await
+        .map_err(display)?;
+    let raw_handoff = if matches!(&disposition, IngestOutcome::Buffered { group_id, .. } if group_id == group)
+    {
+        match session.storage().get_message(id) {
+            Ok(row) if &row.group_id == group && BUFFERED_REPLAY_STATES.contains(&row.state) => {
+                StoredMessagePayload::decode(&row.payload).is_ok_and(|payload| {
+                    payload
+                        .as_raw_transport()
+                        .is_some_and(|wire| &wire.id == id)
+                })
+            }
+            Ok(_) | Err(StorageError::NotFound) => false,
+            Err(error) => return Err(display(error)),
+        }
+    } else {
+        false
+    };
+    Ok((disposition, chats, raw_handoff))
+}
+
+pub(super) async fn ingest_ordinary_sync(
+    db: &mut Store<'_>,
+    root: &mut Authority,
+    revision: i64,
+    stream: &str,
+    events: Vec<Value>,
+) -> Fallible<Value> {
+    // The test only admits normal group ingress for the main route. The real
+    // planner still uses its ordinary stream/cursor expressions.
+    if !matches!(stream, "group-445" | "group-gossip") {
+        return if events.is_empty() {
+            Ok(json!({"stream":stream,"ingested":0,"failed":false}))
+        } else {
+            Err("ordinary ingress outside the qualified sync group".into())
+        };
+    }
+    if events.is_empty() {
+        return Ok(json!({"stream":stream,"ingested":0,"failed":false}));
+    }
+    let group = GroupId::new(hex::decode(&root.group).map_err(display)?);
+    let mut control = read(db, root, &group)?;
+    if control.released.is_none() {
+        control.released = control.deferred_release.take();
+    }
+    let mut head = control
+        .released
+        .as_ref()
+        .map(|pointer| read_release(db, &group, &control, pointer))
+        .transpose()?;
+    let mut retired = None;
+    let mut replay = false;
+    let mut chats = Vec::new();
+    let mut processed = Vec::new();
+    let (session, index, before) = db.hydrate(root, false)?;
+    let scope = MessageScope::bind(db, root, revision, &control, &session)?;
+    scope
+        .run(&session, async {
+            for event in events {
+                let id = event["id"]
+                    .as_str()
+                    .ok_or("missing ordinary exact identity")?
+                    .to_owned();
+                let stamp = event["created_at"]
+                    .as_u64()
+                    .ok_or("missing ordinary sync timestamp")?;
+                let message_id = MessageId::new(hex::decode(&id).map_err(display)?);
+                let (disposition, output, raw_handoff) =
+                    apply_signed_ingress(&session, &group, &message_id, event).await?;
+                replay |= raw_handoff;
+                chats.extend(output);
+                if head.as_ref().is_some_and(|entry| entry.ticket.id == id)
+                    && (disposition == IngestOutcome::Processed || raw_handoff)
+                {
+                    let pointer = control
+                        .released
+                        .take()
+                        .ok_or("missing ordinary release ownership")?;
+                    retired = Some(release_name(db, &group, pointer.position)?);
+                    control.released = head.take().and_then(|entry| entry.previous);
+                }
+                processed.push((stamp, id));
+            }
+            Ok::<(), String>(())
+        })
+        .await?;
+    scope.collect(db)?;
+    session
+        .note_sync_page(stream, &processed, 20, true)
+        .map_err(display)?;
+    let next = revision
+        .checked_add(1)
+        .ok_or("sync authority revision exhausted")?;
+    db.sql.transaction(|| {
+        commit_messages(db, next, &group, &mut control, &session)?;
+        if replay {
+            rearm_raw_replay(&mut control, next);
+        }
+        if let Some(path) = &retired {
+            delete_release_node(db, path)?;
+        }
+        db.save_protocol(root, next, &session, index, &before)?;
+        write_control(db, root, next, &control)?;
+        db.activate(revision, root)
+    })?;
+    for hook in session.take_commit_hooks() {
+        hook();
+    }
+    Ok(
+        json!({"stream":stream,"ingested":processed.len(),"chats":chats,"failed":false,
+        "ordinaryRetiredTicket":retired.is_some(),"rawReplayOwns":replay}),
+    )
+}
+
 async fn rediscover(
     db: &mut Store<'_>,
     root: &mut Authority,
     revision: i64,
     input: Option<&str>,
     mut control: Control,
+    abort: bool,
+    planned: Option<(u64, Vec<Value>)>,
 ) -> Fallible<Value> {
     let group = control.group()?.clone();
     let output_path = group_path(db, &group, "output")?;
@@ -1616,49 +1997,44 @@ async fn rediscover(
     let Some(pointer) = control.released.take() else {
         return Ok(json!({"complete":true,"revision":revision}));
     };
+    if planned
+        .as_ref()
+        .is_some_and(|(position, _)| *position != pointer.position)
+    {
+        return Ok(json!({"revision":revision,"stalePlan":true,"releasePending":true}));
+    }
     let path = release_name(db, &group, pointer.position)?;
-    let entry: ReleaseEntry = db.read_point(&pointer.point, &path)?;
-    if pointer.position > control.release_next
-        || entry.previous.as_ref().is_some_and(|previous| {
-            previous.position >= pointer.position
-                || previous.point.revision > pointer.point.revision
-        })
-    {
-        return Err("invalid exact release continuation".into());
-    }
+    let entry = read_release(db, &group, &control, &pointer)?;
     let ticket = entry.ticket;
-    if ticket.group != hex::encode(group.as_slice())
-        || ticket.id.len() != 64
-        || !ticket.id.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err("invalid scope of authorized exact rediscovery".into());
-    }
-    let url = url::Url::parse(input.ok_or("missing isolated relay URL")?).map_err(display)?;
-    if url.scheme() != "ws" || url.host_str() != Some("127.0.0.1") {
-        return Err("isolated rediscovery only accepts a loopback relay".into());
-    }
-    let relays = vec![url.to_string()];
     let (session, index, before) = db.hydrate(root, false)?;
     let cursors = session.storage().sync_cursors().map_err(display)?;
-    let cursor = cursors
-        .iter()
-        .find(|cursor| cursor.stream == "group-445")
-        .ok_or("missing main sync cursor")?;
-    if cursor.since <= ticket.stamp {
-        return Err("fixture did not advance beyond the released wrapper".into());
-    }
-    let ordinary_filter = super::super::cursor_filter(
-        json!({"ids":[ticket.id],"limit":1}),
-        cursor.since,
-        cursor.until,
-    );
-    let ordinary = super::super::relay::fetch_events(&relays, ordinary_filter, true).await?;
-    if !ordinary.is_empty() {
-        return Err("ordinary cursor unexpectedly discovered the older event".into());
-    }
-    let exact =
+    let cursor = cursors.iter().find(|cursor| cursor.stream == "group-445");
+    let behind = cursor.is_some_and(|cursor| cursor.since > ticket.stamp);
+    let exact = if let Some((_, events)) = planned {
+        events
+    } else {
+        let url = url::Url::parse(input.ok_or("missing isolated relay URL")?).map_err(display)?;
+        if url.scheme() != "ws" || url.host_str() != Some("127.0.0.1") {
+            return Err("isolated rediscovery only accepts a loopback relay".into());
+        }
+        let relays = vec![url.to_string()];
+        let cursor = cursor
+            .filter(|_| behind)
+            .ok_or("fixture did not advance beyond the released wrapper")?;
+        let ordinary_filter = super::super::cursor_filter(
+            json!({"ids":[ticket.id],"limit":1}),
+            cursor.since,
+            cursor.until,
+        );
+        if !super::super::relay::fetch_events(&relays, ordinary_filter, true)
+            .await?
+            .is_empty()
+        {
+            return Err("ordinary cursor unexpectedly discovered the older event".into());
+        }
         super::super::relay::fetch_events(&relays, json!({"ids":[ticket.id],"limit":1}), true)
-            .await?;
+            .await?
+    };
     let Some(event) = exact
         .into_iter()
         .find(|event| event["id"].as_str() == Some(ticket.id.as_str()))
@@ -1677,21 +2053,18 @@ async fn rediscover(
                 db.activate(revision, root)
             })?;
             return Ok(
-                json!({"releasePending":true,"revision":next,"behindCursor":true,"deferred":true}),
+                json!({"releasePending":true,"revision":next,"behindCursor":behind,"deferred":true}),
             );
         }
-        return Ok(json!({"releasePending":true,"revision":revision,"behindCursor":true}));
+        return Ok(json!({"releasePending":true,"revision":revision,"behindCursor":behind}));
     };
     let scope = MessageScope::bind(db, root, revision, &control, &session)?;
-    let (disposition, chats) = scope
-        .run(&session, session.probe_ingest_released(event))
+    let id = MessageId::new(hex::decode(&ticket.id).map_err(display)?);
+    let (disposition, chats, raw_handoff) = scope
+        .run(&session, apply_signed_ingress(&session, &group, &id, event))
         .await?;
     scope.collect(db)?;
-    // Only the canonical engine may determine that an input applied. Zero
-    // application chats is normal for an applied protocol transition.
-    // Keep ownership on deferred/blocked input until a durable wake can be
-    // transferred to the appropriate canonical convergence scheduler.
-    if disposition != IngestOutcome::Processed {
+    if disposition != IngestOutcome::Processed && !raw_handoff {
         return Ok(json!({"releasePending":true,"revision":revision,"disposition":disposition}));
     }
     let next = revision
@@ -1703,20 +2076,34 @@ async fn rediscover(
         rediscovered: true,
     });
     control.released = entry.previous;
-    db.sql.transaction(|| {
+    let transaction = db.sql.transaction(|| {
         commit_messages(db, next, &group, &mut control, &session)?;
+        if raw_handoff {
+            rearm_raw_replay(&mut control, next);
+        }
         write_control(db, root, next, &control)?;
         db.save_protocol(root, next, &session, index, &before)?;
         if let Some(output) = &output {
             db.put(root, &output_path, next, output)?;
         }
         delete_release_node(db, &path)?;
+        if abort {
+            return Err("injected exact recovery ownership interruption".into());
+        }
         db.activate(revision, root)
-    })?;
+    });
+    if transaction
+        .as_ref()
+        .err()
+        .is_some_and(|error| error == "injected exact recovery ownership interruption")
+    {
+        return Ok(json!({"revision":revision,"rolledBack":true}));
+    }
+    transaction?;
     for hook in session.take_commit_hooks() {
         hook();
     }
     Ok(
-        json!({"revision":next,"behindCursor":true,"output":output,"disposition":disposition,"releasePending":control.released.is_some() || control.deferred_release.is_some()}),
+        json!({"revision":next,"behindCursor":behind,"output":output,"disposition":disposition,"rawReplayOwns":raw_handoff,"releasePending":control.released.is_some() || control.deferred_release.is_some()}),
     )
 }

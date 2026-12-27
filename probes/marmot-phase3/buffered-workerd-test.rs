@@ -100,6 +100,12 @@ async fn canonical_mdk_buffered_replay_restarts_through_authenticated_pages() {
     assert!(first["trace"].get("protocol-messages").is_none(), "{first}");
     assert!(first["messageMutations"].as_u64().unwrap() > 2, "{first}");
     assert_eq!(first["calls"]["buffered_replay_page"], 1);
+    let group_sizes = call("probe_dynamic_group_payload_sizes");
+    assert_eq!(
+        group_sizes["plainBytes"],
+        first["trace"]["protocol-group"]["plainBytesWritten"]
+    );
+
     stop_child(&mut server);
     server = start_workerd(&worker_dir, &persist.0);
     guard.0 = server.id();
@@ -214,7 +220,7 @@ async fn canonical_mdk_buffered_replay_restarts_through_authenticated_pages() {
     println!(
         "phase3_mdk_buffered_replay {}",
         json!({
-            "pages":[first,second,third],"reopened":recovered,"abortedPage":aborted_page,"complete":complete,"olderBecameEligible":true,"idleWake":from_idle,"rediscovery":found,"missingBeforePublication":missing,"terminalHistoryRows":terminal_rows,"coldBefore":cold_before,"coldAfter":cold_after,"scopeFence":fence
+            "pages":[first,second,third],"reopened":recovered,"abortedPage":aborted_page,"complete":complete,"olderBecameEligible":true,"idleWake":from_idle,"rediscovery":found,"missingBeforePublication":missing,"terminalHistoryRows":terminal_rows,"coldBefore":cold_before,"coldAfter":cold_after,"scopeFence":fence,"compatibilityGroup":group_sizes
         })
     );
     drop(guard);
@@ -274,6 +280,16 @@ async fn typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer() 
 #[tokio::test]
 #[ignore = "requires isolated replacement-Welcome qualification"]
 async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
+    phase3_replacement_fixture(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated replacement-Welcome qualification"]
+async fn authoritative_prior_repair_progresses_after_a_second_real_removal() {
+    phase3_replacement_fixture(true).await;
+}
+
+async fn phase3_replacement_fixture(repeat_replacement: bool) {
     use cgka_traits::message::MessageState;
     use cgka_traits::storage::{GroupStorage, MessageStorage};
     use cgka_traits::{EpochId, MemberId, SendIntent};
@@ -358,14 +374,21 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
     let mut synthetic_ids = Vec::new();
     // These are synthetic legacy ledger identities with authentic prior-epoch
     // MLS commit bytes. They drive selector pressure beyond the old cap.
-    for number in 0..65u8 {
+    let dense = std::env::var("WATCHDOG_PHASE3_SUPERSESSION_SCALE_ROWS")
+        .ok()
+        .and_then(|text| text.parse::<u32>().ok())
+        .filter(|rows| (65..=3_970).contains(rows))
+        .unwrap_or(65);
+    for number in 0..65u32 {
         let mut row = obsolete.clone();
         row.state = if number % 2 == 0 {
             MessageState::Created
         } else {
             MessageState::Retryable
         };
-        row.id = MessageId::new([number + 100; 32]);
+        let mut synthetic = [100u8; 32];
+        synthetic[..4].copy_from_slice(&number.to_be_bytes());
+        row.id = MessageId::new(synthetic);
         row.epoch = EpochId(50 + u64::from(number));
         synthetic_ids.push(hex::encode(row.id.as_slice()));
         member.storage().put_message(&row).unwrap();
@@ -430,14 +453,30 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
     }));
     assert_eq!(initial["revision"], 1, "{initial}");
     assert_eq!(initial["removed"], true);
+    let mut revision = 1;
+    if dense > 65 {
+        for start in (65..dense).step_by(64) {
+            let count = (dense - start).min(64);
+            let seeded = post(
+                json!({"op":"probe_dynamic_supersession_scale_seed","text":json!([start,count]).to_string()}),
+            );
+            assert_eq!(seeded["seeded"], count, "{seeded}");
+            revision += 1;
+        }
+        for (_, id) in &received[64..=65] {
+            let moved = post(json!({"op":"probe_dynamic_supersession_scale_move_raw","text":id}));
+            revision += 1;
+            assert_eq!(moved["revision"], revision, "{moved}");
+        }
+    }
     let interrupted = post(json!({"op":"probe_dynamic_replace_abort","text":payload}));
     assert_eq!(interrupted["rolledBack"], true, "{interrupted}");
-    assert_eq!(interrupted["revision"], 1);
+    assert_eq!(interrupted["revision"], revision);
     let point = |id: &str| post(json!({"op":"probe_dynamic_point", "text":id}));
     assert_eq!(point(&obsolete)["state"], "Sent");
     let installed = post(json!({"op":"probe_dynamic_replace","text":payload}));
     assert_eq!(installed["repairPending"], true, "{installed}");
-    assert_eq!(installed["revision"], 2);
+    assert_eq!(installed["revision"], revision + 1);
     assert!(installed["epoch"].as_u64().unwrap() > removed.epoch.0);
     assert_eq!(installed["floor"], removed.epoch.0);
     assert_eq!(point(&obsolete)["state"], "EpochInvalidated");
@@ -448,20 +487,20 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
     );
     let aborted = post(json!({"op":"probe_dynamic_repair_abort"}));
     assert_eq!(aborted["rolledBack"], true, "{aborted}");
-    assert_eq!(aborted["revision"], 2);
+    assert_eq!(aborted["revision"], revision + 1);
     assert_eq!(installed["supersessionPending"], true);
     let witness = post(json!({"op":"probe_dynamic_supersession_witness","text":"50"}));
     assert_eq!(witness["witness"], true, "{witness}");
     assert_eq!(witness["range"], json!([synthetic_ids[0]]));
     let interrupted_sweep = post(json!({"op":"probe_dynamic_supersession_abort"}));
     assert_eq!(interrupted_sweep["rolledBack"], true, "{interrupted_sweep}");
-    assert_eq!(interrupted_sweep["revision"], 2);
+    assert_eq!(interrupted_sweep["revision"], revision + 1);
     assert!(post(json!({"op":"probe_dynamic_supersession_status"}))["audit"].is_null());
     let upsert = post(json!({"op":"probe_dynamic_supersession_upsert","text":synthetic_ids[0]}));
-    assert_eq!(upsert["revision"], 3, "{upsert}");
+    assert_eq!(upsert["revision"], revision + 2, "{upsert}");
     let reinsert =
         post(json!({"op":"probe_dynamic_supersession_reinsert","text":synthetic_ids[1]}));
-    assert_eq!(reinsert["revision"], 4, "{reinsert}");
+    assert_eq!(reinsert["revision"], revision + 3, "{reinsert}");
     assert!(reinsert["ordinal"].as_u64().unwrap() > upsert["ordinal"].as_u64().unwrap());
     stop_child(&mut server);
     server = start_workerd(&worker_dir, &persist.0);
@@ -474,8 +513,96 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
     let first = post(json!({"op":"probe_dynamic_repair"}));
     assert_eq!(first["remaining"], 62, "{first}");
     assert_eq!(first["reopened"], 2);
+    if repeat_replacement {
+        let identity = MemberId::new(hex::decode(member.public_key_hex()).unwrap());
+        let (removal, _) = owner
+            .probe_evolve_membership(SendIntent::RemoveMembers {
+                group_id: group.clone(),
+                members: vec![identity],
+            })
+            .await
+            .unwrap();
+        let removed = post(
+            json!({"op":"probe_dynamic_repair_fixture_remove","text":serde_json::to_string(&removal).unwrap()}),
+        );
+        assert_eq!(removed["removed"], true, "{removed}");
+        assert_eq!(removed["oldRepairPending"], true);
+        let prepared = post(json!({"op":"probe_dynamic_repair_fixture_key_package"}));
+        let mut package: cgka_traits::KeyPackage =
+            serde_json::from_value(prepared["keyPackage"].clone()).unwrap();
+        package.source = Some(KeyPackageSource {
+            event_id: MessageId::new([93; 32]),
+        });
+        let (_, mut welcomes) = owner
+            .probe_evolve_membership(SendIntent::Invite {
+                group_id: group.clone(),
+                key_packages: vec![package],
+                initial_admins: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let second = serde_json::to_string(&welcomes.pop().unwrap()).unwrap();
+        let deferred = post(json!({"op":"probe_dynamic_replace","text":second}));
+        assert_eq!(deferred["ok"], false, "{deferred}");
+        stop_child(&mut server);
+        server = start_workerd(&worker_dir, &persist.0);
+        guard.0 = server.id();
+        for _ in 0..32 {
+            let page = post(json!({"op":"probe_dynamic_supersession_materialize"}));
+            assert_ne!(page["ok"], false, "{page}");
+            if page["pending"] == false {
+                break;
+            }
+        }
+        let mut reopened = 0;
+        let mut released = 0;
+        for _ in 0..34 {
+            let page = post(json!({"op":"probe_dynamic_repair"}));
+            assert_eq!(page["copyRemoved"], true, "{page}");
+            reopened += page["reopened"].as_u64().unwrap();
+            released += page["released"].as_u64().unwrap();
+            if page["repairPending"] == false {
+                assert_eq!(page["remaining"], 0);
+                assert_eq!(page["releasePending"], true);
+                break;
+            }
+        }
+        assert_eq!((reopened, released), (62, 2));
+        let installed = post(json!({"op":"probe_dynamic_replace","text":second}));
+        assert_eq!(installed["epoch"], 5, "{installed}");
+        assert_eq!(post(json!({"op":"probe_dynamic_repair"}))["reopened"], 0);
+        let outgoing = owner
+            .send_chat(
+                "post-second-replacement",
+                &group,
+                "live after successive replacement",
+            )
+            .await
+            .unwrap();
+        let seed = post(
+            json!({"op":"probe_dynamic_native_output_seed","text":serde_json::to_string(&outgoing).unwrap()}),
+        );
+        assert_ne!(seed["ok"], false, "{seed}");
+        let delivered = post(json!({"op":"probe_dynamic_native_output_project"}));
+        assert_eq!(
+            delivered["output"]["chats"],
+            json!(["live after successive replacement"]),
+            "{delivered}"
+        );
+        println!(
+            "phase3_repeat_replacement {}",
+            json!({"firstEpoch":3,"secondEpoch":5,
+            "reopenedWithRemovedCopy":reopened,"priorReleaseTickets":released,"secondSignedRetry":true,"peerDelivered":true})
+        );
+        drop(guard);
+        let _ = server.wait();
+        return;
+    }
     let tail = post(json!({"op":"probe_dynamic_supersession_replay_tail"}));
     assert_eq!(tail["any"], true, "{tail}");
+    assert_eq!(tail["typedExists"], true, "{tail}");
+    assert_eq!(tail["typedAbsent"], true, "{tail}");
+    assert_eq!(tail["typedIds"], tail["ids"], "{tail}");
     assert_eq!(
         tail["ids"],
         json!([received[64].1, received[65].1]),
@@ -485,6 +612,23 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
         tail["trace"]["mdk-message"]["rowsRead"].as_u64().unwrap() <= 3,
         "{tail}"
     );
+    if dense > 65 {
+        let proof = tail["trace"]["mdk-selector"]["rowsRead"].as_u64().unwrap();
+        assert!(proof <= 32, "{tail}");
+        let page = post(json!({"op":"probe_dynamic_supersession_materialize"}));
+        assert_eq!(page["rows"], 4, "{page}");
+        assert_eq!(page["pending"], true);
+        println!(
+            "phase3_dense_supersession {}",
+            json!({"oldRows":dense + 1,"activeTail":2,
+            "selectorRows":proof,"payloadRows":tail["trace"]["mdk-message"]["rowsRead"],"firstMaterialization":4,
+            "typedSelectors": {"combinedProofRows":tail["combinedTrace"]["mdk-selector"]["rowsRead"],
+                "combinedPayloadRows":tail["combinedTrace"]["mdk-message"]["rowsRead"],"absent":tail["typedAbsent"]}})
+        );
+        drop(guard);
+        let _ = server.wait();
+        return;
+    }
     let mut physical_pages = 0;
     let mut materialized = 0;
     let mut maximum_proof = 0;
@@ -1062,6 +1206,150 @@ async fn authoritative_consent_cutover_replaces_newer_copy_and_accepts_fresh_com
         "phase3_explicit_consent_cutover {}",
         json!({"before":5,"installed":3,"postCutover":4,
         "retired":old_ids.len(),"auditCount":status["audit"]["count"],"staleRefused":true,"restart":true})
+    );
+    drop(guard);
+    let _ = server.wait();
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated authoritative ledger WASM build"]
+async fn authoritative_exact_raw_recovery_transfers_to_replay_atomically() {
+    phase3_recovery_through_sync(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated authoritative ledger WASM build"]
+async fn authoritative_ordinary_watchdog_sync_wins_exact_recovery_race() {
+    phase3_recovery_through_sync(true).await;
+}
+
+async fn phase3_recovery_through_sync(ordinary_wins: bool) {
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    write_dev_vars(&worker_dir);
+    let persist = TestDirectory::new();
+    let mut server = start_workerd(&worker_dir, &persist.0);
+    let mut guard = KillProcess(server.id());
+    let native = OfficialRecipient::generate().unwrap();
+    let mut package = native.fresh_key_package().await.unwrap();
+    package.source = Some(KeyPackageSource {
+        event_id: MessageId::new([84; 32]),
+    });
+    let call = |op: &str, input: Option<String>| {
+        let reply = post(json!({"op":op,"text":input}));
+        assert_ne!(reply["ok"], false, "{op}: {reply}");
+        reply
+    };
+    let initial = call(
+        "probe_seed_ledger",
+        Some(serde_json::to_string(&(native.public_key_hex(), package)).unwrap()),
+    );
+    let group = native
+        .join_welcome(serde_json::from_value(initial["welcome"].clone()).unwrap())
+        .await
+        .unwrap();
+    call("probe_update_stage", None);
+    let input = native
+        .send_chat(&group, "released input settles once")
+        .await
+        .unwrap();
+    let raw: Value = serde_json::from_slice(&input.payload).unwrap();
+    let id = hex::encode(input.id.as_slice());
+    let staged = call(
+        "probe_dynamic_ingest",
+        Some(serde_json::to_string(&input).unwrap()),
+    );
+    let ordinal = staged["ordinal"].to_string();
+    call("probe_dynamic_fixture_refuse", Some(ordinal.clone()));
+    let release = if ordinary_wins {
+        "probe_dynamic_fixture_release_keep_cursor"
+    } else {
+        "probe_dynamic_fixture_release"
+    };
+    let released = call(release, Some(ordinal));
+    assert_eq!(released["releasePending"], true);
+
+    let mut relay = start_relay(&worker_dir);
+    let relay_guard = KillProcess(relay.child.id());
+    let sync = |url: &str| {
+        let result = post(json!({"op":"sync","relays":[url]}));
+        assert_eq!(result["ok"], true, "{result}");
+        result
+    };
+    let recovery_page = |response: &Value| {
+        response["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|page| page.get("recovery"))
+            .cloned()
+            .unwrap_or_else(|| panic!("{response}"))
+    };
+    let missing = recovery_page(&sync(&relay.url));
+    assert_eq!(missing["revision"], released["revision"]);
+    assert_eq!(missing["releasePending"], true);
+    publish_value(&worker_dir, &relay.url, &persist.0, &raw);
+    if !ordinary_wins {
+        let aborted = call("probe_dynamic_rediscover_abort", Some(relay.url.clone()));
+        assert_eq!(aborted["revision"], released["revision"], "{aborted}");
+        assert_eq!(aborted["rolledBack"], true);
+    }
+    stop_child(&mut server);
+    server = start_workerd(&worker_dir, &persist.0);
+    guard.0 = server.id();
+    assert_eq!(
+        call("probe_dynamic_point", Some(id.clone()))["present"],
+        false
+    );
+    let synced = sync(&relay.url);
+    let transferred = recovery_page(&synced);
+    if ordinary_wins {
+        let pages = synced["pages"].as_array().unwrap();
+        assert_eq!(transferred["complete"], true, "{synced}");
+        assert!(
+            pages
+                .iter()
+                .any(|page| page["ordinaryRetiredTicket"] == true && page["rawReplayOwns"] == true),
+            "{synced}"
+        );
+    } else {
+        assert_eq!(transferred["rawReplayOwns"], true, "{transferred}");
+        assert_eq!(transferred["behindCursor"], true, "{transferred}");
+        assert_eq!(transferred["releasePending"], false);
+        assert!(transferred["disposition"].get("Buffered").is_some());
+        assert!(transferred["output"].is_null());
+    }
+    stop_child(&mut server);
+    server = start_workerd(&worker_dir, &persist.0);
+    guard.0 = server.id();
+    assert_eq!(
+        call("probe_dynamic_point", Some(id.clone()))["present"],
+        true
+    );
+    let owner = call("probe_dynamic_replay_owner", None);
+    assert_eq!(owner["replayOwns"], true);
+    assert_eq!(owner["releasePending"], false);
+    drop(relay_guard);
+    let _ = relay.child.wait();
+    assert_eq!(call("probe_dynamic_confirm", None)["epochAfter"], 2);
+    let replayed = call("probe_dynamic_step", None);
+    assert_eq!(
+        replayed["output"]["chats"],
+        json!(["released input settles once"])
+    );
+    call(
+        "probe_dynamic_ack",
+        Some(replayed["output"]["revision"].to_string()),
+    );
+    assert_eq!(call("probe_dynamic_step", None)["complete"], true);
+    assert_eq!(
+        call("probe_dynamic_point", Some(id))["processedTransport"],
+        true
+    );
+    println!(
+        "phase3_raw_recovery_handoff {}",
+        json!({"ordinaryWon":ordinary_wins,"realSyncDispatch":true,"abortPreservesTicket":!ordinary_wins,
+        "restartPreservesOwner":true,"canonicalSettlements":1,"needsRelayAfterHandoff":false})
     );
     drop(guard);
     let _ = server.wait();

@@ -245,7 +245,7 @@ impl Session {
         Ok((progress, chats))
     }
 
-    fn probe_record_scoped_events(
+    pub(crate) fn probe_record_scoped_events(
         &self,
         group: &GroupId,
         events: Vec<GroupEvent>,

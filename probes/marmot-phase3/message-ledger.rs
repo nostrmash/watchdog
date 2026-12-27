@@ -205,6 +205,36 @@ impl Summary {
         })
     }
 
+    fn project_old_commit_states(&self, before_epoch: u64) -> Self {
+        let mut effective = self.clone();
+        if self
+            .convergence_epochs
+            .is_some_and(|(_, high)| high < before_epoch)
+        {
+            let terminal = MessageState::EpochInvalidated as usize;
+            for state in SUPERSEDED_STATES.map(|state| state as usize) {
+                if self.state_content[state] == 1 << (MessageContent::Commit as u8) {
+                    let epochs = effective.state_epochs[state].take();
+                    union(&mut effective.state_epochs[terminal], epochs);
+                    let content = std::mem::take(&mut effective.state_content[state]);
+                    effective.state_content[terminal] |= content;
+                }
+            }
+        }
+        effective
+    }
+
+    fn all_replay_rows_are_old_commits(&self, before_epoch: u64) -> bool {
+        self.convergence_epochs
+            .is_some_and(|(_, high)| high < before_epoch)
+            && BUFFERED_REPLAY_STATES.into_iter().all(|state| {
+                let content = self.state_content[state as usize];
+                content == 0
+                    || (SUPERSEDED_STATES.contains(&state)
+                        && content == 1 << (MessageContent::Commit as u8))
+            })
+    }
+
     fn definite_superseded_leaf(&self, before_epoch: u64) -> bool {
         self.convergence_epochs
             .is_some_and(|(lo, hi)| lo == hi && hi < before_epoch)
@@ -495,6 +525,7 @@ impl Ledger {
                 rows: 4,
                 bytes: 256 * 1024,
                 refused_floor: None,
+                refused_source_revision: None,
                 message_query: None,
                 excluded: None,
             },
@@ -676,6 +707,7 @@ impl Ledger {
                 rows: window.rows,
                 bytes: window.bytes,
                 refused_floor: None,
+                refused_source_revision: None,
                 message_query: None,
                 excluded: None,
             },
@@ -687,6 +719,7 @@ impl Ledger {
         db: &mut Store<'_>,
         group: &GroupId,
         window: RefusedRepairWindow,
+        source_revision: Option<i64>,
     ) -> Fallible<BufferedReplayPage> {
         if window.before == 0
             || window.through > self.last
@@ -705,6 +738,7 @@ impl Ledger {
                 rows: window.rows,
                 bytes: window.bytes,
                 refused_floor: Some(window.floor.0),
+                refused_source_revision: source_revision,
                 message_query: None,
                 excluded: None,
             },
@@ -729,6 +763,7 @@ impl Ledger {
                 rows: 1,
                 bytes: LIMIT + SEAL_OVERHEAD,
                 refused_floor: None,
+                refused_source_revision: None,
                 message_query: None,
                 excluded: None,
             },
@@ -753,6 +788,7 @@ impl Ledger {
                 rows: 64,
                 bytes: 512 * 1024 + SEAL_OVERHEAD,
                 refused_floor: None,
+                refused_source_revision: None,
                 message_query: Some(query),
                 excluded: None,
             },
@@ -778,6 +814,7 @@ impl Ledger {
                 rows: 1,
                 bytes: LIMIT + SEAL_OVERHEAD,
                 refused_floor: None,
+                refused_source_revision: None,
                 message_query: Some(query),
                 excluded: Some(excluded),
             },
@@ -967,6 +1004,7 @@ struct QueryBounds<'a> {
     rows: usize,
     bytes: usize,
     refused_floor: Option<u64>,
+    refused_source_revision: Option<i64>,
     message_query: Option<&'a MessageQuery>,
     excluded: Option<&'a BTreeSet<u64>>,
 }
@@ -1034,16 +1072,43 @@ impl<'a> Query<'a> {
                 .message_query
                 .is_some_and(|query| link.summary.invalidated_leaf().could_match(query))
         } else if let Some(query) = self.bounds.message_query {
-            link.summary.could_match(query)
-                || (maybe_superseded
-                    && link
-                        .summary
-                        .plus_effective_invalidations()
-                        .could_match(query))
+            if let Some(cutover) = self.cutover.filter(|cutover| {
+                cutover.includes(base.max(self.bounds.first), link.point.revision)
+                    && through <= cutover.through
+            }) {
+                let effective = link
+                    .summary
+                    .project_old_commit_states(cutover.intent.before_epoch);
+                effective.could_match(query)
+                    || (effective.may_be_superseded(cutover.intent.before_epoch)
+                        && effective.plus_effective_invalidations().could_match(query))
+            } else {
+                link.summary.could_match(query)
+                    || (maybe_superseded
+                        && link
+                            .summary
+                            .plus_effective_invalidations()
+                            .could_match(query))
+            }
         } else if let Some(floor) = self.bounds.refused_floor {
             link.refused_epoch.is_some_and(|epoch| epoch >= floor)
+                && (depth != DEPTH
+                    || self
+                        .bounds
+                        .refused_source_revision
+                        .map_or(true, |source| link.point.revision <= source))
         } else {
+            // A monotone branch revision commits every occupied descendant.
+            // The interval and summary together exclude post-cutover rows,
+            // deferred raw input and unclassified legacy payloads.
             link.replay
+                && !self.cutover.is_some_and(|cutover| {
+                    cutover.includes(base.max(self.bounds.first), link.point.revision)
+                        && through <= cutover.through
+                        && link
+                            .summary
+                            .all_replay_rows_are_old_commits(cutover.intent.before_epoch)
+                })
         };
         if !eligible {
             self.examined_through = through;

@@ -243,7 +243,7 @@ replace(runtime_path, """        let parsed: transport_nostr_peeler::NostrTransp
     pub async fn ingest(&self, message: TransportMessage) -> Result<Vec<String>, SessionError> {
         let mut engine = self.engine()?;
         let prior = engine.drain_events();
-        engine.ingest(message).await.map_err(map_engine)?;""", """        self.ingest_observed(Self::probe_parse_transport_event(event)?).await.map(|(_, chats)| chats)
+        engine.ingest(message).await.map_err(map_engine)?;""", """        self.ingest_observed(Self::probe_parse_transport_event(event)?, None).await.map(|(_, chats)| chats)
     }
 
     pub fn probe_parse_transport_event(event: serde_json::Value) -> Result<TransportMessage, SessionError> {
@@ -253,19 +253,33 @@ replace(runtime_path, """        let parsed: transport_nostr_peeler::NostrTransp
     }
 
     pub async fn ingest(&self, message: TransportMessage) -> Result<Vec<String>, SessionError> {
-        self.ingest_observed(message).await.map(|(_, chats)| chats)
+        self.ingest_observed(message, None).await.map(|(_, chats)| chats)
     }
 
-    pub async fn probe_ingest_released(&self, event: serde_json::Value)
+    pub async fn probe_ingest_released(&self, event: serde_json::Value, group: &GroupId)
         -> Result<(cgka_traits::ingest::IngestOutcome, Vec<String>), SessionError> {
-        self.ingest_observed(Self::probe_parse_transport_event(event)?).await
+        self.ingest_observed(Self::probe_parse_transport_event(event)?, Some(group)).await
     }
 
-    async fn ingest_observed(&self, message: TransportMessage)
+    async fn ingest_observed(&self, message: TransportMessage, group: Option<&GroupId>)
         -> Result<(cgka_traits::ingest::IngestOutcome, Vec<String>), SessionError> {
         let mut engine = self.engine()?;
         let prior = engine.drain_events();
         let outcome = engine.ingest(message).await.map_err(map_engine)?;""")
+replace(runtime_path, """        self.record_group_events(prior)?;
+        let chats = self.record_group_events(events)?;
+        self.note_epochs()?;""", """        let chats = match group {
+            Some(group) => {
+                let mut chats = self.probe_record_scoped_events(group, prior)?;
+                chats.extend(self.probe_record_scoped_events(group, events)?);
+                chats
+            }
+            None => {
+                self.record_group_events(prior)?;
+                self.record_group_events(events)?
+            }
+        };
+        self.note_epochs()?;""")
 replace(runtime_path, """        let _ = self.storage.bump_revision().map_err(map_storage)?;
         Ok(chats)
     }
@@ -279,6 +293,31 @@ replace(runtime_path, """        let _ = self.storage.bump_revision().map_err(ma
 directory = workspace / "worker/src/durable/vertical"
 shutil.copyfile(fixtures / "message-identities.rs", directory / "message_identities.rs")
 vertical = directory.with_suffix(".rs")
+
+shutil.copyfile(fixtures / "sync-probe.rs", directory / "sync_probe.rs")
+replace(vertical, "mod dynamic;", "mod dynamic;\npub(super) mod sync_probe;")
+durable = workspace / "worker/src/durable.rs"
+start = durable.read_text()
+left = start.index("fn sync_plan(")
+right = start.index("struct CursorView", left)
+part = start[left:right]
+part = part.replace("    let row = load(sql)?.ok_or(\"account is not initialized\")?;", """    if allow_loopback {
+        if let Some(gate) = vertical::sync_probe::plan(sql, &storage_key, project, command)? { return Ok(gate); }
+    }
+    let row = load(sql)?.ok_or("account is not initialized")?;""", 1)
+part = part.replace("    verify_configured_identity(&session, command)?;", """    plan_session_sync(&session, allow_loopback, command)
+}
+
+fn plan_session_sync(session: &Session, allow_loopback: bool, command: &Command) -> std::result::Result<Gate, String> {
+    verify_configured_identity(session, command)?;""", 1)
+part = part.replace("    let row = load(sql)?.ok_or(\"account is not initialized\")?;\n    let mut scoped", """    if stream.starts_with("phase3-sync/") || stream.starts_with("phase3-recovery/") {
+        return vertical::sync_probe::ingest(sql, &storage_key, project, events, stream).await;
+    }
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    let mut scoped""", 1)
+assert "vertical::sync_probe::plan" in part and "vertical::sync_probe::ingest" in part
+durable.write_text(start[:left] + part + start[right:])
+
 replace(vertical, "    io: BTreeMap<String, Counts>,\n}", "    io: BTreeMap<String, Counts>,\n    read_budget: Option<usize>,\n}")
 vertical.write_text(vertical.read_text().replace("io: BTreeMap::new(),", "io: BTreeMap::new(),\n        read_budget: None,"))
 replace(vertical, """        let found = self
