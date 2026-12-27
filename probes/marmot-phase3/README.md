@@ -46,7 +46,7 @@ The workerd proof stages a fixed, authenticated test input batch containing five
 
 ## Shared buffered provider and typed protocol import
 
-Run these in addition to the pinned fixed-batch CI regression.
+Run these in addition to the pinned fixed-batch CI regression. The buffered workerd runner applies `replacement-supersession.patch` after `cold-hydration.patch`, `semantic-queries.patch` and `buffered-replay.patch` on pinned MDK `ca52a04718628f08ed76b777df9c444594074182`. The patch records the existing consent-sensitive provider hook and shared eager classifier as upstream source changes. The installer remains responsible for Watchdog adapter wiring. Production dependency declarations and lockfiles are unchanged.
 
 ```sh
 export WATCHDOG_PHASE3_MDK_SOURCE=/path/to/pinned/mdk

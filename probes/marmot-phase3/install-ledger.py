@@ -14,54 +14,6 @@ def replace(file, old, new):
     file.write_text(source.replace(old, new))
 
 
-mdk = Path("../.phase3-mdk/crates")
-trait = mdk / "traits/src/storage.rs"
-replace(trait, "pub trait MessageStorage {", """pub trait MessageStorage {
-    /// A transactional provider may make eager supersession immediately visible
-    /// through a durable cutover and own bounded physical and forensic work.
-    fn stage_replacement_supersession(
-        &self, _group: &GroupId, _welcome: &MessageId, _before_epoch: u64, _discard_fork: bool,
-    ) -> StorageResult<bool> { Ok(false) }
-""")
-join = mdk / "cgka-engine/src/group_lifecycle.rs"
-replace(join, """                superseded =
-                    crate::openmls_projection::retire_commits_superseded_by_replacement_welcome(
-                        storage,
-                        &group_id,
-                        if consent.is_some() {
-                            u64::MAX
-                        } else {
-                            mls_group.epoch().as_u64()
-                        },
-                    )?;""", """                let discard_fork = consent.is_some();
-                let before_epoch = if discard_fork { u64::MAX } else { mls_group.epoch().as_u64() };
-                if !storage.stage_replacement_supersession(&group_id, &welcome_id, before_epoch, discard_fork)? {
-                    superseded = crate::openmls_projection::retire_commits_superseded_by_replacement_welcome(
-                        storage, &group_id, before_epoch,
-                    )?;
-                }""")
-projection = mdk / "cgka-engine/src/openmls_projection.rs"
-start = projection.read_text()
-left = start.index("        if record.state != MessageState::Sent && !unresolved_commit_state(record.state) {", start.index("fn retire_commits_superseded_by_replacement_welcome"))
-right = start.index("        storage.update_message_state", left)
-projection.write_text(start[:left] + """        let Some(source_epoch) = replacement_superseded_source_epoch(&record, replacement_epoch) else {
-            continue;
-        };
-""" + start[right:])
-replace(projection, "/// Re-open the raw transport rows the eviction era refused, so the join's own", """/// Classify a retained record using the same evidence as eager replacement.
-pub fn replacement_superseded_source_epoch(record: &cgka_traits::message::MessageRecord, before_epoch: u64) -> Option<u64> {
-    if record.state != MessageState::Sent && !unresolved_commit_state(record.state) {
-        return None;
-    }
-    let payload = StoredMessagePayload::decode(&record.payload).ok()?;
-    let message = payload.as_openmls_wire()?;
-    let projection = project_mls_message(&message.payload).ok()?;
-    let source_epoch = projection.source_epoch?;
-    (projection.kind == OpenMlsContentKind::Commit && source_epoch < before_epoch).then_some(source_epoch)
-}
-
-/// Re-open the raw transport rows the eviction era refused, so the join's own""")
-
 storage = workspace / "storage/src"
 provider = storage / "lib.rs"
 state = storage / "state.rs"
