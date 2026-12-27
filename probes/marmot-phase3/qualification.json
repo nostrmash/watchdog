@@ -2474,35 +2474,6 @@
       "wasmSha256": "ea94a368b61f41d5cca4a3cedad72c4a888c2a61ff2da82060a4326d68de6f6d",
       "terminalHistoryRows": 1024
     },
-    "sourceSha256": {
-      ".github/workflows/ci.yml": "c343ffe7b46ecdb1256ab80b8dc5a3137c69f28925fa0744922fad8003379cb2",
-      "probes/marmot-phase3/buffered-provider.rs": "bedb5377c6c138267774890a3b001f0cc68eba1b5fe5aa95a02a12b12c03d2eb",
-      "probes/marmot-phase3/buffered-replay.patch": "330ce2d922e4a1a5ca050244dbddf7dcfc0f222aa5963a97a54f49568b7dfe06",
-      "probes/marmot-phase3/buffered-workerd-test.rs": "fa4fd1e5283959744de2dbdac2f4e7ebbd91a4c5e53be5e72c605b8365b869d6",
-      "probes/marmot-phase3/cold-hydration.patch": "8e3ffa33e68f38162162bb9b763683c43596dd376d8a1b106f221ffe16641259",
-      "probes/marmot-phase3/dynamic-replay.rs": "5dd7e994c67ace3da1bb8ba2ee749538759ed9c9bb7073dea77923635c5f4f90",
-      "probes/marmot-phase3/epoch-key-test.rs": "fedb180163038bae07010eeea5ba684fd305166ec77eb795db306293c324b54a",
-      "probes/marmot-phase3/install-buffered.py": "d0d463b32f792474eb93f1dfdd9efc373d94377f19328640cbf7a9769c59b071",
-      "probes/marmot-phase3/install-ledger.py": "2595241cb8205660a3a737f92b3e3f73b878354ad216fa477b9c80121f27afd5",
-      "probes/marmot-phase3/install-openmls-memory.py": "07b2cd5fddc63f4e471e12dc75c68a4eaa02da06e3608185212391ca3a3165aa",
-      "probes/marmot-phase3/install-upstream-tests.py": "2e0f2aef2e907a201d3f1447b4f6eb9af0d724b42ecdfb57a72ca2771f5afdd9",
-      "probes/marmot-phase3/install.py": "09819ee5beaac88a023bac699eb48c5b244c90e0573da49bbc6d35343726ed70",
-      "probes/marmot-phase3/message-identities.rs": "8c18658189c9246a71aa4a01b0f8c7c1a2cd748db9cc54b21f84e8a5937f8c52",
-      "probes/marmot-phase3/message-ledger.rs": "217f36279c60202ec2f7a7c6611ab0baedd7566bbdb086b86bcfac3330060215",
-      "probes/marmot-phase3/message-overlay.rs": "08d4b58f621d6e2bd5f88233e09e304f27dcef5b5f1e20382d26737d3fdbdf68",
-      "probes/marmot-phase3/native-replay-test.rs": "9a3a68927d3a4e5888f470aa118a2fc0ba6eef0cf47beb369df3285434367caa",
-      "probes/marmot-phase3/openmls-epoch-tuples.patch": "dc65efcf584dc4870ad4721c9b63e7930c4618c3c8da142c662d2909414d6fe3",
-      "probes/marmot-phase3/openmls-keys.rs": "309150e69e7d15be4f38518200253defa774d0f46f62d5777dced426c9de0c4a",
-      "probes/marmot-phase3/output-page-test.rs": "bb787d3e82d673d54d2a79aec73d1f157b22096af58f922ea637dc2dd9b0f9d3",
-      "probes/marmot-phase3/provider_trace.rs": "aa84dc9b18ec05576d6ad0a2644b816ea3a340c223f23653f7973d40d25b4b08",
-      "probes/marmot-phase3/replay-proof.rs": "3b5a2fbc50ab32aa98891797885136a69c5cb8e145b4fe15db686ebbb6fdc587",
-      "probes/marmot-phase3/run.sh": "1c4e631813201a9dd219e5214852bdbd7f4b4e6a0a4abd6acb5e766989318992",
-      "probes/marmot-phase3/semantic-queries.patch": "78ed6fef59650a2d8ef6686613755e35d1ce718466a7c26beaa01fed51feb911",
-      "probes/marmot-phase3/typed-images.rs": "106f37d5f58dbc1b24efd5b9eb9ad976a0b0bf46243a9a287747fd6edb592d1a",
-      "probes/marmot-phase3/verify-experiment-lock.py": "4db4b72ee402b6b8eb3f0fcd72455cad5bad8b4e151481170558b5bb5b7cbb4c",
-      "probes/marmot-phase3/vertical.rs": "97f1ce018100b8eb40c50d0abc4f59fa5679ad0dab3f77ee60bc163ca2b64a75",
-      "probes/marmot-phase3/workerd-test.rs": "ca02ac1eebbc177f052fb8aa8bfc5be6033b2bf362beaac9c27a334c7befeaf4"
-    },
     "workerdTests": [
       "canonical_mdk_buffered_replay_restarts_through_authenticated_pages",
       "typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer",
@@ -2870,6 +2841,116 @@
       "Full retained images and old-reader refusal",
       "Bounded native startup outputs and deferred accounting",
       "Hosted tests, migration and production integration after independent architecture approval"
+    ],
+    "fixtureSources": [
+      {
+        "file": ".github/workflows/ci.yml",
+        "sha256": "c343ffe7b46ecdb1256ab80b8dc5a3137c69f28925fa0744922fad8003379cb2"
+      },
+      {
+        "file": "probes/marmot-phase3/buffered-provider.rs",
+        "sha256": "bedb5377c6c138267774890a3b001f0cc68eba1b5fe5aa95a02a12b12c03d2eb"
+      },
+      {
+        "file": "probes/marmot-phase3/buffered-replay.patch",
+        "sha256": "330ce2d922e4a1a5ca050244dbddf7dcfc0f222aa5963a97a54f49568b7dfe06"
+      },
+      {
+        "file": "probes/marmot-phase3/buffered-workerd-test.rs",
+        "sha256": "fa4fd1e5283959744de2dbdac2f4e7ebbd91a4c5e53be5e72c605b8365b869d6"
+      },
+      {
+        "file": "probes/marmot-phase3/cold-hydration.patch",
+        "sha256": "8e3ffa33e68f38162162bb9b763683c43596dd376d8a1b106f221ffe16641259"
+      },
+      {
+        "file": "probes/marmot-phase3/dynamic-replay.rs",
+        "sha256": "5dd7e994c67ace3da1bb8ba2ee749538759ed9c9bb7073dea77923635c5f4f90"
+      },
+      {
+        "file": "probes/marmot-phase3/epoch-key-test.rs",
+        "sha256": "fedb180163038bae07010eeea5ba684fd305166ec77eb795db306293c324b54a"
+      },
+      {
+        "file": "probes/marmot-phase3/install-buffered.py",
+        "sha256": "d0d463b32f792474eb93f1dfdd9efc373d94377f19328640cbf7a9769c59b071"
+      },
+      {
+        "file": "probes/marmot-phase3/install-ledger.py",
+        "sha256": "2595241cb8205660a3a737f92b3e3f73b878354ad216fa477b9c80121f27afd5"
+      },
+      {
+        "file": "probes/marmot-phase3/install-openmls-memory.py",
+        "sha256": "07b2cd5fddc63f4e471e12dc75c68a4eaa02da06e3608185212391ca3a3165aa"
+      },
+      {
+        "file": "probes/marmot-phase3/install-upstream-tests.py",
+        "sha256": "2e0f2aef2e907a201d3f1447b4f6eb9af0d724b42ecdfb57a72ca2771f5afdd9"
+      },
+      {
+        "file": "probes/marmot-phase3/install.py",
+        "sha256": "09819ee5beaac88a023bac699eb48c5b244c90e0573da49bbc6d35343726ed70"
+      },
+      {
+        "file": "probes/marmot-phase3/message-identities.rs",
+        "sha256": "8c18658189c9246a71aa4a01b0f8c7c1a2cd748db9cc54b21f84e8a5937f8c52"
+      },
+      {
+        "file": "probes/marmot-phase3/message-ledger.rs",
+        "sha256": "217f36279c60202ec2f7a7c6611ab0baedd7566bbdb086b86bcfac3330060215"
+      },
+      {
+        "file": "probes/marmot-phase3/message-overlay.rs",
+        "sha256": "08d4b58f621d6e2bd5f88233e09e304f27dcef5b5f1e20382d26737d3fdbdf68"
+      },
+      {
+        "file": "probes/marmot-phase3/native-replay-test.rs",
+        "sha256": "9a3a68927d3a4e5888f470aa118a2fc0ba6eef0cf47beb369df3285434367caa"
+      },
+      {
+        "file": "probes/marmot-phase3/openmls-epoch-tuples.patch",
+        "sha256": "dc65efcf584dc4870ad4721c9b63e7930c4618c3c8da142c662d2909414d6fe3"
+      },
+      {
+        "file": "probes/marmot-phase3/openmls-keys.rs",
+        "sha256": "309150e69e7d15be4f38518200253defa774d0f46f62d5777dced426c9de0c4a"
+      },
+      {
+        "file": "probes/marmot-phase3/output-page-test.rs",
+        "sha256": "bb787d3e82d673d54d2a79aec73d1f157b22096af58f922ea637dc2dd9b0f9d3"
+      },
+      {
+        "file": "probes/marmot-phase3/provider_trace.rs",
+        "sha256": "aa84dc9b18ec05576d6ad0a2644b816ea3a340c223f23653f7973d40d25b4b08"
+      },
+      {
+        "file": "probes/marmot-phase3/replay-proof.rs",
+        "sha256": "3b5a2fbc50ab32aa98891797885136a69c5cb8e145b4fe15db686ebbb6fdc587"
+      },
+      {
+        "file": "probes/marmot-phase3/run.sh",
+        "sha256": "1c4e631813201a9dd219e5214852bdbd7f4b4e6a0a4abd6acb5e766989318992"
+      },
+      {
+        "file": "probes/marmot-phase3/semantic-queries.patch",
+        "sha256": "78ed6fef59650a2d8ef6686613755e35d1ce718466a7c26beaa01fed51feb911"
+      },
+      {
+        "file": "probes/marmot-phase3/typed-images.rs",
+        "sha256": "106f37d5f58dbc1b24efd5b9eb9ad976a0b0bf46243a9a287747fd6edb592d1a"
+      },
+      {
+        "file": "probes/marmot-phase3/verify-experiment-lock.py",
+        "sha256": "4db4b72ee402b6b8eb3f0fcd72455cad5bad8b4e151481170558b5bb5b7cbb4c"
+      },
+      {
+        "file": "probes/marmot-phase3/vertical.rs",
+        "sha256": "97f1ce018100b8eb40c50d0abc4f59fa5679ad0dab3f77ee60bc163ca2b64a75"
+      },
+      {
+        "file": "probes/marmot-phase3/workerd-test.rs",
+        "sha256": "ca02ac1eebbc177f052fb8aa8bfc5be6033b2bf362beaac9c27a334c7befeaf4"
+      }
     ]
   }
 }

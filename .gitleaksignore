@@ -19,3 +19,7 @@ c581fc74613646080e68f94046d9de27e47416a6:crates/watchdog-marmot-worker/Cargo.loc
 # Placeholder PagerDuty routing keys in the webhook documentation and a test.
 b8497eb4223fd79768961223ad9d8dbb4f1ad844:docs/configuration.md:generic-api-key:32
 b8497eb4223fd79768961223ad9d8dbb4f1ad844:crates/watchdog-core/src/webhook.rs:generic-api-key:297
+
+# SHA-256 digests of public fixture source files, in an older evidence layout.
+7969c455606fe6c8c6d6f98e559bf53b0861a5c4:probes/marmot-phase3/qualification.json:generic-api-key:2484
+7969c455606fe6c8c6d6f98e559bf53b0861a5c4:probes/marmot-phase3/qualification.json:generic-api-key:2495
