@@ -205,6 +205,23 @@ impl Summary {
         })
     }
 
+    fn definite_superseded_leaf(&self, before_epoch: u64) -> bool {
+        self.convergence_epochs
+            .is_some_and(|(lo, hi)| lo == hi && hi < before_epoch)
+            && SUPERSEDED_STATES.into_iter().any(|state| {
+                self.state_content[state as usize] == 1 << (MessageContent::Commit as u8)
+            })
+    }
+
+    fn invalidated_leaf(&self) -> Self {
+        let mut summary = self.plus_effective_invalidations();
+        for state in SUPERSEDED_STATES {
+            summary.state_epochs[state as usize] = None;
+            summary.state_content[state as usize] = 0;
+        }
+        summary
+    }
+
     fn plus_effective_invalidations(&self) -> Self {
         let mut summary = self.clone();
         let terminal = MessageState::EpochInvalidated as usize;
@@ -716,6 +733,9 @@ impl Ledger {
                 excluded: None,
             },
         )?;
+        if page.records.is_empty() && page.more {
+            return Err("replay existence proof does not cover the remaining range".into());
+        }
         Ok(!page.records.is_empty())
     }
 
@@ -762,6 +782,9 @@ impl Ledger {
                 excluded: Some(excluded),
             },
         )?;
+        if page.records.is_empty() && page.more {
+            return Err("message existence proof does not cover the remaining range".into());
+        }
         Ok(page.records)
     }
 
@@ -998,8 +1021,18 @@ impl<'a> Query<'a> {
                 && (depth != DEPTH || cutover.includes(base, link.point.revision))
                 && link.summary.may_be_superseded(cutover.intent.before_epoch)
         });
+        let definite_leaf = depth == DEPTH
+            && maybe_superseded
+            && self.cutover.is_some_and(|cutover| {
+                link.summary
+                    .definite_superseded_leaf(cutover.intent.before_epoch)
+            });
         let eligible = if self.materialize {
             maybe_superseded
+        } else if definite_leaf {
+            self.bounds
+                .message_query
+                .is_some_and(|query| link.summary.invalidated_leaf().could_match(query))
         } else if let Some(query) = self.bounds.message_query {
             link.summary.could_match(query)
                 || (maybe_superseded

@@ -360,7 +360,11 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
     // MLS commit bytes. They drive selector pressure beyond the old cap.
     for number in 0..65u8 {
         let mut row = obsolete.clone();
-        row.state = MessageState::Sent;
+        row.state = if number % 2 == 0 {
+            MessageState::Created
+        } else {
+            MessageState::Retryable
+        };
         row.id = MessageId::new([number + 100; 32]);
         row.epoch = EpochId(50 + u64::from(number));
         synthetic_ids.push(hex::encode(row.id.as_slice()));
@@ -467,6 +471,20 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
     assert_eq!(point(&synthetic_ids[2])["state"], "EpochInvalidated");
     let witness = post(json!({"op":"probe_dynamic_supersession_witness","text":"50"}));
     assert!(witness["range"].as_array().unwrap().is_empty(), "{witness}");
+    let first = post(json!({"op":"probe_dynamic_repair"}));
+    assert_eq!(first["remaining"], 62, "{first}");
+    assert_eq!(first["reopened"], 2);
+    let tail = post(json!({"op":"probe_dynamic_supersession_replay_tail"}));
+    assert_eq!(tail["any"], true, "{tail}");
+    assert_eq!(
+        tail["ids"],
+        json!([received[64].1, received[65].1]),
+        "{tail}"
+    );
+    assert!(
+        tail["trace"]["mdk-message"]["rowsRead"].as_u64().unwrap() <= 3,
+        "{tail}"
+    );
     let mut physical_pages = 0;
     let mut materialized = 0;
     let mut maximum_proof = 0;
@@ -490,9 +508,6 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
     assert_eq!(point(&synthetic_ids[1])["state"], "Sent");
     assert_eq!(point(&synthetic_ids[2])["state"], "EpochInvalidated");
     assert_eq!(point(&preserved)["state"], "Processed");
-    let first = post(json!({"op":"probe_dynamic_repair"}));
-    assert_eq!(first["remaining"], 62, "{first}");
-    assert_eq!(first["reopened"], 2);
     stop_child(&mut server);
     server = start_workerd(&worker_dir, &persist.0);
     guard.0 = server.id();
@@ -866,6 +881,188 @@ async fn authoritative_replay_leaves_native_output_in_its_own_group() {
     let again = call("probe_dynamic_secondary_native_output_project");
     assert!(again["output"].is_null(), "{again}");
     assert_eq!(call("probe_dynamic_step")["output"], a["output"]);
+    drop(guard);
+    let _ = server.wait();
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated authoritative ledger WASM build"]
+async fn authoritative_consent_cutover_replaces_newer_copy_and_accepts_fresh_commit() {
+    use cgka_traits::message::MessageState;
+    use cgka_traits::storage::{GroupStorage, MessageStorage};
+    use cgka_traits::{EpochId, MemberId, SendIntent};
+    use marmot_worker_runtime::{message_content, MessageContent, Session};
+
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    write_dev_vars(&worker_dir);
+    let freeze_key: [u8; 32] = hex::decode(
+        std::fs::read_to_string(worker_dir.join(".dev.vars"))
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("MARMOT_STORAGE_KEY="))
+            .unwrap(),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    let persist = TestDirectory::new();
+    let mut server = start_workerd(&worker_dir, &persist.0);
+    let mut guard = KillProcess(server.id());
+    let owner = Session::generate().unwrap();
+    let member = Session::generate().unwrap();
+    let relays = vec!["wss://relay.example".to_owned()];
+    owner
+        .configure(SENDER, &member.public_key_hex(), &relays, false)
+        .unwrap();
+    member
+        .configure(SENDER, &owner.public_key_hex(), &relays, false)
+        .unwrap();
+    let mut founding_package = member.fresh_key_package().await.unwrap();
+    founding_package.source = Some(KeyPackageSource {
+        event_id: MessageId::new([74; 32]),
+    });
+    let (group, mut welcomes) = owner
+        .create_group("welcome", "consent fixture", vec![founding_package], relays)
+        .await
+        .unwrap();
+    member.join_welcome(welcomes.pop().unwrap()).await.unwrap();
+    let app = owner
+        .send_chat("historical", &group, "historic application")
+        .await
+        .unwrap();
+    assert_eq!(member.ingest(app).await.unwrap(), ["historic application"]);
+    let preserved = member
+        .storage()
+        .list_messages(&group, EpochId(0))
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            row.state == MessageState::Processed
+                && message_content(row).0 == MessageContent::Application
+        })
+        .unwrap();
+    let member_id = MemberId::new(hex::decode(member.public_key_hex()).unwrap());
+    owner
+        .probe_evolve_membership(SendIntent::RemoveMembers {
+            group_id: group.clone(),
+            members: vec![member_id],
+        })
+        .await
+        .unwrap();
+    let mut rejoin_package = member.fresh_key_package().await.unwrap();
+    rejoin_package.source = Some(KeyPackageSource {
+        event_id: MessageId::new([75; 32]),
+    });
+    let (_, mut welcomes) = owner
+        .probe_evolve_membership(SendIntent::Invite {
+            group_id: group.clone(),
+            key_packages: vec![rejoin_package],
+            initial_admins: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let welcome = welcomes.pop().unwrap();
+    for _ in 0..4 {
+        member
+            .probe_evolve_membership(SendIntent::SelfUpdate {
+                group_id: group.clone(),
+            })
+            .await
+            .unwrap();
+    }
+    let old = member.storage().get_group(&group).unwrap();
+    assert_eq!(old.epoch.0, 5);
+    assert!(!old.removed);
+    let mut old_ids = Vec::new();
+    for row in member.storage().list_messages(&group, EpochId(0)).unwrap() {
+        let (kind, epoch) = message_content(&row);
+        if kind == MessageContent::Commit && [2, 3, 4].contains(&epoch) {
+            member
+                .storage()
+                .update_message_state(&row.id, MessageState::Sent)
+                .unwrap();
+            old_ids.push((hex::encode(row.id.as_slice()), epoch));
+        }
+    }
+    assert_eq!(
+        old_ids.iter().map(|(_, epoch)| *epoch).collect::<Vec<_>>(),
+        [2, 3, 4]
+    );
+    let source = member.seal_protocol_state(&freeze_key, SENDER).unwrap();
+    let call = |op: &str, input: Option<String>| {
+        let reply = post(json!({"op":op,"text":input}));
+        assert_ne!(reply["ok"], false, "{op}: {reply}");
+        reply
+    };
+    let seed = call(
+        "probe_seed_rejoin",
+        Some(
+            json!({"sealed_hex":hex::encode(&source),
+        "account":member.public_key_hex(),"group":group})
+            .to_string(),
+        ),
+    );
+    assert_eq!(seed["epoch"], 5);
+    let offered = call(
+        "probe_dynamic_consent_offer",
+        Some(serde_json::to_string(&welcome).unwrap()),
+    );
+    let token: Vec<u8> = serde_json::from_value(offered["result"]["token"].clone()).unwrap();
+    let bad = post(
+        json!({"op":"probe_dynamic_consent_install", "text":serde_json::to_string(&(&welcome.id, vec![0u8;32])).unwrap()}),
+    );
+    assert_eq!(bad["ok"], false);
+    let consent = serde_json::to_string(&(&welcome.id, &token)).unwrap();
+    let aborted = call("probe_dynamic_consent_abort", Some(consent.clone()));
+    assert_eq!(aborted["revision"], offered["revision"]);
+    assert_eq!(aborted["rolledBack"], true);
+    stop_child(&mut server);
+    server = start_workerd(&worker_dir, &persist.0);
+    guard.0 = server.id();
+    let installed = call("probe_dynamic_consent_install", Some(consent));
+    assert_eq!(installed["epoch"], 3, "{installed}");
+    assert_eq!(installed["supersessionPending"], true);
+    assert_eq!(installed["repairPending"], false);
+    let point = |id: &str| call("probe_dynamic_point", Some(id.to_owned()));
+    for (id, _) in &old_ids {
+        assert_eq!(point(id)["state"], "EpochInvalidated");
+    }
+    assert_eq!(
+        point(&hex::encode(preserved.id.as_slice()))["state"],
+        "Processed"
+    );
+    stop_child(&mut server);
+    server = start_workerd(&worker_dir, &persist.0);
+    guard.0 = server.id();
+    let (fresh, _) = owner
+        .probe_evolve_membership(SendIntent::SelfUpdate {
+            group_id: group.clone(),
+        })
+        .await
+        .unwrap();
+    let converged = call(
+        "probe_dynamic_consent_converge",
+        Some(serde_json::to_string(&fresh).unwrap()),
+    );
+    assert_eq!(converged["result"]["epoch"], 4, "{converged}");
+    for _ in 0..4 {
+        if call("probe_dynamic_supersession_materialize", None)["pending"] == false {
+            break;
+        }
+    }
+    let status = call("probe_dynamic_supersession_status", None);
+    assert_eq!(status["pending"], false, "{status}");
+    assert_eq!(status["audit"]["discardFork"], true);
+    assert_eq!(status["audit"]["count"], 3);
+    for (id, _) in &old_ids {
+        assert_eq!(point(id)["state"], "EpochInvalidated");
+    }
+    println!(
+        "phase3_explicit_consent_cutover {}",
+        json!({"before":5,"installed":3,"postCutover":4,
+        "retired":old_ids.len(),"auditCount":status["audit"]["count"],"staleRefused":true,"restart":true})
+    );
     drop(guard);
     let _ = server.wait();
 }

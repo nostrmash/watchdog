@@ -125,19 +125,20 @@ struct Repair {
 }
 
 #[derive(Deserialize)]
-struct RemovedSource {
+struct ReplacementSource {
     account: String,
     group: GroupId,
     sealed_hex: String,
 }
 
-pub(super) fn seed_removed(
+pub(super) fn seed_replacement_source(
     sql: &AccountSql,
     master: &[u8; 32],
     project: &str,
     input: Option<&str>,
+    removed: bool,
 ) -> Fallible<Value> {
-    let source: RemovedSource =
+    let source: ReplacementSource =
         serde_json::from_str(input.ok_or("missing sealed removed copy")?).map_err(display)?;
     let session = Session::open_publications(
         master,
@@ -151,8 +152,8 @@ pub(super) fn seed_removed(
         .storage()
         .get_group(&source.group)
         .map_err(display)?;
-    if !record.removed {
-        return Err("sealed fixture must be a removed group copy".into());
+    if record.removed != removed {
+        return Err("sealed fixture does not match the requested replacement source".into());
     }
     let mut root = Authority {
         group: hex::encode(source.group.as_slice()),
@@ -179,11 +180,11 @@ pub(super) fn seed_removed(
         messages = import_messages(&mut db, &mut root, 1, &source.group, &session)?;
         let journal = db.save_protocol(&mut root, 1, &session, MlsIndex::default(), &[])?;
         if journal.as_array().is_none_or(|journal| !journal.is_empty()) {
-            return Err("removed recipient has an unexpected publication".into());
+            return Err("replacement recipient has an unexpected publication".into());
         }
         db.activate(0, &root)
     })?;
-    Ok(json!({"revision":1,"removed":true,"epoch":record.epoch.0,"messages":messages}))
+    Ok(json!({"revision":1,"removed":removed,"epoch":record.epoch.0,"messages":messages}))
 }
 
 pub(super) fn read(db: &mut Store<'_>, root: &Authority, group: &GroupId) -> Fallible<Control> {
@@ -1011,6 +1012,26 @@ pub(super) async fn run(
         }
         return Ok(json!({"revision":next,"ordinal":ordinal,"state":row.state,"trace":db.io}));
     }
+    if action == "supersession_replay_tail" {
+        let page = control.ledger.page(
+            db,
+            &group,
+            BufferedReplayWindow {
+                after: 0,
+                through: control.ledger.last(),
+                rows: ROWS,
+                bytes: BYTES,
+            },
+        )?;
+        let any = control.ledger.has_replay_after(db, &group, 0)?;
+        verify_selected(&control.account.identities, db, &group, &page.records)?;
+        let ids = page
+            .records
+            .iter()
+            .map(|(_, row)| hex::encode(row.id.as_slice()))
+            .collect::<Vec<_>>();
+        return Ok(json!({"ids":ids,"any":any,"more":page.more,"trace":db.io}));
+    }
     if action == "supersession_status" {
         return Ok(
             json!({"revision":revision,"pending":control.ledger.cutover_pending(),
@@ -1115,13 +1136,52 @@ pub(super) async fn run(
         })?;
         return Ok(json!({"revision":next,"ordinal":ordinal}));
     }
-    if matches!(action, "replace" | "replace_abort") {
+    if matches!(action, "consent_offer" | "consent_converge") {
+        let input: TransportMessage =
+            serde_json::from_str(input.ok_or("missing native protocol fixture")?)
+                .map_err(display)?;
+        let (session, index, before) = db.hydrate(root, false)?;
+        let scope = MessageScope::bind(db, root, revision, &control, &session)?;
+        let result = scope
+            .run(&session, async {
+                if action == "consent_offer" {
+                    let token = session
+                        .probe_rejoin_offer(&group, input)
+                        .await
+                        .map_err(display)?;
+                    Ok::<_, String>(json!({"token":token}))
+                } else {
+                    let epoch = session
+                        .probe_converge_rejoin(&group, input)
+                        .await
+                        .map_err(display)?;
+                    Ok::<_, String>(json!({"epoch":epoch.0}))
+                }
+            })
+            .await?;
+        scope.collect(db)?;
+        db.sql.transaction(|| {
+            commit_messages(db, next, &group, &mut control, &session)?;
+            db.save_protocol(root, next, &session, index, &before)?;
+            write_control(db, root, next, &control)?;
+            db.activate(revision, root)
+        })?;
+        for hook in session.take_commit_hooks() {
+            hook();
+        }
+        return Ok(json!({"revision":next,"result":result}));
+    }
+    if matches!(
+        action,
+        "replace" | "replace_abort" | "consent_install" | "consent_abort"
+    ) {
+        let consent = matches!(action, "consent_install" | "consent_abort");
+        let abort = matches!(action, "replace_abort" | "consent_abort");
         if control.repair.is_some() || control.ledger.cutover_pending() {
             return Err("finish the already committed replacement repair and cutover first".into());
         }
 
-        let welcome: TransportMessage =
-            serde_json::from_str(input.ok_or("missing replacement Welcome")?).map_err(display)?;
+        let input = input.ok_or("missing replacement Welcome")?;
         let (session, index, before) = db.hydrate(root, false)?;
         session
             .storage()
@@ -1129,18 +1189,28 @@ pub(super) async fn run(
             .map_err(display)?;
         let scope = MessageScope::bind(db, root, revision, &control, &session)?;
         scope
-            .run(&session, session.join_welcome(welcome))
-            .await
-            .map_err(display)?;
+            .run(&session, async {
+                if consent {
+                    let (welcome, token): (MessageId, Vec<u8>) =
+                        serde_json::from_str(input).map_err(display)?;
+                    session
+                        .probe_confirm_rejoin(&group, &welcome, &token)
+                        .await
+                        .map_err(display)
+                } else {
+                    let welcome: TransportMessage = serde_json::from_str(input).map_err(display)?;
+                    session.join_welcome(welcome).await.map_err(display)
+                }
+            })
+            .await?;
         scope.collect(db)?;
-        let (woken_group, floor) = session
-            .storage()
-            .probe_refused_repair()
-            .map_err(display)?
-            .ok_or("replacement Welcome did not atomically stage required raw repair")?;
-        if woken_group != group
-            || session.storage().probe_replay_wake().map_err(display)? != Some(group.clone())
-        {
+        let staged_repair = session.storage().probe_refused_repair().map_err(display)?;
+        let floor = match staged_repair {
+            Some((woken_group, floor)) if woken_group == group && !consent => Some(floor),
+            None if consent => None,
+            _ => return Err("replacement Welcome staged the wrong raw repair scope".into()),
+        };
+        if session.storage().probe_replay_wake().map_err(display)? != Some(group.clone()) {
             return Err("replacement Welcome staged the wrong group scope".into());
         }
         let installed = session.storage().get_group(&group).map_err(display)?;
@@ -1162,10 +1232,10 @@ pub(super) async fn run(
             .map_err(display)?
             .ok_or("native replacement did not stage supersession at its canonical boundary")?;
         if staged.welcome != welcome_id
-            || staged.discard_fork
-            || staged.before_epoch != installed_epoch.0
+            || staged.discard_fork != consent
+            || staged.before_epoch != if consent { u64::MAX } else { installed_epoch.0 }
         {
-            return Err("trusted removal cutover disagrees with the committed installation".into());
+            return Err("replacement cutover disagrees with the committed installation".into());
         }
         let ceiling = control.ledger.last();
         control.pass = Some(Pass {
@@ -1175,7 +1245,7 @@ pub(super) async fn run(
             revisit: false,
             parked: false,
         });
-        control.repair = Some(Repair {
+        control.repair = floor.map(|floor| Repair {
             before: ceiling + 1,
             ceiling,
             floor,
@@ -1188,12 +1258,12 @@ pub(super) async fn run(
             commit_messages(db, next, &group, &mut control, &session)?;
             db.save_protocol(root, next, &session, index, &before)?;
             write_control(db, root, next, &control)?;
-            if action == "replace_abort" {
+            if abort {
                 return Err("injected abort before replacement authority".into());
             }
             db.activate(revision, root)
         });
-        if action == "replace_abort"
+        if abort
             && result.as_ref().err().map(String::as_str)
                 == Some("injected abort before replacement authority")
         {
@@ -1204,7 +1274,7 @@ pub(super) async fn run(
             hook();
         }
         return Ok(
-            json!({"revision":next,"epoch":installed_epoch.0,"repairPending":true,"supersessionPending":control.ledger.cutover_pending(),"floor":floor.0}),
+            json!({"revision":next,"epoch":installed_epoch.0,"repairPending":control.repair.is_some(),"supersessionPending":control.ledger.cutover_pending(),"floor":floor.map(|floor| floor.0)}),
         );
     }
     if matches!(action, "repair" | "repair_abort") {

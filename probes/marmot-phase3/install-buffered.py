@@ -37,8 +37,8 @@ replace(vertical, '''for slot in prior.values() {
             let name = format!("mls-item/{}/{}", root.group, slot.ordinal);''',
         '''for (key, slot) in &prior {
             let name = mls_row_name(self, key, slot.ordinal)?;''')
-replace(vertical, '    if action == "seed" {', """    if action == "seed_removed" {
-        return dynamic::seed_removed(sql, master, project, seed);
+replace(vertical, '    if action == "seed" {', """    if matches!(action, "seed_removed" | "seed_rejoin") {
+        return dynamic::seed_replacement_source(sql, master, project, seed, action == "seed_removed");
     }
     if action == "seed" {""")
 replace(vertical, '    if action == "ack" || action == "receipt" {',
@@ -257,6 +257,36 @@ impl Session {
             _ => false,
         }).collect();
         self.record_group_events(scoped)
+    }
+
+    pub async fn probe_rejoin_offer(&self, group: &GroupId, message: TransportMessage) -> Result<Vec<u8>, SessionError> {
+        use cgka_traits::ingest::{IngestOutcome, LocalIngestState};
+        let id = message.id.clone();
+        let mut engine = self.engine()?;
+        let result = engine.ingest(message).await.map_err(map_engine)?;
+        if !matches!(result, IngestOutcome::LocalState { state: LocalIngestState::RejoinConfirmationRequired }) {
+            return Err(SessionError::Engine(format!("expected exact consent offer: {result:?}")));
+        }
+        engine.pending_group_rejoins_for(Some(group)).map_err(map_engine)?.into_iter()
+            .find(|candidate| candidate.message_id == id).and_then(|candidate| candidate.rejoin)
+            .map(|offer| offer.local_state_token)
+            .ok_or_else(|| SessionError::Engine("native rejoin offer is missing".into()))
+    }
+
+    pub async fn probe_confirm_rejoin(&self, group: &GroupId, welcome: &cgka_traits::MessageId,
+        state_token: &[u8]) -> Result<(), SessionError> {
+        let confirmed = self.engine()?.confirm_group_rejoin(welcome, state_token).await.map_err(map_engine)?;
+        if &confirmed != group { return Err(SessionError::Engine("consent joined another group".into())); }
+        // The isolated native comparator exercises explicit local-fork discard.
+        // The production host epoch monotonicity policy is not changed here.
+        Ok(())
+    }
+
+    pub async fn probe_converge_rejoin(&self, group: &GroupId, message: TransportMessage) -> Result<EpochId, SessionError> {
+        let mut engine = self.engine()?;
+        engine.ingest(message).await.map_err(map_engine)?;
+        engine.converge_stored_openmls_messages_at(group, 1_000_000).map_err(map_engine)?;
+        engine.epoch(group).map_err(map_engine)
     }
 
     pub async fn probe_stage_native_application(&self, message: TransportMessage) -> Result<(), SessionError> {
