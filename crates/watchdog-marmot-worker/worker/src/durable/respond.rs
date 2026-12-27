@@ -142,19 +142,18 @@ impl MarmotSender {
 
     /// Reads each sync stream and ingests its page in a gated step.
     async fn sync_pulled(&self, storage_key: [u8; 32], project: &str, pull: Pull) -> Result<Response> {
+        let fail_after_ingress = self.allow_loopback && pull.fault.as_deref() == Some(TEST_SYNC_AFTER_INGRESS);
         let mut pages = Vec::new();
         let mut chats = Vec::new();
-        for (index, filter) in pull.filters.iter().enumerate() {
-            let Ok(found) = relay::fetch_events(&pull.relays, filter.clone(), self.allow_loopback).await else {
-                continue;
-            };
-            let stream = pull
-                .streams
-                .get(index)
-                .cloned()
-                .unwrap_or_else(|| format!("sync-{index}"));
+        for (filter, plan) in pull.filters.iter().zip(pull.sync_pages.iter()) {
+            let found = relay::fetch_sync_pages(&pull.relays, filter, self.allow_loopback)
+                .await.map_err(Error::RustError)?;
+            let plan = plan.clone();
+            let stream = plan.stream.clone();
             let sql = self.sql.clone();
             let project_for_sync = project.to_owned();
+            let verified_filter = serde_json::from_value(filter.clone())
+                .map_err(|_| Error::RustError("invalid synchronization filter".into()))?;
             let ingested = self
                 .state
                 .block_concurrency_while(async move {
@@ -163,12 +162,18 @@ impl MarmotSender {
                         storage_key,
                         &project_for_sync,
                         found,
-                        &stream,
+                        &plan,
+                        &verified_filter,
+                        fail_after_ingress,
                     )
                     .await)
                 })
                 .await?;
-            let ingested = ingested.map_err(|error| Error::RustError(sanitize(&error)))?;
+            let ingested = match ingested {
+                Ok(result) => result,
+                Err(error) => json!({"stream":stream,"ingested":0,"chats":[],
+                    "failed":true,"error":sanitize(&error)}),
+            };
             if let Some(found) = ingested.get("chats").and_then(|value| value.as_array()) {
                 chats.extend(found.clone());
             }

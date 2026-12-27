@@ -207,10 +207,23 @@ pub(super) async fn drive_marmot_lifecycle(
         let _ = call("establish", false).await;
         let synced = call("sync", false).await;
         if let MarmotCall::Response(200, value) = synced {
-            if value["ok"] == true && value["projectId"].as_str() == Some(project.id.as_ref()) {
-                let _ = store
-                    .record_marmot_sync(&project.id, &sender, &recipient, now_ms())
-                    .await;
+            if value["projectId"].as_str() == Some(project.id.as_ref()) {
+                if value["ok"] == true {
+                    let _ = store
+                        .record_marmot_sync(&project.id, &sender, &recipient, now_ms())
+                        .await;
+                } else {
+                    let reason = marmot_sync_hold(&value);
+                    let _ = store
+                        .record_marmot_sync_failure(
+                            &project.id,
+                            &sender,
+                            &recipient,
+                            reason,
+                            now_ms(),
+                        )
+                        .await;
+                }
             }
         }
         let now = now_ms();
@@ -229,4 +242,22 @@ pub(super) async fn drive_marmot_lifecycle(
         }
     }))
     .await;
+}
+
+fn marmot_sync_hold(response: &serde_json::Value) -> &'static str {
+    let Some(pages) = response["pages"].as_array() else {
+        return "sync_ingress_failed";
+    };
+    for reason in [
+        "timestamp_saturated",
+        "unowned_ingress",
+        "relay_page_incomplete",
+        "relay_unavailable",
+        "stale_page",
+    ] {
+        if pages.iter().any(|page| page["hold"] == reason) {
+            return reason;
+        }
+    }
+    "sync_ingress_failed"
 }

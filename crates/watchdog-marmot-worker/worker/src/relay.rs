@@ -160,6 +160,15 @@ pub async fn fetch_events(
     if answered { Ok(events) } else { Err("no relay completed the query".into()) }
 }
 
+/// Preserve each relay's EOSE and result independently. A merged list cannot
+/// identify which relay still has history below its own oldest returned event.
+pub async fn fetch_sync_pages(
+    relays: &[String], filter: &Value, allow_loopback: bool,
+) -> Result<Vec<Result<Vec<Value>, String>>, String> {
+    validate_relays(relays, allow_loopback)?;
+    Ok(futures_util::future::join_all(relays.iter().map(|relay| query_socket(relay, filter))).await)
+}
+
 async fn publish_socket(
     relay: &str,
     event_id: &str,
