@@ -1159,10 +1159,11 @@ impl MessageStorage for MemoryMdkStorage {
             let before = state.messages.len();
             state.messages.retain(|record| &record.id != id);
             if state.messages.len() == before {
-                Err(StorageError::NotFound)
-            } else {
-                Ok(())
+                return Err(StorageError::NotFound);
             }
+            state.pending_events.retain(|event| !event_matches(event, std::slice::from_ref(id)));
+            state.authorities.retain(|request| &request.message_id != id);
+            Ok(())
         })
     }
 
@@ -1225,9 +1226,6 @@ impl MessageStorage for MemoryMdkStorage {
             state
                 .pending_events
                 .retain(|event| !event_matches(event, ids));
-            state
-                .authorities
-                .retain(|item| !ids.iter().any(|id| id == &item.message_id));
             Ok(())
         })
     }
@@ -2449,6 +2447,54 @@ mod tests {
             payload: vec![id],
             deferred_peel: None,
         }
+    }
+
+    #[test]
+    fn output_acknowledgement_keeps_authority_retry_until_resolution_or_source_deletion() {
+        use cgka_traits::app_event::{AppMessageAuthority, MARMOT_APP_EVENT_KIND_REVIEW, MarmotAppEvent};
+
+        let store = MemoryMdkStorage::empty();
+        let source = message(7, 1);
+        let actor = vec![1; 32];
+        let payload = MarmotAppEvent::new(hex::encode(&actor), 1, MARMOT_APP_EVENT_KIND_REVIEW, vec![], "review")
+            .encode().unwrap();
+        let output = |authority| GroupEvent::MessageReceived {
+            group_id: source.group_id.clone(),
+            message_id: source.id.clone(),
+            sender: cgka_traits::MemberId::new(actor.clone()),
+            sender_leaf_index: None,
+            epoch: source.epoch,
+            payload: payload.clone(),
+            retention: None,
+            authority,
+            encrypted_media_secret: None,
+        };
+        let requests = || store.pending_application_authority_batch(None, 4).unwrap();
+        assert!(matches!(store.put_pending_application_event(&output(None)), Err(StorageError::NotFound)));
+        assert!(requests().is_empty());
+        store.put_message(&source).unwrap();
+        store.put_pending_application_event(&output(None)).unwrap();
+        assert_eq!(requests()[0].message_id, source.id);
+        store.delete_pending_application_events(std::slice::from_ref(&source.id)).unwrap();
+        assert!(store.list_pending_application_events().unwrap().is_empty());
+        assert_eq!(requests()[0].message_id, source.id);
+        let account_hex = "11".repeat(32);
+        let binding = SealBinding { project_id: "authority-retry", account_hex: &account_hex };
+        let key = [5; 32];
+        let sealed = seal(&key, binding, &store.to_document().unwrap()).unwrap();
+        let document = open_sealed(&key, binding, &sealed).unwrap();
+        let reopened = MemoryMdkStorage::from_document(document).unwrap();
+        let requests = || reopened.pending_application_authority_batch(None, 4).unwrap();
+        assert_eq!(requests()[0].message_id, source.id);
+        let resolved = output(Some(AppMessageAuthority { source_context: [3; 32], moderation_grant: true }));
+        reopened.put_pending_application_event(&resolved).unwrap();
+        assert!(requests().is_empty());
+        assert_eq!(reopened.list_pending_application_events().unwrap(), [resolved]);
+        reopened.delete_pending_application_events(std::slice::from_ref(&source.id)).unwrap();
+        reopened.put_pending_application_event(&output(None)).unwrap();
+        reopened.delete_message(&source.id).unwrap();
+        assert!(requests().is_empty());
+        assert!(reopened.list_pending_application_events().unwrap().is_empty());
     }
 
     #[test]

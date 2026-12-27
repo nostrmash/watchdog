@@ -458,6 +458,29 @@ impl State {
 
     pub(crate) fn put_pending_event(&mut self, event: &GroupEvent) -> StorageResult<()> {
         let (group_id, message_id) = event_ids(event)?;
+        let slot = self.pending_events.iter_mut().find(|existing| {
+            event_ids(existing).is_ok_and(|(_, id)| id == message_id)
+        });
+        match slot {
+            Some(existing) if pending_authority_upgrade(existing, event)? => {
+                *existing = event.clone();
+            }
+            Some(existing) if existing == event => {}
+            Some(_) => {
+                return Err(StorageError::Backend(
+                    "pending application event id reused with different content".into(),
+                ));
+            }
+            None => {
+                let known = self.messages.iter().any(|record| {
+                    record.id == message_id && record.group_id == group_id
+                });
+                if !known {
+                    return Err(StorageError::NotFound);
+                }
+                self.pending_events.push(event.clone());
+            }
+        }
         if let GroupEvent::MessageReceived {
             epoch,
             sender,
@@ -491,30 +514,6 @@ impl State {
                     .retain(|item| item.message_id != message_id);
             }
         }
-        if let Some(slot) = self
-            .pending_events
-            .iter_mut()
-            .find(|existing| event_ids(existing).ok().map(|(_, id)| id) == Some(message_id.clone()))
-        {
-            if pending_authority_upgrade(slot, event)? {
-                *slot = event.clone();
-                return Ok(());
-            }
-            if slot == event {
-                return Ok(());
-            }
-            return Err(StorageError::Backend(
-                "pending application event id reused with different content".into(),
-            ));
-        }
-        let known = self
-            .messages
-            .iter()
-            .any(|record| record.id == message_id && record.group_id == group_id);
-        if !known {
-            return Err(StorageError::NotFound);
-        }
-        self.pending_events.push(event.clone());
         Ok(())
     }
 
