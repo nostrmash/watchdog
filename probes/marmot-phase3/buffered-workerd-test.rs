@@ -277,7 +277,7 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
     use cgka_traits::message::MessageState;
     use cgka_traits::storage::{GroupStorage, MessageStorage};
     use cgka_traits::{EpochId, MemberId, SendIntent};
-    use marmot_worker_runtime::{message_content, MessageContent, Session};
+    use marmot_worker_runtime::{MessageContent, Session, message_content};
 
     let _standalone = choose_standalone_port();
     let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
@@ -619,28 +619,7 @@ async fn authoritative_two_group_replay_isolates_pending_pages() {
     let persist = TestDirectory::new();
     let mut server = start_workerd(&worker_dir, &persist.0);
     let mut guard = KillProcess(server.id());
-    let native = OfficialRecipient::generate().unwrap();
-    let mut one = native.fresh_key_package().await.unwrap();
-    let mut two = native.fresh_key_package().await.unwrap();
-    for (number, package) in [(44, &mut one), (45, &mut two)] {
-        package.source = Some(cgka_traits::KeyPackageSource {
-            event_id: MessageId::new([number; 32]),
-        });
-    }
-    let seed = post(json!({
-        "op":"probe_seed_two_ledgers",
-        "text":serde_json::to_string(&(native.public_key_hex(), [one,two])).unwrap()
-    }));
-    assert_eq!(seed["revision"], 1, "{seed}");
-    let first = native
-        .join_welcome(serde_json::from_value(seed["welcome"].clone()).unwrap())
-        .await
-        .unwrap();
-    let second = native
-        .join_welcome(serde_json::from_value(seed["secondaryWelcome"].clone()).unwrap())
-        .await
-        .unwrap();
-    assert_ne!(first, second);
+    let (native, first, second) = phase3_two_groups().await;
     let call = |op: &str| {
         let reply = post(json!({"op":op}));
         assert_ne!(reply["ok"], false, "{op}: {reply}");
@@ -749,6 +728,86 @@ async fn authoritative_two_group_replay_isolates_pending_pages() {
             "messageReadsBefore":before_reads,"messageReadsAfter":after_reads,
             "coldBefore":cold_before,"coldAfter":cold_after})
     );
+    drop(guard);
+    let _ = server.wait();
+}
+
+async fn phase3_two_groups() -> (
+    OfficialRecipient,
+    cgka_traits::GroupId,
+    cgka_traits::GroupId,
+) {
+    let native = OfficialRecipient::generate().unwrap();
+    let mut one = native.fresh_key_package().await.unwrap();
+    let mut two = native.fresh_key_package().await.unwrap();
+    for (number, package) in [(44, &mut one), (45, &mut two)] {
+        package.source = Some(cgka_traits::KeyPackageSource {
+            event_id: MessageId::new([number; 32]),
+        });
+    }
+    let seed = post(json!({
+        "op":"probe_seed_two_ledgers",
+        "text":serde_json::to_string(&(native.public_key_hex(), [one,two])).unwrap()
+    }));
+    assert_eq!(seed["revision"], 1, "{seed}");
+    let first = native
+        .join_welcome(serde_json::from_value(seed["welcome"].clone()).unwrap())
+        .await
+        .unwrap();
+    let second = native
+        .join_welcome(serde_json::from_value(seed["secondaryWelcome"].clone()).unwrap())
+        .await
+        .unwrap();
+    assert_ne!(first, second);
+    (native, first, second)
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated authoritative ledger WASM build"]
+async fn authoritative_replay_leaves_native_output_in_its_own_group() {
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    write_dev_vars(&worker_dir);
+    let persist = TestDirectory::new();
+    let mut server = start_workerd(&worker_dir, &persist.0);
+    let mut guard = KillProcess(server.id());
+    let (native, first, second) = phase3_two_groups().await;
+    let call = |op: &str| {
+        let reply = post(json!({"op":op}));
+        assert_ne!(reply["ok"], false, "{op}: {reply}");
+        reply
+    };
+    call("probe_update_stage");
+    let buffered = native.send_chat(&first, "buffered in A").await.unwrap();
+    let buffered = post(
+        json!({"op":"probe_dynamic_ingest", "text":serde_json::to_string(&buffered).unwrap()}),
+    );
+    assert!(buffered["ordinal"].is_u64(), "{buffered}");
+    assert_eq!(call("probe_dynamic_confirm")["epochAfter"], 2);
+    let b = native
+        .send_chat(&second, "native durable output in B")
+        .await
+        .unwrap();
+    let seed = post(
+        json!({"op":"probe_dynamic_secondary_native_output_seed", "text":serde_json::to_string(&b).unwrap()}),
+    );
+    assert!(seed["revision"].is_i64(), "{seed}");
+    assert!(seed["output"].is_null());
+    assert_eq!(call("probe_dynamic_abort")["rolledBack"], true);
+
+    let a = call("probe_dynamic_step");
+    assert_eq!(a["output"]["chats"], json!(["buffered in A"]));
+    stop_child(&mut server);
+    server = start_workerd(&worker_dir, &persist.0);
+    guard.0 = server.id();
+    let b = call("probe_dynamic_secondary_native_output_project");
+    assert_eq!(b["output"]["chats"], json!(["native durable output in B"]));
+    let result =
+        post(json!({"op":"probe_dynamic_secondary_ack", "text":b["revision"].to_string()}));
+    assert_ne!(result["ok"], false, "{result}");
+    let again = call("probe_dynamic_secondary_native_output_project");
+    assert!(again["output"].is_null(), "{again}");
+    assert_eq!(call("probe_dynamic_step")["output"], a["output"]);
     drop(guard);
     let _ = server.wait();
 }

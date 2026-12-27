@@ -238,11 +238,39 @@ impl Session {
             .map_err(|error| map_engine(format!("apply buffered replay: {error}")))?;
         let events = engine.drain_events();
         drop(engine);
-        let mut chats = self.record_group_events(prior)?;
-        chats.extend(self.record_group_events(events)?);
+        let mut chats = self.probe_record_scoped_events(group, prior)?;
+        chats.extend(self.probe_record_scoped_events(group, events)?);
         self.note_epochs()?;
         self.storage.bump_revision().map_err(map_storage)?;
         Ok((progress, chats))
+    }
+
+    fn probe_record_scoped_events(
+        &self,
+        group: &GroupId,
+        events: Vec<GroupEvent>,
+    ) -> Result<Vec<String>, SessionError> {
+        let scoped = events.into_iter().filter(|event| match event {
+            GroupEvent::GroupMemberLeavesRemoved { group_id, .. }
+            | GroupEvent::MessageReceived { group_id, .. }
+            | GroupEvent::GroupJoined { group_id, .. } => group_id == group,
+            _ => false,
+        }).collect();
+        self.record_group_events(scoped)
+    }
+
+    pub async fn probe_stage_native_application(&self, message: TransportMessage) -> Result<(), SessionError> {
+        let disposition = self.engine()?.ingest(message).await.map_err(map_engine)?;
+        if disposition != cgka_traits::ingest::IngestOutcome::Processed {
+            return Err(SessionError::Engine(format!("expected a native pending application: {disposition:?}")));
+        }
+        self.note_epochs()?;
+        Ok(())
+    }
+
+    pub fn probe_project_native_application(&self, group: &GroupId) -> Result<Vec<String>, SessionError> {
+        let events = self.engine()?.drain_events();
+        self.probe_record_scoped_events(group, events)
     }
 }
 ''')

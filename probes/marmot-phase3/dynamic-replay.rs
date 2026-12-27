@@ -1,22 +1,21 @@
 //! Scratch route that commits canonical MDK replay with the message index and wake.
 use super::{
-    display,
+    AccountSql, Authority, Fallible, MlsIndex, Pointer, Session, Store, display,
     message_identities::{IdIndex, Location},
     message_ledger::Ledger,
-    AccountSql, Authority, Fallible, MlsIndex, Pointer, Session, Store,
 };
 use cgka_traits::ingest::IngestOutcome;
 use cgka_traits::message::{MessageState, StoredMessagePayload};
 use cgka_traits::storage::{
-    BufferedReplayProgress, BufferedReplayWindow, GroupStorage, MessageStorage,
-    OpenMlsContentFilter, RefusedRepairWindow, BUFFERED_REPLAY_STATES,
+    BUFFERED_REPLAY_STATES, BufferedReplayProgress, BufferedReplayWindow, GroupStorage,
+    MessageStorage, OpenMlsContentFilter, RefusedRepairWindow,
 };
 use cgka_traits::{
     EpochId, GroupId, MessageId, StorageError, StorageProvider, StorageResult, TransportMessage,
 };
-use marmot_worker_runtime::{with_message_reader, MessageQuery, MessageRead, OrderedMessage};
+use marmot_worker_runtime::{MessageQuery, MessageRead, OrderedMessage, with_message_reader};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, future::Future, rc::Rc};
 
@@ -773,9 +772,11 @@ pub(super) async fn run(
                     assert_eq!(storage.get_message(&id)?, prior);
                     assert!(storage.message_mutations()?.1.is_empty());
                     let caught = storage.with_read_snapshot(|readonly| -> StorageResult<()> {
-                        assert!(readonly
-                            .update_message_state(&id, MessageState::Failed)
-                            .is_err());
+                        assert!(
+                            readonly
+                                .update_message_state(&id, MessageState::Failed)
+                                .is_err()
+                        );
                         Ok(())
                     });
                     assert!(caught.is_ok());
@@ -892,6 +893,49 @@ pub(super) async fn run(
         return Ok(
             json!({"revision":next,"databaseBytes":db.sql.database_bytes()?,"maxSelectorNodeJsonBytes":super::message_ledger::maximum_node_encoding()?,"trace":db.io}),
         );
+    }
+    if matches!(action, "native_output_seed" | "native_output_project") {
+        let (session, index, before) = db.hydrate(root, false)?;
+        let scope = MessageScope::bind(db, root, revision, &control, &session)?;
+        let chats = scope
+            .run(&session, async {
+                if action == "native_output_seed" {
+                    let message = serde_json::from_str(input.ok_or("missing native peer input")?)
+                        .map_err(display)?;
+                    session
+                        .probe_stage_native_application(message)
+                        .await
+                        .map_err(display)?;
+                    Ok::<_, String>(Vec::new())
+                } else {
+                    session
+                        .probe_project_native_application(&group)
+                        .map_err(display)
+                }
+            })
+            .await?;
+        scope.collect(db)?;
+        let output = (!chats.is_empty()).then_some(Output {
+            revision: next,
+            chats,
+            rediscovered: false,
+        });
+        db.sql.transaction(|| {
+            if pending.is_some() {
+                return Err("finish the earlier committed output first".into());
+            }
+            commit_messages(db, next, &group, &mut control, &session)?;
+            write_control(db, root, next, &control)?;
+            db.save_protocol(root, next, &session, index, &before)?;
+            if let Some(output) = &output {
+                db.put(root, &output_path, next, output)?;
+            }
+            db.activate(revision, root)
+        })?;
+        for hook in session.take_commit_hooks() {
+            hook();
+        }
+        return Ok(json!({"revision":next,"output":output}));
     }
     if matches!(action, "ingest" | "ingest_event") {
         let input = input.ok_or("missing native peer input")?;
