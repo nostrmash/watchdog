@@ -74,7 +74,7 @@ pub(in crate::durable) async fn retained_rehearsal(
         return Err("retained image rehearsal is inactive".into());
     }
     let mut store = Store::new(sql, &key, project, &row)?;
-    let head = store.head(&row)?;
+    let head = store.retained_rehearsal_head(&row)?;
     let mut scope = ScopedAccount {
         store,
         row: &row,

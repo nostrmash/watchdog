@@ -393,7 +393,7 @@ impl<'a> Store<'a> {
             cipher,
             trace: Trace::default(),
             attempt_owner: None,
-            indexed_outcomes: row.sealed.starts_with(OUTCOMES_MAGIC) || row.sealed.starts_with(RETAINED_REHEARSAL_MAGIC),
+            indexed_outcomes: row.sealed.starts_with(OUTCOMES_MAGIC),
         })
     }
 
@@ -505,7 +505,16 @@ impl<'a> Store<'a> {
     }
 
     fn head(&mut self, row: &Row) -> Result<Head> {
-        let retained = row.sealed.starts_with(RETAINED_REHEARSAL_MAGIC);
+        self.decode_head(row, false)
+    }
+
+    fn retained_rehearsal_head(&mut self, row: &Row) -> Result<Head> {
+        let head = self.decode_head(row, true)?;
+        self.indexed_outcomes = true;
+        Ok(head)
+    }
+
+    fn decode_head(&mut self, row: &Row, retained: bool) -> Result<Head> {
         let outcomes = retained || row.sealed.starts_with(OUTCOMES_MAGIC);
         let indexed = outcomes || row.sealed.starts_with(INDEXED_MAGIC);
         let segmented = indexed || row.sealed.starts_with(SEGMENTED_MAGIC);

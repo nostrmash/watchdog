@@ -6055,6 +6055,11 @@ fn copy_fixture(source: &Path, target: &Path) {
 async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     let _standalone = choose_standalone_port();
     let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    let project = "phase2b-history-scale";
+    let post = |command| post_to(project, command);
+    let post_status = |command: Value| {
+        post_raw(standalone_port(), project, &serde_json::to_vec(&command).unwrap(), true)
+    };
     let persist = TestDirectory::new();
     write_dev_vars(&worker_dir);
     let mut server = start_phase2a(&worker_dir, &persist.0, false);
@@ -6096,14 +6101,28 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     assert_eq!(imported["imported"], true);
     let before = post(inspect());
     let before_names = before["snapshots"].clone();
-    assert_ne!(post_status(json!({"op":"status"})).0, 200);
+    for command in [
+        json!({"op":"status"}),
+        json!({"op":"readiness"}),
+        json!({"op":"phase2a_history","text":"stage"}),
+        json!({"op":"phase2a_history","text":"qualify_insert","message":{"bucket":0,"records":1}}),
+        json!({"op":"phase2a_integrity","operationId":"retained-welcome"}),
+        json!({"op":"phase2a_settlement_evidence","operationId":"retained-welcome"}),
+    ] {
+        assert_eq!(post_status(command.clone()).0, 400, "{command}");
+    }
+    let unmodified = post(inspect());
+    assert_eq!(unmodified["revision"], before["revision"]);
+    assert_eq!(unmodified["snapshots"], before_names);
 
-    let mut failed = chat();
-    failed["fault"] = json!("before_head");
-    assert_eq!(post_status(failed).0, 400);
-    let still = post(inspect());
-    assert_eq!(still["revision"], before["revision"]);
-    assert_eq!(still["snapshots"], before_names);
+    for fault in ["before_head", "sqlite_full", "lose_history_cas"] {
+        let mut failed = chat();
+        failed["fault"] = json!(fault);
+        assert_eq!(post_status(failed).0, 400, "{fault}");
+        let still = post(inspect());
+        assert_eq!(still["revision"], before["revision"]);
+        assert_eq!(still["snapshots"], before_names);
+    }
 
     let committed = post(chat());
     assert_eq!(committed["retry"], false);
@@ -6137,6 +6156,32 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
         assert_eq!(next["trace"]["writesByFamily"][family].as_u64().unwrap_or(0), 0);
     }
     assert_eq!(next["trace"]["readsByFamily"]["retained_body_rehearsal"].as_u64().unwrap_or(0), 0);
+    if let Some(reader) = std::env::var_os("MARMOT_HISTORY_READER_WORKER").map(PathBuf::from) {
+        assert_ne!(reader.canonicalize().unwrap(), worker_dir.canonicalize().unwrap());
+        let before_rollback = post(inspect());
+        stop_child(&mut server);
+        write_dev_vars(&reader);
+        server = start_phase2a(&reader, &persist.0, true);
+        guard.0 = server.id();
+        let incoming = peer.send_chat(&group_from_hex(group), "peer after old reader refusal").await.unwrap();
+        for command in [
+            json!({"op":"status"}),
+            json!({"op":"readiness"}),
+            json!({"op":"init"}),
+            json!({"op":"send","operationId":"incompatible-write","groupIdHex":group,"text":"must refuse"}),
+            json!({"op":"ingest","message":incoming}),
+            json!({"op":"maintain"}),
+        ] {
+            assert_eq!(phase2a_https_for(project, command.clone()).0, 400, "{command}");
+        }
+        stop_child(&mut server);
+        server = start_phase2a(&worker_dir, &persist.0, false);
+        guard.0 = server.id();
+        let after_rollback = post(inspect());
+        assert_eq!(after_rollback["revision"], before_rollback["revision"]);
+        assert_eq!(after_rollback["snapshots"], before_rollback["snapshots"]);
+        assert_eq!(post(chat())["message"], committed["message"]);
+    }
     println!("retained-authority import={} combined={} reopen={} restore={}",
         imported["trace"]["payloadWritten"], committed["trace"]["payloadWritten"],
         retry["trace"]["payloadRead"], restored["trace"]["payloadRead"]);
