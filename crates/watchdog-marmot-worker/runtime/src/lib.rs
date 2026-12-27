@@ -8,6 +8,7 @@ pub mod clock;
 mod roster;
 use roster::Admission;
 pub use roster::{test_id as roster_test_id, welcome_id as roster_welcome_id};
+pub use mdk_do_storage::{AccountBinding, SyncCursor};
 pub use watchdog_core::marmot_failure;
 pub mod inbox;
 pub mod publication;
@@ -33,6 +34,7 @@ use cgka_traits::app_components::{
     decode_nostr_routing_v1, default_group_components, encode_nostr_routing_v1,
 };
 use cgka_traits::group::ProtocolProfile;
+use cgka_traits::ingest::IngestOutcome;
 use cgka_traits::maintenance::PeriodicMaintenancePolicy;
 use cgka_traits::storage::{CommittedRosterStorage, GroupStorage, MaintenanceStorage, MessageStorage};
 use cgka_traits::{
@@ -42,11 +44,37 @@ use cgka_traits::{
 use k256::schnorr::SigningKey;
 use k256::schnorr::signature::hazmat::PrehashSigner;
 use mdk_do_storage::{
-    AccountBinding, MemoryMdkStorage, PersistError,
+    MemoryMdkStorage, PersistError,
 };
 use nostr::key::{Keys, SecretKey};
 use sha2::{Digest, Sha256};
 use transport_nostr_peeler::NostrMlsPeeler;
+
+pub use nostr::filter::Filter as RelayFilter;
+
+/// A relay page may advance only when MDK owns every recoverable input.
+#[derive(Debug)]
+pub struct RelayIngress {
+    /// Only a verified relay event can contribute a cursor position.
+    pub position: Option<(u64, String)>,
+    /// A deterministic transport-envelope rejection never reaches MDK.
+    pub outcome: Option<IngestOutcome>,
+    pub chats: Vec<String>,
+    pub needs_relay_retry: bool,
+}
+
+/// A query result may narrow the old range, prove completion, or hold it.
+pub enum SyncPage<'a> {
+    Backfill { until: u64, newest: u64, boundary_ids: &'a [String] },
+    Complete { newest: Option<u64> },
+    Hold,
+}
+
+/// A signed event verified against the exact relay subscription.
+pub struct VerifiedRelayEvent {
+    pub position: (u64, String),
+    message: Option<TransportMessage>,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -485,25 +513,63 @@ impl Session {
     }
 
     pub async fn ingest_event(&self, event: serde_json::Value) -> Result<Vec<String>, SessionError> {
+        self.ingest(Self::decode_transport_event(event)?).await
+    }
+
+    fn decode_transport_event(event: serde_json::Value) -> Result<TransportMessage, SessionError> {
         let parsed: transport_nostr_peeler::NostrTransportEvent = serde_json::from_value(event)
             .map_err(|error| SessionError::Engine(error.to_string()))?;
-        let message = parsed
-            .to_transport_message()
-            .map_err(|error| SessionError::Engine(error.to_string()))?;
-        self.ingest(message).await
+        parsed.to_transport_message().map_err(|error| SessionError::Engine(error.to_string()))
+    }
+
+    /// Only deterministic envelope rejection is terminal here. An error after
+    /// entering MDK leaves the caller's staging session unusable for commit.
+    pub async fn ingest_relay_event(
+        &self, event: serde_json::Value, filter: &RelayFilter,
+    ) -> Result<RelayIngress, SessionError> {
+        let Some(event) = Self::verify_relay_event(event, filter) else {
+            return Ok(RelayIngress { position: None, outcome: None, chats: Vec::new(), needs_relay_retry: false });
+        };
+        self.ingest_verified_relay_event(event).await
+    }
+
+    pub fn verify_relay_event(event: serde_json::Value, filter: &RelayFilter) -> Option<VerifiedRelayEvent> {
+        let signed: nostr::event::Event = serde_json::from_value(event.clone()).ok()?;
+        if !filter.match_event(&signed, nostr::filter::MatchEventOptions::new()) || signed.verify().is_err() {
+            return None;
+        }
+        let position = (signed.created_at.as_secs(), signed.id.to_hex());
+        let message = Self::decode_transport_event(event).ok();
+        Some(VerifiedRelayEvent { position, message })
+    }
+
+    pub async fn ingest_verified_relay_event(&self, event: VerifiedRelayEvent) -> Result<RelayIngress, SessionError> {
+        let VerifiedRelayEvent { position, message } = event;
+        let mut ingress = if let Some(message) = message {
+            self.ingest_observed(message).await?
+        } else {
+            RelayIngress { position: None, outcome: None, chats: Vec::new(), needs_relay_retry: false }
+        };
+        ingress.position = Some(position);
+        Ok(ingress)
     }
 
     pub async fn ingest(&self, message: TransportMessage) -> Result<Vec<String>, SessionError> {
+        Ok(self.ingest_observed(message).await?.chats)
+    }
+
+    async fn ingest_observed(&self, message: TransportMessage) -> Result<RelayIngress, SessionError> {
         let mut engine = self.engine()?;
         let prior = engine.drain_events();
-        engine.ingest(message).await.map_err(map_engine)?;
+        let outcome = engine.ingest(message).await.map_err(map_engine)?;
+        let needs_relay_retry = engine.last_ingest_left_object_unpersisted();
         let events = engine.drain_events();
         drop(engine);
         self.record_group_events(prior)?;
         let chats = self.record_group_events(events)?;
         self.note_epochs()?;
         let _ = self.storage.bump_revision().map_err(map_storage)?;
-        Ok(chats)
+        Ok(RelayIngress { position: None, outcome: Some(outcome), chats, needs_relay_retry })
     }
 
     fn record_group_events(&self, events: Vec<GroupEvent>) -> Result<Vec<String>, SessionError> {
@@ -1501,55 +1567,53 @@ impl Session {
         page_limit: usize,
         complete: bool,
     ) -> Result<(), SessionError> {
-        let cursors = self.storage.sync_cursors().map_err(map_storage)?;
-        let existing = cursors.iter().find(|cursor| cursor.stream == stream);
-        let mut since = existing.map(|cursor| cursor.since).unwrap_or(0);
-        let mut until = existing.and_then(|cursor| cursor.until);
-        let mut caught_up = existing.map(|cursor| cursor.caught_up).unwrap_or(false);
-        let mut boundary = existing
-            .map(|cursor| cursor.boundary_ids.clone())
-            .unwrap_or_default();
+        let newest = events.iter().map(|(created, _)| *created).max();
         if !complete {
-            caught_up = false;
-            if let Some(oldest) = events.iter().map(|(created, _)| *created).min() {
-                until = Some(oldest);
-            }
-        } else if events.len() >= page_limit && !events.is_empty() {
-            let oldest = events.iter().map(|(created, _)| *created).min().unwrap_or(0);
-            let at_oldest = events.iter().filter(|(created, _)| *created == oldest).count();
-            if at_oldest < page_limit {
-                until = Some(oldest.saturating_sub(1));
-                boundary.clear();
-            } else {
-                until = Some(oldest);
-                boundary = events
-                    .iter()
-                    .filter(|(created, _)| *created == oldest)
-                    .map(|(_, id)| id.clone())
-                    .collect();
-            }
-            caught_up = false;
-        } else if let Some(newest) = events.iter().map(|(created, _)| *created).max() {
-            since = newest.max(since);
-            until = None;
-            boundary.clear();
-            caught_up = true;
-        } else {
-            until = None;
-            boundary.clear();
-            caught_up = true;
+            return self.note_sync_result(stream, SyncPage::Hold);
         }
-        self.storage
-            .put_sync_cursor(mdk_do_storage::SyncCursor {
+        if events.len() >= page_limit {
+            if let (Some(until), Some(newest)) = (events.iter().map(|(created, _)| *created).min(), newest) {
+                let boundary_ids = events.iter()
+                    .filter(|(created, _)| *created == until)
+                    .map(|(_, id)| id.clone())
+                    .collect::<Vec<_>>();
+                return self.note_sync_result(stream, SyncPage::Backfill { until, newest, boundary_ids: &boundary_ids });
+            }
+        }
+        self.note_sync_result(stream, SyncPage::Complete { newest })
+    }
+
+    pub fn note_sync_result(&self, stream: &str, page: SyncPage<'_>) -> Result<(), SessionError> {
+        let mut cursor = self.storage.sync_cursors().map_err(map_storage)?.into_iter()
+            .find(|cursor| cursor.stream == stream)
+            .unwrap_or_else(|| mdk_do_storage::SyncCursor {
                 stream: stream.to_owned(),
-                since,
-                until,
-                caught_up,
-                updated_at_ms: clock::unix_ms(),
-                boundary_ids: boundary,
-            })
-            .map_err(map_storage)?;
-        Ok(())
+                since: 0,
+                until: None,
+                caught_up: false,
+                updated_at_ms: 0,
+                boundary_ids: Vec::new(),
+                pending_newest: None,
+            });
+        match page {
+            // Holds retain both bounds and the previously verified high-water mark.
+            SyncPage::Hold => cursor.caught_up = false,
+            SyncPage::Backfill { until, newest, boundary_ids } => {
+                cursor.until = Some(until);
+                cursor.boundary_ids = boundary_ids.to_vec();
+                cursor.pending_newest = cursor.pending_newest.max(Some(newest));
+                cursor.caught_up = false;
+            }
+            SyncPage::Complete { newest } => {
+                cursor.since = cursor.since.max(newest.max(cursor.pending_newest).unwrap_or_default());
+                cursor.until = None;
+                cursor.boundary_ids.clear();
+                cursor.pending_newest = None;
+                cursor.caught_up = true;
+            }
+        }
+        cursor.updated_at_ms = clock::unix_ms();
+        self.storage.put_sync_cursor(cursor).map_err(map_storage)
     }
 
     /// Record a notification server that has authorized devices and no usable inbox.
@@ -3119,6 +3183,114 @@ mod tests {
         assert!(done[0].caught_up);
         assert_eq!(done[0].since, 30);
         assert!(done[0].until.is_none());
+    }
+
+    #[test]
+    fn incomplete_relay_page_preserves_the_full_query_window_across_restart() {
+        let key = [47; 32];
+        let session = Session::generate().unwrap();
+        let account = session.public_key_hex();
+        for stream in ["live", "history", "equal-second"] {
+            session.note_sync_page(stream, &[(70, "seen".into())], 20, true).unwrap();
+        }
+        session.note_sync_page("history", &[(110, "latest".into()), (101, "edge".into())], 2, true).unwrap();
+        session.note_sync_page("equal-second", &[(100, "same-a".into()), (100, "same-b".into())], 2, true).unwrap();
+        let history = session.storage().sync_cursors().unwrap().into_iter()
+            .find(|cursor| cursor.stream == "history").unwrap();
+        assert_eq!(history.until, Some(101));
+        assert_eq!(history.boundary_ids, ["edge"]);
+        let prior = session.storage().sync_cursors().unwrap();
+        // Newest, middle, and oldest can each lack ownership. Retain the same
+        // request either way, including when inputs share the boundary second.
+        for (stream, stamps) in [("live", [100, 92, 80]), ("history", [100, 90, 80]), ("equal-second", [100, 100, 80])] {
+            for failed in 0..stamps.len() {
+                let page = stamps.into_iter().enumerate().map(|(index, stamp)| {
+                    (stamp, format!("{}-{index}", if index == failed { "retry" } else { "settled" }))
+                }).collect::<Vec<_>>();
+                session.note_sync_page(stream, &page, 20, false).unwrap();
+            }
+        }
+        let sealed = session.seal(&key, "cursor-restart").unwrap();
+        let reopened = Session::open(&key, "cursor-restart", &account, &sealed).unwrap();
+        for cursor in reopened.storage().sync_cursors().unwrap() {
+            let before = prior.iter().find(|saved| saved.stream == cursor.stream).unwrap();
+            assert_eq!(cursor.since, before.since, "{}", cursor.stream);
+            assert_eq!(cursor.until, before.until, "{}", cursor.stream);
+            assert_eq!(cursor.boundary_ids, before.boundary_ids, "{}", cursor.stream);
+            assert!(!cursor.caught_up);
+        }
+        reopened.note_sync_page("history", &[(100, "retried".into()), (80, "older".into())], 20, true).unwrap();
+        let recovered = reopened.storage().sync_cursors().unwrap().into_iter().find(|cursor| cursor.stream == "history").unwrap();
+        assert_eq!((recovered.since, recovered.until, recovered.caught_up), (110, None, true));
+    }
+
+    #[tokio::test]
+    async fn relay_ingress_reports_native_unowned_signed_input_and_accepts_it_after_join() {
+        let group_filter: RelayFilter = serde_json::from_value(serde_json::json!({"kinds":[445]})).unwrap();
+        let gossip_filter: RelayFilter = serde_json::from_value(serde_json::json!({"kinds":[447]})).unwrap();
+        let recipient = Session::generate().unwrap();
+        let sender = Session::generate().unwrap();
+        let known_sender = Session::generate().unwrap();
+        let relays = vec!["wss://relay.example".to_owned()];
+        let recipient_id = recipient.public_key_hex();
+        let mut welcomes = Vec::new();
+        let mut groups = Vec::new();
+        for (index, peer) in [&sender, &known_sender].into_iter().enumerate() {
+            peer.configure("cursor-native", &recipient_id, &relays, false).unwrap();
+            let mut package = recipient.fresh_key_package().await.unwrap();
+            package.source = Some(cgka_traits::KeyPackageSource {
+                event_id: cgka_traits::MessageId::new(vec![10 + index as u8; 32]),
+            });
+            let (group, mut offer) = peer.create_group("first-welcome", "fixture", vec![package], relays.clone()).await.unwrap();
+            welcomes.push(offer.pop().unwrap());
+            groups.push(group);
+        }
+        recipient.join_welcome(welcomes.pop().unwrap()).await.unwrap();
+        let old = sender.send_chat("older", &groups[0], "delayed until Welcome").await.unwrap();
+        let fresh = known_sender.send_chat("newer", &groups[1], "already joined").await.unwrap();
+        let old = serde_json::from_slice::<serde_json::Value>(&old.payload).unwrap();
+        let fresh = serde_json::from_slice::<serde_json::Value>(&fresh.payload).unwrap();
+        let unowned = recipient.ingest_relay_event(old.clone(), &group_filter).await.unwrap();
+        let owned = recipient.ingest_relay_event(fresh.clone(), &group_filter).await.unwrap();
+        assert!(unowned.needs_relay_retry);
+        assert_eq!(owned.outcome, Some(IngestOutcome::Processed));
+        assert_eq!(owned.chats, ["already joined"]);
+        assert!(!owned.needs_relay_retry);
+        // Use the signed event positions to verify the retained window. An
+        // unsupported outer gossip envelope is a deterministic rejection.
+        let positions = [&old, &fresh].into_iter().map(|event| (
+            event["created_at"].as_u64().unwrap(), event["id"].as_str().unwrap().to_owned(),
+        )).collect::<Vec<_>>();
+        use nostr::event::FinalizeEvent;
+        use nostr::prelude::{EventBuilder, Kind, Timestamp};
+        let rejected_event = EventBuilder::new(Kind::Custom(447), "")
+            .custom_created_at(Timestamp::from_secs(77))
+            .finalize(&Keys::generate()).unwrap();
+        let rejection = recipient.ingest_relay_event(serde_json::to_value(&rejected_event).unwrap(), &gossip_filter).await.unwrap();
+        assert_eq!(rejection.position, Some((77, rejected_event.id.to_hex())));
+        assert_eq!(rejection.outcome, None);
+        assert!(!rejection.needs_relay_retry);
+        let other_stream = recipient.ingest_relay_event(serde_json::to_value(&rejected_event).unwrap(), &group_filter).await.unwrap();
+        assert_eq!(other_stream.position, None);
+        let mut invalid_event = fresh.clone();
+        invalid_event["created_at"] = serde_json::json!(u64::MAX);
+        let invalid = recipient.ingest_relay_event(invalid_event, &group_filter).await.unwrap();
+        assert_eq!(invalid.position, None);
+        assert_eq!(invalid.outcome, None);
+        recipient.note_sync_page("group-445", &positions, 20, false).unwrap();
+        let key = [48; 32];
+        let frozen = recipient.seal_protocol_state(&key, "cursor-native").unwrap();
+        let reopened = Session::open_publications(&key, "cursor-native", &recipient_id, &frozen, Vec::new()).unwrap();
+        let cursor = reopened.storage().sync_cursors().unwrap();
+        assert_eq!((cursor[0].since, cursor[0].until), (0, None));
+        assert!(!cursor[0].caught_up);
+        reopened.join_welcome(welcomes.pop().unwrap()).await.unwrap();
+        let retry = reopened.ingest_relay_event(old, &group_filter).await.unwrap();
+        assert_eq!(retry.outcome, Some(IngestOutcome::Processed));
+        assert_eq!(retry.chats, ["delayed until Welcome"]);
+        assert!(!retry.needs_relay_retry);
+        reopened.note_sync_page("group-445", &positions, 20, true).unwrap();
+        assert!(reopened.storage().sync_cursors().unwrap()[0].caught_up);
     }
 
     #[tokio::test]

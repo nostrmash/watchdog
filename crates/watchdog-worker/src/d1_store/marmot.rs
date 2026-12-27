@@ -148,4 +148,26 @@ impl D1Store<'_> {
         .await?;
         Ok(())
     }
+    pub(crate) async fn record_marmot_sync_failure(
+        &self,
+        project: &str,
+        sender: &str,
+        recipient: &str,
+        reason: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        self.run(
+            "UPDATE marmot_projects SET last_sync_error = ?4, updated_at = MAX(updated_at, ?5)
+             WHERE project_id = ?1 AND pubkey = ?2 AND peer_pubkey = ?3",
+            &[
+                text(project),
+                text(sender),
+                text(recipient),
+                text(reason),
+                number(now),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
 }
