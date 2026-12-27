@@ -68,8 +68,9 @@ pub(crate) struct State {
     pub authorities: Vec<PendingAppMessageAuthority>,
     pub ingress: VecDeque<MessageId>,
     pub processed: HashMap<MessageId, GroupId>,
-    pub snapshots: HashMap<SnapKey, GroupImage>,
-    pub checkpoints: HashMap<SnapKey, GroupImage>,
+    pub snapshots: HashMap<SnapKey, ImageSlot>,
+    pub checkpoints: HashMap<SnapKey, ImageSlot>,
+    pub(crate) retained: Option<crate::retained_images::Overlay>,
     pub key_package_lifecycle: Option<KeyPackageLifecycleState>,
     pub group_maintenance: HashMap<GroupId, GroupMaintenanceState>,
     pub obligations: Vec<MaintenanceObligation>,
@@ -128,6 +129,33 @@ pub(crate) struct GroupImage {
     pub checkpoint_epoch: Option<EpochId>,
 }
 
+#[derive(Clone)]
+pub(crate) struct ImageSlot {
+    pub image: Option<std::sync::Arc<GroupImage>>,
+    pub checkpoint_epoch: Option<EpochId>,
+}
+
+impl ImageSlot {
+    pub(crate) fn loaded(image: GroupImage) -> Self {
+        Self {
+            checkpoint_epoch: image.checkpoint_epoch,
+            image: Some(std::sync::Arc::new(image)),
+        }
+    }
+}
+
+fn save_images(
+    slots: &HashMap<SnapKey, ImageSlot>,
+    include_images: bool,
+) -> Result<Vec<SavedImage>, PersistError> {
+    if !include_images {
+        return Ok(Vec::new());
+    }
+    slots.iter().map(|(key, slot)| {
+        slot.image.as_ref().ok_or(PersistError::Corrupt)?.save(&key.group, &key.name)
+    }).collect()
+}
+
 impl State {
     pub(crate) fn new() -> Self {
         Self {
@@ -162,6 +190,7 @@ impl State {
             processed: HashMap::new(),
             snapshots: HashMap::new(),
             checkpoints: HashMap::new(),
+            retained: None,
             key_package_lifecycle: None,
             group_maintenance: HashMap::new(),
             obligations: Vec::new(),
@@ -255,6 +284,9 @@ impl State {
     }
 
     pub(crate) fn wipe_group(&mut self, mls: &MemoryStorage, id: &GroupId) -> StorageResult<()> {
+        if self.retained.is_some() {
+            replace_retained_mls(mls, id, &[])?;
+        }
         self.groups.remove(id);
         self.admissions.remove(id);
         self.rosters.remove(id);
@@ -285,7 +317,9 @@ impl State {
             .retain(|item| item.group_id.as_ref() != Some(id));
         self.snapshots.retain(|key, _| &key.group != id);
         self.checkpoints.retain(|key, _| &key.group != id);
-        remove_group_mls(mls, id)?;
+        if self.retained.is_none() {
+            remove_group_mls(mls, id)?;
+        }
         Ok(())
     }
 
@@ -343,7 +377,11 @@ impl State {
                     .cloned()
                     .collect()
             }),
-            mls: group_mls_rows(mls, group_id)?,
+            mls: if self.retained.is_some() {
+                retained_mls_rows(mls, group_id)?
+            } else {
+                group_mls_rows(mls, group_id)?
+            },
             checkpoint_epoch: None,
         })
     }
@@ -356,6 +394,12 @@ impl State {
         messages: bool,
     ) -> StorageResult<()> {
         self.ensure_group_capacity(group_id)?;
+        if self.retained.is_some() {
+            if messages && image.full_messages {
+                self.check_retained_restore_identities(group_id, image)?;
+            }
+            replace_retained_mls(mls, group_id, &image.mls)?;
+        }
         self.groups.insert(group_id.clone(), image.group.clone());
         if let Some(marker) = &image.marker {
             match marker {
@@ -377,16 +421,38 @@ impl State {
                 }
             }
         }
-        replace_group_mls(mls, group_id, &image.mls)?;
+        if self.retained.is_none() {
+            replace_group_mls(mls, group_id, &image.mls)?;
+        }
         if messages && image.full_messages {
             if let Some(records) = &image.messages {
                 self.messages.retain(|record| &record.group_id != group_id);
                 self.messages.extend(records.iter().cloned());
+                if self.retained.is_some() {
+                    let restored: std::collections::HashSet<_> = records.iter().map(|record| &record.id).collect();
+                    self.pending_events.retain(|event| !matches!(event,
+                        GroupEvent::MessageReceived {group_id: group, message_id, ..}
+                        if group == group_id && !restored.contains(message_id)
+                    ));
+                    self.authorities.retain(|authority| &authority.group_id != group_id
+                        || restored.contains(&authority.message_id));
+                }
             }
             if let Some(queued) = &image.queued {
                 self.queued.retain(|record| &record.group_id != group_id);
                 self.queued.extend(queued.iter().cloned());
             }
+        }
+        Ok(())
+    }
+
+    fn check_retained_restore_identities(&self, group_id: &GroupId, image: &GroupImage) -> StorageResult<()> {
+        let messages: std::collections::HashSet<_> = image.messages.iter().flatten().map(|row| &row.id).collect();
+        let queued: std::collections::HashSet<_> = image.queued.iter().flatten().map(|row| &row.id).collect();
+        if self.messages.iter().any(|row| &row.group_id != group_id && messages.contains(&row.id))
+            || self.queued.iter().any(|row| &row.group_id != group_id && queued.contains(&row.id))
+        {
+            return Err(StorageError::AlreadyExists);
         }
         Ok(())
     }
@@ -454,6 +520,18 @@ impl State {
     }
 
     pub(crate) fn save(&self, mls: &[(Vec<u8>, Vec<u8>)], include_journal: bool) -> Result<SavedState, PersistError> {
+        if self.retained.is_some() {
+            return Err(PersistError::Corrupt);
+        }
+        self.save_inner(mls, include_journal, true)
+    }
+
+    pub(crate) fn save_inner(
+        &self,
+        mls: &[(Vec<u8>, Vec<u8>)],
+        include_journal: bool,
+        include_images: bool,
+    ) -> Result<SavedState, PersistError> {
         if mls.len() > MAX_MLS_ENTRIES {
             return Err(PersistError::Capacity);
         }
@@ -552,16 +630,8 @@ impl State {
                     group_id: group.clone(),
                 })
                 .collect(),
-            snapshots: self
-                .snapshots
-                .iter()
-                .map(|(key, image)| image.save(&key.group, &key.name))
-                .collect::<Result<Vec<_>, _>>()?,
-            checkpoints: self
-                .checkpoints
-                .iter()
-                .map(|(key, image)| image.save(&key.group, &key.name))
-                .collect::<Result<Vec<_>, _>>()?,
+            snapshots: save_images(&self.snapshots, include_images)?,
+            checkpoints: save_images(&self.checkpoints, include_images)?,
             key_package_lifecycle: self.key_package_lifecycle.clone(),
             group_maintenance: self.group_maintenance.values().cloned().collect(),
             obligations: self.obligations.clone(),
@@ -721,11 +791,11 @@ impl State {
         }
         for image in saved.snapshots {
             let (key, decoded) = image.load()?;
-            state.snapshots.insert(key, decoded);
+            state.snapshots.insert(key, ImageSlot::loaded(decoded));
         }
         for image in saved.checkpoints {
             let (key, decoded) = image.load()?;
-            state.checkpoints.insert(key, decoded);
+            state.checkpoints.insert(key, ImageSlot::loaded(decoded));
         }
         state.key_package_lifecycle = saved.key_package_lifecycle;
         for maintenance in saved.group_maintenance {
@@ -774,7 +844,7 @@ impl State {
 }
 
 impl GroupImage {
-    fn save(&self, group_id: &GroupId, name: &str) -> Result<SavedImage, PersistError> {
+    pub(crate) fn save(&self, group_id: &GroupId, name: &str) -> Result<SavedImage, PersistError> {
         Ok(SavedImage {
             group_id: group_id.clone(),
             name: name.to_owned(),
@@ -906,6 +976,47 @@ pub(crate) fn import_mls(
         .map_err(|_| StorageError::Backend("openmls storage lock failed".into()))?;
     guard.clear();
     guard.extend(rows);
+    Ok(())
+}
+
+fn retained_mls_rows(
+    storage: &MemoryStorage,
+    group: &GroupId,
+) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    let rows = storage.values.read()
+        .map_err(|_| StorageError::Backend("openmls storage lock failed".into()))?;
+    let mut owned = Vec::new();
+    for (key, value) in rows.iter() {
+        if crate::openmls_keys::group_owns(key, group)? {
+            owned.push((key.clone(), value.clone()));
+        }
+    }
+    owned.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(owned)
+}
+
+fn replace_retained_mls(
+    storage: &MemoryStorage,
+    group: &GroupId,
+    rows: &[(Vec<u8>, Vec<u8>)],
+) -> StorageResult<()> {
+    let mut guard = storage.values.write()
+        .map_err(|_| StorageError::Backend("openmls storage lock failed".into()))?;
+    let mut remove = Vec::new();
+    for key in guard.keys() {
+        if crate::openmls_keys::group_owns(key, group)? {
+            remove.push(key.clone());
+        }
+    }
+    for (key, _) in rows {
+        if !crate::openmls_keys::group_owns(key, group)? {
+            return Err(StorageError::Serialization("retained image contains a foreign OpenMLS key".into()));
+        }
+    }
+    for key in remove {
+        guard.remove(&key);
+    }
+    guard.extend(rows.iter().cloned());
     Ok(())
 }
 
@@ -1519,7 +1630,7 @@ pub(crate) struct SavedImage {
 }
 
 impl SavedImage {
-    fn load(self) -> Result<(SnapKey, GroupImage), PersistError> {
+    pub(crate) fn load(self) -> Result<(SnapKey, GroupImage), PersistError> {
         let group: Group = serde_json::from_value(self.group).map_err(|_| PersistError::Corrupt)?;
         let messages = self
             .messages

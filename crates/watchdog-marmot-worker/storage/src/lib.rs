@@ -9,7 +9,9 @@
 //! that enum has no other variant. The engine does not choose behavior from it.
 //! This store is not SQLCipher.
 
+mod openmls_keys;
 mod persist;
+mod retained_images;
 mod state;
 
 use std::collections::HashMap;
@@ -49,7 +51,12 @@ use zeroize::Zeroizing;
 pub use persist::{Document, RecordCipher, RecordScope, MAX_DOCUMENT_BYTES, PersistError, SealBinding, open_sealed, open_sealed_with_size, seal, split_sealed, verify_split_protocol};
 
 use state::{
-    Forgotten, GroupImage, SnapKey, State, export_mls, import_mls, is_key_package_storage_key,
+    Forgotten, GroupImage, ImageSlot, SnapKey, State, export_mls, import_mls, is_key_package_storage_key,
+};
+
+pub use retained_images::{
+    RetainedImageBase, RetainedImageCommit, RetainedImageDirectory, RetainedImageEdit,
+    RetainedImageEntry, RetainedImageId, RetainedImageKind, RetainedImageRecord,
 };
 
 pub use state::{
@@ -72,6 +79,7 @@ struct Frame {
 struct Bag {
     state: State,
     frames: Vec<Frame>,
+    retained_read_failed: bool,
     hooks: Vec<Box<dyn FnOnce() + Send + 'static>>,
 }
 
@@ -163,6 +171,7 @@ impl MemoryMdkStorage {
                 bag: Mutex::new(Bag {
                     state: State::new(),
                     frames: Vec::new(),
+                    retained_read_failed: false,
                     hooks: Vec::new(),
                 }),
                 mls: MemoryStorage::default(),
@@ -987,6 +996,7 @@ impl GroupStorage for MemoryMdkStorage {
         if !bag.state.groups.contains_key(id) {
             return Err(StorageError::NotFound);
         }
+        bag.release_group_images(id)?;
         bag.state.wipe_group(&self.shared.mls, id)
     }
 
@@ -1006,6 +1016,7 @@ impl GroupStorage for MemoryMdkStorage {
             .get(id)
             .map(|row| row.at)
             .unwrap_or(at);
+        bag.release_group_images(id)?;
         bag.state.wipe_group(&self.shared.mls, id)?;
         bag.state.forgotten.insert(
             id.clone(),
@@ -1268,11 +1279,9 @@ impl MessageStorage for MemoryMdkStorage {
     }
 
     fn list_group_snapshots(&self, group_id: &GroupId) -> StorageResult<Vec<String>> {
-        let mut names: Vec<_> = self
-            .lock()?
-            .state
-            .snapshots
-            .keys()
+        let mut bag = self.lock()?;
+        bag.require_image_scope(group_id)?;
+        let mut names: Vec<_> = bag.state.snapshots.keys()
             .filter(|key| &key.group == group_id)
             .map(|key| key.name.clone())
             .collect();
@@ -1293,13 +1302,7 @@ impl MessageStorage for MemoryMdkStorage {
     }
 
     fn release_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
-        self.mutate(|state| {
-            state.snapshots.remove(&SnapKey {
-                group: group_id.clone(),
-                name: name.to_owned(),
-            });
-            Ok(())
-        })
+        self.release_image(group_id, name, RetainedImageKind::Snapshot)
     }
 
     fn create_group_state_checkpoint(
@@ -1307,36 +1310,25 @@ impl MessageStorage for MemoryMdkStorage {
         group_id: &GroupId,
         checkpoint: &GroupStateCheckpointRef,
     ) -> StorageResult<()> {
-        let mut image = {
-            let bag = self.lock()?;
-            bag.state
-                .capture_image(&self.shared.mls, group_id, false, false)?
-        };
+        let mut bag = self.lock()?;
+        bag.require_image_scope(group_id)?;
+        let key = SnapKey { group: group_id.clone(), name: checkpoint.id.clone() };
+        let mut image = bag.state.capture_image(&self.shared.mls, group_id, false, false)?;
         image.checkpoint_epoch = Some(checkpoint.resulting_epoch);
-        let key = SnapKey {
-            group: group_id.clone(),
-            name: checkpoint.id.clone(),
-        };
-        self.mutate(|state| {
-            if let Some(existing) = state.checkpoints.get(&key) {
-                if !checkpoint_same(existing, &image) {
-                    return Err(StorageError::AlreadyExists);
-                }
-                return Ok(());
+        if let Some(existing) = bag.state.checkpoints.get(&key) {
+            let Some(existing) = existing.image.as_ref() else { return Err(bag.unloaded_image()); };
+            if !checkpoint_same(existing, &image) {
+                return Err(StorageError::AlreadyExists);
             }
-            let count = state
-                .checkpoints
-                .keys()
-                .filter(|item| item.group == key.group)
-                .count();
-            if count >= state::MAX_SNAPSHOTS_PER_GROUP {
-                return Err(StorageError::Capacity(
-                    "group checkpoint limit reached".into(),
-                ));
-            }
-            state.checkpoints.insert(key, image);
-            Ok(())
-        })
+            return Ok(());
+        }
+        let count = bag.state.checkpoints.keys().filter(|item| item.group == key.group).count();
+        if count >= state::MAX_SNAPSHOTS_PER_GROUP {
+            return Err(StorageError::Capacity("group checkpoint limit reached".into()));
+        }
+        bag.state.checkpoints.insert(key.clone(), ImageSlot::loaded(image));
+        bag.record_image_edit(RetainedImageKind::Checkpoint, key);
+        Ok(())
     }
 
     fn restore_group_state_checkpoint(
@@ -1351,17 +1343,16 @@ impl MessageStorage for MemoryMdkStorage {
         &self,
         group_id: &GroupId,
     ) -> StorageResult<Vec<GroupStateCheckpointRef>> {
-        Ok(self
-            .lock()?
-            .state
-            .checkpoints
-            .iter()
+        let mut bag = self.lock()?;
+        bag.require_image_scope(group_id)?;
+        bag.state.checkpoints.iter()
             .filter(|(key, _)| &key.group == group_id)
-            .map(|(key, image)| GroupStateCheckpointRef {
-                id: key.name.clone(),
-                resulting_epoch: image.checkpoint_epoch.unwrap_or(image.group.epoch),
+            .map(|(key, slot)| {
+                let epoch = slot.checkpoint_epoch.or_else(|| slot.image.as_ref().map(|image| image.group.epoch))
+                    .ok_or_else(|| StorageError::Corruption("checkpoint has no resulting epoch".into()))?;
+                Ok(GroupStateCheckpointRef { id: key.name.clone(), resulting_epoch: epoch })
             })
-            .collect())
+            .collect()
     }
 
     fn release_group_state_checkpoint(
@@ -1369,13 +1360,7 @@ impl MessageStorage for MemoryMdkStorage {
         group_id: &GroupId,
         checkpoint_id: &str,
     ) -> StorageResult<()> {
-        self.mutate(|state| {
-            state.checkpoints.remove(&SnapKey {
-                group: group_id.clone(),
-                name: checkpoint_id.to_owned(),
-            });
-            Ok(())
-        })
+        self.release_image(group_id, checkpoint_id, RetainedImageKind::Checkpoint)
     }
 }
 
@@ -1388,35 +1373,28 @@ impl MemoryMdkStorage {
         include_policy: bool,
         _checkpoint: bool,
     ) -> StorageResult<()> {
-        let image = {
-            let bag = self.lock()?;
-            bag.state.capture_image(
-                &self.shared.mls,
-                group_id,
-                full_messages,
-                include_policy,
-            )?
-        };
-        let key = SnapKey {
-            group: group_id.clone(),
-            name: name.to_owned(),
-        };
-        self.mutate(|state| {
-            if !state.snapshots.contains_key(&key) {
-                let count = state
-                    .snapshots
-                    .keys()
-                    .filter(|item| item.group == key.group)
-                    .count();
-                if count >= state::MAX_SNAPSHOTS_PER_GROUP {
-                    return Err(StorageError::Capacity(
-                        "group snapshot limit reached".into(),
-                    ));
-                }
-            }
-            state.snapshots.insert(key, image);
-            Ok(())
-        })
+        let mut bag = self.lock()?;
+        bag.require_image_scope(group_id)?;
+        let key = SnapKey { group: group_id.clone(), name: name.to_owned() };
+        if !bag.state.snapshots.contains_key(&key)
+            && bag.state.snapshots.keys().filter(|item| item.group == key.group).count() >= state::MAX_SNAPSHOTS_PER_GROUP
+        {
+            return Err(StorageError::Capacity("group snapshot limit reached".into()));
+        }
+        let image = bag.state.capture_image(&self.shared.mls, group_id, full_messages, include_policy)?;
+        bag.state.snapshots.insert(key.clone(), ImageSlot::loaded(image));
+        bag.record_image_edit(RetainedImageKind::Snapshot, key);
+        Ok(())
+    }
+
+    fn release_image(&self, group: &GroupId, name: &str, kind: RetainedImageKind) -> StorageResult<()> {
+        let mut bag = self.lock()?;
+        bag.require_image_scope(group)?;
+        let key = SnapKey { group: group.clone(), name: name.to_owned() };
+        if retained_images::slots_mut(&mut bag.state, kind).remove(&key).is_some() {
+            bag.record_image_edit(kind, key);
+        }
+        Ok(())
     }
 
     fn restore_named(
@@ -1431,15 +1409,12 @@ impl MemoryMdkStorage {
             name: name.to_owned(),
         };
         let mut bag = self.lock()?;
-        let image = if checkpoint {
-            bag.state.checkpoints.get(&key)
-        } else {
-            bag.state.snapshots.get(&key)
-        }
-        .cloned()
-        .ok_or_else(|| StorageError::SnapshotMissing(name.to_owned()))?;
-        bag.state
-            .restore_image(&self.shared.mls, group_id, &image, messages)
+        bag.require_image_scope(group_id)?;
+        let kind = if checkpoint { RetainedImageKind::Checkpoint } else { RetainedImageKind::Snapshot };
+        let slot = retained_images::slots(&bag.state, kind).get(&key)
+            .ok_or_else(|| StorageError::SnapshotMissing(name.to_owned()))?;
+        let Some(image) = slot.image.clone() else { return Err(bag.unloaded_image()); };
+        bag.state.restore_image(&self.shared.mls, group_id, &image, messages)
     }
 }
 
@@ -2245,6 +2220,15 @@ impl StorageProvider for MemoryMdkStorage {
         F: FnOnce(&Self) -> Result<T, E>,
     {
         self.with_transaction(f)
+    }
+
+    fn rollback_group_state_keeping_live_records(
+        &self, group_id: &GroupId, name: &str,
+    ) -> StorageResult<()> {
+        if self.lock()?.state.retained.is_some() {
+            return self.restore_named(group_id, name, false, false);
+        }
+        cgka_traits::storage::rollback_group_state_and_put_back_live_records(self, group_id, name)
     }
 
     fn has_atomic_group_savepoints(&self) -> bool {

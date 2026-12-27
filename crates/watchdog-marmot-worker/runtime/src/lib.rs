@@ -8,6 +8,10 @@ pub mod clock;
 mod roster;
 use roster::Admission;
 pub use roster::{test_id as roster_test_id, welcome_id as roster_welcome_id};
+pub use mdk_do_storage::{
+    RetainedImageBase, RetainedImageCommit, RetainedImageDirectory, RetainedImageEdit,
+    RetainedImageEntry, RetainedImageId, RetainedImageKind, RetainedImageRecord,
+};
 pub use watchdog_core::marmot_failure;
 pub mod inbox;
 pub mod publication;
@@ -147,11 +151,43 @@ impl Session {
 
     fn open_document(document: mdk_do_storage::Document, plain_bytes: usize, account_hex: &str) -> Result<Self, SessionError> {
         let storage = MemoryMdkStorage::from_document(document).map_err(persist)?;
+        Self::bind_committed_storage(storage, Some(plain_bytes), account_hex)
+    }
+
+    pub fn split_retained_image_source(
+        storage_key: &[u8; 32],
+        binding: SealBinding<'_>,
+        sealed: &[u8],
+    ) -> Result<(RetainedImageBase, Vec<RetainedImageRecord>), SessionError> {
+        mdk_do_storage::open_sealed(storage_key, binding, sealed)
+            .and_then(|document| document.split_retained_images())
+            .map_err(persist)
+    }
+
+    /// Open an inactive granular retained-image view with the real MDK engine.
+    /// The caller authenticates its directories against the current authority.
+    pub fn open_retained_image_view(
+        account_hex: &str,
+        base: RetainedImageBase,
+        directories: Vec<RetainedImageDirectory>,
+        records: Vec<RetainedImageRecord>,
+        journal: Vec<PreparedPublication>,
+    ) -> Result<Self, SessionError> {
+        let storage = MemoryMdkStorage::from_retained_image_base(base, directories, records, journal)
+            .map_err(persist)?;
+        Self::bind_committed_storage(storage, None, account_hex)
+    }
+
+    fn bind_committed_storage(
+        storage: MemoryMdkStorage,
+        plain_bytes: Option<usize>,
+        account_hex: &str,
+    ) -> Result<Self, SessionError> {
         let secret = storage
             .account_secret()
             .ok_or_else(|| SessionError::Storage("account secret is missing".into()))?;
         let mut session = Self::bind(storage, secret)?;
-        session.committed_plain_bytes = Some(plain_bytes);
+        session.committed_plain_bytes = plain_bytes;
         if session.public_key_hex() != account_hex.to_ascii_lowercase() {
             return Err(SessionError::IdentityMismatch);
         }

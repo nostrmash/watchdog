@@ -73,3 +73,12 @@ A buffered replay pass is ordered by immutable arrival ordinal. Its cursor is a 
 | `probe_dynamic_repair` | Newest-first authenticated refused raw selection under the original 64-row allowance. | Release and progress commit together. In the consolidated fixture, an old repair can drain under its original installation fence after removal. Production still needs durable deferral of the second Welcome and recovery tickets across installation changes. |
 | `probe_dynamic_rediscover` | Reads the authenticated release head and fetches its exact signed ID before canonical ingress. | Relay absence preserves the committed obligation. The archive uses Watchdog’s sync planner, pager and ingest gate for exact recovery and an ordinary head-ticket race. The D1 cycle, non-head duplicates, response-loss output and cursor ownership remain open. |
 | Full restore, group deletion, unbound operations | The isolated provider refuses requests outside its tested message scope. | These paths require canonical granular lifecycle support before production integration. |
+
+### Inactive runtime retained-image paths
+
+| Entry point | Reads and writes in the scoped view | Remaining gate |
+| --- | --- | --- |
+| `Session::split_retained_image_source` | Authenticates one legacy bounded source, verifies exact typed ownership, separates each image and retains its opaque key bytes. | Resumable SQL staging, source-revision fence and final pointer reconciliation. |
+| `Session::open_retained_image_view` | Opens the base and selected complete group directories. Snapshot and checkpoint names do not open image bodies. An unopened required scope refuses commit. | Authenticate directory pointers through the DO and qualify bounded startup directory selection. The base still hydrates legacy live records. |
+| Native MDK snapshot, checkpoint and restore methods | Writes exact changed or released image IDs. Exact body read for restore or checkpoint comparison. State-only rewind leaves live message and queue records in place. | Wire image deltas into the same SQLite authority transaction as canonical message and publication changes. Qualify full ledger restoration and stored-image byte limits. |
+| `Session::send_chat` in the scoped image view | Sends through the pinned MDK engine and needs no image body on cold reopen in the two-group fixture. No image writes for the successful ordinary sends. | Full integrated I/O measurement on the final granular live protocol provider. |

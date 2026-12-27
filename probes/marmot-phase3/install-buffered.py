@@ -69,7 +69,9 @@ replace(vertical, '    if action == "update_abort"\n        && mutation',
         '    if matches!(action, "update_abort" | "dynamic_confirm_abort")\n        && mutation')
 
 storage = workspace / "storage/src"
-shutil.copyfile(fixtures / "openmls-keys.rs", storage / "openmls_keys.rs")
+key_classifier = fixtures.parents[1] / workspace / "storage/src/openmls_keys.rs"
+key_tests = fixtures / "openmls-keys-tests.rs"
+(storage / "openmls_keys.rs").write_text(key_classifier.read_text() + "\n" + key_tests.read_text())
 replace(storage / "lib.rs", "mod provider_trace;", "mod provider_trace;\nmod openmls_keys;\npub use openmls_keys::{identify as identify_probe_openmls_key, KeyOwner as ProbeOpenMlsOwner};")
 state = storage / "state.rs"
 content = state.read_text()

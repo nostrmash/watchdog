@@ -1,0 +1,417 @@
+//! Operation-local retained-image state for a scoped protocol provider.
+//!
+//! The host supplies complete authenticated directories for the groups the
+//! operation may touch and only the bodies it needs. Missing bodies and missing
+//! directories are execution errors. A loaded directory can prove absence.
+use std::collections::{HashMap, HashSet};
+
+use cgka_traits::{EpochId, GroupId};
+use serde::{Deserialize, Serialize};
+
+use super::{Document, MemoryMdkStorage, PersistError, StorageError, StorageResult};
+use crate::state::{GroupImage, ImageSlot, MAX_SNAPSHOTS_PER_GROUP, SavedImage, SnapKey, State};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetainedImageKind {
+    Snapshot,
+    Checkpoint,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct RetainedImageId {
+    pub kind: RetainedImageKind,
+    pub group: GroupId,
+    pub name: String,
+}
+
+impl RetainedImageId {
+    fn identity(&self) -> Result<String, PersistError> {
+        serde_json::to_string(self).map_err(|_| PersistError::Corrupt)
+    }
+
+    fn key(&self) -> SnapKey {
+        SnapKey {
+            group: self.group.clone(),
+            name: self.name.clone(),
+        }
+    }
+}
+
+/// A distinct component of the inactive storage model. Only the legacy
+/// importer and a successful scoped transaction can construct a base.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedImageBase {
+    protocol_without_retained_images: Document,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RetainedImageEntry {
+    pub id: RetainedImageId,
+    pub checkpoint_epoch: Option<EpochId>,
+}
+
+/// An exact image identity and corresponding legacy image payload. Old
+/// OpenMLS key encodings are preserved byte for byte inside the payload.
+#[derive(Serialize, Deserialize)]
+pub struct RetainedImageRecord {
+    pub entry: RetainedImageEntry,
+    image: SavedImage,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RetainedImageDirectory {
+    pub group: GroupId,
+    pub entries: Vec<RetainedImageEntry>,
+}
+
+pub enum RetainedImageEdit {
+    Put(Box<RetainedImageRecord>),
+    Delete(RetainedImageId),
+}
+
+pub struct RetainedImageCommit {
+    pub base: RetainedImageBase,
+    pub edits: Vec<RetainedImageEdit>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Overlay {
+    scopes: HashSet<GroupId>,
+    edits: HashSet<RetainedImageId>,
+}
+
+impl Document {
+    /// Split the already authenticated and bounded legacy source. The
+    /// resulting base has no public path back to a legacy snapshot writer.
+    pub fn split_retained_images(
+        mut self,
+    ) -> Result<(RetainedImageBase, Vec<RetainedImageRecord>), PersistError> {
+        if !self.state.journal.is_empty() {
+            return Err(PersistError::Corrupt);
+        }
+        let mut records = Vec::new();
+        let mut seen = HashSet::new();
+        for (kind, images) in [
+            (
+                RetainedImageKind::Snapshot,
+                std::mem::take(&mut self.state.snapshots),
+            ),
+            (
+                RetainedImageKind::Checkpoint,
+                std::mem::take(&mut self.state.checkpoints),
+            ),
+        ] {
+            for saved in images {
+                let id = RetainedImageId {
+                    kind,
+                    group: saved.group_id.clone(),
+                    name: saved.name.clone(),
+                };
+                if !seen.insert(id.clone()) {
+                    return Err(PersistError::Corrupt);
+                }
+                let (_, image) = saved.load()?;
+                records.push(RetainedImageRecord::new(id, &image)?);
+            }
+        }
+        Ok((
+            RetainedImageBase {
+                protocol_without_retained_images: self,
+            },
+            records,
+        ))
+    }
+}
+
+impl RetainedImageRecord {
+    pub fn seal(
+        &self,
+        cipher: &crate::RecordCipher,
+        generation: u64,
+        revision: u64,
+    ) -> Result<Vec<u8>, PersistError> {
+        let identity = self.entry.id.identity()?;
+        cipher.seal(
+            image_scope(generation, revision, &identity),
+            self,
+            crate::MAX_DOCUMENT_BYTES,
+        )
+    }
+
+    pub fn open(
+        cipher: &crate::RecordCipher,
+        generation: u64,
+        revision: u64,
+        expected: &RetainedImageEntry,
+        bytes: &[u8],
+    ) -> Result<Self, PersistError> {
+        let identity = expected.id.identity()?;
+        let record: Self = cipher.open(
+            image_scope(generation, revision, &identity),
+            bytes,
+            crate::MAX_DOCUMENT_BYTES,
+        )?;
+        if record.entry != *expected {
+            return Err(PersistError::Corrupt);
+        }
+        Ok(record)
+    }
+
+    fn new(id: RetainedImageId, image: &GroupImage) -> Result<Self, PersistError> {
+        let entry = RetainedImageEntry {
+            checkpoint_epoch: match id.kind {
+                RetainedImageKind::Snapshot => None,
+                RetainedImageKind::Checkpoint => {
+                    Some(image.checkpoint_epoch.unwrap_or(image.group.epoch))
+                }
+            },
+            id,
+        };
+        let record = Self {
+            image: image.save(&entry.id.group, &entry.id.name)?,
+            entry,
+        };
+        validate(&record.entry, image)?;
+        Ok(record)
+    }
+
+    fn decode(self) -> Result<(RetainedImageId, GroupImage), PersistError> {
+        let (key, mut image) = self.image.load()?;
+        if key != self.entry.id.key() {
+            return Err(PersistError::Corrupt);
+        }
+        validate(&self.entry, &image)?;
+        image.mls.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok((self.entry.id, image))
+    }
+}
+
+fn image_scope(generation: u64, revision: u64, identity: &str) -> crate::RecordScope<'_> {
+    crate::RecordScope {
+        generation,
+        revision,
+        identity,
+        family: "protocol_retained_image_v1",
+    }
+}
+
+fn validate(entry: &RetainedImageEntry, image: &GroupImage) -> Result<(), PersistError> {
+    let id = &entry.id;
+    let valid_kind = match id.kind {
+        RetainedImageKind::Snapshot => {
+            entry.checkpoint_epoch.is_none() && image.checkpoint_epoch.is_none()
+        }
+        RetainedImageKind::Checkpoint => {
+            !image.full_messages
+                && entry.checkpoint_epoch
+                    == Some(image.checkpoint_epoch.unwrap_or(image.group.epoch))
+        }
+    };
+    if id.group != image.group.id
+        || !valid_kind
+        || image.full_messages != image.messages.is_some()
+        || image.full_messages != image.queued.is_some()
+        || image
+            .messages
+            .iter()
+            .flatten()
+            .any(|message| message.group_id != id.group)
+        || image
+            .queued
+            .iter()
+            .flatten()
+            .any(|intent| intent.group_id != id.group)
+    {
+        return Err(PersistError::Corrupt);
+    }
+    let mut messages = HashSet::new();
+    if image
+        .messages
+        .iter()
+        .flatten()
+        .any(|row| !messages.insert(&row.id))
+    {
+        return Err(PersistError::Corrupt);
+    }
+    let mut queued = HashSet::new();
+    if image
+        .queued
+        .iter()
+        .flatten()
+        .any(|row| !queued.insert(&row.id))
+    {
+        return Err(PersistError::Corrupt);
+    }
+    let mut keys = HashSet::new();
+    for (key, _) in &image.mls {
+        if !keys.insert(key)
+            || !crate::openmls_keys::group_owns(key, &id.group)
+                .map_err(|_| PersistError::Corrupt)?
+        {
+            return Err(PersistError::Corrupt);
+        }
+    }
+    Ok(())
+}
+
+impl MemoryMdkStorage {
+    /// Open an owned operation view. The authenticated directory and supplied
+    /// bodies must be read from the same authority revision by the host.
+    pub fn from_retained_image_base(
+        base: RetainedImageBase,
+        directories: Vec<RetainedImageDirectory>,
+        records: Vec<RetainedImageRecord>,
+        journal: Vec<crate::PreparedPublication>,
+    ) -> Result<Self, PersistError> {
+        let mut document = base.protocol_without_retained_images;
+        if !document.state.snapshots.is_empty()
+            || !document.state.checkpoints.is_empty()
+            || !document.state.journal.is_empty()
+        {
+            return Err(PersistError::Corrupt);
+        }
+        document.set_publications(journal);
+        let storage = Self::from_document(document)?;
+        {
+            let mut bag = storage.lock().map_err(|_| PersistError::Busy)?;
+            let mut overlay = Overlay::default();
+            for RetainedImageDirectory { group, entries } in directories {
+                if entries.len() > MAX_SNAPSHOTS_PER_GROUP * 2
+                    || !overlay.scopes.insert(group.clone())
+                {
+                    return Err(PersistError::Corrupt);
+                }
+                let mut count = [0; 2];
+                for entry in entries {
+                    let is_checkpoint = entry.id.kind == RetainedImageKind::Checkpoint;
+                    let count = &mut count[usize::from(is_checkpoint)];
+                    *count += 1;
+                    if *count > MAX_SNAPSHOTS_PER_GROUP
+                        || entry.id.group != group
+                        || entry.checkpoint_epoch.is_some() != is_checkpoint
+                        || slots_mut(&mut bag.state, entry.id.kind)
+                            .insert(
+                                entry.id.key(),
+                                ImageSlot {
+                                    checkpoint_epoch: entry.checkpoint_epoch,
+                                    image: None,
+                                },
+                            )
+                            .is_some()
+                    {
+                        return Err(PersistError::Corrupt);
+                    }
+                }
+            }
+            for record in records {
+                let epoch = record.entry.checkpoint_epoch;
+                let (id, image) = record.decode()?;
+                let slot = slots_mut(&mut bag.state, id.kind)
+                    .get_mut(&id.key())
+                    .ok_or(PersistError::Corrupt)?;
+                if slot.checkpoint_epoch != epoch || slot.image.is_some() {
+                    return Err(PersistError::Corrupt);
+                }
+                slot.image = Some(std::sync::Arc::new(image));
+            }
+            bag.state.retained = Some(overlay);
+        }
+        Ok(storage)
+    }
+
+    pub fn retained_image_commit(&self) -> Result<RetainedImageCommit, PersistError> {
+        let bag = self.lock().map_err(|_| PersistError::Busy)?;
+        if !bag.frames.is_empty() || bag.retained_read_failed {
+            return Err(PersistError::Busy);
+        }
+        let overlay = bag.state.retained.as_ref().ok_or(PersistError::Corrupt)?;
+        let mut edits = Vec::with_capacity(overlay.edits.len());
+        for id in &overlay.edits {
+            let edit = match slots(&bag.state, id.kind).get(&id.key()) {
+                Some(slot) => RetainedImageEdit::Put(Box::new(RetainedImageRecord::new(
+                    id.clone(),
+                    slot.image.as_deref().ok_or(PersistError::Corrupt)?,
+                )?)),
+                None => RetainedImageEdit::Delete(id.clone()),
+            };
+            edits.push(edit);
+        }
+        let mls = crate::export_mls(&self.shared.mls).map_err(|_| PersistError::Capacity)?;
+        Ok(RetainedImageCommit {
+            base: RetainedImageBase {
+                protocol_without_retained_images: Document {
+                    format: crate::persist::FORMAT_VERSION,
+                    state: bag.state.save_inner(&mls, false, false)?,
+                },
+            },
+            edits,
+        })
+    }
+}
+
+pub(crate) fn slots(state: &State, kind: RetainedImageKind) -> &HashMap<SnapKey, ImageSlot> {
+    match kind {
+        RetainedImageKind::Snapshot => &state.snapshots,
+        RetainedImageKind::Checkpoint => &state.checkpoints,
+    }
+}
+
+pub(crate) fn slots_mut(
+    state: &mut State,
+    kind: RetainedImageKind,
+) -> &mut HashMap<SnapKey, ImageSlot> {
+    match kind {
+        RetainedImageKind::Snapshot => &mut state.snapshots,
+        RetainedImageKind::Checkpoint => &mut state.checkpoints,
+    }
+}
+
+impl super::Bag {
+    pub(crate) fn require_image_scope(&mut self, group: &GroupId) -> StorageResult<()> {
+        if self
+            .state
+            .retained
+            .as_ref()
+            .is_some_and(|overlay| !overlay.scopes.contains(group))
+        {
+            return Err(self.unloaded_image());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unloaded_image(&mut self) -> StorageError {
+        // This bit is deliberately outside State and cannot be undone by an
+        // engine savepoint or swallowed by an engine recovery branch.
+        self.retained_read_failed = true;
+        StorageError::Backend("retained image dependency was not loaded".into())
+    }
+
+    pub(crate) fn record_image_edit(&mut self, kind: RetainedImageKind, key: SnapKey) {
+        if let Some(overlay) = &mut self.state.retained {
+            overlay.edits.insert(RetainedImageId {
+                kind,
+                group: key.group,
+                name: key.name,
+            });
+        }
+    }
+
+    pub(crate) fn release_group_images(&mut self, group: &GroupId) -> StorageResult<()> {
+        self.require_image_scope(group)?;
+        if self.state.retained.is_some() {
+            for kind in [RetainedImageKind::Snapshot, RetainedImageKind::Checkpoint] {
+                let keys: Vec<_> = slots(&self.state, kind)
+                    .keys()
+                    .filter(|key| &key.group == group)
+                    .cloned()
+                    .collect();
+                for key in keys {
+                    self.record_image_edit(kind, key);
+                }
+            }
+        }
+        Ok(())
+    }
+}
