@@ -6261,13 +6261,31 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
         "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"retained-atomic-chat",
         "text":"atomic retained chat","message":{"action":"chat","image":"retained-atomic-image"}
     });
-    let mut rejected_import = json!({"op":"phase3_retained_rehearsal","message":{"action":"import"}});
+    let preflight = || post(json!({"op":"phase3_retained_rehearsal","message":{"action":"preflight"}}));
+    let import = |source: &Value| json!({
+        "op":"phase3_retained_rehearsal","message":{
+            "action":"import","sourceRevision":source["sourceRevision"],"sourceGeneration":source["sourceGeneration"]
+        }
+    });
+    let stale = preflight();
+    assert_eq!(stale["trace"]["recordsWritten"], 0);
+    let source_change = peer.send_chat(&group_from_hex(group), "source changes after preflight").await.unwrap();
+    assert_eq!(post(json!({"op":"ingest","message":source_change}))["chats"], json!(["source changes after preflight"]));
+    let (status, error) = post_status(import(&stale));
+    assert_eq!(status, 400);
+    assert!(error.contains("retained image source revision or generation changed"), "{error}");
+    let current = preflight();
+    assert_eq!(current["groupCount"], 2);
+    assert_eq!(current["trace"]["recordsWritten"], 0);
+    assert!(current["sourceRevision"].as_u64().unwrap() > stale["sourceRevision"].as_u64().unwrap());
+    let mut rejected_import = import(&current);
     rejected_import["fault"] = json!("before_head");
     assert_eq!(post_status(rejected_import).0, 400);
     let source = post(json!({"op":"readiness"}));
     assert_eq!(source["storageFormat"], "granular_publications_v5_outcomes");
     let source_capacity = &source["storageCapacity"];
-    let imported = post(json!({"op":"phase3_retained_rehearsal","message":{"action":"import"}}));
+    assert_eq!(source_capacity["committedRevision"], current["sourceRevision"]);
+    let imported = post(import(&current));
     assert_eq!(imported["imported"], true);
     assert_eq!(imported["trace"]["writesByFamily"]["retained_directory_rehearsal"], 2);
     let before = post(inspect());

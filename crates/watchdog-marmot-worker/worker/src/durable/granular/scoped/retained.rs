@@ -59,10 +59,19 @@ pub(in crate::durable) async fn retained_rehearsal(
         .get("action")
         .and_then(Value::as_str)
         .ok_or("rehearsal action required")?;
-    if action == "import" {
+    if matches!(action, "preflight" | "import") {
         let mut scope = ScopedAccount::open(sql, key, project, &row)?.ok_or_else(corrupt)?;
         if !scope.head.indexed_outcomes {
             return Err("retained image rehearsal requires MWG5".into());
+        }
+        if action == "preflight" {
+            return preflight(&mut scope);
+        }
+        let revision = u64::try_from(row.revision).map_err(|_| corrupt())?;
+        if input.get("sourceRevision").and_then(Value::as_u64) != Some(revision)
+            || input.get("sourceGeneration").and_then(Value::as_u64) != Some(scope.head.generation)
+        {
+            return Err("retained image source revision or generation changed".into());
         }
         let session = scope.protocol()?;
         let source = scope.head.protocol.clone();
@@ -254,6 +263,64 @@ pub(in crate::durable) async fn retained_rehearsal(
         }
         _ => Err("unsupported retained image rehearsal action".into()),
     }
+}
+
+fn preflight(scope: &mut ScopedAccount<'_>) -> Result<Value> {
+    let next = next_revision(scope.row)?;
+    let session = scope.protocol()?;
+    let (base, records) = session
+        .retained_image_import(SealBinding {
+            project_id: scope.project,
+            account_hex: &scope.row.account_hex,
+        })
+        .map_err(|error| error.to_string())?;
+    let groups = base.groups().count();
+    check_envelope(groups, records.len())?;
+    let base_bytes = base
+        .seal(&scope.store.cipher, GENERATION, next)
+        .map_err(|error| error.to_string())?
+        .len();
+    if base_bytes > PROTOCOL_LIMIT {
+        return Err("granular protocol capacity exhausted".into());
+    }
+    let mut image_bytes = 0;
+    let mut largest_image = 0;
+    for record in &records {
+        let size = seal_body(&scope.store.cipher, next, record)?.len();
+        image_bytes += size;
+        largest_image = largest_image.max(size);
+    }
+    let (allocated, reserve) = resources(scope.store.sql, &scope.head)?;
+    Ok(json!({
+        "sourceRevision":scope.row.revision,
+        "sourceGeneration":scope.head.generation,
+        "sourceSealedBytes":scope.head.protocol.sealed_bytes,
+        "groupCount":groups,
+        "imageCount":records.len(),
+        "baseSealedBytes":base_bytes,
+        "imageSealedBytes":image_bytes,
+        "largestSealedImageBytes":largest_image,
+        "sqliteDatabaseBytes":allocated,
+        "settlementReserveBytes":reserve,
+        "trace":scope.store.trace,
+    }))
+}
+
+fn check_envelope(groups: usize, edits: usize) -> Result<()> {
+    if groups > MAX_GROUPS || edits > MAX_IMAGE_EDITS {
+        return Err("retained image rehearsal envelope exceeded".into());
+    }
+    Ok(())
+}
+
+fn seal_body(cipher: &RecordCipher, revision: u64, body: &RetainedImageRecord) -> Result<Vec<u8>> {
+    let bytes = body
+        .seal(cipher, GENERATION, revision)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > IMAGE_BYTES {
+        return Err("retained image exceeds rehearsal SQL budget".into());
+    }
+    Ok(bytes)
 }
 
 fn parse_group_hex(text: &str) -> Result<cgka_traits::GroupId> {
@@ -460,9 +527,7 @@ impl ProtocolWrite {
                 )
             }
         };
-        if writes.edits.len() > MAX_IMAGE_EDITS || writes.directories.loaded.len() > MAX_GROUPS {
-            return Err("retained image rehearsal envelope exceeded".into());
-        }
+        check_envelope(writes.directories.loaded.len(), writes.edits.len())?;
         let bytes = base
             .seal(cipher, GENERATION, revision)
             .map_err(|error| error.to_string())?;
@@ -510,12 +575,7 @@ impl PreparedImageWrite {
             directory.entries.retain(|entry| entry.entry.id != *id);
             match edit {
                 RetainedImageEdit::Put(body) => {
-                    let bytes = body
-                        .seal(&store.cipher, GENERATION, revision)
-                        .map_err(|error| error.to_string())?;
-                    if bytes.len() > IMAGE_BYTES {
-                        return Err("retained image exceeds rehearsal SQL budget".into());
-                    }
+                    let bytes = seal_body(&store.cipher, revision, &body)?;
                     let pointer = store.write_raw(BODY, &name, revision, bytes)?;
                     directory.entries.push(RetainedImageMember {
                         entry: body.entry,

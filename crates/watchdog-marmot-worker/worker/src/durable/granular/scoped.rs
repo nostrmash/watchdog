@@ -942,6 +942,7 @@ impl<'a> ScopedAccount<'a> {
             return Err("account revision exhausted".into());
         }
         let admission = matches!(change, Some(PublicationChange::Admit(_)));
+        let importing = matches!(&retained, Some(retained::ProtocolWrite::Import { .. }));
         let update = protocol
             .map(|session| -> Result<_> {
                 if session
@@ -1071,7 +1072,7 @@ impl<'a> ScopedAccount<'a> {
                 return Err("revision_conflict".into());
             }
             self.store.set_head(self.row, next, &floors, &self.head)?;
-            if let Some(budget) = self.head.admission_budget.filter(|_| new_elective) {
+            if let Some(budget) = self.head.admission_budget.filter(|_| new_elective || importing) {
                 let (used, reserve) = resources(sql, &self.head)?;
                 if used.saturating_add(reserve) > budget {
                     return Err(ELECTIVE_CAPACITY.into());
