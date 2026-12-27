@@ -6080,6 +6080,19 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     let group = created["groupIdHex"].as_str().unwrap();
     let welcome: TransportMessage = serde_json::from_value(created["welcomes"][0].clone()).unwrap();
     assert_eq!(peer.join_welcome(welcome).await.unwrap(), group_from_hex(group));
+    let account_package = post(json!({"op":"key_package"}));
+    let identity = account_package["pubkey"].as_str().unwrap();
+    let package = marmot_worker_runtime::Session::key_package_from_relay_event(&account_package["event"], identity).unwrap();
+    let other_peer = marmot_worker_runtime::Session::generate().unwrap();
+    other_peer.configure("retained-second-peer", identity, std::slice::from_ref(&relay.url), false).unwrap();
+    let (other, mut welcomes) = other_peer.create_group(
+        "retained-other-welcome", "second retained group", vec![package], vec![relay.url.clone()],
+    ).await.unwrap();
+    assert_eq!(post(json!({"op":"join_welcome","welcome":welcomes.remove(0)}))["joined"], true);
+    let other_group = hex::encode(other.as_slice());
+    assert_ne!(other_group, group);
+    let incoming = other_peer.send_chat("retained-other-inbound", &other, "second group exchanges real MLS input").await.unwrap();
+    assert_eq!(post(json!({"op":"ingest","message":incoming}))["chats"], json!(["second group exchanges real MLS input"]));
     let migrate = |step| post(json!({"op":"phase2a_migration","text":step}));
     assert_eq!(migrate("stage")["staged"], true);
     assert!((0..96).any(|_| migrate("validate_history")["historyReady"] == true));
@@ -6099,7 +6112,9 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     assert_eq!(post(json!({"op":"readiness"}))["storageFormat"], "granular_publications_v5_outcomes");
     let imported = post(json!({"op":"phase3_retained_rehearsal","message":{"action":"import"}}));
     assert_eq!(imported["imported"], true);
+    assert_eq!(imported["trace"]["writesByFamily"]["retained_directory_rehearsal"], 2);
     let before = post(inspect());
+    assert_eq!(before["trace"]["readsByFamily"]["retained_directory_rehearsal"], 2);
     let before_names = before["snapshots"].clone();
     for command in [
         json!({"op":"status"}),
@@ -6156,6 +6171,12 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
         assert_eq!(next["trace"]["writesByFamily"][family].as_u64().unwrap_or(0), 0);
     }
     assert_eq!(next["trace"]["readsByFamily"]["retained_body_rehearsal"].as_u64().unwrap_or(0), 0);
+    assert_eq!(next["trace"]["readsByFamily"]["retained_directory_rehearsal"], 2);
+    let other_images = post(json!({
+        "op":"phase3_retained_rehearsal","groupIdHex":other_group,"message":{"action":"inspect"}
+    }));
+    assert!(!other_images["snapshots"].as_array().unwrap().iter().any(|name| name == "retained-atomic-image"));
+    assert_eq!(other_images["trace"]["readsByFamily"]["retained_body_rehearsal"].as_u64().unwrap_or(0), 0);
     if let Some(reader) = std::env::var_os("MARMOT_HISTORY_READER_WORKER").map(PathBuf::from) {
         assert_ne!(reader.canonicalize().unwrap(), worker_dir.canonicalize().unwrap());
         let before_rollback = post(inspect());
