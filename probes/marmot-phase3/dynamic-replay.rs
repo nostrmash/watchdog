@@ -1012,6 +1012,19 @@ pub(super) async fn run(
         }
         return Ok(json!({"revision":next,"ordinal":ordinal,"state":row.state,"trace":db.io}));
     }
+    if action == "group_payload_sizes" {
+        let fields: std::collections::BTreeMap<String, Value> =
+            db.read(root, &format!("protocol-group/{}", root.group))?;
+        let plain = serde_json::to_vec(&fields).map_err(display)?.len();
+        let sizes = fields
+            .iter()
+            .map(|(name, value)| {
+                let bytes = serde_json::to_vec(value).map_err(display)?.len();
+                Ok((name, bytes))
+            })
+            .collect::<Fallible<std::collections::BTreeMap<_, _>>>()?;
+        return Ok(json!({"revision":revision,"plainBytes":plain,"byField":sizes,"trace":db.io}));
+    }
     if action == "supersession_replay_tail" {
         let page = control.ledger.page(
             db,
@@ -1348,8 +1361,16 @@ pub(super) async fn run(
             "remaining":progress.reopen_remaining,"repairPending":control.repair.is_some(),"released":progress.released,"releasePending":control.released.is_some()
         }));
     }
-    if action == "rediscover" {
-        return rediscover(db, root, revision, input, control).await;
+    if matches!(action, "rediscover" | "rediscover_abort") {
+        return rediscover(
+            db,
+            root,
+            revision,
+            input,
+            control,
+            action == "rediscover_abort",
+        )
+        .await;
     }
     if matches!(
         action,
@@ -1597,6 +1618,7 @@ async fn rediscover(
     revision: i64,
     input: Option<&str>,
     mut control: Control,
+    abort: bool,
 ) -> Fallible<Value> {
     let group = control.group()?.clone();
     let output_path = group_path(db, &group, "output")?;
@@ -1683,15 +1705,24 @@ async fn rediscover(
         return Ok(json!({"releasePending":true,"revision":revision,"behindCursor":true}));
     };
     let scope = MessageScope::bind(db, root, revision, &control, &session)?;
-    let (disposition, chats) = scope
-        .run(&session, session.probe_ingest_released(event))
-        .await?;
+    let id = MessageId::new(hex::decode(&ticket.id).map_err(display)?);
+    let (disposition, chats, raw_handoff) = scope.run(&session, async {
+        let (disposition, chats) = session.probe_ingest_released(event, &group).await.map_err(display)?;
+        let raw_handoff = if matches!(&disposition, IngestOutcome::Buffered { group_id, .. } if group_id == &group) {
+            match session.storage().get_message(&id) {
+                Ok(row) if row.group_id == group && BUFFERED_REPLAY_STATES.contains(&row.state) => {
+                    StoredMessagePayload::decode(&row.payload).is_ok_and(|payload| {
+                        payload.as_raw_transport().is_some_and(|wire| wire.id == id)
+                    })
+                }
+                Ok(_) | Err(StorageError::NotFound) => false,
+                Err(error) => return Err(display(error)),
+            }
+        } else { false };
+        Ok::<_, String>((disposition, chats, raw_handoff))
+    }).await?;
     scope.collect(db)?;
-    // Only the canonical engine may determine that an input applied. Zero
-    // application chats is normal for an applied protocol transition.
-    // Keep ownership on deferred/blocked input until a durable wake can be
-    // transferred to the appropriate canonical convergence scheduler.
-    if disposition != IngestOutcome::Processed {
+    if disposition != IngestOutcome::Processed && !raw_handoff {
         return Ok(json!({"releasePending":true,"revision":revision,"disposition":disposition}));
     }
     let next = revision
@@ -1703,20 +1734,44 @@ async fn rediscover(
         rediscovered: true,
     });
     control.released = entry.previous;
-    db.sql.transaction(|| {
+    let transaction = db.sql.transaction(|| {
         commit_messages(db, next, &group, &mut control, &session)?;
+        if raw_handoff {
+            if let Some(pass) = control.pass.as_mut() {
+                pass.revisit = true;
+            } else {
+                control.pass = Some(Pass {
+                    after: 0,
+                    through: control.ledger.last(),
+                    wake_revision: next,
+                    revisit: false,
+                    parked: false,
+                });
+            }
+        }
         write_control(db, root, next, &control)?;
         db.save_protocol(root, next, &session, index, &before)?;
         if let Some(output) = &output {
             db.put(root, &output_path, next, output)?;
         }
         delete_release_node(db, &path)?;
+        if abort {
+            return Err("injected exact recovery ownership interruption".into());
+        }
         db.activate(revision, root)
-    })?;
+    });
+    if transaction
+        .as_ref()
+        .err()
+        .is_some_and(|error| error == "injected exact recovery ownership interruption")
+    {
+        return Ok(json!({"revision":revision,"rolledBack":true}));
+    }
+    transaction?;
     for hook in session.take_commit_hooks() {
         hook();
     }
     Ok(
-        json!({"revision":next,"behindCursor":true,"output":output,"disposition":disposition,"releasePending":control.released.is_some() || control.deferred_release.is_some()}),
+        json!({"revision":next,"behindCursor":true,"output":output,"disposition":disposition,"rawReplayOwns":raw_handoff,"releasePending":control.released.is_some() || control.deferred_release.is_some()}),
     )
 }

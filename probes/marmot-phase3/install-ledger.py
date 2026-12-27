@@ -243,7 +243,7 @@ replace(runtime_path, """        let parsed: transport_nostr_peeler::NostrTransp
     pub async fn ingest(&self, message: TransportMessage) -> Result<Vec<String>, SessionError> {
         let mut engine = self.engine()?;
         let prior = engine.drain_events();
-        engine.ingest(message).await.map_err(map_engine)?;""", """        self.ingest_observed(Self::probe_parse_transport_event(event)?).await.map(|(_, chats)| chats)
+        engine.ingest(message).await.map_err(map_engine)?;""", """        self.ingest_observed(Self::probe_parse_transport_event(event)?, None).await.map(|(_, chats)| chats)
     }
 
     pub fn probe_parse_transport_event(event: serde_json::Value) -> Result<TransportMessage, SessionError> {
@@ -253,19 +253,33 @@ replace(runtime_path, """        let parsed: transport_nostr_peeler::NostrTransp
     }
 
     pub async fn ingest(&self, message: TransportMessage) -> Result<Vec<String>, SessionError> {
-        self.ingest_observed(message).await.map(|(_, chats)| chats)
+        self.ingest_observed(message, None).await.map(|(_, chats)| chats)
     }
 
-    pub async fn probe_ingest_released(&self, event: serde_json::Value)
+    pub async fn probe_ingest_released(&self, event: serde_json::Value, group: &GroupId)
         -> Result<(cgka_traits::ingest::IngestOutcome, Vec<String>), SessionError> {
-        self.ingest_observed(Self::probe_parse_transport_event(event)?).await
+        self.ingest_observed(Self::probe_parse_transport_event(event)?, Some(group)).await
     }
 
-    async fn ingest_observed(&self, message: TransportMessage)
+    async fn ingest_observed(&self, message: TransportMessage, group: Option<&GroupId>)
         -> Result<(cgka_traits::ingest::IngestOutcome, Vec<String>), SessionError> {
         let mut engine = self.engine()?;
         let prior = engine.drain_events();
         let outcome = engine.ingest(message).await.map_err(map_engine)?;""")
+replace(runtime_path, """        self.record_group_events(prior)?;
+        let chats = self.record_group_events(events)?;
+        self.note_epochs()?;""", """        let chats = match group {
+            Some(group) => {
+                let mut chats = self.probe_record_scoped_events(group, prior)?;
+                chats.extend(self.probe_record_scoped_events(group, events)?);
+                chats
+            }
+            None => {
+                self.record_group_events(prior)?;
+                self.record_group_events(events)?
+            }
+        };
+        self.note_epochs()?;""")
 replace(runtime_path, """        let _ = self.storage.bump_revision().map_err(map_storage)?;
         Ok(chats)
     }

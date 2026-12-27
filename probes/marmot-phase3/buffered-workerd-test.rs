@@ -100,6 +100,12 @@ async fn canonical_mdk_buffered_replay_restarts_through_authenticated_pages() {
     assert!(first["trace"].get("protocol-messages").is_none(), "{first}");
     assert!(first["messageMutations"].as_u64().unwrap() > 2, "{first}");
     assert_eq!(first["calls"]["buffered_replay_page"], 1);
+    let group_sizes = call("probe_dynamic_group_payload_sizes");
+    assert_eq!(
+        group_sizes["plainBytes"],
+        first["trace"]["protocol-group"]["plainBytesWritten"]
+    );
+
     stop_child(&mut server);
     server = start_workerd(&worker_dir, &persist.0);
     guard.0 = server.id();
@@ -214,7 +220,7 @@ async fn canonical_mdk_buffered_replay_restarts_through_authenticated_pages() {
     println!(
         "phase3_mdk_buffered_replay {}",
         json!({
-            "pages":[first,second,third],"reopened":recovered,"abortedPage":aborted_page,"complete":complete,"olderBecameEligible":true,"idleWake":from_idle,"rediscovery":found,"missingBeforePublication":missing,"terminalHistoryRows":terminal_rows,"coldBefore":cold_before,"coldAfter":cold_after,"scopeFence":fence
+            "pages":[first,second,third],"reopened":recovered,"abortedPage":aborted_page,"complete":complete,"olderBecameEligible":true,"idleWake":from_idle,"rediscovery":found,"missingBeforePublication":missing,"terminalHistoryRows":terminal_rows,"coldBefore":cold_before,"coldAfter":cold_after,"scopeFence":fence,"compatibilityGroup":group_sizes
         })
     );
     drop(guard);
@@ -1063,6 +1069,107 @@ async fn authoritative_consent_cutover_replaces_newer_copy_and_accepts_fresh_com
         json!({"before":5,"installed":3,"postCutover":4,
         "retired":old_ids.len(),"auditCount":status["audit"]["count"],"staleRefused":true,"restart":true})
     );
+    drop(guard);
+    let _ = server.wait();
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated authoritative ledger WASM build"]
+async fn authoritative_exact_raw_recovery_transfers_to_replay_atomically() {
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    write_dev_vars(&worker_dir);
+    let persist = TestDirectory::new();
+    let mut server = start_workerd(&worker_dir, &persist.0);
+    let mut guard = KillProcess(server.id());
+    let native = OfficialRecipient::generate().unwrap();
+    let mut package = native.fresh_key_package().await.unwrap();
+    package.source = Some(KeyPackageSource {
+        event_id: MessageId::new([84; 32]),
+    });
+    let call = |op: &str, input: Option<String>| {
+        let reply = post(json!({"op":op,"text":input}));
+        assert_ne!(reply["ok"], false, "{op}: {reply}");
+        reply
+    };
+    let initial = call(
+        "probe_seed_ledger",
+        Some(serde_json::to_string(&(native.public_key_hex(), package)).unwrap()),
+    );
+    let group = native
+        .join_welcome(serde_json::from_value(initial["welcome"].clone()).unwrap())
+        .await
+        .unwrap();
+    call("probe_update_stage", None);
+    let input = native
+        .send_chat(&group, "released input settles once")
+        .await
+        .unwrap();
+    let raw: Value = serde_json::from_slice(&input.payload).unwrap();
+    let id = hex::encode(input.id.as_slice());
+    let staged = call(
+        "probe_dynamic_ingest",
+        Some(serde_json::to_string(&input).unwrap()),
+    );
+    let ordinal = staged["ordinal"].to_string();
+    call("probe_dynamic_fixture_refuse", Some(ordinal.clone()));
+    let released = call("probe_dynamic_fixture_release", Some(ordinal));
+    assert_eq!(released["releasePending"], true);
+
+    let mut relay = start_relay(&worker_dir);
+    let relay_guard = KillProcess(relay.child.id());
+    let missing = call("probe_dynamic_rediscover", Some(relay.url.clone()));
+    assert_eq!(missing["revision"], released["revision"]);
+    assert_eq!(missing["releasePending"], true);
+    publish_value(&worker_dir, &relay.url, &persist.0, &raw);
+    let aborted = call("probe_dynamic_rediscover_abort", Some(relay.url.clone()));
+    assert_eq!(aborted["revision"], released["revision"], "{aborted}");
+    assert_eq!(aborted["rolledBack"], true);
+    stop_child(&mut server);
+    server = start_workerd(&worker_dir, &persist.0);
+    guard.0 = server.id();
+    assert_eq!(
+        call("probe_dynamic_point", Some(id.clone()))["present"],
+        false
+    );
+    let transferred = call("probe_dynamic_rediscover", Some(relay.url.clone()));
+    assert_eq!(transferred["rawReplayOwns"], true, "{transferred}");
+    assert_eq!(transferred["releasePending"], false);
+    assert!(transferred["disposition"].get("Buffered").is_some());
+    assert!(transferred["output"].is_null());
+    stop_child(&mut server);
+    server = start_workerd(&worker_dir, &persist.0);
+    guard.0 = server.id();
+    assert_eq!(
+        call("probe_dynamic_point", Some(id.clone()))["present"],
+        true
+    );
+    assert_eq!(
+        call("probe_dynamic_rediscover", Some(relay.url.clone()))["complete"],
+        true
+    );
+    assert_eq!(call("probe_dynamic_confirm", None)["epochAfter"], 2);
+    let replayed = call("probe_dynamic_step", None);
+    assert_eq!(
+        replayed["output"]["chats"],
+        json!(["released input settles once"])
+    );
+    call(
+        "probe_dynamic_ack",
+        Some(replayed["output"]["revision"].to_string()),
+    );
+    assert_eq!(call("probe_dynamic_step", None)["complete"], true);
+    assert_eq!(
+        call("probe_dynamic_point", Some(id))["processedTransport"],
+        true
+    );
+    println!(
+        "phase3_raw_recovery_handoff {}",
+        json!({"abortPreservesTicket":true,
+        "restartPreservesOwner":true,"canonicalSettlements":1,"needsRelayAfterHandoff":false})
+    );
+    drop(relay_guard);
+    let _ = relay.child.wait();
     drop(guard);
     let _ = server.wait();
 }
