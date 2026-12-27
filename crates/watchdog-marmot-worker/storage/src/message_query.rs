@@ -66,12 +66,7 @@ impl MessageQuery {
         from_wire_epoch: u64,
         through_wire_epoch: u64,
     ) -> bool {
-        if through_record_epoch < self.after_epoch.0
-            || self
-                .through_epoch
-                .is_some_and(|epoch| from_record_epoch > epoch.0)
-            || (!self.states.is_empty() && !self.states.contains(&state))
-        {
+        if !self.record_range_matches(state, from_record_epoch, through_record_epoch) {
             return false;
         }
         use MessageContent::*;
@@ -100,9 +95,23 @@ impl MessageQuery {
         }
     }
 
+    fn record_range_matches(&self, state: MessageState, from: u64, through: u64) -> bool {
+        through >= self.after_epoch.0
+            && self.through_epoch.is_none_or(|epoch| from <= epoch.0)
+            && (self.states.is_empty() || self.states.contains(&state))
+    }
+
     pub fn matches(&self, row: &MessageRecord) -> bool {
-        let (content, epoch) = message_content(row);
-        row.group_id == self.group
-            && self.could_match(row.state, row.epoch.0, row.epoch.0, content, epoch, epoch)
+        if row.group_id != self.group {
+            return false;
+        }
+        let epoch = row.epoch.0;
+        let (content, wire_epoch) =
+            if self.content.is_some() && self.record_range_matches(row.state, epoch, epoch) {
+                message_content(row)
+            } else {
+                (MessageContent::Unclassified, 0)
+            };
+        self.could_match(row.state, epoch, epoch, content, wire_epoch, wire_epoch)
     }
 }

@@ -29,7 +29,7 @@ use cgka_traits::maintenance::{
     DurableGroupEvolution, DurableTransportFanout, GroupMaintenanceState, KeyPackageLifecycleState,
     MaintenanceObligation, PeriodicMaintenancePolicy,
 };
-use cgka_traits::message::{MessageRecord, MessageState};
+use cgka_traits::message::{DeferredMessageMetadata, MessageRecord, MessageState};
 use cgka_traits::storage::{
     AccountDeviceHistoryKey, AccountDeviceSignerBinding, ChangeNotDelivered, CommittedMembers,
     CommittedRoster, CommittedRosterStorage, CommittedRosterWrite, ConvergencePassStorage,
@@ -1243,6 +1243,26 @@ impl MessageStorage for MemoryMdkStorage {
             .iter()
             .filter(|row| query.matches(row))
             .cloned()
+            .collect())
+    }
+
+    fn list_deferred_message_metadata(
+        &self,
+        group_id: &GroupId,
+    ) -> StorageResult<Vec<DeferredMessageMetadata>> {
+        let bag = self.lock()?;
+        Ok(bag
+            .state
+            .messages
+            .iter()
+            .filter(|row| row.group_id == *group_id && row.state == MessageState::PeelDeferred)
+            .map(|row| DeferredMessageMetadata {
+                id: row.id.clone(),
+                group_id: row.group_id.clone(),
+                epoch: row.epoch,
+                payload_len: row.payload.len(),
+                deferred_peel: row.deferred_peel.clone(),
+            })
             .collect())
     }
 
@@ -2496,6 +2516,36 @@ mod tests {
             payload: vec![id],
             deferred_peel: None,
         }
+    }
+
+    #[test]
+    fn deferred_metadata_preserves_payload_length_arrival_and_rollback() {
+        let store = MemoryMdkStorage::empty();
+        let mut first = message(7, 4);
+        first.state = MessageState::PeelDeferred;
+        first.payload = vec![1; 1025];
+        let mut last = message(8, 2);
+        last.state = MessageState::PeelDeferred;
+        last.payload = vec![2; 27];
+        let mut foreign = message(9, 3);
+        foreign.state = MessageState::PeelDeferred;
+        foreign.group_id = GroupId::new(vec![8, 8]);
+        for row in [&first, &foreign, &message(10, 4), &last] {
+            store.put_message(row).unwrap();
+        }
+        let metadata = || store.list_deferred_message_metadata(&first.group_id).unwrap();
+        let expected = vec![
+            DeferredMessageMetadata::from(first.clone()),
+            DeferredMessageMetadata::from(last.clone()),
+        ];
+        assert_eq!(metadata(), expected);
+        let aborted: StorageResult<()> = store.with_transaction(|tx| {
+            tx.update_message_state(&first.id, MessageState::Processed)?;
+            assert_eq!(metadata(), [DeferredMessageMetadata::from(last)]);
+            Err(StorageError::Backend("injected abort".into()))
+        });
+        assert!(aborted.is_err());
+        assert_eq!(metadata(), expected);
     }
 
     #[test]
