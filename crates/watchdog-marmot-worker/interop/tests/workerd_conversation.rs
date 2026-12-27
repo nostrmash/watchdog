@@ -6234,8 +6234,18 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     }));
     let group = created["groupIdHex"].as_str().unwrap();
     let welcome: TransportMessage = serde_json::from_value(created["welcomes"][0].clone()).unwrap();
+    let welcome_event_id = marmot_worker_runtime::Session::message_id_hex(&welcome);
     assert_eq!(peer.join_welcome(welcome).await.unwrap(), group_from_hex(group));
     let account_package = post(json!({"op":"key_package"}));
+    for (operation, event_id) in [
+        ("retained-welcome", welcome_event_id.as_str()),
+        ("key-package", account_package["event"]["id"].as_str().unwrap()),
+    ] {
+        let settled = post(json!({"op":"phase2a_receipt","operationId":operation,"message":{
+            "eventId":event_id,"role":"message","outcome":"relay_accepted","attemptId":operation,"relay":relay.url
+        }}));
+        assert_eq!(settled["phase"], "relay_accepted");
+    }
     let identity = account_package["pubkey"].as_str().unwrap();
     let package = marmot_worker_runtime::Session::key_package_from_relay_event(&account_package["event"], identity).unwrap();
     let other_peer = marmot_worker_runtime::Session::generate().unwrap();
@@ -6253,13 +6263,23 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     assert!((0..96).any(|_| migrate("validate_history")["historyReady"] == true));
     assert_eq!(migrate("promote")["format"], "granular");
     assert!((0..96).any(|_| post(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true));
-    assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
-        "segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true
-    }}))["active"], true);
+    let constrained = TestDirectory::new();
+    stop_child(&mut server);
+    copy_fixture(&persist.0, &constrained.0);
+    server = start_phase2a(&worker_dir, &persist.0, false);
+    guard.0 = server.id();
+    let promote = |budget| post(json!({"op":"phase2a_history","text":"promote","message":{
+        "segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true,"admissionBudgetBytes":budget
+    }}));
+    assert_eq!(promote(27_500_000)["active"], true);
     let inspect = || json!({"op":"phase3_retained_rehearsal","message":{"action":"inspect"},"groupIdHex":group});
     let chat = || json!({
         "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"retained-atomic-chat",
         "text":"atomic retained chat","message":{"action":"chat","image":"retained-atomic-image"}
+    });
+    let acknowledgement = |operation, event: &Value, id| json!({
+        "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":operation,
+        "message":{"action":"ack","eventId":event,"attemptId":id,"relay":relay.url}
     });
     let preflight = || post(json!({"op":"phase3_retained_rehearsal","message":{"action":"preflight"}}));
     let import = |source: &Value| json!({
@@ -6269,6 +6289,25 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     });
     let stale = preflight();
     assert_eq!(stale["trace"]["recordsWritten"], 0);
+    let used_and_reserve = |source: &Value| {
+        source["sqliteDatabaseBytes"].as_u64().unwrap() + source["settlementReserveBytes"].as_u64().unwrap()
+    };
+    let constrained_budget = used_and_reserve(&stale) + 8_192;
+    stop_child(&mut server);
+    server = start_phase2a(&worker_dir, &constrained.0, false);
+    guard.0 = server.id();
+    assert_eq!(promote(constrained_budget)["active"], true);
+    let limited = preflight();
+    assert!(used_and_reserve(&limited) <= constrained_budget);
+    let (status, error) = post_status(import(&limited));
+    assert_eq!(status, 400);
+    assert!(error.contains("granular elective admission capacity exhausted"), "{error}");
+    let unchanged = post(json!({"op":"readiness"}));
+    assert_eq!(unchanged["storageFormat"], "granular_publications_v5_outcomes");
+    assert_eq!(unchanged["storageCapacity"]["committedRevision"], limited["sourceRevision"]);
+    stop_child(&mut server);
+    server = start_phase2a(&worker_dir, &persist.0, false);
+    guard.0 = server.id();
     let source_change = peer.send_chat(&group_from_hex(group), "source changes after preflight").await.unwrap();
     assert_eq!(post(json!({"op":"ingest","message":source_change}))["chats"], json!(["source changes after preflight"]));
     let (status, error) = post_status(import(&stale));
@@ -6337,6 +6376,7 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     assert_eq!(archive["trace"]["readsByFamily"]["retained_mwg5_source_rehearsal"], 1);
     assert_eq!(peer.ingest(serde_json::from_value(retry["message"].clone()).unwrap()).await.unwrap(),
         ["atomic retained chat"]);
+    assert_eq!(post(acknowledgement("retained-atomic-chat", &committed["messageEventId"], "retained-atomic-attempt"))["phase"], "relay_accepted");
 
     let restored = post(json!({
         "op":"phase3_retained_rehearsal","groupIdHex":group,
@@ -6350,6 +6390,7 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     }));
     assert_eq!(peer.ingest(serde_json::from_value(next["message"].clone()).unwrap()).await.unwrap(),
         ["peer exchange after retained restore"]);
+    assert_eq!(post(acknowledgement("retained-after-restore", &next["messageEventId"], "retained-restored-attempt"))["phase"], "relay_accepted");
     for family in ["retained_root_rehearsal", "retained_directory_rehearsal", "retained_body_rehearsal"] {
         assert_eq!(next["trace"]["writesByFamily"][family].as_u64().unwrap_or(0), 0);
     }
@@ -6376,10 +6417,6 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
         "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"retained-mls-update",
         "message":{"action":"self_update"}
     }));
-    let acknowledgement = |operation, event: &Value, id| json!({
-        "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":operation,
-        "message":{"action":"ack","eventId":event,"attemptId":id,"relay":relay.url}
-    });
     let ack = || acknowledgement("retained-mls-update", &update["messageEventId"], "retained-update-attempt");
     let before_update = post(inspect());
     let mut wrong_group = ack();
