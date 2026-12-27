@@ -14,6 +14,54 @@ def replace(file, old, new):
     file.write_text(source.replace(old, new))
 
 
+mdk = Path("../.phase3-mdk/crates")
+trait = mdk / "traits/src/storage.rs"
+replace(trait, "pub trait MessageStorage {", """pub trait MessageStorage {
+    /// A transactional provider may make eager supersession immediately visible
+    /// through a durable cutover and own bounded physical and forensic work.
+    fn stage_replacement_supersession(
+        &self, _group: &GroupId, _welcome: &MessageId, _before_epoch: u64, _discard_fork: bool,
+    ) -> StorageResult<bool> { Ok(false) }
+""")
+join = mdk / "cgka-engine/src/group_lifecycle.rs"
+replace(join, """                superseded =
+                    crate::openmls_projection::retire_commits_superseded_by_replacement_welcome(
+                        storage,
+                        &group_id,
+                        if consent.is_some() {
+                            u64::MAX
+                        } else {
+                            mls_group.epoch().as_u64()
+                        },
+                    )?;""", """                let discard_fork = consent.is_some();
+                let before_epoch = if discard_fork { u64::MAX } else { mls_group.epoch().as_u64() };
+                if !storage.stage_replacement_supersession(&group_id, &welcome_id, before_epoch, discard_fork)? {
+                    superseded = crate::openmls_projection::retire_commits_superseded_by_replacement_welcome(
+                        storage, &group_id, before_epoch,
+                    )?;
+                }""")
+projection = mdk / "cgka-engine/src/openmls_projection.rs"
+start = projection.read_text()
+left = start.index("        if record.state != MessageState::Sent && !unresolved_commit_state(record.state) {", start.index("fn retire_commits_superseded_by_replacement_welcome"))
+right = start.index("        storage.update_message_state", left)
+projection.write_text(start[:left] + """        let Some(source_epoch) = replacement_superseded_source_epoch(&record, replacement_epoch) else {
+            continue;
+        };
+""" + start[right:])
+replace(projection, "/// Re-open the raw transport rows the eviction era refused, so the join's own", """/// Classify a retained record using the same evidence as eager replacement.
+pub fn replacement_superseded_source_epoch(record: &cgka_traits::message::MessageRecord, before_epoch: u64) -> Option<u64> {
+    if record.state != MessageState::Sent && !unresolved_commit_state(record.state) {
+        return None;
+    }
+    let payload = StoredMessagePayload::decode(&record.payload).ok()?;
+    let message = payload.as_openmls_wire()?;
+    let projection = project_mls_message(&message.payload).ok()?;
+    let source_epoch = projection.source_epoch?;
+    (projection.kind == OpenMlsContentKind::Commit && source_epoch < before_epoch).then_some(source_epoch)
+}
+
+/// Re-open the raw transport rows the eviction era refused, so the join's own""")
+
 storage = workspace / "storage/src"
 provider = storage / "lib.rs"
 state = storage / "state.rs"
@@ -21,7 +69,7 @@ shutil.copyfile(fixtures / "message-overlay.rs", storage / "message_overlay.rs")
 replace(provider, "mod buffered_provider;", """mod buffered_provider;
 mod message_overlay;
 pub use message_overlay::{message_content, with_message_reader, MessageContent, MessageMutation,
-    MessageQuery, MessageRead, OrderedMessage};""")
+    MessageQuery, MessageRead, OrderedMessage, SupersessionDraft};""")
 replace(state, "    pub(crate) probe_replay_enabled: bool,", """    pub(crate) probe_replay_enabled: bool,
     pub(crate) probe_read_depth: usize,
     pub(crate) message_overlay: Option<super::message_overlay::MessageOverlay>,""")
@@ -30,8 +78,9 @@ replace(state, "            probe_replay_enabled: false,", """            probe_
             message_overlay: None,""")
 with (workspace / "runtime/src/lib.rs").open("a") as runtime:
     runtime.write("""
+pub use cgka_engine::openmls_projection::replacement_superseded_source_epoch;
 pub use mdk_do_storage::{message_content, with_message_reader, MessageContent, MessageMutation,
-    MessageQuery, MessageRead, OrderedMessage};
+    MessageQuery, MessageRead, OrderedMessage, SupersessionDraft};
 """)
 
 for method, code in {
@@ -128,6 +177,14 @@ replace(state, """        let known = self
             .iter()
             .any(|record| record.id == message_id && record.group_id == group_id);""", """        let known = ledger_known.unwrap_or_else(|| self.messages.iter().any(|record|
             record.id == message_id && record.group_id == group_id));
+""")
+
+replace(provider, "impl MessageStorage for MemoryMdkStorage {", """impl MessageStorage for MemoryMdkStorage {
+    fn stage_replacement_supersession(
+        &self, group: &GroupId, welcome: &MessageId, before_epoch: u64, discard_fork: bool,
+    ) -> StorageResult<bool> {
+        self.probe_stage_supersession(group, welcome, before_epoch, discard_fork)
+    }
 """)
 
 replace(provider, "    fn has_atomic_group_savepoints(&self) -> bool {", """    fn with_read_snapshot<T,E,F>(&self, f: F) -> Result<T,E>

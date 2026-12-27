@@ -5,7 +5,10 @@ use cgka_traits::storage::{
     BufferedReplayPage, BufferedReplayWindow, RefusedRepairWindow, BUFFERED_REPLAY_STATES,
 };
 use cgka_traits::{GroupId, MessageId};
-use marmot_worker_runtime::{message_content, MessageContent, MessageQuery};
+use marmot_worker_runtime::{
+    message_content, replacement_superseded_source_epoch, MessageContent, MessageQuery,
+    SupersessionDraft,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +36,10 @@ pub(super) struct Ledger {
     head: Option<Link>,
     last: u64,
     root_depth: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cutover: Option<Cutover>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audit: Option<AuditLink>,
 }
 
 impl Default for Ledger {
@@ -41,8 +48,67 @@ impl Default for Ledger {
             head: None,
             last: 0,
             root_depth: DEPTH - 1,
+            cutover: None,
+            audit: None,
         }
     }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cutover {
+    intent: SupersessionDraft,
+    source_revision: i64,
+    through: u64,
+    examined: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditLink {
+    sequence: u64,
+    point: Pointer,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditEntry {
+    ordinal: u64,
+    id: MessageId,
+    source_epoch: u64,
+    intent: SupersessionDraft,
+    previous: Option<AuditLink>,
+}
+
+impl Cutover {
+    fn includes(&self, ordinal: u64, revision: i64) -> bool {
+        ordinal > self.examined && ordinal <= self.through && revision <= self.source_revision
+    }
+
+    fn source_epoch(&self, ordinal: u64, revision: i64, row: &MessageRecord) -> Option<u64> {
+        if !self.includes(ordinal, revision) {
+            return None;
+        }
+        replacement_superseded_source_epoch(row, self.intent.before_epoch)
+    }
+
+    fn project(&self, ordinal: u64, revision: i64, row: &mut MessageRecord) {
+        if self.source_epoch(ordinal, revision, row).is_some() {
+            row.state = MessageState::EpochInvalidated;
+            row.deferred_peel = None;
+        }
+    }
+}
+
+const SUPERSEDED_STATES: [MessageState; 4] = [
+    MessageState::Sent,
+    MessageState::Created,
+    MessageState::Retryable,
+    MessageState::ConvergenceDeferred,
+];
+
+fn audit_path(owner: &str, position: u64) -> String {
+    format!("mdk-supersession/{owner}/{position:016x}")
 }
 
 fn depth_for(ordinal: u64) -> u8 {
@@ -126,6 +192,31 @@ impl Summary {
                 query.could_match(state, through, from, content, low, high)
             })
         })
+    }
+
+    fn may_be_superseded(&self, before_epoch: u64) -> bool {
+        let plausible_commit = self
+            .convergence_epochs
+            .is_some_and(|(lo, _)| lo < before_epoch);
+        SUPERSEDED_STATES.into_iter().any(|state| {
+            let bits = self.state_content[state as usize];
+            (bits & (1 << MessageContent::Unclassified as u8)) != 0
+                || (plausible_commit && (bits & (1 << MessageContent::Commit as u8)) != 0)
+        })
+    }
+
+    fn plus_effective_invalidations(&self) -> Self {
+        let mut summary = self.clone();
+        let terminal = MessageState::EpochInvalidated as usize;
+        for state in SUPERSEDED_STATES {
+            union(
+                &mut summary.state_epochs[terminal],
+                self.state_epochs[state as usize],
+            );
+            summary.state_content[terminal] |= self.state_content[state as usize]
+                & ((1 << MessageContent::Commit as u8) | (1 << MessageContent::Unclassified as u8));
+        }
+        summary
     }
 
     fn merge(&mut self, other: &Self) {
@@ -287,6 +378,139 @@ impl Ledger {
         Ok(())
     }
 
+    pub(super) fn cutover_pending(&self) -> bool {
+        self.cutover.is_some()
+    }
+
+    pub(super) fn begin_cutover(
+        &mut self,
+        source_revision: i64,
+        intent: SupersessionDraft,
+    ) -> Fallible<()> {
+        if self.cutover.is_some()
+            || intent.discard_fork != (intent.before_epoch == u64::MAX)
+            || intent.welcome.as_slice().is_empty()
+        {
+            return Err("invalid or already pending replacement cutover".into());
+        }
+        self.cutover = Some(Cutover {
+            intent,
+            source_revision,
+            through: self.last,
+            examined: 0,
+        });
+        Ok(())
+    }
+
+    fn write_audit(
+        &mut self,
+        db: &mut Store<'_>,
+        owner: &str,
+        revision: i64,
+        ordinal: u64,
+        id: &MessageId,
+        source_epoch: u64,
+        intent: SupersessionDraft,
+    ) -> Fallible<()> {
+        let sequence = self
+            .audit
+            .as_ref()
+            .map_or(0, |tip| tip.sequence)
+            .checked_add(1)
+            .ok_or("replacement forensic sequence exhausted")?;
+        let name = audit_path(owner, sequence);
+        if db.raw_bounded(&name, 2048)?.is_some() {
+            return Err("unreferenced supersession forensic row".into());
+        }
+        let previous = self.audit.clone();
+        let point = db.write(
+            &name,
+            revision,
+            &AuditEntry {
+                ordinal,
+                id: id.clone(),
+                source_epoch,
+                intent,
+                previous,
+            },
+        )?;
+        self.audit = Some(AuditLink { sequence, point });
+        Ok(())
+    }
+
+    pub(super) fn latest_audit(
+        &self,
+        db: &mut Store<'_>,
+        group: &GroupId,
+    ) -> Fallible<serde_json::Value> {
+        let Some(tip) = &self.audit else {
+            return Ok(serde_json::Value::Null);
+        };
+        let name = audit_path(&scope(db, group)?, tip.sequence);
+        let entry: AuditEntry = db.read_point(&tip.point, &name)?;
+        Ok(
+            serde_json::json!({"count":tip.sequence,"lastID":hex::encode(entry.id.as_slice()),
+            "lastOrdinal":entry.ordinal,"lastSourceEpoch":entry.source_epoch,
+            "welcome":hex::encode(entry.intent.welcome.as_slice()),"discardFork":entry.intent.discard_fork}),
+        )
+    }
+
+    /// Logical state is already committed. This only rewrites the selected
+    /// pre-cutover versions and advances an authenticated examination cursor.
+    pub(super) fn materialize_cutover(
+        &mut self,
+        db: &mut Store<'_>,
+        group: &GroupId,
+        revision: i64,
+    ) -> Fallible<(usize, usize)> {
+        let Some(cutover) = self.cutover.as_ref() else {
+            return Ok((0, 0));
+        };
+        let through = cutover.through;
+        let examined = cutover.examined;
+        let owner = scope(db, group)?;
+        let mut query = Query::new(
+            &owner,
+            group,
+            QueryBounds {
+                first: examined + 1,
+                last: through,
+                rows: 4,
+                bytes: 256 * 1024,
+                refused_floor: None,
+                message_query: None,
+                excluded: None,
+            },
+            Some(cutover),
+            true,
+        );
+        if let Some(head) = self.head.as_ref().filter(|_| examined < through) {
+            query.visit(db, head, 0, self.root_depth)?;
+        }
+        let count = query.result.records.len();
+        let nodes = query.proof_nodes;
+        let next = if query.result.more {
+            query.examined_through
+        } else {
+            through
+        };
+        if query.result.more && next <= examined {
+            return Err("replacement sweep did not advance".into());
+        }
+        for (ordinal, mut row) in query.result.records {
+            row.state = MessageState::EpochInvalidated;
+            row.deferred_peel = None;
+            let id = row.id.clone();
+            self.edit(db, revision, group, ordinal, Some(&id), Some(&row))?;
+        }
+        if next == through {
+            self.cutover = None;
+        } else {
+            self.cutover.as_mut().expect("active cutover").examined = next;
+        }
+        Ok((count, nodes))
+    }
+
     pub(super) fn edit(
         &mut self,
         db: &mut Store<'_>,
@@ -305,6 +529,27 @@ impl Ledger {
             return Err("invalid scoped message change".into());
         }
         let owner = scope(db, group)?;
+        if let Some(cutover) = self.cutover.as_ref().filter(|cutover| {
+            expected.is_some() && ordinal > cutover.examined && ordinal <= cutover.through
+        }) {
+            let (prior_revision, prior) = self
+                .physical_point(db, group, ordinal)?
+                .ok_or("replacement write-through lost physical preimage")?;
+            if expected != Some(&prior.id) {
+                return Err("replacement write-through preimage conflict".into());
+            }
+            if let Some(epoch) = cutover.source_epoch(ordinal, prior_revision, &prior) {
+                self.write_audit(
+                    db,
+                    &owner,
+                    revision,
+                    ordinal,
+                    &prior.id,
+                    epoch,
+                    cutover.intent.clone(),
+                )?;
+            }
+        }
         let change = Change {
             owner: &owner,
             group,
@@ -345,6 +590,21 @@ impl Ledger {
         group: &GroupId,
         ordinal: u64,
     ) -> Fallible<Option<MessageRecord>> {
+        let Some((revision, mut row)) = self.physical_point(db, group, ordinal)? else {
+            return Ok(None);
+        };
+        if let Some(cutover) = &self.cutover {
+            cutover.project(ordinal, revision, &mut row);
+        }
+        Ok(Some(row))
+    }
+
+    fn physical_point(
+        &self,
+        db: &mut Store<'_>,
+        group: &GroupId,
+        ordinal: u64,
+    ) -> Fallible<Option<(i64, MessageRecord)>> {
         let owner = scope(db, group)?;
         let mut current = self.head.clone();
         if ordinal == 0 || depth_for(ordinal) < self.root_depth {
@@ -373,7 +633,7 @@ impl Ledger {
                 if ordinal == 0 || ordinal > self.last {
                     return Err("invalid scoped message point".into());
                 }
-                Ok(Some(row))
+                Ok(Some((link.point.revision, row)))
             }
             None if db.raw(&name)?.is_none() => Ok(None),
             None => Err("unreferenced message ledger row".into()),
@@ -568,17 +828,7 @@ impl Ledger {
         bounds: QueryBounds<'_>,
     ) -> Fallible<BufferedReplayPage> {
         let owner = scope(db, group)?;
-        let mut query = Query {
-            owner: &owner,
-            group,
-            bounds,
-            remaining: bounds.bytes,
-            proof_nodes: 0,
-            result: BufferedReplayPage {
-                records: Vec::new(),
-                more: false,
-            },
-        };
+        let mut query = Query::new(&owner, group, bounds, self.cutover.as_ref(), false);
         if let Some(head) = &self.head {
             if self.root_depth >= DEPTH {
                 return Err("invalid ordered selector authority depth".into());
@@ -702,26 +952,68 @@ struct Query<'a> {
     owner: &'a str,
     group: &'a GroupId,
     bounds: QueryBounds<'a>,
+    cutover: Option<&'a Cutover>,
+    materialize: bool,
     remaining: usize,
     proof_nodes: usize,
+    payload_reads: usize,
+    examined_through: u64,
     result: BufferedReplayPage,
 }
 
-impl Query<'_> {
+impl<'a> Query<'a> {
+    fn new(
+        owner: &'a str,
+        group: &'a GroupId,
+        bounds: QueryBounds<'a>,
+        cutover: Option<&'a Cutover>,
+        materialize: bool,
+    ) -> Self {
+        Self {
+            owner,
+            group,
+            bounds,
+            cutover,
+            materialize,
+            remaining: bounds.bytes,
+            proof_nodes: 0,
+            payload_reads: 0,
+            examined_through: bounds.first.saturating_sub(1),
+            result: BufferedReplayPage {
+                records: Vec::new(),
+                more: false,
+            },
+        }
+    }
+
     fn visit(&mut self, db: &mut Store<'_>, link: &Link, base: u64, depth: u8) -> Fallible<()> {
         let width = 1u128 << (4 * (DEPTH - depth));
-        let eligible = if let Some(query) = self.bounds.message_query {
+        let through = (u128::from(base) + width - 1).min(u128::from(self.bounds.last)) as u64;
+        if self.result.more || base > self.bounds.last || through < self.bounds.first {
+            return Ok(());
+        }
+        let maybe_superseded = self.cutover.is_some_and(|cutover| {
+            base <= cutover.through
+                && through > cutover.examined
+                && (depth != DEPTH || cutover.includes(base, link.point.revision))
+                && link.summary.may_be_superseded(cutover.intent.before_epoch)
+        });
+        let eligible = if self.materialize {
+            maybe_superseded
+        } else if let Some(query) = self.bounds.message_query {
             link.summary.could_match(query)
+                || (maybe_superseded
+                    && link
+                        .summary
+                        .plus_effective_invalidations()
+                        .could_match(query))
         } else if let Some(floor) = self.bounds.refused_floor {
             link.refused_epoch.is_some_and(|epoch| epoch >= floor)
         } else {
             link.replay
         };
-        if !eligible
-            || self.result.more
-            || base > self.bounds.last
-            || u128::from(base) + width <= u128::from(self.bounds.first)
-        {
+        if !eligible {
+            self.examined_through = through;
             return Ok(());
         }
         let name = path(self.owner, base, depth);
@@ -731,31 +1023,61 @@ impl Query<'_> {
                 .excluded
                 .is_some_and(|excluded| excluded.contains(&base))
             {
+                self.examined_through = base;
                 return Ok(());
             }
             let single_large_row = self.bounds.message_query.is_none()
-                && self.result.records.is_empty()
+                && self.payload_reads == 0
                 && link.bytes <= LIMIT + SEAL_OVERHEAD;
             if self.result.records.len() == self.bounds.rows
                 || (link.bytes > self.remaining && !single_large_row)
             {
-                if self.result.records.is_empty() {
+                if self.payload_reads == 0 {
                     return Err("authenticated replay row exceeds the query envelope".into());
                 }
                 self.result.more = true;
                 return Ok(());
             }
-            let row: MessageRecord = read(db, &name, link, LIMIT)?;
+            let mut row: MessageRecord = read(db, &name, link, LIMIT)?;
             check_leaf(&row, link, self.group)?;
             self.remaining = self.remaining.saturating_sub(link.bytes);
+            self.payload_reads += 1;
+            self.examined_through = base;
+            if let Some(cutover) = self.cutover {
+                if self.materialize {
+                    if cutover
+                        .source_epoch(base, link.point.revision, &row)
+                        .is_none()
+                    {
+                        return Ok(());
+                    }
+                } else {
+                    cutover.project(base, link.point.revision, &mut row);
+                }
+            }
+            if !self.materialize
+                && (self
+                    .bounds
+                    .message_query
+                    .is_some_and(|query| !query.matches(&row))
+                    || (self.bounds.message_query.is_none()
+                        && self.bounds.refused_floor.is_none()
+                        && !self::eligible(&row)))
+            {
+                return Ok(());
+            }
             self.result.records.push((base, row));
             return Ok(());
         }
-        let shift = 4 * (DEPTH - depth - 1);
-        self.proof_nodes += 1;
-        if self.proof_nodes > 256 {
+        if self.proof_nodes == if self.materialize { 64 } else { 256 } {
+            if self.materialize {
+                self.result.more = true;
+                return Ok(());
+            }
             return Err("message query exceeded its authenticated route envelope".into());
         }
+        self.proof_nodes += 1;
+        let shift = 4 * (DEPTH - depth - 1);
         let mut children = branch(db, &name, link)?.into_iter().collect::<Vec<_>>();
         if self.bounds.refused_floor.is_some() {
             children.reverse();

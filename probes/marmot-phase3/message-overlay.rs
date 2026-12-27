@@ -128,7 +128,16 @@ impl MessageQuery {
     }
 }
 
-type ReadMessages = dyn Fn(MessageRead) -> StorageResult<Vec<OrderedMessage>>;
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupersessionDraft {
+    pub welcome: MessageId,
+    pub before_epoch: u64,
+    pub discard_fork: bool,
+}
+
+type ReadMessages =
+    dyn Fn(MessageRead, Option<SupersessionDraft>) -> StorageResult<Vec<OrderedMessage>>;
 
 thread_local! {
     static READER: RefCell<Option<(usize, Rc<ReadMessages>)>> = const { RefCell::new(None) };
@@ -138,7 +147,8 @@ thread_local! {
 /// enters provider state and is cleared before another request can run.
 pub async fn with_message_reader<T>(
     storage: &MemoryMdkStorage,
-    reader: impl Fn(MessageRead) -> StorageResult<Vec<OrderedMessage>> + 'static,
+    reader: impl Fn(MessageRead, Option<SupersessionDraft>) -> StorageResult<Vec<OrderedMessage>>
+        + 'static,
     future: impl Future<Output = T>,
 ) -> StorageResult<T> {
     struct ClearReadScope;
@@ -188,6 +198,8 @@ pub(super) struct MessageOverlay {
     points: BTreeMap<Vec<u8>, Option<OrderedMessage>>,
     pub(super) changes: BTreeMap<Vec<u8>, MessageMutation>,
     released: Vec<MessageRecord>,
+    has_cutover: bool,
+    cutover: Option<SupersessionDraft>,
 }
 
 impl MemoryMdkStorage {
@@ -206,7 +218,12 @@ impl MemoryMdkStorage {
         })
     }
 
-    pub fn bind_message_ledger(&self, group: GroupId, last: u64) -> StorageResult<()> {
+    pub fn bind_message_ledger(
+        &self,
+        group: GroupId,
+        last: u64,
+        has_cutover: bool,
+    ) -> StorageResult<()> {
         self.mutate(|state| {
             if state.message_overlay.is_some() || !state.messages.is_empty() {
                 return Err(StorageError::Backend(
@@ -219,9 +236,57 @@ impl MemoryMdkStorage {
                 points: BTreeMap::new(),
                 changes: BTreeMap::new(),
                 released: Vec::new(),
+                has_cutover,
+                cutover: None,
             });
             Ok(())
         })
+    }
+
+    pub fn probe_stage_supersession(
+        &self,
+        group: &GroupId,
+        welcome: &MessageId,
+        before_epoch: u64,
+        discard_fork: bool,
+    ) -> StorageResult<bool> {
+        let staged = self.mutate(|state| {
+            let Some(overlay) = state.message_overlay.as_mut() else {
+                return Ok(false);
+            };
+            if &overlay.group != group
+                || overlay.has_cutover
+                || overlay.cutover.is_some()
+                || !overlay.changes.is_empty()
+                || state.probe_read_depth > 0
+                || discard_fork != (before_epoch == u64::MAX)
+            {
+                return Err(StorageError::Backend(
+                    "invalid replacement cutover scope or ordering".into(),
+                ));
+            }
+            // Every previously cached point belongs to the old effective view.
+            overlay.points.clear();
+            overlay.cutover = Some(SupersessionDraft {
+                welcome: welcome.clone(),
+                before_epoch,
+                discard_fork,
+            });
+            Ok(true)
+        });
+        if staged.is_err() {
+            self.shared.probe_trace.refuse()?;
+        }
+        staged
+    }
+
+    pub fn probe_supersession_draft(&self) -> StorageResult<Option<SupersessionDraft>> {
+        Ok(self
+            .lock()?
+            .state
+            .message_overlay
+            .as_ref()
+            .and_then(|overlay| overlay.cutover.clone()))
     }
 
     pub fn message_mutations(&self) -> StorageResult<(u64, Vec<MessageMutation>)> {
@@ -304,7 +369,7 @@ impl MemoryMdkStorage {
                 .map(|(_, reader)| reader.clone())
         });
         let result = match reader {
-            Some(reader) => reader(query),
+            Some(reader) => reader(query, self.probe_supersession_draft()?),
             None => {
                 return self
                     .refuse_message_operation("authenticated message read scope was not bound");

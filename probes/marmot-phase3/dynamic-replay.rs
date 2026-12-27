@@ -1,21 +1,24 @@
 //! Scratch route that commits canonical MDK replay with the message index and wake.
 use super::{
-    AccountSql, Authority, Fallible, MlsIndex, Pointer, Session, Store, display,
+    display,
     message_identities::{IdIndex, Location},
     message_ledger::Ledger,
+    AccountSql, Authority, Fallible, MlsIndex, Pointer, Session, Store,
 };
 use cgka_traits::ingest::IngestOutcome;
 use cgka_traits::message::{MessageState, StoredMessagePayload};
 use cgka_traits::storage::{
-    BUFFERED_REPLAY_STATES, BufferedReplayProgress, BufferedReplayWindow, GroupStorage,
-    MessageStorage, OpenMlsContentFilter, RefusedRepairWindow,
+    BufferedReplayProgress, BufferedReplayWindow, GroupStorage, MessageStorage,
+    OpenMlsContentFilter, RefusedRepairWindow, BUFFERED_REPLAY_STATES,
 };
 use cgka_traits::{
     EpochId, GroupId, MessageId, StorageError, StorageProvider, StorageResult, TransportMessage,
 };
-use marmot_worker_runtime::{MessageQuery, MessageRead, OrderedMessage, with_message_reader};
+use marmot_worker_runtime::{
+    with_message_reader, MessageQuery, MessageRead, OrderedMessage, SupersessionDraft,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, future::Future, rc::Rc};
 
@@ -322,7 +325,15 @@ pub(super) fn commit_messages(
     if changes.len() > 64 {
         return Err("message delta exceeds its qualified transaction envelope".into());
     }
-    db.check_message_revision(revision.checked_sub(1).ok_or("invalid message revision")?)?;
+    let source_revision = revision.checked_sub(1).ok_or("invalid message revision")?;
+    db.check_message_revision(source_revision)?;
+    if let Some(draft) = session
+        .storage()
+        .probe_supersession_draft()
+        .map_err(display)?
+    {
+        control.ledger.begin_cutover(source_revision, draft)?;
+    }
     for change in changes {
         let previous = change.previous.as_ref();
         let current = change.current.as_ref();
@@ -461,7 +472,11 @@ impl MessageScope {
         let group = control.group()?.clone();
         session
             .storage()
-            .bind_message_ledger(group.clone(), control.account.last)
+            .bind_message_ledger(
+                group.clone(),
+                control.account.last,
+                control.ledger.cutover_pending(),
+            )
             .map_err(display)?;
         Ok(Self(Rc::new(RefCell::new(MessageReader {
             sql: db.sql.clone(),
@@ -488,11 +503,11 @@ impl MessageScope {
         let reader = self.0.clone();
         with_message_reader(
             session.storage(),
-            move |query| {
+            move |query, draft| {
                 reader
                     .try_borrow_mut()
                     .map_err(|_| StorageError::Backend("recursive message reader".into()))?
-                    .read(query)
+                    .read(query, draft)
             },
             future,
         )
@@ -526,7 +541,11 @@ impl Store<'_> {
 }
 
 impl MessageReader {
-    fn read(&mut self, query: MessageRead) -> StorageResult<Vec<OrderedMessage>> {
+    fn read(
+        &mut self,
+        query: MessageRead,
+        draft: Option<SupersessionDraft>,
+    ) -> StorageResult<Vec<OrderedMessage>> {
         self.reads += 1;
         if self.reads > 128 {
             return Err(StorageError::Capacity(
@@ -544,6 +563,14 @@ impl MessageReader {
         };
         let result = (|| {
             db.check_message_revision(self.revision)?;
+            let mut candidate;
+            let ledger = if let Some(draft) = draft {
+                candidate = self.ledger.clone();
+                candidate.begin_cutover(self.revision, draft)?;
+                &candidate
+            } else {
+                &self.ledger
+            };
             match query {
                 MessageRead::Point(id) => {
                     let Some(at) = self.identities.find(&mut db, &id)? else {
@@ -552,8 +579,7 @@ impl MessageReader {
                     if at.group != self.group {
                         return Err("native ID belongs to an unloaded group".into());
                     }
-                    let row = self
-                        .ledger
+                    let row = ledger
                         .point(&mut db, &at.group, at.ordinal)?
                         .ok_or("identity index refers to a missing message")?;
                     if row.id != id {
@@ -567,7 +593,7 @@ impl MessageReader {
                             "message existence query outside its authenticated scope".into()
                         );
                     }
-                    let witness = self.ledger.witness(&mut db, &query, &excluded)?;
+                    let witness = ledger.witness(&mut db, &query, &excluded)?;
                     verify_selected(&self.identities, &mut db, &self.group, &witness)?;
                     Ok(witness)
                 }
@@ -575,7 +601,7 @@ impl MessageReader {
                     if query.group != self.group {
                         return Err("message query outside its authenticated scope".into());
                     }
-                    let selected = self.ledger.complete_selection(&mut db, &query)?;
+                    let selected = ledger.complete_selection(&mut db, &query)?;
                     verify_selected(&self.identities, &mut db, &self.group, &selected)?;
                     Ok(selected)
                 }
@@ -772,11 +798,9 @@ pub(super) async fn run(
                     assert_eq!(storage.get_message(&id)?, prior);
                     assert!(storage.message_mutations()?.1.is_empty());
                     let caught = storage.with_read_snapshot(|readonly| -> StorageResult<()> {
-                        assert!(
-                            readonly
-                                .update_message_state(&id, MessageState::Failed)
-                                .is_err()
-                        );
+                        assert!(readonly
+                            .update_message_state(&id, MessageState::Failed)
+                            .is_err());
                         Ok(())
                     });
                     assert!(caught.is_ok());
@@ -987,9 +1011,113 @@ pub(super) async fn run(
         }
         return Ok(json!({"revision":next,"ordinal":ordinal,"state":row.state,"trace":db.io}));
     }
+    if action == "supersession_status" {
+        return Ok(
+            json!({"revision":revision,"pending":control.ledger.cutover_pending(),
+            "audit":control.ledger.latest_audit(db, &group)?}),
+        );
+    }
+    if matches!(action, "supersession_materialize" | "supersession_abort") {
+        if !control.ledger.cutover_pending() {
+            return Ok(json!({"revision":revision,"pending":false,"rows":0,"nodes":0}));
+        }
+        let result = db.sql.transaction(|| {
+            db.check_message_revision(revision)?;
+            let progress = control.ledger.materialize_cutover(db, &group, next)?;
+            write_control(db, root, next, &control)?;
+            if action == "supersession_abort" {
+                return Err("injected supersession interruption".into());
+            }
+            db.activate(revision, root)?;
+            Ok(progress)
+        });
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error == "injected supersession interruption")
+        {
+            return Ok(json!({"revision":revision,"rolledBack":true}));
+        }
+        let (rows, nodes) = result?;
+        return Ok(
+            json!({"revision":next,"pending":control.ledger.cutover_pending(),"rows":rows,
+            "nodes":nodes,"trace":db.io}),
+        );
+    }
+    if matches!(
+        action,
+        "supersession_reinsert" | "supersession_upsert" | "supersession_witness"
+    ) {
+        let (session, _, _) = db.hydrate(root, false)?;
+        let scope = MessageScope::bind(db, root, revision, &control, &session)?;
+        if action == "supersession_witness" {
+            let epoch = EpochId(
+                input
+                    .and_then(|text| text.parse().ok())
+                    .ok_or("missing range epoch")?,
+            );
+            let (witness, rows) = scope
+                .run(&session, async {
+                    let states = [MessageState::EpochInvalidated];
+                    let witness = session
+                        .storage()
+                        .has_messages_in_states(&group, &states, epoch)?;
+                    let rows = session
+                        .storage()
+                        .list_messages_in_states_at_epoch(&group, &states, epoch)?;
+                    Ok::<_, StorageError>((witness, rows))
+                })
+                .await?;
+            scope.collect(db)?;
+            let range = rows
+                .into_iter()
+                .map(|row| hex::encode(row.id.as_slice()))
+                .collect::<Vec<_>>();
+            return Ok(json!({"revision":revision,"witness":witness,"range":range,"trace":db.io}));
+        }
+        let id = MessageId::new(
+            hex::decode(input.ok_or("missing supersession fixture ID")?).map_err(display)?,
+        );
+        scope
+            .run(&session, async {
+                let mut row = session.storage().get_message(&id)?;
+                if row.state != MessageState::EpochInvalidated {
+                    return Err(StorageError::Backend(
+                        "expected the effective invalidated preimage".into(),
+                    ));
+                }
+                if action == "supersession_reinsert" {
+                    session.storage().delete_message(&id)?;
+                    if !matches!(
+                        session.storage().get_message(&id),
+                        Err(StorageError::NotFound)
+                    ) {
+                        return Err(StorageError::Backend(
+                            "supersession deletion was not visible".into(),
+                        ));
+                    }
+                }
+                row.state = MessageState::Sent;
+                session.storage().put_message(&row)
+            })
+            .await?;
+        scope.collect(db)?;
+        let ordinal = db.sql.transaction(|| {
+            commit_messages(db, next, &group, &mut control, &session)?;
+            write_control(db, root, next, &control)?;
+            db.activate(revision, root)?;
+            Ok(control
+                .account
+                .identities
+                .find(db, &id)?
+                .ok_or("missing updated identity")?
+                .ordinal)
+        })?;
+        return Ok(json!({"revision":next,"ordinal":ordinal}));
+    }
     if matches!(action, "replace" | "replace_abort") {
-        if control.repair.is_some() {
-            return Err("finish the already committed replacement repair first".into());
+        if control.repair.is_some() || control.ledger.cutover_pending() {
+            return Err("finish the already committed replacement repair and cutover first".into());
         }
 
         let welcome: TransportMessage =
@@ -1028,6 +1156,17 @@ pub(super) async fn run(
         if installed.removed || installed.unrecoverable || installed.epoch != installed_epoch {
             return Err("replacement did not install a healthy local copy".into());
         }
+        let staged = session
+            .storage()
+            .probe_supersession_draft()
+            .map_err(display)?
+            .ok_or("native replacement did not stage supersession at its canonical boundary")?;
+        if staged.welcome != welcome_id
+            || staged.discard_fork
+            || staged.before_epoch != installed_epoch.0
+        {
+            return Err("trusted removal cutover disagrees with the committed installation".into());
+        }
         let ceiling = control.ledger.last();
         control.pass = Some(Pass {
             after: 0,
@@ -1065,7 +1204,7 @@ pub(super) async fn run(
             hook();
         }
         return Ok(
-            json!({"revision":next,"epoch":installed_epoch.0,"repairPending":true,"floor":floor.0}),
+            json!({"revision":next,"epoch":installed_epoch.0,"repairPending":true,"supersessionPending":control.ledger.cutover_pending(),"floor":floor.0}),
         );
     }
     if matches!(action, "repair" | "repair_abort") {
