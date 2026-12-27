@@ -165,11 +165,15 @@ impl Store<'_> {
     }
 
     fn raw(&mut self, name: &str) -> Fallible<Option<(i64, Vec<u8>)>> {
+        self.raw_bounded(name, LIMIT + 30)
+    }
+
+    fn raw_bounded(&mut self, name: &str, max_sealed: usize) -> Fallible<Option<(i64, Vec<u8>)>> {
         let found = self
             .sql
             .exec(
                 "SELECT revision, CASE WHEN length(sealed) <= ? THEN sealed END FROM probe_record WHERE name = ?",
-                vec![((LIMIT + 30) as i64).into(), name.into()],
+                vec![i64::try_from(max_sealed).map_err(display)?.into(), name.into()],
             )
             .map_err(display)?
             .raw()

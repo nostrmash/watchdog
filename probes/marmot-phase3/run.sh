@@ -25,13 +25,13 @@ python3 "$fixtures/install.py"
 workspace=crates/watchdog-marmot-worker
 mode=${1:-workerd}
 case "$mode" in
-  native-query-experiment|native-upstream|native-upstream-patched)
+  native-query-experiment|native-upstream|native-upstream-patched|workerd-buffered)
   mdk_pin=ca52a04718628f08ed76b777df9c444594074182
   mdk_source=${WATCHDOG_PHASE3_MDK_SOURCE:?Point to a local checkout of the exact pinned MDK revision}
   test "$(git -C "$mdk_source" rev-parse HEAD)" = "$mdk_pin"
   mkdir ../.phase3-mdk
   git -C "$mdk_source" archive "$mdk_pin" | tar -xf - -C ../.phase3-mdk
-  if [ "$mode" != native-query-experiment ]; then
+  if [ "$mode" = native-upstream ] || [ "$mode" = native-upstream-patched ]; then
     python3 "$fixtures/install-upstream-tests.py" "$workspace" ../.phase3-mdk
     cp "$workspace/Cargo.lock" "$workspace/Cargo.lock.release"
     cargo update --offline --manifest-path "$workspace/Cargo.toml" -p marmot-worker-interop
@@ -39,6 +39,9 @@ case "$mode" in
   fi
   if [ "$mode" != native-upstream ]; then
     git -C ../.phase3-mdk apply "$fixtures/cold-hydration.patch" "$fixtures/semantic-queries.patch"
+    if [ "${WATCHDOG_PHASE3_BUFFERED:-0}" = 1 ] || [ "$mode" = workerd-buffered ]; then
+      git -C ../.phase3-mdk apply "$fixtures/buffered-replay.patch"
+    fi
     cp "$workspace/Cargo.lock" "$workspace/Cargo.lock.baseline"
     cat >> "$workspace/Cargo.toml" <<'PATCH'
 
@@ -58,6 +61,23 @@ PATCH
   if [ "$mode" = native-query-experiment ]; then mode=native; fi
   ;;
 esac
+if [ "$mode" = workerd-buffered ]; then
+  openmls_pin=6100df3fb1d8c3eeab53e349fcbd621f98c44fe2
+  openmls_source=${WATCHDOG_PHASE3_OPENMLS_SOURCE:?Point to a local checkout of the exact pinned OpenMLS revision}
+  test "$(git -C "$openmls_source" rev-parse HEAD)" = "$openmls_pin"
+  mkdir ../.phase3-openmls
+  git -C "$openmls_source" archive "$openmls_pin" Cargo.toml memory_storage | tar -xf - -C ../.phase3-openmls
+  git -C ../.phase3-openmls apply "$fixtures/openmls-epoch-tuples.patch"
+  python3 "$fixtures/install-openmls-memory.py" ../.phase3-openmls/memory_storage/Cargo.toml "$openmls_pin"
+  cp "$workspace/Cargo.lock" "$workspace/Cargo.lock.before-memory"
+  cat >> "$workspace/Cargo.toml" <<'PATCH'
+
+[patch."https://github.com/openmls/openmls.git"]
+openmls_memory_storage = { path = "../../../.phase3-openmls/memory_storage" }
+PATCH
+  cargo update --offline --manifest-path "$workspace/Cargo.toml" -p openmls_memory_storage
+  python3 "$fixtures/verify-experiment-lock.py" "$workspace/Cargo.lock.before-memory" "$workspace/Cargo.lock" --openmls-memory
+fi
 case "$mode" in
   native-upstream|native-upstream-patched)
     test_features=test-policy-overrides
@@ -91,6 +111,10 @@ case "$mode" in
     native_test deferred_peel_lifecycle terminal_group_releases_its_account_byte_budget_across_restart
     native_test deferred_peel_lifecycle quarantined_group_does_not_charge_the_account_byte_budget
     native_test deferred_peel_lifecycle deferred_peel_restart_resumes_first_uncompleted_row_not_numeric_offset
+    if [ "${WATCHDOG_PHASE3_BUFFERED:-0}" = 1 ]; then
+      native_test publish_lifecycle phase3_canonical_buffered_replay_pages_resume_after_native_reopen
+      native_test publish_lifecycle phase3_paged_removal_preserves_the_applied_row_and_retained_suffix
+    fi
     if [ "$selected_ran" = false ]; then printf 'Unknown native test %s\n' "$selected_test" >&2; exit 2; fi
     exit
     ;;
@@ -101,8 +125,13 @@ case "$mode" in
       -- --exact --nocapture --test-threads=1
     exit
     ;;
-  workerd) ;;
-  *) printf 'usage: %s [native|native-query-experiment|native-upstream|native-upstream-patched|workerd]\n' "$0" >&2; exit 2 ;;
+  workerd) qualified_test=granular_records_in_workerd_survive_restart_and_reject_corruption ;;
+  workerd-buffered)
+    python3 "$fixtures/install-buffered.py"
+    qualified_test="canonical_mdk_buffered_replay_restarts_through_authenticated_pages typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer"
+    ;;
+
+  *) printf 'usage: %s [native|native-query-experiment|native-upstream|native-upstream-patched|workerd|workerd-buffered]\n' "$0" >&2; exit 2 ;;
 esac
 if [ -n "${WATCHDOG_PHASE3_NODE_MODULES:-}" ]; then
   ln -s "$WATCHDOG_PHASE3_NODE_MODULES" "$workspace/worker/node_modules"
@@ -111,12 +140,14 @@ else
 fi
 node -e 'const p=require("./crates/watchdog-marmot-worker/worker/package-lock.json"); for (const n of ["wrangler", "workerd"]) console.log(`${n}=${p.packages[`node_modules/${n}`].version}`)'
 sh "$workspace/worker/build-release.sh"
-if ! cargo test --manifest-path "$workspace/Cargo.toml" --locked --release \
-  -p marmot-worker-interop --test workerd_conversation \
-  granular_records_in_workerd_survive_restart_and_reject_corruption \
-  -- --ignored --exact --nocapture --test-threads=1 > "$scratch/workerd.log" 2>&1; then
+for test_name in $qualified_test; do
+  if ! cargo test --manifest-path "$workspace/Cargo.toml" --locked --release \
+    -p marmot-worker-interop --test workerd_conversation \
+    "$test_name" \
+    -- --ignored --exact --nocapture --test-threads=1 > "$scratch/workerd.log" 2>&1; then
+    cat "$scratch/workerd.log"
+    exit 1
+  fi
   cat "$scratch/workerd.log"
-  exit 1
-fi
-cat "$scratch/workerd.log"
-grep -q '^test result: ok\. 1 passed;' "$scratch/workerd.log"
+  grep -q '^test result: ok\. 1 passed;' "$scratch/workerd.log"
+done

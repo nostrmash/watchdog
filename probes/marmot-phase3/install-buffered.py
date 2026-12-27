@@ -1,0 +1,211 @@
+"""Add the experimental provider and true buffered-replay route to scratch."""
+from pathlib import Path
+import shutil
+
+fixtures = Path(__file__).resolve().parent
+workspace = Path("crates/watchdog-marmot-worker")
+assert not Path(".git").exists()
+
+
+def replace(file, old, new):
+    source = file.read_text()
+    if source.count(old) != 1:
+        raise ValueError(f"Unexpected pinned baseline in {file}")
+    file.write_text(source.replace(old, new))
+
+
+directory = workspace / "worker/src/durable/vertical"
+shutil.copyfile(fixtures / "dynamic-replay.rs", directory / "dynamic.rs")
+shutil.copyfile(fixtures / "typed-images.rs", directory / "typed_images.rs")
+shutil.copyfile(fixtures / "message-ledger.rs", directory / "message_ledger.rs")
+vertical = directory.with_suffix(".rs")
+replace(vertical, "mod replay;", "mod replay;\nmod dynamic;\nmod message_ledger;\nmod typed_images;")
+replace(vertical, "fn display(error:", """fn mls_row_name(db: &Store<'_>, key: &str, ordinal: u64) -> Fallible<String> {
+    let owner = marmot_worker_runtime::probe_openmls_owner(key)?;
+    let scope = db.cipher()?.operation_key(&owner).map_err(display)?;
+    Ok(format!("mls-item/{scope}/{ordinal}"))
+}
+
+fn display(error:""")
+replace(vertical, 'let path = format!("mls-item/{}/{}", root.group, slot.ordinal);',
+        'let path = mls_row_name(self, key, slot.ordinal)?;')
+replace(vertical, '&format!("mls-item/{}/{}", root.group, slot.ordinal),',
+        '&mls_row_name(self, &pair.key_hex, slot.ordinal)?,')
+replace(vertical, '&format!("mls-item/{}/{}", root.group, ordinal),',
+        '&mls_row_name(self, &pair.key_hex, ordinal)?,')
+replace(vertical, '''for slot in prior.values() {
+            let name = format!("mls-item/{}/{}", root.group, slot.ordinal);''',
+        '''for (key, slot) in &prior {
+            let name = mls_row_name(self, key, slot.ordinal)?;''')
+replace(vertical, '    if action == "ack" || action == "receipt" {',
+        '''    if let Some(typed_action) = action.strip_prefix("typed_") {
+        return typed_images::run(&mut db, &mut root, revision, typed_action);
+    }
+    if let Some(dynamic_action) = action.strip_prefix("dynamic_") {
+        if matches!(dynamic_action, "confirm" | "confirm_abort") {
+            return update(&mut db, &mut root, revision, action).await;
+        }
+        return dynamic::run(&mut db, &mut root, revision, dynamic_action, seed).await;
+    }
+    if action == "ack" || action == "receipt" {''')
+replace(vertical, '    let stage = action == "update_stage";', '''    let stage = action == "update_stage";
+    let dynamic_confirm = matches!(action, "dynamic_confirm" | "dynamic_confirm_abort");
+    if dynamic_confirm {
+        session.storage().enable_probe_replay_wakes().map_err(display)?;
+    }''')
+replace(vertical, '''        if action == "update_abort" {
+            return Err("injected update abort".into());
+        }''', '''        if dynamic_confirm {
+            dynamic::stage_wake(db, root, rev + 1, &group, session.storage().probe_replay_wake().map_err(display)?)?;
+        }
+        if matches!(action, "update_abort" | "dynamic_confirm_abort") {
+            return Err("injected update abort".into());
+        }''')
+replace(vertical, '    if action == "update_abort"\n        && mutation',
+        '    if matches!(action, "update_abort" | "dynamic_confirm_abort")\n        && mutation')
+
+storage = workspace / "storage/src"
+shutil.copyfile(fixtures / "openmls-keys.rs", storage / "openmls_keys.rs")
+replace(storage / "lib.rs", "mod provider_trace;", "mod provider_trace;\nmod openmls_keys;\npub use openmls_keys::{identify as identify_probe_openmls_key, KeyOwner as ProbeOpenMlsOwner};")
+state = storage / "state.rs"
+content = state.read_text()
+start = content.index("pub(crate) fn group_mls_rows(")
+end = content.index("pub(crate) fn is_key_package_storage_key(", start)
+content = content[:start] + """pub(crate) fn group_mls_rows(
+    storage: &MemoryStorage,
+    group_id: &GroupId,
+) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    let guard = storage.values.read()
+        .map_err(|_| StorageError::Backend("openmls storage lock failed".into()))?;
+    let mut scoped = Vec::new();
+    for (key, value) in guard.iter() {
+        if super::openmls_keys::group_owns(key, group_id)? {
+            scoped.push((key.clone(), value.clone()));
+        }
+    }
+    Ok(scoped)
+}
+
+pub(crate) fn replace_group_mls(
+    storage: &MemoryStorage,
+    group_id: &GroupId,
+    rows: &[(Vec<u8>, Vec<u8>)],
+) -> StorageResult<()> {
+    for (key, _) in rows {
+        if !super::openmls_keys::group_owns(key, group_id)? {
+            return Err(StorageError::Serialization("OpenMLS image row outside typed ownership".into()));
+        }
+    }
+    let mut guard = storage.values.write()
+        .map_err(|_| StorageError::Backend("openmls storage lock failed".into()))?;
+    let mut removed = Vec::new();
+    for key in guard.keys() {
+        if super::openmls_keys::group_owns(key, group_id)? {
+            removed.push(key.clone());
+        }
+    }
+    for key in removed {
+        guard.remove(&key);
+    }
+    for (key, value) in rows {
+        guard.insert(key.clone(), value.clone());
+    }
+    Ok(())
+}
+
+fn remove_group_mls(storage: &MemoryStorage, group_id: &GroupId) -> StorageResult<()> {
+    replace_group_mls(storage, group_id, &[])
+}
+
+""" + content[end:]
+state.write_text(content)
+replace(state, "    guard.clear();\n    guard.extend(rows);", """    for (key, _) in &rows {
+        super::openmls_keys::identify(key)?;
+    }
+    guard.clear();
+    guard.extend(rows);""")
+shutil.copyfile(fixtures / "buffered-provider.rs", storage / "buffered_provider.rs")
+replace(storage / "lib.rs", "mod provider_trace;", "mod provider_trace;\nmod buffered_provider;")
+replace(storage / "lib.rs", "    probe_trace: provider_trace::ProviderTrace,",
+        "    probe_trace: provider_trace::ProviderTrace,\n    probe_buffered_page: Mutex<Option<buffered_provider::BoundPage>>,")
+replace(storage / "lib.rs", "                probe_trace: provider_trace::ProviderTrace::default(),",
+        "                probe_trace: provider_trace::ProviderTrace::default(),\n                probe_buffered_page: Mutex::new(None),")
+replace(storage / "lib.rs", "impl MessageStorage for MemoryMdkStorage {", """
+impl MessageStorage for MemoryMdkStorage {
+    fn buffered_replay_page(
+        &self, group: &GroupId, window: cgka_traits::storage::BufferedReplayWindow,
+    ) -> StorageResult<cgka_traits::storage::BufferedReplayPage> {
+        self.take_probe_replay_page(group, buffered_provider::BoundedSelector::Replay(window))
+    }
+
+    fn refused_raw_repair_page(
+        &self, group: &GroupId, window: cgka_traits::storage::RefusedRepairWindow,
+    ) -> StorageResult<cgka_traits::storage::BufferedReplayPage> {
+        self.take_probe_replay_page(group, buffered_provider::BoundedSelector::Refused(window))
+    }
+
+    fn stage_buffered_replay_wake(&self, group: &GroupId) -> StorageResult<bool> {
+        self.queue_probe_replay_wake(group)
+    }
+""")
+replace(storage / "state.rs", "pub(crate) struct State {", """
+pub(crate) struct State {
+    pub(crate) probe_replay_enabled: bool,
+    pub(crate) probe_replay_wake: Option<GroupId>,
+""")
+replace(storage / "state.rs", "    pub(crate) fn new() -> Self {\n        Self {", """
+    pub(crate) fn new() -> Self {
+        Self {
+            probe_replay_enabled: false,
+            probe_replay_wake: None,
+""")
+replace(storage / "provider_trace.rs", "    pub(super) fn require_covered", """
+    pub(super) fn refuse(&self) -> StorageResult<()> {
+        let mut calls = self.calls.lock().map_err(|_| StorageError::Backend("probe trace poisoned".into()))?;
+        *calls.entry("unloaded").or_default() += 1;
+        Ok(())
+    }
+
+    pub(super) fn require_covered""")
+runtime = workspace / "runtime/src/lib.rs"
+with runtime.open("a") as source:
+    source.write('''
+
+pub fn probe_openmls_owner(key_hex: &str) -> Result<String, String> {
+    let key = hex::decode(key_hex).map_err(|error| error.to_string())?;
+    let identity = mdk_do_storage::identify_probe_openmls_key(&key).map_err(|error| error.to_string())?;
+    Ok(match identity.owner {
+        mdk_do_storage::ProbeOpenMlsOwner::Account => "mdk-openmls-account".into(),
+        mdk_do_storage::ProbeOpenMlsOwner::Group(group) => format!("mdk-openmls-group\\0{}", hex::encode(group)),
+    })
+}
+
+impl Session {
+    pub fn probe_advance_refused_repair(
+        &self,
+        group: &GroupId,
+        window: cgka_traits::storage::RefusedRepairWindow,
+    ) -> Result<cgka_traits::storage::RefusedRepairProgress, SessionError> {
+        self.engine()?.advance_refused_repair_page(group, window).map_err(map_engine)
+    }
+
+    pub async fn probe_advance_buffered_replay(
+        &self,
+        group: &GroupId,
+        window: cgka_traits::storage::BufferedReplayWindow,
+    ) -> Result<(cgka_traits::storage::BufferedReplayProgress, Vec<String>), SessionError> {
+        let mut engine = self.engine()?;
+        let prior = engine.drain_events();
+        let progress = engine.advance_buffered_replay_page(group, window).await.map_err(map_engine)?;
+        let events = engine.drain_events();
+        drop(engine);
+        let mut chats = self.record_group_events(prior)?;
+        chats.extend(self.record_group_events(events)?);
+        self.note_epochs()?;
+        self.storage.bump_revision().map_err(map_storage)?;
+        Ok((progress, chats))
+    }
+}
+''')
+with (workspace / "interop/tests/workerd_conversation.rs").open("a") as source:
+    source.write((fixtures / "buffered-workerd-test.rs").read_text())

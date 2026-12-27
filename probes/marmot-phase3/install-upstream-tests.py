@@ -1,5 +1,6 @@
 """Run exact MDK native regression sources with the Watchdog lock in scratch."""
 
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -52,3 +53,20 @@ debug-assertions = true
 [profile.release.package.marmot-worker-interop]
 debug-assertions = true
 """)
+
+
+if os.environ.get("WATCHDOG_PHASE3_BUFFERED") == "1":
+    publish = suite / "publish_lifecycle.rs"
+    content = publish.read_text()
+    marker = "impl MessageStorage for FaultStorage {"
+    assert content.count(marker) == 1
+    content = content.replace(marker, marker + """
+    fn buffered_replay_page(
+        &self,
+        group: &GroupId,
+        window: cgka_traits::storage::BufferedReplayWindow,
+    ) -> StorageResult<cgka_traits::storage::BufferedReplayPage> {
+        self.inner.buffered_replay_page(group, window)
+    }
+""")
+    publish.write_text(content + (Path(__file__).parent / "native-replay-test.rs").read_text())
