@@ -1025,6 +1025,92 @@ pub(super) async fn run(
             .collect::<Fallible<std::collections::BTreeMap<_, _>>>()?;
         return Ok(json!({"revision":revision,"plainBytes":plain,"byField":sizes,"trace":db.io}));
     }
+    if action == "supersession_scale_seed" {
+        let (start, count): (u32, u32) =
+            serde_json::from_str(input.ok_or("missing isolated scale limits")?).map_err(display)?;
+        if count == 0 || count > 64 || start.checked_add(count).map_or(true, |end| end > 3970) {
+            return Err("invalid synthetic cutover scale batch".into());
+        }
+        let source = control
+            .ledger
+            .witness(
+                db,
+                &MessageQuery {
+                    group: group.clone(),
+                    states: vec![MessageState::Sent],
+                    after_epoch: EpochId(0),
+                    through_epoch: None,
+                    content: Some(OpenMlsContentFilter::Commits),
+                },
+                &Default::default(),
+            )?
+            .pop()
+            .ok_or("isolated scale fixture lacks a retained native commit")?
+            .1;
+        db.sql.transaction(|| {
+            for number in start..start + count {
+                let mut row = source.clone();
+                let mut synthetic = [100u8; 32];
+                synthetic[..4].copy_from_slice(&number.to_be_bytes());
+                row.id = MessageId::new(synthetic);
+                row.epoch = EpochId(50 + u64::from(number));
+                row.state = if number % 2 == 0 {
+                    MessageState::Created
+                } else {
+                    MessageState::Retryable
+                };
+                control.account.last += 1;
+                let ordinal = control.account.last;
+                control
+                    .ledger
+                    .edit(db, next, &group, ordinal, None, Some(&row))?;
+                control.ledger.advance_to(ordinal)?;
+                control.account.identities.edit(
+                    db,
+                    next,
+                    &row.id,
+                    None,
+                    Some(Location {
+                        group: group.clone(),
+                        ordinal,
+                    }),
+                )?;
+            }
+            write_control(db, root, next, &control)?;
+            db.activate(revision, root)
+        })?;
+        return Ok(json!({"revision":next,"seeded":count}));
+    }
+    if action == "supersession_scale_move_raw" {
+        let id = MessageId::new(
+            hex::decode(input.ok_or("missing exact refused input")?).map_err(display)?,
+        );
+        let (session, _, _) = db.hydrate(root, false)?;
+        let scope = MessageScope::bind(db, root, revision, &control, &session)?;
+        scope
+            .run(&session, async {
+                let row = session.storage().get_message(&id)?;
+                if row.state != MessageState::Failed
+                    || !StoredMessagePayload::decode(&row.payload).is_ok_and(|payload| {
+                        payload.as_raw_transport().is_some_and(|wire| wire.id == id)
+                    })
+                {
+                    return Err(StorageError::Backend(
+                        "fixture requires a refused native wrapper".into(),
+                    ));
+                }
+                session.storage().delete_message(&id)?;
+                session.storage().put_message(&row)
+            })
+            .await?;
+        scope.collect(db)?;
+        db.sql.transaction(|| {
+            commit_messages(db, next, &group, &mut control, &session)?;
+            write_control(db, root, next, &control)?;
+            db.activate(revision, root)
+        })?;
+        return Ok(json!({"revision":next}));
+    }
     if action == "supersession_replay_tail" {
         let page = control.ledger.page(
             db,

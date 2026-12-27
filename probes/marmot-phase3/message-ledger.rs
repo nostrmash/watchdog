@@ -205,6 +205,17 @@ impl Summary {
         })
     }
 
+    fn all_replay_rows_are_old_commits(&self, before_epoch: u64) -> bool {
+        self.convergence_epochs
+            .is_some_and(|(_, high)| high < before_epoch)
+            && BUFFERED_REPLAY_STATES.into_iter().all(|state| {
+                let content = self.state_content[state as usize];
+                content == 0
+                    || (SUPERSEDED_STATES.contains(&state)
+                        && content == 1 << (MessageContent::Commit as u8))
+            })
+    }
+
     fn definite_superseded_leaf(&self, before_epoch: u64) -> bool {
         self.convergence_epochs
             .is_some_and(|(lo, hi)| lo == hi && hi < before_epoch)
@@ -1043,7 +1054,17 @@ impl<'a> Query<'a> {
         } else if let Some(floor) = self.bounds.refused_floor {
             link.refused_epoch.is_some_and(|epoch| epoch >= floor)
         } else {
+            // A monotone branch revision commits every occupied descendant.
+            // The interval and summary together exclude post-cutover rows,
+            // deferred raw input and unclassified legacy payloads.
             link.replay
+                && !self.cutover.is_some_and(|cutover| {
+                    cutover.includes(base.max(self.bounds.first), link.point.revision)
+                        && through <= cutover.through
+                        && link
+                            .summary
+                            .all_replay_rows_are_old_commits(cutover.intent.before_epoch)
+                })
         };
         if !eligible {
             self.examined_through = through;

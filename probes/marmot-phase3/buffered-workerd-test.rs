@@ -364,14 +364,21 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
     let mut synthetic_ids = Vec::new();
     // These are synthetic legacy ledger identities with authentic prior-epoch
     // MLS commit bytes. They drive selector pressure beyond the old cap.
-    for number in 0..65u8 {
+    let dense = std::env::var("WATCHDOG_PHASE3_SUPERSESSION_SCALE_ROWS")
+        .ok()
+        .and_then(|text| text.parse::<u32>().ok())
+        .filter(|rows| (65..=3_970).contains(rows))
+        .unwrap_or(65);
+    for number in 0..65u32 {
         let mut row = obsolete.clone();
         row.state = if number % 2 == 0 {
             MessageState::Created
         } else {
             MessageState::Retryable
         };
-        row.id = MessageId::new([number + 100; 32]);
+        let mut synthetic = [100u8; 32];
+        synthetic[..4].copy_from_slice(&number.to_be_bytes());
+        row.id = MessageId::new(synthetic);
         row.epoch = EpochId(50 + u64::from(number));
         synthetic_ids.push(hex::encode(row.id.as_slice()));
         member.storage().put_message(&row).unwrap();
@@ -436,14 +443,30 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
     }));
     assert_eq!(initial["revision"], 1, "{initial}");
     assert_eq!(initial["removed"], true);
+    let mut revision = 1;
+    if dense > 65 {
+        for start in (65..dense).step_by(64) {
+            let count = (dense - start).min(64);
+            let seeded = post(
+                json!({"op":"probe_dynamic_supersession_scale_seed","text":json!([start,count]).to_string()}),
+            );
+            assert_eq!(seeded["seeded"], count, "{seeded}");
+            revision += 1;
+        }
+        for (_, id) in &received[64..=65] {
+            let moved = post(json!({"op":"probe_dynamic_supersession_scale_move_raw","text":id}));
+            revision += 1;
+            assert_eq!(moved["revision"], revision, "{moved}");
+        }
+    }
     let interrupted = post(json!({"op":"probe_dynamic_replace_abort","text":payload}));
     assert_eq!(interrupted["rolledBack"], true, "{interrupted}");
-    assert_eq!(interrupted["revision"], 1);
+    assert_eq!(interrupted["revision"], revision);
     let point = |id: &str| post(json!({"op":"probe_dynamic_point", "text":id}));
     assert_eq!(point(&obsolete)["state"], "Sent");
     let installed = post(json!({"op":"probe_dynamic_replace","text":payload}));
     assert_eq!(installed["repairPending"], true, "{installed}");
-    assert_eq!(installed["revision"], 2);
+    assert_eq!(installed["revision"], revision + 1);
     assert!(installed["epoch"].as_u64().unwrap() > removed.epoch.0);
     assert_eq!(installed["floor"], removed.epoch.0);
     assert_eq!(point(&obsolete)["state"], "EpochInvalidated");
@@ -454,20 +477,20 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
     );
     let aborted = post(json!({"op":"probe_dynamic_repair_abort"}));
     assert_eq!(aborted["rolledBack"], true, "{aborted}");
-    assert_eq!(aborted["revision"], 2);
+    assert_eq!(aborted["revision"], revision + 1);
     assert_eq!(installed["supersessionPending"], true);
     let witness = post(json!({"op":"probe_dynamic_supersession_witness","text":"50"}));
     assert_eq!(witness["witness"], true, "{witness}");
     assert_eq!(witness["range"], json!([synthetic_ids[0]]));
     let interrupted_sweep = post(json!({"op":"probe_dynamic_supersession_abort"}));
     assert_eq!(interrupted_sweep["rolledBack"], true, "{interrupted_sweep}");
-    assert_eq!(interrupted_sweep["revision"], 2);
+    assert_eq!(interrupted_sweep["revision"], revision + 1);
     assert!(post(json!({"op":"probe_dynamic_supersession_status"}))["audit"].is_null());
     let upsert = post(json!({"op":"probe_dynamic_supersession_upsert","text":synthetic_ids[0]}));
-    assert_eq!(upsert["revision"], 3, "{upsert}");
+    assert_eq!(upsert["revision"], revision + 2, "{upsert}");
     let reinsert =
         post(json!({"op":"probe_dynamic_supersession_reinsert","text":synthetic_ids[1]}));
-    assert_eq!(reinsert["revision"], 4, "{reinsert}");
+    assert_eq!(reinsert["revision"], revision + 3, "{reinsert}");
     assert!(reinsert["ordinal"].as_u64().unwrap() > upsert["ordinal"].as_u64().unwrap());
     stop_child(&mut server);
     server = start_workerd(&worker_dir, &persist.0);
@@ -491,6 +514,21 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
         tail["trace"]["mdk-message"]["rowsRead"].as_u64().unwrap() <= 3,
         "{tail}"
     );
+    if dense > 65 {
+        let proof = tail["trace"]["mdk-selector"]["rowsRead"].as_u64().unwrap();
+        assert!(proof <= 32, "{tail}");
+        let page = post(json!({"op":"probe_dynamic_supersession_materialize"}));
+        assert_eq!(page["rows"], 4, "{page}");
+        assert_eq!(page["pending"], true);
+        println!(
+            "phase3_dense_supersession {}",
+            json!({"oldRows":dense + 1,"activeTail":2,
+            "selectorRows":proof,"payloadRows":tail["trace"]["mdk-message"]["rowsRead"],"firstMaterialization":4})
+        );
+        drop(guard);
+        let _ = server.wait();
+        return;
+    }
     let mut physical_pages = 0;
     let mut materialized = 0;
     let mut maximum_proof = 0;
