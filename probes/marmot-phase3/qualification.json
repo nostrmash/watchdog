@@ -2460,5 +2460,416 @@
       "Admitted oversized-row progress and production numerical envelopes",
       "Independent architecture approval, final adapter, compatibility, migration and hosted qualification"
     ]
+  },
+  "authoritativeMessageLedger": {
+    "sourceRevision": "2d7c95789bfc88712f3b9eeb972206d5ad6c1061",
+    "archivedProduct": "09cb6818f57367d7902c38e929687cafaeb6b5b0",
+    "upstreamPins": {
+      "mdk": "ca52a04718628f08ed76b777df9c444594074182",
+      "openMls": "6100df3fb1d8c3eeab53e349fcbd621f98c44fe2"
+    },
+    "environment": {
+      "host": "Darwin arm64",
+      "wasmBytes": 14586303,
+      "wasmSha256": "ea94a368b61f41d5cca4a3cedad72c4a888c2a61ff2da82060a4326d68de6f6d",
+      "terminalHistoryRows": 1024
+    },
+    "sourceSha256": {
+      ".github/workflows/ci.yml": "c343ffe7b46ecdb1256ab80b8dc5a3137c69f28925fa0744922fad8003379cb2",
+      "probes/marmot-phase3/buffered-provider.rs": "bedb5377c6c138267774890a3b001f0cc68eba1b5fe5aa95a02a12b12c03d2eb",
+      "probes/marmot-phase3/buffered-replay.patch": "330ce2d922e4a1a5ca050244dbddf7dcfc0f222aa5963a97a54f49568b7dfe06",
+      "probes/marmot-phase3/buffered-workerd-test.rs": "fa4fd1e5283959744de2dbdac2f4e7ebbd91a4c5e53be5e72c605b8365b869d6",
+      "probes/marmot-phase3/cold-hydration.patch": "8e3ffa33e68f38162162bb9b763683c43596dd376d8a1b106f221ffe16641259",
+      "probes/marmot-phase3/dynamic-replay.rs": "5dd7e994c67ace3da1bb8ba2ee749538759ed9c9bb7073dea77923635c5f4f90",
+      "probes/marmot-phase3/epoch-key-test.rs": "fedb180163038bae07010eeea5ba684fd305166ec77eb795db306293c324b54a",
+      "probes/marmot-phase3/install-buffered.py": "d0d463b32f792474eb93f1dfdd9efc373d94377f19328640cbf7a9769c59b071",
+      "probes/marmot-phase3/install-ledger.py": "2595241cb8205660a3a737f92b3e3f73b878354ad216fa477b9c80121f27afd5",
+      "probes/marmot-phase3/install-openmls-memory.py": "07b2cd5fddc63f4e471e12dc75c68a4eaa02da06e3608185212391ca3a3165aa",
+      "probes/marmot-phase3/install-upstream-tests.py": "2e0f2aef2e907a201d3f1447b4f6eb9af0d724b42ecdfb57a72ca2771f5afdd9",
+      "probes/marmot-phase3/install.py": "09819ee5beaac88a023bac699eb48c5b244c90e0573da49bbc6d35343726ed70",
+      "probes/marmot-phase3/message-identities.rs": "8c18658189c9246a71aa4a01b0f8c7c1a2cd748db9cc54b21f84e8a5937f8c52",
+      "probes/marmot-phase3/message-ledger.rs": "217f36279c60202ec2f7a7c6611ab0baedd7566bbdb086b86bcfac3330060215",
+      "probes/marmot-phase3/message-overlay.rs": "08d4b58f621d6e2bd5f88233e09e304f27dcef5b5f1e20382d26737d3fdbdf68",
+      "probes/marmot-phase3/native-replay-test.rs": "9a3a68927d3a4e5888f470aa118a2fc0ba6eef0cf47beb369df3285434367caa",
+      "probes/marmot-phase3/openmls-epoch-tuples.patch": "dc65efcf584dc4870ad4721c9b63e7930c4618c3c8da142c662d2909414d6fe3",
+      "probes/marmot-phase3/openmls-keys.rs": "309150e69e7d15be4f38518200253defa774d0f46f62d5777dced426c9de0c4a",
+      "probes/marmot-phase3/output-page-test.rs": "bb787d3e82d673d54d2a79aec73d1f157b22096af58f922ea637dc2dd9b0f9d3",
+      "probes/marmot-phase3/provider_trace.rs": "aa84dc9b18ec05576d6ad0a2644b816ea3a340c223f23653f7973d40d25b4b08",
+      "probes/marmot-phase3/replay-proof.rs": "3b5a2fbc50ab32aa98891797885136a69c5cb8e145b4fe15db686ebbb6fdc587",
+      "probes/marmot-phase3/run.sh": "1c4e631813201a9dd219e5214852bdbd7f4b4e6a0a4abd6acb5e766989318992",
+      "probes/marmot-phase3/semantic-queries.patch": "78ed6fef59650a2d8ef6686613755e35d1ce718466a7c26beaa01fed51feb911",
+      "probes/marmot-phase3/typed-images.rs": "106f37d5f58dbc1b24efd5b9eb9ad976a0b0bf46243a9a287747fd6edb592d1a",
+      "probes/marmot-phase3/verify-experiment-lock.py": "4db4b72ee402b6b8eb3f0fcd72455cad5bad8b4e151481170558b5bb5b7cbb4c",
+      "probes/marmot-phase3/vertical.rs": "97f1ce018100b8eb40c50d0abc4f59fa5679ad0dab3f77ee60bc163ca2b64a75",
+      "probes/marmot-phase3/workerd-test.rs": "ca02ac1eebbc177f052fb8aa8bfc5be6033b2bf362beaac9c27a334c7befeaf4"
+    },
+    "workerdTests": [
+      "canonical_mdk_buffered_replay_restarts_through_authenticated_pages",
+      "typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer",
+      "replacement_welcome_commits_a_bounded_refused_repair_wake",
+      "authoritative_replay_completes_previously_admitted_large_record"
+    ],
+    "nativeTest": "superseded_invite_retains_recovery_material_after_reporting",
+    "nativeTestResult": "passed on the pinned native SQLCipher provider",
+    "firstReplayPage": {
+      "messageMutations": 4,
+      "totals": {
+        "rowsRead": 45,
+        "rowsWritten": 17,
+        "sealedBytesRead": 283142,
+        "sealedBytesWritten": 171035
+      },
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 1581,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1467,
+          "sealedBytesWritten": 1611
+        },
+        "mdk-message": {
+          "plainBytesWritten": 11024,
+          "rowsDeleted": 0,
+          "rowsRead": 7,
+          "rowsWritten": 4,
+          "sealedBytesRead": 30223,
+          "sealedBytesWritten": 11144
+        },
+        "mdk-message-id": {
+          "plainBytesWritten": 6420,
+          "rowsDeleted": 0,
+          "rowsRead": 9,
+          "rowsWritten": 2,
+          "sealedBytesRead": 25724,
+          "sealedBytesWritten": 6480
+        },
+        "mdk-replay": {
+          "plainBytesWritten": 788,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 2,
+          "sealedBytesRead": 738,
+          "sealedBytesWritten": 848
+        },
+        "mdk-selector": {
+          "plainBytesWritten": 16919,
+          "rowsDeleted": 0,
+          "rowsRead": 8,
+          "rowsWritten": 4,
+          "sealedBytesRead": 30833,
+          "sealedBytesWritten": 17039
+        },
+        "mls-item": {
+          "plainBytesWritten": 14467,
+          "rowsDeleted": 0,
+          "rowsRead": 13,
+          "rowsWritten": 1,
+          "sealedBytesRead": 32525,
+          "sealedBytesWritten": 14497
+        },
+        "prepared": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 2,
+          "rowsWritten": 0,
+          "sealedBytesRead": 42740,
+          "sealedBytesWritten": 0
+        },
+        "protocol-account": {
+          "plainBytesWritten": 1388,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1418,
+          "sealedBytesWritten": 1418
+        },
+        "protocol-group": {
+          "plainBytesWritten": 113022,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 112465,
+          "sealedBytesWritten": 113052
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 4916,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 4947,
+          "sealedBytesWritten": 4946
+        },
+        "receipt": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 62,
+          "sealedBytesWritten": 0
+        }
+      }
+    },
+    "coldSend": {
+      "coldBefore": {
+        "databaseBytes": 405504,
+        "maxSelectorNodeJsonBytes": 12903,
+        "totals": {
+          "rowsRead": 37,
+          "rowsWritten": 27,
+          "sealedBytesRead": 254034,
+          "sealedBytesWritten": 163472
+        },
+        "byFamily": {
+          "authority": {
+            "plainBytesWritten": 1731,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 1462,
+            "sealedBytesWritten": 1761
+          },
+          "mdk-message": {
+            "plainBytesWritten": 7476,
+            "rowsDeleted": 0,
+            "rowsRead": 2,
+            "rowsWritten": 2,
+            "sealedBytesRead": 16034,
+            "sealedBytesWritten": 7536
+          },
+          "mdk-message-id": {
+            "plainBytesWritten": 8491,
+            "rowsDeleted": 0,
+            "rowsRead": 6,
+            "rowsWritten": 13,
+            "sealedBytesRead": 24047,
+            "sealedBytesWritten": 8881
+          },
+          "mdk-replay": {
+            "plainBytesWritten": 636,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 669,
+            "sealedBytesWritten": 666
+          },
+          "mdk-selector": {
+            "plainBytesWritten": 3982,
+            "rowsDeleted": 0,
+            "rowsRead": 8,
+            "rowsWritten": 4,
+            "sealedBytesRead": 15048,
+            "sealedBytesWritten": 4102
+          },
+          "mls-item": {
+            "plainBytesWritten": 14935,
+            "rowsDeleted": 0,
+            "rowsRead": 13,
+            "rowsWritten": 1,
+            "sealedBytesRead": 33435,
+            "sealedBytesWritten": 14965
+          },
+          "prepared": {
+            "plainBytesWritten": 4557,
+            "rowsDeleted": 0,
+            "rowsRead": 2,
+            "rowsWritten": 1,
+            "sealedBytesRead": 42740,
+            "sealedBytesWritten": 4587
+          },
+          "protocol-account": {
+            "plainBytesWritten": 1757,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 1418,
+            "sealedBytesWritten": 1787
+          },
+          "protocol-group": {
+            "plainBytesWritten": 114145,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 114175,
+            "sealedBytesWritten": 114175
+          },
+          "protocol-mls": {
+            "plainBytesWritten": 4914,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 4944,
+            "sealedBytesWritten": 4944
+          },
+          "receipt": {
+            "plainBytesWritten": 38,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 62,
+            "sealedBytesWritten": 68
+          }
+        }
+      },
+      "coldAfter": {
+        "databaseBytes": 3932160,
+        "maxSelectorNodeJsonBytes": 12903,
+        "totals": {
+          "rowsRead": 54,
+          "rowsWritten": 22,
+          "sealedBytesRead": 289642,
+          "sealedBytesWritten": 172371
+        },
+        "byFamily": {
+          "authority": {
+            "plainBytesWritten": 2056,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 1763,
+            "sealedBytesWritten": 2086
+          },
+          "mdk-message": {
+            "plainBytesWritten": 7481,
+            "rowsDeleted": 0,
+            "rowsRead": 2,
+            "rowsWritten": 2,
+            "sealedBytesRead": 16034,
+            "sealedBytesWritten": 7541
+          },
+          "mdk-message-id": {
+            "plainBytesWritten": 11800,
+            "rowsDeleted": 0,
+            "rowsRead": 18,
+            "rowsWritten": 6,
+            "sealedBytesRead": 34776,
+            "sealedBytesWritten": 11980
+          },
+          "mdk-replay": {
+            "plainBytesWritten": 640,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 674,
+            "sealedBytesWritten": 670
+          },
+          "mdk-selector": {
+            "plainBytesWritten": 9032,
+            "rowsDeleted": 0,
+            "rowsRead": 12,
+            "rowsWritten": 6,
+            "sealedBytesRead": 33945,
+            "sealedBytesWritten": 9212
+          },
+          "mls-item": {
+            "plainBytesWritten": 14927,
+            "rowsDeleted": 0,
+            "rowsRead": 13,
+            "rowsWritten": 1,
+            "sealedBytesRead": 34155,
+            "sealedBytesWritten": 14957
+          },
+          "prepared": {
+            "plainBytesWritten": 4564,
+            "rowsDeleted": 0,
+            "rowsRead": 3,
+            "rowsWritten": 1,
+            "sealedBytesRead": 47327,
+            "sealedBytesWritten": 4594
+          },
+          "protocol-account": {
+            "plainBytesWritten": 2109,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 1787,
+            "sealedBytesWritten": 2139
+          },
+          "protocol-group": {
+            "plainBytesWritten": 114145,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 114175,
+            "sealedBytesWritten": 114175
+          },
+          "protocol-mls": {
+            "plainBytesWritten": 4913,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 4944,
+            "sealedBytesWritten": 4943
+          },
+          "receipt": {
+            "plainBytesWritten": 44,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 62,
+            "sealedBytesWritten": 74
+          }
+        }
+      }
+    },
+    "scopeRevisions": {
+      "nestedRefused": true,
+      "revision": 26,
+      "separateScope": true,
+      "staleRefused": true
+    },
+    "nonChatExactRediscovery": {
+      "disposition": "Processed",
+      "pendingRelease": false,
+      "projectedChat": false,
+      "durableProcessedTransportVerified": true
+    },
+    "replacement": {
+      "abortedCommit": {
+        "revision": 1,
+        "rolledBack": true
+      },
+      "abortedRepair": {
+        "revision": 2,
+        "rolledBack": true
+      },
+      "delivered": 64,
+      "installed": {
+        "epoch": 3,
+        "floor": 2,
+        "repairPending": true,
+        "revision": 2
+      },
+      "missingBeforeRelayPublication": {
+        "behindCursor": true,
+        "deferred": true,
+        "releasePending": true,
+        "revision": 100
+      },
+      "oldestReleasedRediscovered": 2,
+      "released": 2,
+      "remaining": 0,
+      "reopened": 64
+    },
+    "largerRecord": {
+      "applied": true,
+      "nextInputApplied": true,
+      "ordinaryPageBytes": 262144,
+      "sealedRecordBytes": 272574
+    },
+    "review": {
+      "earlyExactHead": "8953a6f60c949dd69e5b74a53b4d2a8bb308599b",
+      "focusedRetestHead": "4eb8991fae909539dbbac46c8a7cfc14f917f3ce",
+      "decision": "Continue isolated qualification. Production adapter and authoritative format approval withheld.",
+      "followup": "Local four-test run includes zero-chat Processed rediscovery, output reopen and release debt across both roots."
+    },
+    "remaining": [
+      "Single-group scope and account-wide cold startup",
+      "Unbounded native atomic replacement supersession and consent semantics",
+      "Second repair installation interleaving and Buffered ownership transfer",
+      "Full retained images and old-reader refusal",
+      "Bounded native startup outputs and deferred accounting",
+      "Hosted tests, migration and production integration after independent architecture approval"
+    ]
   }
 }
