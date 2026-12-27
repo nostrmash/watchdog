@@ -8,6 +8,7 @@ pub mod clock;
 mod roster;
 use roster::Admission;
 pub use roster::{test_id as roster_test_id, welcome_id as roster_welcome_id};
+pub use mdk_do_storage::{AccountBinding, SyncCursor};
 pub use watchdog_core::marmot_failure;
 pub mod inbox;
 pub mod publication;
@@ -43,7 +44,7 @@ use cgka_traits::{
 use k256::schnorr::SigningKey;
 use k256::schnorr::signature::hazmat::PrehashSigner;
 use mdk_do_storage::{
-    AccountBinding, MemoryMdkStorage, PersistError,
+    MemoryMdkStorage, PersistError,
 };
 use nostr::key::{Keys, SecretKey};
 use sha2::{Digest, Sha256};
@@ -60,6 +61,19 @@ pub struct RelayIngress {
     pub outcome: Option<IngestOutcome>,
     pub chats: Vec<String>,
     pub needs_relay_retry: bool,
+}
+
+/// A query result may narrow the old range, prove completion, or hold it.
+pub enum SyncPage<'a> {
+    Backfill { until: u64, newest: u64, boundary_ids: &'a [String] },
+    Complete { newest: Option<u64> },
+    Hold,
+}
+
+/// A signed event verified against the exact relay subscription.
+pub struct VerifiedRelayEvent {
+    pub position: (u64, String),
+    message: Option<TransportMessage>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -513,21 +527,29 @@ impl Session {
     pub async fn ingest_relay_event(
         &self, event: serde_json::Value, filter: &RelayFilter,
     ) -> Result<RelayIngress, SessionError> {
-        let mut rejected = RelayIngress {
-            position: None, outcome: None, chats: Vec::new(), needs_relay_retry: false,
+        let Some(event) = Self::verify_relay_event(event, filter) else {
+            return Ok(RelayIngress { position: None, outcome: None, chats: Vec::new(), needs_relay_retry: false });
         };
-        let Ok(signed) = serde_json::from_value::<nostr::event::Event>(event.clone()) else {
-            return Ok(rejected);
-        };
+        self.ingest_verified_relay_event(event).await
+    }
+
+    pub fn verify_relay_event(event: serde_json::Value, filter: &RelayFilter) -> Option<VerifiedRelayEvent> {
+        let signed: nostr::event::Event = serde_json::from_value(event.clone()).ok()?;
         if !filter.match_event(&signed, nostr::filter::MatchEventOptions::new()) || signed.verify().is_err() {
-            return Ok(rejected);
+            return None;
         }
         let position = (signed.created_at.as_secs(), signed.id.to_hex());
-        let Ok(message) = Self::decode_transport_event(event) else {
-            rejected.position = Some(position);
-            return Ok(rejected);
+        let message = Self::decode_transport_event(event).ok();
+        Some(VerifiedRelayEvent { position, message })
+    }
+
+    pub async fn ingest_verified_relay_event(&self, event: VerifiedRelayEvent) -> Result<RelayIngress, SessionError> {
+        let VerifiedRelayEvent { position, message } = event;
+        let mut ingress = if let Some(message) = message {
+            self.ingest_observed(message).await?
+        } else {
+            RelayIngress { position: None, outcome: None, chats: Vec::new(), needs_relay_retry: false }
         };
-        let mut ingress = self.ingest_observed(message).await?;
         ingress.position = Some(position);
         Ok(ingress)
     }
@@ -1545,49 +1567,53 @@ impl Session {
         page_limit: usize,
         complete: bool,
     ) -> Result<(), SessionError> {
-        let cursors = self.storage.sync_cursors().map_err(map_storage)?;
-        let existing = cursors.iter().find(|cursor| cursor.stream == stream);
-        let mut since = existing.map(|cursor| cursor.since).unwrap_or(0);
-        let mut until = existing.and_then(|cursor| cursor.until);
-        let caught_up;
-        let mut boundary = existing
-            .map(|cursor| cursor.boundary_ids.clone())
-            .unwrap_or_default();
+        let newest = events.iter().map(|(created, _)| *created).max();
         if !complete {
-            // Neither cursor bound can exclude a newer or older unowned input.
-            caught_up = false;
-        } else if events.len() >= page_limit && !events.is_empty() {
-            let oldest = events.iter().map(|(created, _)| *created).min().unwrap_or(0);
-            // A full result can split the oldest second even when newer
-            // timestamps are present. Re-request the whole boundary second.
-            until = Some(oldest);
-            boundary = events
-                .iter()
-                .filter(|(created, _)| *created == oldest)
-                .map(|(_, id)| id.clone())
-                .collect();
-            caught_up = false;
-        } else if let Some(newest) = events.iter().map(|(created, _)| *created).max() {
-            since = newest.max(since);
-            until = None;
-            boundary.clear();
-            caught_up = true;
-        } else {
-            until = None;
-            boundary.clear();
-            caught_up = true;
+            return self.note_sync_result(stream, SyncPage::Hold);
         }
-        self.storage
-            .put_sync_cursor(mdk_do_storage::SyncCursor {
+        if events.len() >= page_limit {
+            if let (Some(until), Some(newest)) = (events.iter().map(|(created, _)| *created).min(), newest) {
+                let boundary_ids = events.iter()
+                    .filter(|(created, _)| *created == until)
+                    .map(|(_, id)| id.clone())
+                    .collect::<Vec<_>>();
+                return self.note_sync_result(stream, SyncPage::Backfill { until, newest, boundary_ids: &boundary_ids });
+            }
+        }
+        self.note_sync_result(stream, SyncPage::Complete { newest })
+    }
+
+    pub fn note_sync_result(&self, stream: &str, page: SyncPage<'_>) -> Result<(), SessionError> {
+        let mut cursor = self.storage.sync_cursors().map_err(map_storage)?.into_iter()
+            .find(|cursor| cursor.stream == stream)
+            .unwrap_or_else(|| mdk_do_storage::SyncCursor {
                 stream: stream.to_owned(),
-                since,
-                until,
-                caught_up,
-                updated_at_ms: clock::unix_ms(),
-                boundary_ids: boundary,
-            })
-            .map_err(map_storage)?;
-        Ok(())
+                since: 0,
+                until: None,
+                caught_up: false,
+                updated_at_ms: 0,
+                boundary_ids: Vec::new(),
+                pending_newest: None,
+            });
+        match page {
+            // Holds retain both bounds and the previously verified high-water mark.
+            SyncPage::Hold => cursor.caught_up = false,
+            SyncPage::Backfill { until, newest, boundary_ids } => {
+                cursor.until = Some(until);
+                cursor.boundary_ids = boundary_ids.to_vec();
+                cursor.pending_newest = cursor.pending_newest.max(Some(newest));
+                cursor.caught_up = false;
+            }
+            SyncPage::Complete { newest } => {
+                cursor.since = cursor.since.max(newest.max(cursor.pending_newest).unwrap_or_default());
+                cursor.until = None;
+                cursor.boundary_ids.clear();
+                cursor.pending_newest = None;
+                cursor.caught_up = true;
+            }
+        }
+        cursor.updated_at_ms = clock::unix_ms();
+        self.storage.put_sync_cursor(cursor).map_err(map_storage)
     }
 
     /// Record a notification server that has authorized devices and no usable inbox.
@@ -3195,7 +3221,7 @@ mod tests {
         }
         reopened.note_sync_page("history", &[(100, "retried".into()), (80, "older".into())], 20, true).unwrap();
         let recovered = reopened.storage().sync_cursors().unwrap().into_iter().find(|cursor| cursor.stream == "history").unwrap();
-        assert_eq!((recovered.since, recovered.until, recovered.caught_up), (100, None, true));
+        assert_eq!((recovered.since, recovered.until, recovered.caught_up), (110, None, true));
     }
 
     #[tokio::test]

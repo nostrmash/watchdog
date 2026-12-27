@@ -6096,7 +6096,7 @@ async fn sync_cursor_ignores_invalid_relay_timestamp_after_restart() {
     malformed["created_at"] = json!(first["created_at"].as_u64().unwrap() + 3600);
     publish(&malformed);
     use nostr::event::FinalizeEvent;
-    use nostr::prelude::{EventBuilder, Kind, Timestamp};
+    use nostr::prelude::{EventBuilder, Kind, Tag, Timestamp};
     let out_of_scope = EventBuilder::new(Kind::Custom(999), "wrong synchronization stream")
         .custom_created_at(Timestamp::from_secs(first["created_at"].as_u64().unwrap() + 7200))
         .finalize(peer.keys()).unwrap();
@@ -6125,6 +6125,82 @@ async fn sync_cursor_ignores_invalid_relay_timestamp_after_restart() {
     assert_eq!(page["ok"], true, "{page}");
     assert_eq!(page["chats"], json!(["second verified chat"]));
     assert_eq!(sync()["chats"], json!([]));
+
+    // Distinct relay cuts, duplicate IDs and reversed response order all use
+    // the same real Worker cursor. Each relay applies the filter's limit.
+    let mut lower = start_relay(&worker_dir);
+    let mut upper = start_relay_with(&worker_dir, Some("sync-reverse"));
+    let _lower_guard = KillProcess(lower.child.id());
+    let _upper_guard = KillProcess(upper.child.id());
+    let route = first["tags"].as_array().unwrap().iter()
+        .find(|tag| tag[0] == "h").unwrap()[1].as_str().unwrap();
+    let gossip = |stamp, sequence| {
+        let event = EventBuilder::new(Kind::Custom(447), format!("cursor fixture {sequence}"))
+            .tag(Tag::custom("h", [route]))
+            .custom_created_at(Timestamp::from_secs(stamp))
+            .finalize(peer.keys()).unwrap();
+        serde_json::to_value(event).unwrap()
+    };
+    let publish_page = |relay: &str, events: Vec<Value>| {
+        let path = persist.0.join("sync-batch.json");
+        fs::write(&path, serde_json::to_vec(&events).unwrap()).unwrap();
+        let script = r#"
+          import { readFileSync } from 'node:fs';
+          import { WebSocket } from 'ws';
+          const events = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+          const pending = new Set(events.map(event => event.id));
+          const socket = new WebSocket(process.argv[1]);
+          const timer = setTimeout(() => process.exit(1), 5000);
+          socket.on('open', () => events.forEach(event => socket.send(JSON.stringify(['EVENT', event]))));
+          socket.on('message', raw => {
+            const frame = JSON.parse(raw);
+            if (frame[0] === 'OK' && frame[2] === true) pending.delete(frame[1]);
+            if (!pending.size) { clearTimeout(timer); socket.close(); }
+          });
+        "#;
+        let output = Command::new("node").current_dir(&worker_dir)
+            .args(["--input-type=module", "-e", script, relay]).arg(&path).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    let page_for = |result: &Value, stream: &str| result["pages"].as_array().unwrap()
+        .iter().find(|page| page["stream"] == stream).unwrap().clone();
+    publish_page(&lower.url, (90..=110).map(|stamp| gossip(stamp, stamp)).collect());
+    publish_page(&upper.url, (120..=140).map(|stamp| gossip(stamp, stamp)).collect());
+    publish_page(&lower.url, vec![gossip(140, 140)]);
+    let multi_sync = || post(json!({"op":"sync","relays":[lower.url,upper.url]}));
+    let first_page = page_for(&multi_sync(), "group-gossip");
+    assert_eq!(first_page["until"], 121, "{first_page}");
+    assert_eq!(first_page["since"], 0, "{first_page}");
+
+    stop_child(&mut server);
+    server = start_phase2a(&worker_dir, &persist.0, false);
+    guard.0 = server.id();
+    let next_page = page_for(&multi_sync(), "group-gossip");
+    assert_eq!(next_page["until"], 91, "{next_page}");
+    let caught_up = page_for(&multi_sync(), "group-gossip");
+    assert_eq!(caught_up["since"], 140, "{caught_up}");
+    assert_eq!(caught_up["until"], Value::Null, "{caught_up}");
+    assert_eq!(caught_up["caughtUp"], true, "{caught_up}");
+    assert_eq!(page_for(&multi_sync(), "group-gossip")["caughtUp"], true);
+
+    publish_page(&upper.url, (0..21).map(|sequence| gossip(200, sequence)).collect());
+    assert_eq!(page_for(&multi_sync(), "group-gossip")["until"], 200);
+    let third = peer.send_chat(&group, "independent chat while gossip is saturated").await.unwrap();
+    publish_page(&lower.url, vec![serde_json::from_slice(&third.payload).unwrap()]);
+    let held = multi_sync();
+    let saturated = page_for(&held, "group-gossip");
+    assert_eq!(saturated["hold"], "timestamp_saturated", "{held}");
+    assert_eq!(saturated["since"], 140);
+    assert_eq!(saturated["until"], 200);
+    assert_eq!(held["chats"], json!(["independent chat while gossip is saturated"]));
+
+    // An unavailable relay cannot attest the window, while the other
+    // streams still execute and expose their own health independently.
+    stop_child(&mut upper.child);
+    let partial = multi_sync();
+    assert_eq!(page_for(&partial, "group-gossip")["hold"], "relay_unavailable");
+    assert_eq!(page_for(&partial, "group-gossip")["until"], 200);
+    stop_child(&mut lower.child);
     stop_child(&mut server);
     stop_child(&mut relay.child);
 }

@@ -145,18 +145,13 @@ impl MarmotSender {
         let fail_after_ingress = self.allow_loopback && pull.fault.as_deref() == Some(TEST_SYNC_AFTER_INGRESS);
         let mut pages = Vec::new();
         let mut chats = Vec::new();
-        for (index, filter) in pull.filters.iter().enumerate() {
-            let Ok(found) = relay::fetch_events(&pull.relays, filter.clone(), self.allow_loopback).await else {
-                continue;
-            };
-            let stream = pull
-                .streams
-                .get(index)
-                .cloned()
-                .unwrap_or_else(|| format!("sync-{index}"));
+        for (filter, plan) in pull.filters.iter().zip(pull.sync_pages.iter()) {
+            let found = relay::fetch_sync_pages(&pull.relays, filter, self.allow_loopback)
+                .await.map_err(Error::RustError)?;
+            let plan = plan.clone();
+            let stream = plan.stream.clone();
             let sql = self.sql.clone();
             let project_for_sync = project.to_owned();
-            let stream_for_sync = stream.clone();
             let verified_filter = serde_json::from_value(filter.clone())
                 .map_err(|_| Error::RustError("invalid synchronization filter".into()))?;
             let ingested = self
@@ -167,7 +162,7 @@ impl MarmotSender {
                         storage_key,
                         &project_for_sync,
                         found,
-                        &stream_for_sync,
+                        &plan,
                         &verified_filter,
                         fail_after_ingress,
                     )
