@@ -47,6 +47,8 @@ pub(crate) struct State {
     pub routes: HashMap<Vec<u8>, TransportGroupRoute>,
     pub rosters: HashMap<GroupId, CommittedRoster>,
     pub messages: Vec<MessageRecord>,
+    pub(super) message_overlay: Option<super::message_overlay::MessageOverlay>,
+    pub(super) message_read_depth: usize,
     pub queued: Vec<QueuedOutboundIntent>,
     pub own_commits: Vec<OwnCommitIntent>,
     pub changes: Vec<ChangeNotDelivered>,
@@ -167,6 +169,8 @@ impl State {
             routes: HashMap::new(),
             rosters: HashMap::new(),
             messages: Vec::new(),
+            message_overlay: None,
+            message_read_depth: 0,
             queued: Vec::new(),
             own_commits: Vec::new(),
             changes: Vec::new(),
@@ -456,7 +460,7 @@ impl State {
         Ok(())
     }
 
-    pub(crate) fn put_pending_event(&mut self, event: &GroupEvent) -> StorageResult<()> {
+    pub(crate) fn put_pending_event(&mut self, event: &GroupEvent, ledger_known: Option<bool>) -> StorageResult<()> {
         let (group_id, message_id) = event_ids(event)?;
         let slot = self.pending_events.iter_mut().find(|existing| {
             event_ids(existing).is_ok_and(|(_, id)| id == message_id)
@@ -472,9 +476,9 @@ impl State {
                 ));
             }
             None => {
-                let known = self.messages.iter().any(|record| {
+                let known = ledger_known.unwrap_or_else(|| self.messages.iter().any(|record| {
                     record.id == message_id && record.group_id == group_id
-                });
+                }));
                 if !known {
                     return Err(StorageError::NotFound);
                 }
@@ -909,7 +913,7 @@ fn pending_authority_upgrade(existing: &GroupEvent, incoming: &GroupEvent) -> St
     Ok(&upgraded == incoming)
 }
 
-fn event_ids(event: &GroupEvent) -> StorageResult<(GroupId, MessageId)> {
+pub(super) fn event_ids(event: &GroupEvent) -> StorageResult<(GroupId, MessageId)> {
     match event {
         GroupEvent::MessageReceived {
             group_id,

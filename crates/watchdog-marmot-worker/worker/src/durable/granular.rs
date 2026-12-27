@@ -23,8 +23,8 @@ const INDEXED_MAGIC: &[u8] = b"MWG4";
 const OUTCOMES_MAGIC: &[u8] = b"MWG5";
 // The inactive workerd rehearsal has a distinct envelope. Only its explicit
 // loopback entry point accepts this marker.
-const RETAINED_REHEARSAL_MAGIC: &[u8] = b"MWIR";
-const RETAINED_REHEARSAL_SCOPE: &str = "head_retained_rehearsal_v1";
+const LIVE_REHEARSAL_MAGIC: &[u8] = b"MWIL";
+const LIVE_REHEARSAL_SCOPE: &str = "head_live_rehearsal_v1";
 // Earlier MWG5 experiments never served an authoritative production account.
 // The authenticated head pins the supported attempt and expiry evidence shape.
 const OUTCOME_EVIDENCE_SCHEMA: u8 = 1;
@@ -100,6 +100,8 @@ struct Head {
     protocol: Pointer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retained_images: Option<Pointer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live_protocol: Option<Pointer>,
     history: Pointer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     adaptive: Option<history::History>,
@@ -257,6 +259,22 @@ struct Store<'a> {
 }
 
 impl Trace {
+    fn merge_records(&mut self, other: Self) {
+        self.record_reads += other.record_reads;
+        self.payload_read += other.payload_read;
+        self.records_written += other.records_written;
+        self.payload_written += other.payload_written;
+        for (key, count) in other.reads_by_family {
+            *self.reads_by_family.entry(key).or_default() += count;
+        }
+        for (key, bytes) in other.read_bytes_by_family {
+            *self.read_bytes_by_family.entry(key).or_default() += bytes;
+        }
+        for (key, count) in other.writes_by_family {
+            *self.writes_by_family.entry(key).or_default() += count;
+        }
+    }
+
     pub(super) fn legacy_write(bytes: usize) -> Self {
         Self {
             payload_written: bytes,
@@ -379,6 +397,16 @@ pub(super) fn legacy_guard(sql: &AccountSql) -> Result<()> {
 }
 
 impl<'a> Store<'a> {
+    fn scoped_records(&self) -> Self {
+        Self {
+            sql: self.sql,
+            cipher: self.cipher.clone(),
+            trace: Trace::default(),
+            attempt_owner: None,
+            indexed_outcomes: self.indexed_outcomes,
+        }
+    }
+
     fn new(sql: &'a AccountSql, key: &[u8; 32], project: &str, row: &Row) -> Result<Self> {
         let cipher = RecordCipher::new(
             key,
@@ -480,7 +508,7 @@ impl<'a> Store<'a> {
         self.trace.records_written += 1;
         *self.trace.writes_by_family.entry(family.into()).or_default() += 1;
         self.trace.prepared_writes += usize::from(family == "prepared");
-        self.trace.protocol_writes += usize::from(family == "protocol");
+        self.trace.protocol_writes += usize::from(matches!(family, "protocol" | "retained_metadata"));
         self.sql.exec(
             "INSERT INTO marmot_granular VALUES (?, ?, ?, ?, ?)
              ON CONFLICT(generation, family, name) DO UPDATE SET revision=excluded.revision,sealed=excluded.sealed",
@@ -520,7 +548,7 @@ impl<'a> Store<'a> {
         let segmented = indexed || row.sealed.starts_with(SEGMENTED_MAGIC);
         let adaptive = segmented || row.sealed.starts_with(ADAPTIVE_MAGIC);
         let marker = if retained {
-            RETAINED_REHEARSAL_MAGIC
+            LIVE_REHEARSAL_MAGIC
         } else if outcomes {
             OUTCOMES_MAGIC
         } else if indexed {
@@ -541,12 +569,13 @@ impl<'a> Store<'a> {
         let head: Head = self
             .cipher
             .open(
-                Self::scope(if retained { RETAINED_REHEARSAL_SCOPE } else if outcomes { OUTCOME_HEAD_SCOPE } else { "head" }, ACCOUNT, row.revision as u64),
+                Self::scope(if retained { LIVE_REHEARSAL_SCOPE } else if outcomes { OUTCOME_HEAD_SCOPE } else { "head" }, ACCOUNT, row.revision as u64),
                 sealed,
                 HEAD_LIMIT,
             )
             .map_err(|_| corrupt())?;
         if retained != head.retained_images.is_some()
+            || retained != head.live_protocol.is_some()
             || outcomes != head.indexed_outcomes
             || head.outcome_evidence != outcomes.then_some(OUTCOME_EVIDENCE_SCHEMA)
             || indexed != head.indexed_attempts
@@ -709,7 +738,7 @@ impl<'a> Store<'a> {
     fn set_head(&mut self, previous: &Row, next: u64, floors: &str, head: &Head) -> Result<()> {
         verify_history_hold(self.sql)?;
         let mut bytes = if head.retained_images.is_some() {
-            RETAINED_REHEARSAL_MAGIC
+            LIVE_REHEARSAL_MAGIC
         } else if head.indexed_outcomes {
             OUTCOMES_MAGIC
         } else if head.indexed_attempts {
@@ -724,7 +753,7 @@ impl<'a> Store<'a> {
         .to_vec();
         bytes.extend(
             self.cipher
-                .seal(Self::scope(if head.retained_images.is_some() { RETAINED_REHEARSAL_SCOPE } else if head.indexed_outcomes { OUTCOME_HEAD_SCOPE } else { "head" }, ACCOUNT, next), head, HEAD_LIMIT)
+                .seal(Self::scope(if head.retained_images.is_some() { LIVE_REHEARSAL_SCOPE } else if head.indexed_outcomes { OUTCOME_HEAD_SCOPE } else { "head" }, ACCOUNT, next), head, HEAD_LIMIT)
                 .map_err(|error| error.to_string())?,
         );
         self.trace.authority_bytes = bytes.len();
@@ -2300,6 +2329,7 @@ pub(super) fn migrate(
             writer: row.writer.clone(),
             protocol: placeholder.clone(),
             retained_images: None,
+            live_protocol: None,
             history: placeholder.clone(),
             adaptive: None,
             admission_budget: None,

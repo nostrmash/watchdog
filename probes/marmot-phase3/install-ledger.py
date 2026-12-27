@@ -17,7 +17,13 @@ def replace(file, old, new):
 storage = workspace / "storage/src"
 provider = storage / "lib.rs"
 state = storage / "state.rs"
-shutil.copyfile(fixtures / "message-overlay.rs", storage / "message_overlay.rs")
+shared_overlay = (fixtures.parents[1] / workspace / "storage/src/message_overlay.rs").read_text()
+shared_overlay = shared_overlay.replace("#[cfg(archive_ledger)]", "").replace("#[cfg(not(archive_ledger))]", "#[cfg(any())]")
+(storage / "message_overlay.rs").write_text(shared_overlay + (fixtures / "message-overlay.rs").read_text())
+replace(provider, "struct Shared {", """struct Shared {
+    message_read_failed: std::sync::atomic::AtomicBool,""")
+replace(provider, "shared: Arc::new(Shared {", """shared: Arc::new(Shared {
+                message_read_failed: Default::default(),""")
 source = fixtures.parents[1] / workspace / "storage/src/message_query.rs"
 shutil.copyfile(source, storage / "message_query.rs")
 replace(provider, "mod buffered_provider;", """mod buffered_provider;
@@ -27,10 +33,10 @@ pub use message_overlay::{with_message_reader, MessageMutation, MessageRead, Ord
     SupersessionDraft};
 pub use message_query::{message_content, MessageContent, MessageQuery};""")
 replace(state, "    pub(crate) probe_replay_enabled: bool,", """    pub(crate) probe_replay_enabled: bool,
-    pub(crate) probe_read_depth: usize,
+    pub(crate) message_read_depth: usize,
     pub(crate) message_overlay: Option<super::message_overlay::MessageOverlay>,""")
 replace(state, "            probe_replay_enabled: false,", """            probe_replay_enabled: false,
-            probe_read_depth: 0,
+            message_read_depth: 0,
             message_overlay: None,""")
 with (workspace / "runtime/src/lib.rs").open("a") as runtime:
     runtime.write("""
@@ -146,7 +152,7 @@ replace(provider, "impl MessageStorage for MemoryMdkStorage {", """impl MessageS
 replace(provider, "    fn has_atomic_group_savepoints(&self) -> bool {", """    fn with_read_snapshot<T,E,F>(&self, f: F) -> Result<T,E>
     where E: From<StorageError>, F: FnOnce(&Self) -> Result<T,E> {
         if self.probe_message_ledger_bound().map_err(E::from)? {
-            self.with_probe_read_snapshot(f)
+            self.with_scoped_message_snapshot(f)
         } else {
             self.with_transaction(f)
         }
@@ -247,7 +253,14 @@ replace(runtime_path, """        let _ = self.storage.bump_revision().map_err(ma
     fn record_group_events""")
 
 directory = workspace / "worker/src/durable/vertical"
-shutil.copyfile(fixtures / "message-identities.rs", directory / "message_identities.rs")
+def install_shared_index(name, output):
+    source = fixtures.parents[1] / workspace / "worker/src/durable/granular/scoped/live_messages" / name
+    text = source.read_text().replace("#[cfg(archive_ledger)]", "").replace("#[cfg(not(archive_ledger))]", "#[cfg(any())]")
+    (directory / output).write_text(text)
+
+
+install_shared_index("identities.rs", "message_identities.rs")
+install_shared_index("ledger.rs", "message_ledger.rs")
 vertical = directory.with_suffix(".rs")
 
 shutil.copyfile(fixtures / "sync-probe.rs", directory / "sync_probe.rs")
@@ -294,6 +307,17 @@ replace(vertical, """                let blob = sql_blob(&row[1])?;
                 if let Some(remaining) = self.read_budget.as_mut() { *remaining -= blob.len(); }
                 let count = self.io.entry""")
 replace(vertical, "mod message_ledger;", "mod message_ledger;\nmod message_identities;")
+with vertical.open("a") as source:
+    source.write("""
+impl Store<'_> {
+    fn remove_ledger_row(&mut self, name: &str) -> Fallible<()> {
+        self.sql.exec("DELETE FROM probe_record WHERE name=?", vec![name.into()]).map_err(display)?;
+        self.io.entry(family(name).into()).or_default().rows_deleted += 1;
+        Ok(())
+    }
+}
+""")
+
 replace(vertical, "struct Authority {\n    group: String,", """struct Authority {
     group: String,
     #[serde(default)]

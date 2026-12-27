@@ -4,6 +4,7 @@
 
 use super::*;
 
+mod live_messages;
 mod retained;
 pub(in crate::durable) use retained::retained_rehearsal;
 use marmot_worker_runtime::{
@@ -420,6 +421,7 @@ impl<'a> ScopedAccount<'a> {
         if command.fault.as_deref() == Some("before_store") {
             return Err("crash_injected:before_store".into());
         }
+        let mut trace = None;
         if empty && response["retired"] != true {
             let mut journal = session.storage().publications().map_err(|error| error.to_string())?;
             let kind = match command.op.as_str() {
@@ -433,13 +435,19 @@ impl<'a> ScopedAccount<'a> {
             if !journal.is_empty() {
                 return Err(corrupt().into());
             }
-            self.commit(Some(&session), Some(PublicationChange::Admit(publication)), command.fault.as_deref())
-                .map_err(GateFailure::at(Stage::PersistAdmission))?;
+            trace = Some(self.commit(Some(&session), Some(PublicationChange::Admit(publication)), command.fault.as_deref())
+                .map_err(GateFailure::at(Stage::PersistAdmission))?);
         }
         if command.fault.as_deref() == Some("after_store") {
             return Ok(Gate { response: json!({"ok":false}), publish: None, pull: None, hide: true, follow_push: false });
         }
-        publication_gate(&session, command, response, allow_loopback)
+        let mut gate = publication_gate(&session, command, response, allow_loopback)?;
+        if allow_loopback {
+            if let Some(trace) = trace {
+                gate.response["trace"] = json!(trace);
+            }
+        }
+        Ok(gate)
     }
 
     /// Roster transitions require either the retained Welcome or the target
@@ -1049,10 +1057,15 @@ impl<'a> ScopedAccount<'a> {
                 None => {}
             }
             let floors = if let Some((sealed, readiness, floors, image_changes)) = update {
-                if let Some(images) = image_changes {
-                    self.head.retained_images = Some(images.persist(&mut self.store, next)?);
-                }
-                self.head.protocol = self.store.write_raw("protocol", ACCOUNT, next, sealed)?;
+                let family = if let Some(images) = image_changes {
+                    let (images, live) = images.persist(&mut self.store, next, self.head.live_protocol.take())?;
+                    self.head.retained_images = Some(images);
+                    self.head.live_protocol = Some(live);
+                    retained::METADATA
+                } else {
+                    "protocol"
+                };
+                self.head.protocol = self.store.write_raw(family, ACCOUNT, next, sealed)?;
                 self.head.readiness =
                     self.store
                         .write("readiness", ACCOUNT, next, &readiness, RECORD_LIMIT)?;
@@ -1851,16 +1864,21 @@ impl ScopedAccount<'_> {
             edit.current.operation_kind.as_str(),
             "key_package" | "welcome"
         );
-        let (protocol, image_write) = if confirm || needs_readiness {
-            if self.head.retained_images.is_some() {
-                let (session, directories) = retained::open_view(&mut self, None, Vec::new())?;
-                (Some(session), Some(retained::ProtocolWrite::Update(directories)))
-            } else {
-                (Some(self.protocol()?), None)
-            }
-        } else {
-            (None, None)
-        };
+        if (confirm || needs_readiness) && self.head.retained_images.is_some() {
+            let (session, directories) = retained::open_view(&mut self, None, Vec::new())?;
+            let reader = directories.reader()?;
+            return reader.run(&session, async {
+                if confirm {
+                    session.confirm_prepared(&mut edit.current).await.map_err(|error| error.to_string())?;
+                }
+                let trace = self.commit_protocol_change(
+                    Some(&session), Some(PublicationChange::Receipt(edit)), fault,
+                    Some(retained::ProtocolWrite::Update(directories)),
+                )?;
+                Ok(Some((result, trace)))
+            }).await;
+        }
+        let protocol = if confirm || needs_readiness { Some(self.protocol()?) } else { None };
         if confirm {
             protocol
                 .as_ref()
@@ -1870,7 +1888,7 @@ impl ScopedAccount<'_> {
                 .map_err(|error| error.to_string())?;
         }
         let trace = self.commit_protocol_change(
-            protocol.as_ref(), Some(PublicationChange::Receipt(edit)), fault, image_write,
+            protocol.as_ref(), Some(PublicationChange::Receipt(edit)), fault, None,
         )?;
         Ok(Some((result, trace)))
     }

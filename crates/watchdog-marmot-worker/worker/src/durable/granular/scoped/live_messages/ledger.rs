@@ -1,17 +1,30 @@
-//! Scratch-only authenticated arrival index for persisted MDK message rows.
-use super::{display, Fallible, Pointer, Store, LIMIT};
+//! Authenticated arrival index for persisted MDK message rows.
+use super::{Fallible, LIMIT, Pointer, Store, display};
 use cgka_traits::message::{MessageRecord, MessageState, StoredMessagePayload};
-use cgka_traits::storage::{
-    BufferedReplayPage, BufferedReplayWindow, RefusedRepairWindow, BUFFERED_REPLAY_STATES,
-};
+#[cfg(archive_ledger)]
+use cgka_traits::storage::{BufferedReplayWindow, RefusedRepairWindow};
 use cgka_traits::{GroupId, MessageId};
-use marmot_worker_runtime::{
-    message_content, replacement_superseded_source_epoch, MessageContent, MessageQuery,
-    SupersessionDraft,
-};
+use marmot_worker_runtime::{MessageContent, MessageQuery, message_content};
+#[cfg(archive_ledger)]
+use marmot_worker_runtime::replacement_superseded_source_epoch;
+use marmot_worker_runtime::SupersessionDraft;
+
+const BUFFERED_REPLAY_STATES: [MessageState; 3] = [
+    MessageState::Created, MessageState::Retryable, MessageState::PeelDeferred,
+];
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(archive_ledger)]
+type Selection = cgka_traits::storage::BufferedReplayPage;
+
+#[cfg(not(archive_ledger))]
+struct Selection {
+    records: Vec<(u64, MessageRecord)>,
+    more: bool,
+}
 
 const WIDTH: u8 = 16;
 const DEPTH: u8 = 16;
@@ -89,7 +102,10 @@ impl Cutover {
         if !self.includes(ordinal, revision) {
             return None;
         }
-        replacement_superseded_source_epoch(row, self.intent.before_epoch)
+        #[cfg(archive_ledger)]
+        { replacement_superseded_source_epoch(row, self.intent.before_epoch) }
+        #[cfg(not(archive_ledger))]
+        { let _ = row; None }
     }
 
     fn project(&self, ordinal: u64, revision: i64, row: &mut MessageRecord) {
@@ -126,6 +142,7 @@ type Children = BTreeMap<u8, Link>;
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Summary {
+    records: usize,
     state_epochs: [Option<(u64, u64)>; 8],
     state_content: [u8; 8],
     application_epochs: Option<(u64, u64)>,
@@ -161,7 +178,7 @@ fn union(target: &mut Option<(u64, u64)>, source: Option<(u64, u64)>) {
 impl Summary {
     fn row(row: &MessageRecord) -> Self {
         let (content, epoch) = message_content(row);
-        let mut summary = Self::default();
+        let mut summary = Self { records: 1, ..Self::default() };
         summary.state_epochs[row.state as usize] = Some((row.epoch.0, row.epoch.0));
         summary.state_content[row.state as usize] = 1 << (content as u8);
         match content {
@@ -174,7 +191,12 @@ impl Summary {
         summary
     }
 
-    fn could_match(&self, query: &MessageQuery) -> bool {
+    fn could_match(
+        &self,
+        query: &MessageQuery,
+        cutover_epoch: Option<u64>,
+        fully_covered: bool,
+    ) -> bool {
         STATES.into_iter().any(|state| {
             let Some((from, through)) = self.state_epochs[state as usize] else {
                 return false;
@@ -189,7 +211,27 @@ impl Summary {
                     _ => None,
                 }
                 .unwrap_or((0, u64::MAX));
-                query.could_match(state, through, from, content, low, high)
+                let possible = cutover_epoch.is_some_and(|epoch| {
+                    SUPERSEDED_STATES.contains(&state)
+                        && (content == MessageContent::Unclassified
+                            || (content == MessageContent::Commit && low < epoch))
+                });
+                let invalidated = possible
+                    && fully_covered
+                    && content == MessageContent::Commit
+                    && cutover_epoch.is_some_and(|epoch| high < epoch);
+                // Keep each source state's epoch interval separate. Merging
+                // projected states can fill a hole in the exact epoch range.
+                (!invalidated && query.could_match(state, through, from, content, low, high))
+                    || (possible
+                        && query.could_match(
+                            MessageState::EpochInvalidated,
+                            through,
+                            from,
+                            content,
+                            low,
+                            high,
+                        ))
             })
         })
     }
@@ -205,25 +247,6 @@ impl Summary {
         })
     }
 
-    fn project_old_commit_states(&self, before_epoch: u64) -> Self {
-        let mut effective = self.clone();
-        if self
-            .convergence_epochs
-            .is_some_and(|(_, high)| high < before_epoch)
-        {
-            let terminal = MessageState::EpochInvalidated as usize;
-            for state in SUPERSEDED_STATES.map(|state| state as usize) {
-                if self.state_content[state] == 1 << (MessageContent::Commit as u8) {
-                    let epochs = effective.state_epochs[state].take();
-                    union(&mut effective.state_epochs[terminal], epochs);
-                    let content = std::mem::take(&mut effective.state_content[state]);
-                    effective.state_content[terminal] |= content;
-                }
-            }
-        }
-        effective
-    }
-
     fn all_replay_rows_are_old_commits(&self, before_epoch: u64) -> bool {
         self.convergence_epochs
             .is_some_and(|(_, high)| high < before_epoch)
@@ -235,38 +258,8 @@ impl Summary {
             })
     }
 
-    fn definite_superseded_leaf(&self, before_epoch: u64) -> bool {
-        self.convergence_epochs
-            .is_some_and(|(lo, hi)| lo == hi && hi < before_epoch)
-            && SUPERSEDED_STATES.into_iter().any(|state| {
-                self.state_content[state as usize] == 1 << (MessageContent::Commit as u8)
-            })
-    }
-
-    fn invalidated_leaf(&self) -> Self {
-        let mut summary = self.plus_effective_invalidations();
-        for state in SUPERSEDED_STATES {
-            summary.state_epochs[state as usize] = None;
-            summary.state_content[state as usize] = 0;
-        }
-        summary
-    }
-
-    fn plus_effective_invalidations(&self) -> Self {
-        let mut summary = self.clone();
-        let terminal = MessageState::EpochInvalidated as usize;
-        for state in SUPERSEDED_STATES {
-            union(
-                &mut summary.state_epochs[terminal],
-                self.state_epochs[state as usize],
-            );
-            summary.state_content[terminal] |= self.state_content[state as usize]
-                & ((1 << MessageContent::Commit as u8) | (1 << MessageContent::Unclassified as u8));
-        }
-        summary
-    }
-
     fn merge(&mut self, other: &Self) {
+        self.records = self.records.saturating_add(other.records);
         for state in 0..STATES.len() {
             union(&mut self.state_epochs[state], other.state_epochs[state]);
             self.state_content[state] |= other.state_content[state];
@@ -284,6 +277,7 @@ fn summarize(children: &Children) -> Summary {
     result
 }
 
+#[cfg(archive_ledger)]
 pub(super) fn maximum_node_encoding() -> Fallible<usize> {
     let epochs = Some((u64::MAX, u64::MAX));
     let largest = Link {
@@ -295,6 +289,7 @@ pub(super) fn maximum_node_encoding() -> Fallible<usize> {
         replay: false,
         refused_epoch: Some(u64::MAX),
         summary: Summary {
+            records: usize::MAX,
             state_epochs: [epochs; 8],
             state_content: [31; 8],
             application_epochs: epochs,
@@ -413,6 +408,18 @@ fn branch(db: &mut Store<'_>, name: &str, link: &Link) -> Fallible<Children> {
 }
 
 impl Ledger {
+    pub(super) fn len(&self) -> usize {
+        self.head.as_ref().map_or(0, |head| head.summary.records)
+    }
+
+    #[cfg(not(archive_ledger))]
+    pub(super) fn validate_live(&self, last: u64) -> Fallible<()> {
+        if self.cutover.is_some() || self.audit.is_some() || self.last > last || self.root_depth >= DEPTH {
+            return Err("unsupported live message ledger state".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn last(&self) -> u64 {
         self.last
     }
@@ -425,10 +432,12 @@ impl Ledger {
         Ok(())
     }
 
+    #[cfg(archive_ledger)]
     pub(super) fn cutover_pending(&self) -> bool {
         self.cutover.is_some()
     }
 
+    #[cfg(archive_ledger)]
     pub(super) fn begin_cutover(
         &mut self,
         source_revision: i64,
@@ -485,6 +494,7 @@ impl Ledger {
         Ok(())
     }
 
+    #[cfg(archive_ledger)]
     pub(super) fn latest_audit(
         &self,
         db: &mut Store<'_>,
@@ -504,6 +514,7 @@ impl Ledger {
 
     /// Logical state is already committed. This only rewrites the selected
     /// pre-cutover versions and advances an authenticated examination cursor.
+    #[cfg(archive_ledger)]
     pub(super) fn materialize_cutover(
         &mut self,
         db: &mut Store<'_>,
@@ -688,12 +699,13 @@ impl Ledger {
         }
     }
 
+    #[cfg(archive_ledger)]
     pub(super) fn page(
         &self,
         db: &mut Store<'_>,
         group: &GroupId,
         window: BufferedReplayWindow,
-    ) -> Fallible<BufferedReplayPage> {
+    ) -> Fallible<Selection> {
         window.validate().map_err(display)?;
         if window.through > self.last {
             return Err("message replay window exceeds the committed arrival ceiling".into());
@@ -714,13 +726,14 @@ impl Ledger {
         )
     }
 
+    #[cfg(archive_ledger)]
     pub(super) fn refused_page(
         &self,
         db: &mut Store<'_>,
         group: &GroupId,
         window: RefusedRepairWindow,
         source_revision: Option<i64>,
-    ) -> Fallible<BufferedReplayPage> {
+    ) -> Fallible<Selection> {
         if window.before == 0
             || window.through > self.last
             || window.rows == 0
@@ -745,6 +758,7 @@ impl Ledger {
         )
     }
 
+    #[cfg(archive_ledger)]
     pub(super) fn has_replay_after(
         &self,
         db: &mut Store<'_>,
@@ -825,6 +839,7 @@ impl Ledger {
         Ok(page.records)
     }
 
+    #[cfg(archive_ledger)]
     pub(super) fn check_faults(
         &self,
         db: &mut Store<'_>,
@@ -886,7 +901,7 @@ impl Ledger {
         db: &mut Store<'_>,
         group: &GroupId,
         bounds: QueryBounds<'_>,
-    ) -> Fallible<BufferedReplayPage> {
+    ) -> Fallible<Selection> {
         let owner = scope(db, group)?;
         let mut query = Query::new(&owner, group, bounds, self.cutover.as_ref(), false);
         if let Some(head) = &self.head {
@@ -986,13 +1001,7 @@ impl Change<'_> {
             )
             .map(Some);
         }
-        db.sql
-            .exec("DELETE FROM probe_record WHERE name=?", vec![name.into()])
-            .map_err(display)?;
-        db.io
-            .entry(super::family(name).into())
-            .or_default()
-            .rows_deleted += 1;
+        db.remove_ledger_row(name)?;
         Ok(None)
     }
 }
@@ -1019,7 +1028,7 @@ struct Query<'a> {
     proof_nodes: usize,
     payload_reads: usize,
     examined_through: u64,
-    result: BufferedReplayPage,
+    result: Selection,
 }
 
 impl<'a> Query<'a> {
@@ -1040,7 +1049,7 @@ impl<'a> Query<'a> {
             proof_nodes: 0,
             payload_reads: 0,
             examined_through: bounds.first.saturating_sub(1),
-            result: BufferedReplayPage {
+            result: Selection {
                 records: Vec::new(),
                 more: false,
             },
@@ -1059,37 +1068,18 @@ impl<'a> Query<'a> {
                 && (depth != DEPTH || cutover.includes(base, link.point.revision))
                 && link.summary.may_be_superseded(cutover.intent.before_epoch)
         });
-        let definite_leaf = depth == DEPTH
-            && maybe_superseded
-            && self.cutover.is_some_and(|cutover| {
-                link.summary
-                    .definite_superseded_leaf(cutover.intent.before_epoch)
-            });
+        let fully_covered = self.cutover.is_some_and(|cutover| {
+            cutover.includes(base.max(self.bounds.first), link.point.revision)
+                && through <= cutover.through
+        });
         let eligible = if self.materialize {
             maybe_superseded
-        } else if definite_leaf {
-            self.bounds
-                .message_query
-                .is_some_and(|query| link.summary.invalidated_leaf().could_match(query))
         } else if let Some(query) = self.bounds.message_query {
-            if let Some(cutover) = self.cutover.filter(|cutover| {
-                cutover.includes(base.max(self.bounds.first), link.point.revision)
-                    && through <= cutover.through
-            }) {
-                let effective = link
-                    .summary
-                    .project_old_commit_states(cutover.intent.before_epoch);
-                effective.could_match(query)
-                    || (effective.may_be_superseded(cutover.intent.before_epoch)
-                        && effective.plus_effective_invalidations().could_match(query))
-            } else {
-                link.summary.could_match(query)
-                    || (maybe_superseded
-                        && link
-                            .summary
-                            .plus_effective_invalidations()
-                            .could_match(query))
-            }
+            let epoch = self
+                .cutover
+                .filter(|_| maybe_superseded)
+                .map(|row| row.intent.before_epoch);
+            link.summary.could_match(query, epoch, fully_covered)
         } else if let Some(floor) = self.bounds.refused_floor {
             link.refused_epoch.is_some_and(|epoch| epoch >= floor)
                 && (depth != DEPTH
@@ -1102,13 +1092,11 @@ impl<'a> Query<'a> {
             // The interval and summary together exclude post-cutover rows,
             // deferred raw input and unclassified legacy payloads.
             link.replay
-                && !self.cutover.is_some_and(|cutover| {
-                    cutover.includes(base.max(self.bounds.first), link.point.revision)
-                        && through <= cutover.through
-                        && link
-                            .summary
+                && !(fully_covered
+                    && self.cutover.is_some_and(|cutover| {
+                        link.summary
                             .all_replay_rows_are_old_commits(cutover.intent.before_epoch)
-                })
+                    }))
         };
         if !eligible {
             self.examined_through = through;

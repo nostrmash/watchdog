@@ -120,6 +120,7 @@ impl IdIndex {
         Err("message identity index proof exceeded its height".into())
     }
 
+    #[cfg(archive_ledger)]
     pub(super) fn check_missing_proof(&self, db: &mut Store<'_>, id: &MessageId) -> Fallible<()> {
         if self.find(db, id)?.is_none() {
             return Err("test requires a present message identity".into());
@@ -218,18 +219,7 @@ impl Edit<'_, '_> {
     }
 
     fn remove(&mut self, prefix: &str) -> Fallible<Option<Pointer>> {
-        self.db
-            .sql
-            .exec(
-                "DELETE FROM probe_record WHERE name=?",
-                vec![name(prefix).into()],
-            )
-            .map_err(display)?;
-        self.db
-            .io
-            .entry("mdk-message-id".into())
-            .or_default()
-            .rows_deleted += 1;
+        self.db.remove_ledger_row(&name(prefix))?;
         Ok(None)
     }
 }

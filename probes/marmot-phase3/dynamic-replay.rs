@@ -476,6 +476,7 @@ impl MessageScope {
             .storage()
             .bind_message_ledger(
                 group.clone(),
+                control.ledger.len(),
                 control.account.last,
                 control.ledger.cutover_pending(),
             )
@@ -1026,7 +1027,7 @@ pub(super) async fn run(
             .collect::<Fallible<std::collections::BTreeMap<_, _>>>()?;
         return Ok(json!({"revision":revision,"plainBytes":plain,"byField":sizes,"trace":db.io}));
     }
-    if action == "supersession_scale_seed" {
+    if matches!(action, "supersession_scale_seed" | "supersession_sparse_seed" | "supersession_single_state_seed") {
         let (start, count): (u32, u32) =
             serde_json::from_str(input.ok_or("missing isolated scale limits")?).map_err(display)?;
         if count == 0 || count > 64 || start.checked_add(count).map_or(true, |end| end > 3970) {
@@ -1054,8 +1055,12 @@ pub(super) async fn run(
                 let mut synthetic = [100u8; 32];
                 synthetic[..4].copy_from_slice(&number.to_be_bytes());
                 row.id = MessageId::new(synthetic);
-                row.epoch = EpochId(50 + u64::from(number));
-                row.state = if number % 2 == 0 {
+                row.epoch = if action != "supersession_scale_seed" {
+                    EpochId(48 + 2 * u64::from(number % 2))
+                } else {
+                    EpochId(50 + u64::from(number))
+                };
+                row.state = if number % 2 == 0 || action == "supersession_single_state_seed" {
                     MessageState::Created
                 } else {
                     MessageState::Retryable

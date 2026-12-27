@@ -17,7 +17,7 @@ def replace(file, old, new):
 directory = workspace / "worker/src/durable/vertical"
 shutil.copyfile(fixtures / "dynamic-replay.rs", directory / "dynamic.rs")
 shutil.copyfile(fixtures / "typed-images.rs", directory / "typed_images.rs")
-shutil.copyfile(fixtures / "message-ledger.rs", directory / "message_ledger.rs")
+shutil.copyfile(fixtures.parents[1] / workspace / "worker/src/durable/granular/scoped/live_messages/ledger.rs", directory / "message_ledger.rs")
 vertical = directory.with_suffix(".rs")
 replace(vertical, "mod replay;", "mod replay;\nmod dynamic;\nmod message_ledger;\nmod typed_images;")
 replace(vertical, "fn display(error:", """fn mls_row_name(db: &Store<'_>, key: &str, ordinal: u64) -> Fallible<String> {

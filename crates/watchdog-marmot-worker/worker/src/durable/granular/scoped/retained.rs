@@ -3,11 +3,13 @@
 //! as publication state. Ordinary routes have no selector for this format.
 use super::*;
 use cgka_traits::storage::MessageStorage;
+mod live;
 use marmot_worker_runtime::{
     RetainedImageAuthority, RetainedImageBase, RetainedImageDirectory, RetainedImageEdit,
     RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
 };
 
+pub(super) const METADATA: &str = "retained_metadata";
 const ROOT: &str = "retained_root_rehearsal";
 const DIRECTORY: &str = "retained_directory_rehearsal";
 const BODY: &str = "retained_body_rehearsal";
@@ -35,6 +37,7 @@ pub(super) struct ImageDirectories {
     root: ImageRoot,
     previous: Option<Pointer>,
     loaded: HashMap<cgka_traits::GroupId, RetainedImageDirectory>,
+    live: Option<live::View>,
 }
 
 pub(super) struct PreparedImageWrite {
@@ -42,6 +45,13 @@ pub(super) struct PreparedImageWrite {
     edits: Vec<RetainedImageEdit>,
     removed: Vec<cgka_traits::GroupId>,
     source: Option<Vec<u8>>,
+    live: live::Edit,
+}
+
+impl ImageDirectories {
+    pub(super) fn reader(&self) -> Result<super::live_messages::Reader> {
+        self.live.as_ref().map(|view| view.reader.clone()).ok_or_else(corrupt)
+    }
 }
 
 pub(in crate::durable) async fn retained_rehearsal(
@@ -87,7 +97,7 @@ pub(in crate::durable) async fn retained_rehearsal(
         )?;
         return Ok(json!({"imported":true,"trace":trace}));
     }
-    if !row.sealed.starts_with(RETAINED_REHEARSAL_MAGIC) {
+    if !row.sealed.starts_with(LIVE_REHEARSAL_MAGIC) {
         return Err("retained image rehearsal is inactive".into());
     }
     let mut store = Store::new(sql, &key, project, &row)?;
@@ -177,6 +187,8 @@ pub(in crate::durable) async fn retained_rehearsal(
         })
         .transpose()?;
     let (session, directories) = open_view(&mut scope, restore.as_ref(), journal)?;
+    let reader = directories.reader()?;
+    reader.run(&session, async {
     match action {
         "inspect" => Ok(json!({
             "revision":row.revision,
@@ -233,6 +245,25 @@ pub(in crate::durable) async fn retained_rehearsal(
                 Ok(json!({"restored":true,"trace":trace}))
             }
         }
+        "ingest" => {
+            let incoming: TransportMessage = serde_json::from_value(
+                input.get("transport").cloned().ok_or("transport required")?,
+            ).map_err(|error| error.to_string())?;
+            let cgka_traits::TransportEnvelope::GroupMessage { transport_group_id } = &incoming.envelope
+            else {
+                return Err("scoped ingress requires a group message".into());
+            };
+            let (route, _) = session.conversation_route(&group).map_err(|error| error.to_string())?;
+            if hex::encode(transport_group_id) != route {
+                return Err("scoped ingress group does not match".into());
+            }
+            let chats = session.ingest(incoming).await.map_err(|error| error.to_string())?;
+            let trace = scope.commit_protocol_change(
+                Some(&session), None, command.fault.as_deref(),
+                Some(ProtocolWrite::Update(directories)),
+            )?;
+            Ok(json!({"chats":chats,"trace":trace}))
+        }
         "chat" | "self_update" => {
             let operation = operation.ok_or("operationId required")?;
             session
@@ -256,6 +287,7 @@ pub(in crate::durable) async fn retained_rehearsal(
             .map_err(|error| error.to_string())?;
             let event_id = Session::message_id_hex(&message);
             if retry {
+                reader.collect(&mut scope.store.trace);
                 return Ok(
                     json!({"message":message,"messageEventId":event_id,"retry":true,"trace":scope.store.trace}),
                 );
@@ -284,12 +316,13 @@ pub(in crate::durable) async fn retained_rehearsal(
         }
         _ => Err("unsupported retained image rehearsal action".into()),
     }
+    }).await
 }
 
 fn preflight(scope: &mut ScopedAccount<'_>) -> Result<Value> {
     let next = next_revision(scope.row)?;
     let session = scope.protocol()?;
-    let (base, records) = session
+    let (mut base, records) = session
         .retained_image_import(SealBinding {
             project_id: scope.project,
             account_hex: &scope.row.account_hex,
@@ -297,6 +330,8 @@ fn preflight(scope: &mut ScopedAccount<'_>) -> Result<Value> {
         .map_err(|error| error.to_string())?;
     let groups = base.groups().count();
     check_envelope(groups, records.len())?;
+    let live_records = base.detach_live_records();
+    live::check_import(base.groups().cloned(), &live_records)?;
     let base_bytes = base
         .seal(&scope.store.cipher, GENERATION, next)
         .map_err(|error| error.to_string())?
@@ -371,8 +406,8 @@ pub(super) fn open_view(
     let base_bytes =
         scope
             .store
-            .bytes("protocol", ACCOUNT, &scope.head.protocol, PROTOCOL_LIMIT)?;
-    scope.store.trace.protocol_hydrations += 1;
+            .bytes(METADATA, ACCOUNT, &scope.head.protocol, PROTOCOL_LIMIT)?;
+    let live = live::View::open(scope)?;
     // Read bodies only for explicit restoration. Enumerate the bounded
     // directory metadata needed for the current upstream startup contract.
     let mut directory_bytes = Vec::with_capacity(root.groups.len());
@@ -441,13 +476,20 @@ pub(super) fn open_view(
         }
         None => Vec::new(),
     };
-    let session = Session::open_retained_image_view(
+    live.root.messages.validate(groups.values().cloned())?;
+    let live_records = marmot_worker_runtime::LiveProtocolView {
+        last_arrival: live.root.messages.last(),
+        group_counts: live.root.messages.group_counts(),
+        openmls: live.openmls(),
+    };
+    let session = Session::open_live_retained_view(
         &scope.row.account_hex,
         authority,
         base,
         proofs,
         bodies,
         journal,
+        live_records,
     )
     .map_err(|error| error.to_string())?;
     let embedded = session
@@ -470,6 +512,7 @@ pub(super) fn open_view(
             root,
             previous: scope.head.retained_images.clone(),
             loaded,
+            live: Some(live),
         },
     ))
 }
@@ -485,7 +528,7 @@ impl ProtocolWrite {
     ) -> Result<(Vec<u8>, PreparedImageWrite)> {
         let (base, writes) = match self {
             Self::Import { source, sealed } => {
-                let (base, records) = session
+                let (mut base, records) = session
                     .retained_image_import(binding)
                     .map_err(|error| error.to_string())?;
                 let loaded = base
@@ -507,11 +550,15 @@ impl ProtocolWrite {
                     },
                     previous: None,
                     loaded,
+                    live: None,
                 };
                 let edits = records
                     .into_iter()
                     .map(|record| RetainedImageEdit::Put(Box::new(record)))
                     .collect();
+                let live_records = base.detach_live_records();
+                live::check_import(base.groups().cloned(), &live_records)?;
+                let live = live::Edit::Import(live_records);
                 (
                     base,
                     PreparedImageWrite {
@@ -519,10 +566,11 @@ impl ProtocolWrite {
                         edits,
                         removed: Vec::new(),
                         source: Some(sealed),
+                        live,
                     },
                 )
             }
-            Self::Update(directories) => {
+            Self::Update(mut directories) => {
                 let commit = session
                     .storage()
                     .retained_image_commit()
@@ -559,6 +607,14 @@ impl ProtocolWrite {
                         edit => edits.push(edit),
                     }
                 }
+                let (last, messages) = session.storage().message_mutations()
+                    .map_err(|error| error.to_string())?;
+                let live = live::Edit::Update {
+                    view: directories.live.take().ok_or_else(corrupt)?,
+                    last,
+                    messages,
+                    openmls: commit.live_openmls.ok_or_else(corrupt)?,
+                };
                 (
                     commit.base,
                     PreparedImageWrite {
@@ -566,6 +622,7 @@ impl ProtocolWrite {
                         edits,
                         removed,
                         source: None,
+                        live,
                     },
                 )
             }
@@ -579,7 +636,10 @@ impl ProtocolWrite {
 }
 
 impl PreparedImageWrite {
-    pub(super) fn persist(mut self, store: &mut Store<'_>, revision: u64) -> Result<Pointer> {
+    pub(super) fn persist(
+        mut self, store: &mut Store<'_>, revision: u64, old_live: Option<Pointer>,
+    ) -> Result<(Pointer, Pointer)> {
+        let live = self.live.persist(store, revision, old_live)?;
         if let Some(source) = self.source {
             let expected = &self.directories.root.legacy_protocol;
             if !expected.matches(expected.revision, &source) {
@@ -591,6 +651,12 @@ impl PreparedImageWrite {
             if &saved != expected {
                 return Err(corrupt());
             }
+            // The archive retains the exact source. Remove its former live
+            // location in the same inactive promotion transaction.
+            store.sql.exec(
+                "DELETE FROM marmot_granular WHERE generation = ? AND family = 'protocol' AND name = ?",
+                vec![(GENERATION as i64).into(), ACCOUNT.into()],
+            ).map_err(|error| error.to_string())?;
         }
         let mut changed = std::collections::HashSet::new();
         for group in self.directories.loaded.keys() {
@@ -653,7 +719,7 @@ impl PreparedImageWrite {
         }
         if changed.is_empty() && self.removed.is_empty() {
             if let Some(previous) = self.directories.previous {
-                return Ok(previous);
+                return Ok((previous, live));
             }
         }
         for group in changed {
@@ -665,7 +731,7 @@ impl PreparedImageWrite {
             let pointer = store.write_raw(DIRECTORY, &name, revision, bytes)?;
             self.directories.root.groups.insert(name, pointer);
         }
-        store.write(ROOT, ACCOUNT, revision, &self.directories.root, HEAD_LIMIT)
+        store.write(ROOT, ACCOUNT, revision, &self.directories.root, HEAD_LIMIT).map(|images| (images, live))
     }
 }
 

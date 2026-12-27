@@ -109,6 +109,49 @@ impl VerifiedRetainedImageBase<'_> {
     }
 }
 
+/// A live OpenMLS record keyed by the exact upstream storage bytes.
+/// Hex encoding preserves opaque legacy epoch keys without reinterpretation.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveOpenMlsRecord {
+    pub key_hex: String,
+    value_hex: String,
+}
+
+impl LiveOpenMlsRecord {
+    pub fn classify(&self) -> Result<(String, Option<GroupId>), PersistError> {
+        let key = hex::decode(&self.key_hex).map_err(|_| PersistError::Corrupt)?;
+        if hex::encode(&key) != self.key_hex {
+            return Err(PersistError::Corrupt);
+        }
+        let typed = crate::openmls_keys::identify(&key).map_err(|_| PersistError::Corrupt)?;
+        let group = match typed.owner {
+            crate::openmls_keys::KeyOwner::Account => None,
+            crate::openmls_keys::KeyOwner::Group(bytes) => Some(GroupId::new(bytes)),
+        };
+        Ok((typed.label.to_owned(), group))
+    }
+
+    fn decode(self) -> Result<(Vec<u8>, Vec<u8>), PersistError> {
+        self.classify()?;
+        Ok((
+            hex::decode(self.key_hex).map_err(|_| PersistError::Corrupt)?,
+            hex::decode(self.value_hex).map_err(|_| PersistError::Corrupt)?,
+        ))
+    }
+}
+
+pub struct LiveProtocolRecords {
+    pub messages: Vec<cgka_traits::message::MessageRecord>,
+    pub openmls: Vec<LiveOpenMlsRecord>,
+}
+
+pub struct LiveProtocolView {
+    pub last_arrival: u64,
+    pub group_counts: std::collections::BTreeMap<String, usize>,
+    pub openmls: Vec<LiveOpenMlsRecord>,
+}
+
 impl RetainedImageBase {
     pub fn groups(&self) -> impl Iterator<Item = &GroupId> {
         self.protocol_without_retained_images
@@ -116,6 +159,17 @@ impl RetainedImageBase {
             .groups
             .iter()
             .map(|group| &group.id)
+    }
+
+    pub fn detach_live_records(&mut self) -> LiveProtocolRecords {
+        let state = &mut self.protocol_without_retained_images.state;
+        LiveProtocolRecords {
+            messages: std::mem::take(&mut state.messages),
+            openmls: std::mem::take(&mut state.mls).into_iter().map(|row| LiveOpenMlsRecord {
+                key_hex: row.key_hex,
+                value_hex: row.value_hex,
+            }).collect(),
+        }
     }
 
     fn scope(generation: u64, revision: u64) -> crate::RecordScope<'static> {
@@ -276,6 +330,7 @@ pub enum RetainedImageEdit {
 pub struct RetainedImageCommit {
     pub publications: crate::PublicationChanges,
     pub base: RetainedImageBase,
+    pub live_openmls: Option<Vec<LiveOpenMlsRecord>>,
     pub edits: Vec<RetainedImageEdit>,
 }
 
@@ -481,6 +536,17 @@ impl MemoryMdkStorage {
         records: Vec<VerifiedRetainedImageRecord<'_>>,
         journal: Vec<crate::PreparedPublication>,
     ) -> Result<Self, PersistError> {
+        Self::open_retained_scope(authority, base, directories, records, journal, None)
+    }
+
+    pub fn open_retained_scope(
+        authority: RetainedImageAuthority<'_>,
+        base: VerifiedRetainedImageBase<'_>,
+        directories: Vec<VerifiedRetainedImageDirectory<'_>>,
+        records: Vec<VerifiedRetainedImageRecord<'_>>,
+        journal: Vec<crate::PreparedPublication>,
+        live: Option<LiveProtocolView>,
+    ) -> Result<Self, PersistError> {
         if !base.authority.same_view(authority) {
             return Err(PersistError::Corrupt);
         }
@@ -492,8 +558,31 @@ impl MemoryMdkStorage {
         {
             return Err(PersistError::Corrupt);
         }
+        if live.is_some() && (!document.state.messages.is_empty() || !document.state.mls.is_empty()) {
+            return Err(PersistError::Corrupt);
+        }
         document.set_publications(journal);
         let storage = Self::from_document(document)?;
+        if let Some(live) = live {
+            let groups = {
+                let bag = storage.lock().map_err(|_| PersistError::Busy)?;
+                bag.state.groups.keys().cloned().collect::<Vec<_>>()
+            };
+            let mut keys = HashSet::new();
+            let rows = live.openmls.into_iter().map(|row| {
+                let (_, owner) = row.classify()?;
+                if !keys.insert(row.key_hex.clone()) || owner.is_some_and(|group| !groups.contains(&group)) {
+                    return Err(PersistError::Corrupt);
+                }
+                row.decode()
+            }).collect::<Result<Vec<_>, _>>()?;
+            crate::import_mls(&storage.shared.mls, rows).map_err(|_| PersistError::Corrupt)?;
+            let scopes = groups.into_iter().map(|group| {
+                let count = live.group_counts.get(&hex::encode(group.as_slice())).copied().unwrap_or(0);
+                (group, count)
+            });
+            storage.bind_live_message_ledger(scopes, live.last_arrival).map_err(|_| PersistError::Corrupt)?;
+        }
         {
             let mut bag = storage.lock().map_err(|_| PersistError::Busy)?;
             let mut overlay = Overlay::default();
@@ -567,13 +656,22 @@ impl MemoryMdkStorage {
         let mls = crate::export_mls(&self.shared.mls).map_err(|_| PersistError::Capacity)?;
         let publications =
             crate::PublicationChanges::capture(&bag.state).ok_or(PersistError::Corrupt)?;
+        let bound = bag.state.message_overlay.is_some();
+        if bound && !bag.state.messages.is_empty() {
+            return Err(PersistError::Corrupt);
+        }
+        let live_openmls = bound.then(|| mls.iter().map(|(key, value)| LiveOpenMlsRecord {
+            key_hex: hex::encode(key),
+            value_hex: hex::encode(value),
+        }).collect());
         Ok(RetainedImageCommit {
             publications,
+            live_openmls,
             base: RetainedImageBase {
                 binding: overlay.binding,
                 protocol_without_retained_images: Document {
                     format: crate::persist::FORMAT_VERSION,
-                    state: bag.state.save_inner(&mls, false, false)?,
+                    state: bag.state.save_inner(if bound { &[] } else { &mls }, false, false)?,
                 },
             },
             edits,

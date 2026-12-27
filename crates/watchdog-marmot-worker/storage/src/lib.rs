@@ -12,6 +12,9 @@
 mod openmls_keys;
 mod persist;
 mod message_query;
+mod message_overlay;
+pub use message_overlay::{MessageMutation, MessageRead, OrderedMessage, SupersessionDraft, with_message_reader};
+pub use message_query::{MessageContent, MessageQuery, message_content};
 mod retained_images;
 mod state;
 
@@ -55,8 +58,8 @@ use state::{
     Forgotten, GroupImage, ImageSlot, SnapKey, State, export_mls, import_mls, is_key_package_storage_key,
 };
 
-use message_query::MessageQuery;
 pub use retained_images::{
+    LiveOpenMlsRecord, LiveProtocolRecords, LiveProtocolView,
     RetainedImageAuthority, RetainedImageBase, RetainedImageCommit, RetainedImageDirectory, RetainedImageEdit,
     RetainedImageEntry, RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
     VerifiedRetainedImageBase, VerifiedRetainedImageDirectory, VerifiedRetainedImageRecord,
@@ -89,6 +92,7 @@ struct Bag {
 struct Shared {
     bag: Mutex<Bag>,
     mls: MemoryStorage,
+    message_read_failed: std::sync::atomic::AtomicBool,
 }
 
 /// Account-device store shared by an engine and the code that seals it.
@@ -201,6 +205,7 @@ impl MemoryMdkStorage {
                     hooks: Vec::new(),
                 }),
                 mls: MemoryStorage::default(),
+                message_read_failed: Default::default(),
             }),
         }
     }
@@ -268,7 +273,10 @@ impl MemoryMdkStorage {
         Ok([
             ("groups", reading(state.groups.len(), state::MAX_GROUPS)),
             ("messagesPerGroup", reading(
-                peak_per_group(state.messages.iter().map(|item| &item.group_id)),
+                state.message_overlay.as_ref().map_or_else(
+                    || peak_per_group(state.messages.iter().map(|item| &item.group_id)),
+                    |overlay| overlay.groups.values().copied().max().unwrap_or(0),
+                ),
                 state::MAX_MESSAGES_PER_GROUP,
             )),
             ("mlsEntries", reading(mls.len(), state::MAX_MLS_ENTRIES)),
@@ -1020,41 +1028,25 @@ impl GroupStorage for MemoryMdkStorage {
     }
 
     fn delete_group(&self, id: &GroupId) -> StorageResult<()> {
-        let mut bag = self.lock()?;
-        if !bag.state.groups.contains_key(id) {
-            return Err(StorageError::NotFound);
+        if self.message_ledger_bound()? {
+            return self.with_transaction(|store| {
+                store.clear_scoped_group_messages(id)?;
+                store.delete_group_state(id)
+            });
         }
-        bag.release_group_images(id)?;
-        bag.state.wipe_group(&self.shared.mls, id)
+        self.delete_group_state(id)
     }
 
     fn forget_group_local(&self, id: &GroupId, at: cgka_traits::Timestamp) -> StorageResult<bool> {
-        let mut bag = self.lock()?;
-        if bag
-            .state
-            .forgotten
-            .get(id)
-            .is_some_and(|row| row.awaiting)
-        {
-            return Ok(false);
+        if self.message_ledger_bound()? {
+            return self.with_transaction(|store| {
+                store.clear_scoped_group_messages(id)?;
+                store.forget_group_state(id, at)
+            });
         }
-        let at = bag
-            .state
-            .forgotten
-            .get(id)
-            .map(|row| row.at)
-            .unwrap_or(at);
-        bag.release_group_images(id)?;
-        bag.state.wipe_group(&self.shared.mls, id)?;
-        bag.state.forgotten.insert(
-            id.clone(),
-            Forgotten {
-                at,
-                awaiting: true,
-            },
-        );
-        Ok(true)
+        self.forget_group_state(id, at)
     }
+
 
     fn is_group_forgotten(&self, id: &GroupId) -> StorageResult<bool> {
         Ok(self
@@ -1166,10 +1158,16 @@ impl CommittedRosterStorage for MemoryMdkStorage {
 
 impl MessageStorage for MemoryMdkStorage {
     fn put_message(&self, record: &MessageRecord) -> StorageResult<()> {
+        if self.message_ledger_bound()? {
+            return self.scoped_message_write(&record.id, Some(record));
+        }
         self.mutate(|state| state.put_message(record))
     }
 
     fn get_message(&self, id: &MessageId) -> StorageResult<MessageRecord> {
+        if self.message_ledger_bound()? {
+            return self.scoped_message_point(id)?.map(|(_, row)| row).ok_or(StorageError::NotFound);
+        }
         self.lock()?
             .state
             .messages
@@ -1180,6 +1178,9 @@ impl MessageStorage for MemoryMdkStorage {
     }
 
     fn delete_message(&self, id: &MessageId) -> StorageResult<()> {
+        if self.message_ledger_bound()? {
+            return self.remove_scoped_message(id);
+        }
         self.mutate(|state| {
             let before = state.messages.len();
             state.messages.retain(|record| &record.id != id);
@@ -1193,6 +1194,11 @@ impl MessageStorage for MemoryMdkStorage {
     }
 
     fn update_message_state(&self, id: &MessageId, new_state: MessageState) -> StorageResult<()> {
+        if self.message_ledger_bound()? {
+            let mut row = self.get_message(id)?;
+            row.state = new_state;
+            return self.scoped_message_write(id, Some(&row));
+        }
         self.mutate(|state| {
             let record = state
                 .messages
@@ -1209,10 +1215,44 @@ impl MessageStorage for MemoryMdkStorage {
         group_id: &GroupId,
         at_or_after_epoch: EpochId,
     ) -> StorageResult<Vec<MessageRecord>> {
+        if self.message_ledger_bound()? {
+            return self.scoped_message_select(MessageQuery {
+                group: group_id.clone(), states: Vec::new(), after_epoch: at_or_after_epoch,
+                through_epoch: None, content: None,
+            });
+        }
         Ok(self
             .lock()?
             .state
             .messages_for(group_id, at_or_after_epoch))
+    }
+
+    fn list_messages_in_states(
+        &self, group: &GroupId, states: &[MessageState], from: EpochId,
+    ) -> StorageResult<Vec<MessageRecord>> {
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.message_ledger_bound()? {
+            return self.scoped_message_select(MessageQuery {
+                group: group.clone(), states: states.to_vec(), after_epoch: from,
+                through_epoch: None, content: None,
+            });
+        }
+        Ok(self.list_messages(group, from)?.into_iter().filter(|row| states.contains(&row.state)).collect())
+    }
+
+    fn has_messages_in_states(&self, group: &GroupId, states: &[MessageState], from: EpochId) -> StorageResult<bool> {
+        if states.is_empty() {
+            return Ok(false);
+        }
+        if self.message_ledger_bound()? {
+            return self.scoped_message_exists(MessageQuery {
+                group: group.clone(), states: states.to_vec(), after_epoch: from,
+                through_epoch: None, content: None,
+            });
+        }
+        Ok(!self.list_messages_in_states(group, states, from)?.is_empty())
     }
 
     fn list_openmls_messages_in_states(
@@ -1222,6 +1262,15 @@ impl MessageStorage for MemoryMdkStorage {
         at_or_after_epoch: EpochId,
         filter: OpenMlsContentFilter,
     ) -> StorageResult<Vec<MessageRecord>> {
+        if self.message_ledger_bound()? {
+            if states.is_empty() {
+                return Ok(Vec::new());
+            }
+            return self.scoped_message_select(MessageQuery {
+                group: group_id.clone(), states: states.to_vec(), after_epoch: at_or_after_epoch,
+                through_epoch: None, content: Some(filter),
+            });
+        }
         let bag = self.lock()?;
         if bag.state.retained.is_none() {
             drop(bag);
@@ -1250,6 +1299,10 @@ impl MessageStorage for MemoryMdkStorage {
         &self,
         group_id: &GroupId,
     ) -> StorageResult<Vec<DeferredMessageMetadata>> {
+        if self.message_ledger_bound()? {
+            return Ok(self.list_messages_in_states(group_id, &[MessageState::PeelDeferred], EpochId(0))?
+                .into_iter().map(DeferredMessageMetadata::from).collect());
+        }
         let bag = self.lock()?;
         Ok(bag
             .state
@@ -1267,7 +1320,13 @@ impl MessageStorage for MemoryMdkStorage {
     }
 
     fn put_pending_application_event(&self, event: &GroupEvent) -> StorageResult<()> {
-        self.mutate(|state| state.put_pending_event(event))
+        let known = if self.message_ledger_bound()? {
+            let (group, id) = state::event_ids(event)?;
+            Some(self.scoped_message_point(&id)?.is_some_and(|(_, row)| row.group_id == group))
+        } else {
+            None
+        };
+        self.mutate(|state| state.put_pending_event(event, known))
     }
 
     fn list_pending_application_events(&self) -> StorageResult<Vec<GroupEvent>> {
@@ -1440,6 +1499,9 @@ impl MemoryMdkStorage {
         include_policy: bool,
         _checkpoint: bool,
     ) -> StorageResult<()> {
+        if full_messages && self.message_ledger_bound()? {
+            return self.refuse_message_operation("live full-image capture requires preserved message arrival ordinals");
+        }
         let mut bag = self.lock()?;
         bag.require_image_scope(group_id)?;
         let key = SnapKey { group: group_id.clone(), name: name.to_owned() };
@@ -1481,8 +1543,58 @@ impl MemoryMdkStorage {
         let slot = retained_images::slots(&bag.state, kind).get(&key)
             .ok_or_else(|| StorageError::SnapshotMissing(name.to_owned()))?;
         let Some(image) = slot.image.clone() else { return Err(bag.unloaded_image()); };
+        if messages && image.full_messages && bag.state.message_overlay.is_some() {
+            return self.refuse_message_operation("live full-image restore requires preserved message arrival ordinals");
+        }
         bag.state.restore_image(&self.shared.mls, group_id, &image, messages)
     }
+}
+
+impl MemoryMdkStorage {
+    fn clear_scoped_group_messages(&self, group: &GroupId) -> StorageResult<()> {
+        for row in self.list_messages(group, EpochId(0))? {
+            self.scoped_message_write(&row.id, None)?;
+        }
+        Ok(())
+    }
+
+    fn delete_group_state(&self, id: &GroupId) -> StorageResult<()> {
+        let mut bag = self.lock()?;
+        if !bag.state.groups.contains_key(id) {
+            return Err(StorageError::NotFound);
+        }
+        bag.release_group_images(id)?;
+        bag.state.wipe_group(&self.shared.mls, id)
+    }
+
+    fn forget_group_state(&self, id: &GroupId, at: cgka_traits::Timestamp) -> StorageResult<bool> {
+        let mut bag = self.lock()?;
+        if bag
+            .state
+            .forgotten
+            .get(id)
+            .is_some_and(|row| row.awaiting)
+        {
+            return Ok(false);
+        }
+        let at = bag
+            .state
+            .forgotten
+            .get(id)
+            .map(|row| row.at)
+            .unwrap_or(at);
+        bag.release_group_images(id)?;
+        bag.state.wipe_group(&self.shared.mls, id)?;
+        bag.state.forgotten.insert(
+            id.clone(),
+            Forgotten {
+                at,
+                awaiting: true,
+            },
+        );
+        Ok(true)
+    }
+
 }
 
 impl OutboundIntentStorage for MemoryMdkStorage {
@@ -2296,6 +2408,14 @@ impl StorageProvider for MemoryMdkStorage {
             return self.restore_named(group_id, name, false, false);
         }
         cgka_traits::storage::rollback_group_state_and_put_back_live_records(self, group_id, name)
+    }
+
+    fn with_read_snapshot<T, E, F>(&self, f: F) -> Result<T, E>
+    where E: From<StorageError>, F: FnOnce(&Self) -> Result<T, E> {
+        if self.message_ledger_bound().map_err(E::from)? {
+            return self.with_scoped_message_snapshot(f);
+        }
+        self.with_transaction(f)
     }
 
     fn has_atomic_group_savepoints(&self) -> bool {

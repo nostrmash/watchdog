@@ -375,6 +375,7 @@ impl RecordCommitment {
     }
 }
 
+#[derive(Clone)]
 pub struct RecordCipher {
     key: Zeroizing<[u8; 32]>,
     binding: [u8; 32],

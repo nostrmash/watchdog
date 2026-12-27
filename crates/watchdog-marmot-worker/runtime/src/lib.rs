@@ -9,6 +9,8 @@ mod roster;
 use roster::Admission;
 pub use roster::{test_id as roster_test_id, welcome_id as roster_welcome_id};
 pub use mdk_do_storage::{
+    LiveOpenMlsRecord, LiveProtocolRecords, LiveProtocolView, MessageContent, MessageMutation,
+    MessageQuery, MessageRead, OrderedMessage, SupersessionDraft, message_content, with_message_reader,
     RetainedImageAuthority, RetainedImageBase, RetainedImageCommit, RetainedImageDirectory, RetainedImageEdit,
     RetainedImageEntry, RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
     VerifiedRetainedImageBase, VerifiedRetainedImageDirectory, VerifiedRetainedImageRecord,
@@ -270,6 +272,22 @@ impl Session {
     ) -> Result<Self, SessionError> {
         let storage = MemoryMdkStorage::from_retained_image_base(authority, base, directories, records, journal)
             .map_err(persist)?;
+        Self::bind_committed_storage(storage, None, account_hex)
+    }
+
+    /// Open the inactive granular authority before starting a canonical engine.
+    pub fn open_live_retained_view(
+        account_hex: &str,
+        authority: RetainedImageAuthority<'_>,
+        base: VerifiedRetainedImageBase<'_>,
+        directories: Vec<VerifiedRetainedImageDirectory<'_>>,
+        records: Vec<VerifiedRetainedImageRecord<'_>>,
+        journal: Vec<PreparedPublication>,
+        live: LiveProtocolView,
+    ) -> Result<Self, SessionError> {
+        let storage = MemoryMdkStorage::open_retained_scope(
+            authority, base, directories, records, journal, Some(live),
+        ).map_err(persist)?;
         Self::bind_committed_storage(storage, None, account_hex)
     }
 

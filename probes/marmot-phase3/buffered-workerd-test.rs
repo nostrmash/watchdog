@@ -280,16 +280,28 @@ async fn typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer() 
 #[tokio::test]
 #[ignore = "requires isolated replacement-Welcome qualification"]
 async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
-    phase3_replacement_fixture(false).await;
+    phase3_replacement_fixture(false, None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated replacement-Welcome qualification"]
 async fn authoritative_prior_repair_progresses_after_a_second_real_removal() {
-    phase3_replacement_fixture(true).await;
+    phase3_replacement_fixture(true, None).await;
 }
 
-async fn phase3_replacement_fixture(repeat_replacement: bool) {
+#[tokio::test]
+#[ignore = "requires isolated replacement-Welcome qualification"]
+async fn sparse_supersession_exact_epoch_completes_without_matching_rows() {
+    phase3_replacement_fixture(false, Some(false)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated replacement-Welcome qualification"]
+async fn sparse_single_state_hole_refuses_incomplete_proof() {
+    phase3_replacement_fixture(false, Some(true)).await;
+}
+
+async fn phase3_replacement_fixture(repeat_replacement: bool, sparse_selection: Option<bool>) {
     use cgka_traits::message::MessageState;
     use cgka_traits::storage::{GroupStorage, MessageStorage};
     use cgka_traits::{EpochId, MemberId, SendIntent};
@@ -374,11 +386,12 @@ async fn phase3_replacement_fixture(repeat_replacement: bool) {
     let mut synthetic_ids = Vec::new();
     // These are synthetic legacy ledger identities with authentic prior-epoch
     // MLS commit bytes. They drive selector pressure beyond the old cap.
-    let dense = std::env::var("WATCHDOG_PHASE3_SUPERSESSION_SCALE_ROWS")
+    let scale = std::env::var("WATCHDOG_PHASE3_SUPERSESSION_SCALE_ROWS")
         .ok()
         .and_then(|text| text.parse::<u32>().ok())
         .filter(|rows| (65..=3_970).contains(rows))
         .unwrap_or(65);
+    let dense = if sparse_selection.is_some() { 3970 } else { scale };
     for number in 0..65u32 {
         let mut row = obsolete.clone();
         row.state = if number % 2 == 0 {
@@ -469,9 +482,12 @@ async fn phase3_replacement_fixture(repeat_replacement: bool) {
     if dense > 65 {
         for start in (65..dense).step_by(64) {
             let count = (dense - start).min(64);
-            let seeded = post(
-                json!({"op":"probe_dynamic_supersession_scale_seed","text":json!([start,count]).to_string()}),
-            );
+            let op = match sparse_selection {
+                Some(true) => "probe_dynamic_supersession_single_state_seed",
+                Some(false) => "probe_dynamic_supersession_sparse_seed",
+                None => "probe_dynamic_supersession_scale_seed",
+            };
+            let seeded = post(json!({"op":op,"text":json!([start,count]).to_string()}));
             assert_eq!(seeded["seeded"], count, "{seeded}");
             revision += 1;
         }
@@ -501,6 +517,28 @@ async fn phase3_replacement_fixture(repeat_replacement: bool) {
     assert_eq!(aborted["rolledBack"], true, "{aborted}");
     assert_eq!(aborted["revision"], revision + 1);
     assert_eq!(installed["supersessionPending"], true);
+    if let Some(single_state) = sparse_selection {
+        let before = post(json!({"op":"probe_dynamic_supersession_status"}));
+        let query = json!({"op":"probe_dynamic_supersession_witness","text":"49"});
+        if single_state {
+            let (status, body) = post_raw(standalone_port(), SENDER, &serde_json::to_vec(&query).unwrap(), true);
+            assert_eq!(status, 200, "{body}");
+            assert!(body.contains("message query exceeded its authenticated route envelope"), "{body}");
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["ok"], false, "{body}");
+        } else {
+            let result = post(query);
+            assert_eq!(result["witness"], true, "{result}");
+            assert_eq!(result["range"], json!([]), "{result}");
+            assert!(result["trace"]["mdk-selector"]["rowsRead"].as_u64().unwrap() <= 32, "{result}");
+            let suffix = post(json!({"op":"probe_dynamic_supersession_witness","text":"113"}));
+            assert_eq!(suffix["range"], json!([synthetic_ids[63]]), "{suffix}");
+            println!("phase3_sparse_supersession {}", result["trace"]);
+        }
+        assert_eq!(post(json!({"op":"probe_dynamic_supersession_status"})), before);
+        drop(guard);
+        let _ = server.wait();
+        return;
+    }
     let witness = post(json!({"op":"probe_dynamic_supersession_witness","text":"50"}));
     assert_eq!(witness["witness"], true, "{witness}");
     assert_eq!(witness["range"], json!([synthetic_ids[0]]));

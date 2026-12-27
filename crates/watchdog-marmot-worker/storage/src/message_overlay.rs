@@ -1,0 +1,450 @@
+//! Owned MDK message state for one revision-fenced operation.
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    future::{Future, poll_fn},
+    rc::Rc,
+};
+
+use super::{MemoryMdkStorage, MessageQuery};
+use cgka_traits::message::MessageRecord;
+use cgka_traits::storage::{StorageError, StorageProvider, StorageResult};
+use cgka_traits::{GroupId, MessageId};
+
+pub type OrderedMessage = (u64, MessageRecord);
+
+#[derive(Clone, Debug)]
+pub enum MessageRead {
+    Point(MessageId),
+    Select(MessageQuery),
+    Exists {
+        query: MessageQuery,
+        excluded: BTreeSet<u64>,
+    },
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupersessionDraft {
+    pub welcome: MessageId,
+    pub before_epoch: u64,
+    pub discard_fork: bool,
+}
+
+type ReadMessages = dyn Fn(MessageRead, Option<SupersessionDraft>) -> StorageResult<Vec<OrderedMessage>>;
+
+thread_local! {
+    static READER: RefCell<Option<(usize, Rc<ReadMessages>)>> = const { RefCell::new(None) };
+}
+
+/// Install the host's read callback for a single poll. The callback never
+/// enters provider state and is cleared before another request can run.
+pub async fn with_message_reader<T>(
+    storage: &MemoryMdkStorage,
+    reader: impl Fn(MessageRead, Option<SupersessionDraft>) -> StorageResult<Vec<OrderedMessage>> + 'static,
+    future: impl Future<Output = T>,
+) -> StorageResult<T> {
+    struct ClearReadScope;
+    impl Drop for ClearReadScope {
+        fn drop(&mut self) {
+            READER.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+
+    let owner = storage.message_read_owner();
+    let reader = Rc::new(reader);
+    let mut future = std::pin::pin!(future);
+    poll_fn(|context| {
+        let entered = READER.with(|slot| {
+            let Ok(mut slot) = slot.try_borrow_mut() else {
+                return false;
+            };
+            if slot.is_some() {
+                return false;
+            }
+            *slot = Some((owner, reader.clone()));
+            true
+        });
+        if !entered {
+            return std::task::Poll::Ready(
+                storage.refuse_message_operation("overlapping message read scopes"),
+            );
+        }
+        let _scope = ClearReadScope;
+        future.as_mut().poll(context).map(Ok)
+    })
+    .await
+}
+
+#[derive(Clone)]
+pub struct MessageMutation {
+    pub previous: Option<OrderedMessage>,
+    pub current: Option<OrderedMessage>,
+}
+
+#[derive(Clone)]
+pub(super) struct MessageOverlay {
+    pub(super) groups: BTreeMap<Vec<u8>, usize>,
+    pub(super) last: u64,
+    points: BTreeMap<Vec<u8>, Option<OrderedMessage>>,
+    pub(super) changes: BTreeMap<Vec<u8>, MessageMutation>,
+    #[cfg(archive_ledger)]
+    released: Vec<MessageRecord>,
+    #[cfg(archive_ledger)]
+    has_cutover: bool,
+    #[cfg(archive_ledger)]
+    cutover: Option<SupersessionDraft>,
+}
+
+impl MemoryMdkStorage {
+    fn message_read_owner(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.shared) as usize
+    }
+
+    pub fn bind_live_message_ledger(
+        &self,
+        groups: impl IntoIterator<Item = (GroupId, usize)>,
+        last: u64,
+    ) -> StorageResult<()> {
+        self.mutate(|state| {
+            if state.message_overlay.is_some() || !state.messages.is_empty() {
+                return Err(StorageError::Backend(
+                    "message ledger conflicts with live compatibility records".into(),
+                ));
+            }
+            let groups: BTreeMap<_, _> = groups.into_iter()
+                .map(|(group, count)| (group.as_slice().to_vec(), count))
+                .collect();
+            if groups.values().any(|count| *count > super::state::MAX_MESSAGES_PER_GROUP) {
+                return Err(StorageError::Capacity("group message limit reached".into()));
+            }
+            state.message_overlay = Some(MessageOverlay {
+                groups,
+                last,
+                points: BTreeMap::new(),
+                changes: BTreeMap::new(),
+                #[cfg(archive_ledger)]
+                released: Vec::new(),
+                #[cfg(archive_ledger)]
+                has_cutover: false,
+                #[cfg(archive_ledger)]
+                cutover: None,
+            });
+            Ok(())
+        })
+    }
+
+    pub fn message_mutations(&self) -> StorageResult<(u64, Vec<MessageMutation>)> {
+        if self
+            .shared
+            .message_read_failed
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(StorageError::Backend("message ledger scope failed".into()));
+        }
+        #[cfg(archive_ledger)]
+        self.require_probe_coverage()?;
+        let bag = self.lock()?;
+        let overlay = bag
+            .state
+            .message_overlay
+            .as_ref()
+            .ok_or_else(|| StorageError::Backend("message ledger was not bound".into()))?;
+        Ok((overlay.last, overlay.changes.values().cloned().collect()))
+    }
+
+    pub(super) fn remove_scoped_message(&self, id: &MessageId) -> StorageResult<()> {
+        self.with_transaction(|store| {
+            store.scoped_message_write(id, None)?;
+            store.mutate(|state| {
+                state
+                    .pending_events
+                    .retain(|event| !super::event_matches(event, std::slice::from_ref(id)));
+                state
+                    .authorities
+                    .retain(|request| &request.message_id != id);
+                Ok(())
+            })
+        })
+    }
+
+    pub fn message_ledger_bound(&self) -> StorageResult<bool> {
+        Ok(self.lock()?.state.message_overlay.is_some())
+    }
+
+    pub(super) fn refuse_message_operation<T>(&self, reason: &str) -> StorageResult<T> {
+        #[cfg(archive_ledger)]
+        self.shared.probe_trace.refuse()?;
+        self.shared
+            .message_read_failed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Err(StorageError::Backend(reason.into()))
+    }
+
+    fn read_message_records(&self, query: MessageRead) -> StorageResult<Vec<OrderedMessage>> {
+        let reader = READER.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .filter(|(owner, _)| *owner == self.message_read_owner())
+                .map(|(_, reader)| reader.clone())
+        });
+        #[cfg(archive_ledger)]
+        let draft = self.probe_supersession_draft()?;
+        #[cfg(not(archive_ledger))]
+        let draft = None;
+        let result = match reader {
+            Some(reader) => reader(query, draft),
+            None => {
+                return self
+                    .refuse_message_operation("authenticated message read scope was not bound");
+            }
+        };
+        if result.is_err() {
+            #[cfg(archive_ledger)]
+            self.shared.probe_trace.refuse()?;
+            self.shared
+                .message_read_failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        result
+    }
+
+    pub(super) fn scoped_message_point(
+        &self,
+        id: &MessageId,
+    ) -> StorageResult<Option<OrderedMessage>> {
+        {
+            let bag = self.lock()?;
+            let overlay = bag
+                .state
+                .message_overlay
+                .as_ref()
+                .expect("active message overlay");
+            if let Some(change) = overlay.changes.get(id.as_slice()) {
+                return Ok(change.current.clone());
+            }
+            if let Some(point) = overlay.points.get(id.as_slice()) {
+                return Ok(point.clone());
+            }
+        }
+        let mut rows = self.read_message_records(MessageRead::Point(id.clone()))?;
+        if rows.len() > 1 || rows.first().is_some_and(|(_, row)| &row.id != id) {
+            return self.refuse_message_operation("message proof returned the wrong identity");
+        }
+        let point = rows.pop();
+        #[cfg(archive_ledger)]
+        self.shared.probe_trace.call(if point.is_some() {
+            "authenticated_point_present"
+        } else {
+            "authenticated_point_absent"
+        })?;
+
+        self.mutate(|state| {
+            state
+                .message_overlay
+                .as_mut()
+                .expect("active message overlay")
+                .points
+                .insert(id.as_slice().to_vec(), point.clone());
+            Ok(())
+        })?;
+        Ok(point)
+    }
+
+    pub(super) fn scoped_message_write(
+        &self,
+        id: &MessageId,
+        replacement: Option<&MessageRecord>,
+    ) -> StorageResult<()> {
+        if self.lock()?.state.message_read_depth > 0 {
+            return self.refuse_message_operation("message mutation inside a read-only snapshot");
+        }
+        let current = self.scoped_message_point(id)?;
+        let mut bag = self.lock()?;
+        let overlay = bag
+            .state
+            .message_overlay
+            .as_mut()
+            .expect("active message overlay");
+        if current
+            .as_ref()
+            .is_some_and(|(_, row)| !overlay.groups.contains_key(row.group_id.as_slice()))
+            || replacement.is_some_and(|row| {
+                !overlay.groups.contains_key(row.group_id.as_slice())
+                    || &row.id != id
+                    || overlay.points.get(id.as_slice()).and_then(Option::as_ref)
+                        .is_some_and(|(_, before)| before.group_id != row.group_id)
+            })
+        {
+            return self.refuse_message_operation("message mutation outside the bound group");
+        }
+        let count = match current.as_ref().map(|(_, row)| row).or(replacement) {
+            Some(row) => overlay.groups.get_mut(row.group_id.as_slice()).expect("validated group"),
+            None => return Err(StorageError::NotFound),
+        };
+        if current.is_none() && *count >= super::state::MAX_MESSAGES_PER_GROUP {
+            return self.refuse_message_operation("group message limit reached");
+        }
+        let next = match replacement {
+            Some(row) => {
+                let position = match current.as_ref() {
+                    Some((position, _)) => *position,
+                    None => {
+                        overlay.last = overlay.last.checked_add(1).ok_or_else(|| {
+                            StorageError::Capacity("message order exhausted".into())
+                        })?;
+                        overlay.last
+                    }
+                };
+                Some((position, row.clone()))
+            }
+            None if current.is_some() => None,
+            None => return Err(StorageError::NotFound),
+        };
+        match (current.is_some(), next.is_some()) {
+            (false, true) => *count += 1,
+            (true, false) => {
+                *count = count.checked_sub(1).ok_or_else(|| {
+                    self.shared.message_read_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    StorageError::Backend("message ledger count disagrees with proven point".into())
+                })?;
+            }
+            _ => {}
+        }
+        let original = overlay
+            .changes
+            .remove(id.as_slice())
+            .map_or(current, |entry| entry.previous);
+        if original != next {
+            overlay.changes.insert(
+                id.as_slice().to_vec(),
+                MessageMutation {
+                    previous: original,
+                    current: next,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn scoped_message_select(
+        &self,
+        query: MessageQuery,
+    ) -> StorageResult<Vec<MessageRecord>> {
+        if !self
+            .lock()?
+            .state
+            .message_overlay
+            .as_ref()
+            .expect("active message overlay")
+            .groups
+            .contains_key(query.group.as_slice())
+        {
+            return self.refuse_message_operation("message selector outside the bound group");
+        }
+        let selected = self.read_message_records(MessageRead::Select(query.clone()))?;
+        let mut rows = BTreeMap::new();
+        let mut bag = self.lock()?;
+        let overlay = bag
+            .state
+            .message_overlay
+            .as_mut()
+            .expect("active message overlay");
+        for (position, row) in selected {
+            if !query.matches(&row) {
+                return self.refuse_message_operation(
+                    "message selector proof contains an out-of-scope record",
+                );
+            }
+            overlay
+                .points
+                .entry(row.id.as_slice().to_vec())
+                .or_insert_with(|| Some((position, row.clone())));
+            if !overlay.changes.contains_key(row.id.as_slice()) {
+                rows.insert(position, row);
+            }
+        }
+        for (position, row) in overlay
+            .changes
+            .values()
+            .filter_map(|change| change.current.as_ref())
+        {
+            if query.matches(row) {
+                rows.insert(*position, row.clone());
+            }
+        }
+        Ok(rows.into_values().collect())
+    }
+
+    pub(super) fn scoped_message_exists(&self, query: MessageQuery) -> StorageResult<bool> {
+        let excluded = {
+            let bag = self.lock()?;
+            let overlay = bag
+                .state
+                .message_overlay
+                .as_ref()
+                .expect("active message overlay");
+            if !overlay.groups.contains_key(query.group.as_slice()) {
+                return self.refuse_message_operation(
+                    "message existence selector outside the bound group",
+                );
+            }
+            if overlay
+                .changes
+                .values()
+                .filter_map(|change| change.current.as_ref())
+                .any(|(_, row)| query.matches(row))
+            {
+                return Ok(true);
+            }
+            overlay
+                .changes
+                .values()
+                .filter_map(|change| change.previous.as_ref())
+                .map(|(ordinal, _)| *ordinal)
+                .collect::<BTreeSet<_>>()
+        };
+        let rows = self.read_message_records(MessageRead::Exists {
+            query: query.clone(),
+            excluded: excluded.clone(),
+        })?;
+        if rows.len() > 1
+            || rows
+                .first()
+                .is_some_and(|(ordinal, row)| excluded.contains(ordinal) || !query.matches(row))
+        {
+            return self
+                .refuse_message_operation("message existence proof returned an invalid witness");
+        }
+        Ok(!rows.is_empty())
+    }
+
+    pub(super) fn with_scoped_message_snapshot<T, E, F>(&self, read: F) -> Result<T, E>
+    where
+        E: From<StorageError>,
+        F: FnOnce(&Self) -> Result<T, E>,
+    {
+        // Retain the baseline savepoint behavior, but reject message mutations.
+        self.with_transaction(|storage| {
+            storage
+                .mutate(|state| {
+                    state.message_read_depth =
+                        state.message_read_depth.checked_add(1).ok_or_else(|| {
+                            StorageError::Backend("read snapshot depth overflow".into())
+                        })?;
+                    Ok(())
+                })
+                .map_err(E::from)?;
+            let result = read(storage)?;
+            storage
+                .mutate(|state| {
+                    state.message_read_depth -= 1;
+                    Ok(())
+                })
+                .map_err(E::from)?;
+            Ok(result)
+        })
+    }
+}

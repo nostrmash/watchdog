@@ -1,0 +1,391 @@
+//! SQLite adapter for the revision-fenced canonical message ledger.
+
+mod identities;
+mod ledger;
+
+use super::*;
+use cgka_traits::{GroupId, message::MessageRecord, storage::StorageError};
+use identities::{IdIndex, Location};
+use ledger::Ledger;
+use marmot_worker_runtime::{MessageMutation, MessageRead, OrderedMessage};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::rc::Rc;
+
+type Fallible<T> = Result<T>;
+const LIMIT: usize = 512 * 1024;
+const READ_BYTES: usize = 8 * 1024 * 1024;
+const CACHE_BYTES: usize = 512 * 1024;
+const CACHE_ROWS: usize = 256;
+
+#[derive(Default)]
+struct ReadCache {
+    records: BTreeMap<String, (i64, Vec<u8>)>,
+    bytes: usize,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pointer {
+    revision: i64,
+    digest: [u8; 32],
+}
+
+fn display(value: impl std::fmt::Display) -> String {
+    value.to_string()
+}
+
+/// Translate the qualified tree's row operations to the existing granular
+/// store. The authority transaction is owned by ScopedAccount.
+struct Store<'a> {
+    inner: super::super::Store<'a>,
+    revision: u64,
+    remaining: Option<usize>,
+    cache: Option<&'a mut ReadCache>,
+}
+
+impl Store<'_> {
+    fn cipher(&self) -> Result<&RecordCipher> {
+        Ok(&self.inner.cipher)
+    }
+
+    fn raw(&mut self, name: &str) -> Result<Option<(i64, Vec<u8>)>> {
+        self.raw_bounded(name, LIMIT + 30)
+    }
+
+    fn raw_bounded(&mut self, name: &str, limit: usize) -> Result<Option<(i64, Vec<u8>)>> {
+        if let Some(record) = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.records.get(name))
+        {
+            if record.1.len() > limit {
+                return Err(corrupt());
+            }
+            return Ok(Some(record.clone()));
+        }
+        let (family, key) = name.split_once('/').ok_or_else(corrupt)?;
+        let limit = self
+            .remaining
+            .map_or(limit, |remaining| limit.min(remaining));
+        let Some((revision, bytes)) = self.inner.raw(family, key, limit)? else {
+            return Ok(None);
+        };
+        if revision > self.revision {
+            return Err(corrupt());
+        }
+        if let Some(remaining) = &mut self.remaining {
+            *remaining -= bytes.len();
+        }
+        let record = (i64::try_from(revision).map_err(|_| corrupt())?, bytes);
+        if let Some(cache) = &mut self.cache {
+            let size = name.len() + record.1.len();
+            if cache.records.len() < CACHE_ROWS && size <= CACHE_BYTES - cache.bytes {
+                cache.bytes += size;
+                cache.records.insert(name.to_owned(), record.clone());
+            }
+        }
+        Ok(Some(record))
+    }
+
+    fn decode<T: DeserializeOwned>(&self, name: &str, revision: i64, bytes: &[u8]) -> Result<T> {
+        let (family, key) = name.split_once('/').ok_or_else(corrupt)?;
+        let revision = u64::try_from(revision).map_err(|_| corrupt())?;
+        self.inner
+            .cipher
+            .open(
+                super::super::Store::scope(family, key, revision),
+                bytes,
+                LIMIT,
+            )
+            .map_err(|_| corrupt())
+    }
+
+    fn write<T: Serialize>(&mut self, name: &str, revision: i64, value: &T) -> Result<Pointer> {
+        let (family, key) = name.split_once('/').ok_or_else(corrupt)?;
+        let next = u64::try_from(revision).map_err(|_| corrupt())?;
+        let point = self.inner.write(family, key, next, value, LIMIT)?;
+        let digest = hex::decode(point.digest)
+            .map_err(|_| corrupt())?
+            .try_into()
+            .map_err(|_| corrupt())?;
+        Ok(Pointer { revision, digest })
+    }
+
+    fn remove_ledger_row(&mut self, name: &str) -> Result<()> {
+        let (family, key) = name.split_once('/').ok_or_else(corrupt)?;
+        self.inner
+            .sql
+            .exec(
+                "DELETE FROM marmot_granular WHERE generation = ? AND family = ? AND name = ?",
+                vec![(GENERATION as i64).into(), family.into(), key.into()],
+            )
+            .map_err(display)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MessageRoot {
+    last: u64,
+    identities: IdIndex,
+    groups: BTreeMap<String, Ledger>,
+}
+
+impl MessageRoot {
+    pub(super) fn last(&self) -> u64 {
+        self.last
+    }
+
+    pub(super) fn validate(&self, groups: impl Iterator<Item = GroupId>) -> Result<()> {
+        let tags = groups
+            .map(|group| hex::encode(group.as_slice()))
+            .collect::<BTreeSet<_>>();
+        if !self.groups.keys().all(|tag| tags.contains(tag)) {
+            return Err(corrupt());
+        }
+        for ledger in self.groups.values() {
+            ledger.validate_live(self.last)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn group_counts(&self) -> BTreeMap<String, usize> {
+        self.groups
+            .iter()
+            .map(|(key, ledger)| (key.clone(), ledger.len()))
+            .collect()
+    }
+
+    fn read(&self, db: &mut Store<'_>, query: MessageRead) -> Result<Vec<OrderedMessage>> {
+        match query {
+            MessageRead::Point(id) => {
+                let Some(at) = self.identities.find(db, &id)? else {
+                    return Ok(Vec::new());
+                };
+                let ledger = self
+                    .groups
+                    .get(&hex::encode(at.group.as_slice()))
+                    .ok_or_else(corrupt)?;
+                let row = ledger
+                    .point(db, &at.group, at.ordinal)?
+                    .ok_or_else(corrupt)?;
+                if row.id != id {
+                    return Err(corrupt());
+                }
+                Ok(vec![(at.ordinal, row)])
+            }
+            MessageRead::Select(query) => {
+                let Some(ledger) = self.groups.get(&hex::encode(query.group.as_slice())) else {
+                    return Ok(Vec::new());
+                };
+                let records = ledger.complete_selection(db, &query)?;
+                self.verify(db, &records)?;
+                Ok(records)
+            }
+            MessageRead::Exists { query, excluded } => {
+                let Some(ledger) = self.groups.get(&hex::encode(query.group.as_slice())) else {
+                    return Ok(Vec::new());
+                };
+                let records = ledger.witness(db, &query, &excluded)?;
+                self.verify(db, &records)?;
+                Ok(records)
+            }
+        }
+    }
+
+    fn verify(&self, db: &mut Store<'_>, records: &[OrderedMessage]) -> Result<()> {
+        for (ordinal, row) in records {
+            if self.identities.find(db, &row.id)? != Some(location(*ordinal, row)) {
+                return Err(corrupt());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit(
+        &mut self,
+        store: &mut super::super::Store<'_>,
+        revision: u64,
+        last: u64,
+        changes: &[MessageMutation],
+    ) -> Result<()> {
+        if last < self.last {
+            return Err(corrupt());
+        }
+        let mut adapter = Store {
+            inner: store.scoped_records(),
+            revision,
+            remaining: None,
+            cache: None,
+        };
+        let next = i64::try_from(revision).map_err(|_| corrupt())?;
+        for change in changes {
+            let from = change.previous.as_ref();
+            let to = change.current.as_ref();
+            let Some((_, row)) = from.or(to) else {
+                continue;
+            };
+            if to.is_some_and(|(_, replacement)| {
+                replacement.id != row.id || replacement.group_id != row.group_id
+            }) {
+                return Err(corrupt());
+            }
+            let ledger = self
+                .groups
+                .entry(hex::encode(row.group_id.as_slice()))
+                .or_default();
+            if let Some((ordinal, old)) = from {
+                if to.is_none_or(|(new_ordinal, _)| new_ordinal != ordinal) {
+                    ledger.edit(
+                        &mut adapter,
+                        next,
+                        &row.group_id,
+                        *ordinal,
+                        Some(&old.id),
+                        None,
+                    )?;
+                }
+            }
+            if let Some((ordinal, replacement)) = to {
+                let prior = from
+                    .filter(|(before, _)| before == ordinal)
+                    .map(|(_, row)| &row.id);
+                ledger.edit(
+                    &mut adapter,
+                    next,
+                    &row.group_id,
+                    *ordinal,
+                    prior,
+                    Some(replacement),
+                )?;
+                if *ordinal > ledger.last() {
+                    ledger.advance_to(*ordinal)?;
+                }
+            }
+            let old = from.map(|(ordinal, row)| location(*ordinal, row));
+            let new = to.map(|(ordinal, row)| location(*ordinal, row));
+            if old != new {
+                self.identities
+                    .edit(&mut adapter, next, &row.id, old.as_ref(), new)?;
+            }
+        }
+        self.groups.retain(|_, ledger| ledger.len() != 0);
+        self.last = last;
+        store.trace.merge_records(adapter.inner.trace);
+        Ok(())
+    }
+
+    pub(super) fn import(
+        &mut self,
+        store: &mut super::super::Store<'_>,
+        revision: u64,
+        rows: Vec<MessageRecord>,
+    ) -> Result<()> {
+        let changes = rows
+            .into_iter()
+            .zip(1_u64..)
+            .map(|(row, ordinal)| MessageMutation {
+                previous: None,
+                current: Some((ordinal, row)),
+            })
+            .collect::<Vec<_>>();
+        self.commit(store, revision, changes.len() as u64, &changes)
+    }
+}
+
+fn location(ordinal: u64, row: &MessageRecord) -> Location {
+    Location {
+        group: row.group_id.clone(),
+        ordinal,
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Reader(Rc<RefCell<ReadScope>>);
+
+struct ReadScope {
+    sql: AccountSql,
+    cipher: RecordCipher,
+    writer: String,
+    revision: i64,
+    account: String,
+    root: MessageRoot,
+    trace: Trace,
+    remaining: usize,
+    cache: ReadCache,
+}
+
+impl Reader {
+    pub(super) fn new(scope: &ScopedAccount<'_>, root: MessageRoot) -> Self {
+        Self(Rc::new(RefCell::new(ReadScope {
+            sql: scope.store.sql.clone(),
+            cipher: scope.store.cipher.clone(),
+            writer: scope.row.writer.clone(),
+            revision: scope.row.revision,
+            account: scope.row.account_hex.clone(),
+            root,
+            trace: Trace::default(),
+            remaining: READ_BYTES,
+            cache: ReadCache::default(),
+        })))
+    }
+
+    pub(super) async fn run<T>(
+        &self,
+        session: &Session,
+        operation: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let reader = self.0.clone();
+        marmot_worker_runtime::with_message_reader(
+            session.storage(),
+            move |query, draft| {
+                if draft.is_some() {
+                    return Err(StorageError::Backend(
+                        "live replacement cutover is not enabled".into(),
+                    ));
+                }
+                reader
+                    .try_borrow_mut()
+                    .map_err(|_| StorageError::Backend("recursive live message read".into()))?
+                    .read(query)
+                    .map_err(StorageError::Backend)
+            },
+            operation,
+        )
+        .await
+        .map_err(display)?
+    }
+
+    pub(super) fn collect(&self, trace: &mut Trace) {
+        trace.merge_records(std::mem::take(&mut self.0.borrow_mut().trace));
+    }
+}
+
+impl ReadScope {
+    fn read(&mut self, query: MessageRead) -> Result<Vec<OrderedMessage>> {
+        if self.sql.exec("SELECT 1 FROM marmot_account WHERE id=? AND revision=? AND writer=? AND account_hex=?",
+            vec![ACCOUNT.into(), self.revision.into(), self.writer.as_str().into(), self.account.as_str().into()],
+        ).map_err(display)?.raw().next().transpose().map_err(display)?.is_none() {
+            return Err("message authority changed during execution".into());
+        }
+        let mut adapter = Store {
+            inner: super::super::Store {
+                sql: &self.sql,
+                cipher: self.cipher.clone(),
+                trace: Trace::default(),
+                attempt_owner: None,
+                indexed_outcomes: true,
+            },
+            revision: self.revision.try_into().map_err(|_| corrupt())?,
+            remaining: Some(self.remaining),
+            cache: Some(&mut self.cache),
+        };
+        let rows = self.root.read(&mut adapter, query);
+        self.remaining = adapter.remaining.expect("bound message read allowance");
+        self.trace.merge_records(adapter.inner.trace);
+        rows
+    }
+}
