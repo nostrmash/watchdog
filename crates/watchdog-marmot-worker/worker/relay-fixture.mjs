@@ -121,7 +121,12 @@ sockets.on("connection", (socket) => {
       const filters = rest.slice(1).filter((item) => item && typeof item === "object");
       socket.subs.set(sub, filters);
       const found = [...events.values()].filter((event) => matching(filters, event));
-      for (const event of limited(filters, found)) {
+      if (fault === "sync-over-return") {
+        found.push(...[...events.values()].filter((event) => event.kind === 999));
+      }
+      const page = limited(filters, found);
+      if (fault === "sync-reverse") page.reverse();
+      for (const event of page) {
         socket.send(JSON.stringify(["EVENT", sub, event]));
       }
       socket.send(JSON.stringify(["EOSE", sub]));

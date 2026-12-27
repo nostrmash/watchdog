@@ -1507,6 +1507,9 @@ pub struct SyncCursor {
     /// one timestamp stays on that timestamp instead of skipping the rest.
     #[serde(default)]
     pub boundary_ids: Vec<String>,
+    /// Highest verified durably owned event in this unfinished catch-up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_newest: Option<u64>,
 }
 
 /// Kind 10050 inbox relays observed for a notification server.
