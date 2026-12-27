@@ -603,6 +603,12 @@ jobs:
           cargo test --locked --release --manifest-path crates/watchdog-marmot/Cargo.toml --lib
           test -x crates/watchdog-marmot/target/release/watchdog-marmot
 
+      - name: Reopen Linux Secret Service credentials across the keyring upgrade
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends dbus gnome-keyring
+          sh probes/mdk-storage/linux-keyring/qualify.sh
+
       - name: Build the optimized watchdog executable
         id: watchdog
         run: cargo build --release --locked -p watchdog-native

@@ -42,3 +42,5 @@ transport-nostr-peeler = { git = "https://github.com/marmot-protocol/mdk", rev =
 # upstream bindings and patched SQLCipher within this workspace.
 [patch.crates-io]
 libsqlite3-sys = { path = "../watchdog-sqlcipher-compat" }
+# Backport the Linux/BSD dependency intent of MDK #5071 without updating protocol pins.
+zbus-secret-service-keyring-store = { path = "../watchdog-linux-keyring-compat" }
