@@ -43,6 +43,7 @@ impl RetainedImageId {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetainedImageBase {
+    binding: [u8; 32],
     protocol_without_retained_images: Document,
 }
 
@@ -72,8 +73,37 @@ pub struct RetainedImageDirectory {
     pub entries: Vec<RetainedImageMember>,
 }
 
-pub struct VerifiedRetainedImageDirectory(RetainedImageDirectory);
-pub struct VerifiedRetainedImageRecord {
+/// The host supplies the account revision that authenticated the root
+/// pointers. Its cipher is shared by every verified input to the operation.
+#[derive(Clone, Copy)]
+pub struct RetainedImageAuthority<'a> {
+    cipher: &'a crate::RecordCipher,
+    generation: u64,
+    revision: u64,
+}
+
+impl<'a> RetainedImageAuthority<'a> {
+    pub fn new(cipher: &'a crate::RecordCipher, generation: u64, revision: u64) -> Self {
+        Self {
+            cipher,
+            generation,
+            revision,
+        }
+    }
+
+    fn same_view(self, other: Self) -> bool {
+        std::ptr::eq(self.cipher, other.cipher)
+            && self.generation == other.generation
+            && self.revision == other.revision
+    }
+}
+
+pub struct VerifiedRetainedImageDirectory<'a> {
+    authority: RetainedImageAuthority<'a>,
+    directory: RetainedImageDirectory,
+}
+pub struct VerifiedRetainedImageRecord<'a> {
+    authority: RetainedImageAuthority<'a>,
     member: RetainedImageMember,
     record: RetainedImageRecord,
 }
@@ -109,19 +139,21 @@ impl RetainedImageDirectory {
 
     /// The caller obtains this group pointer from the current authenticated
     /// DO authority. A SQL row alone is insufficient to attest completeness.
-    pub fn open(
-        cipher: &crate::RecordCipher,
-        generation: u64,
+    pub fn open<'a>(
+        authority: RetainedImageAuthority<'a>,
         group: &GroupId,
         expected: &crate::RecordCommitment,
         bytes: &[u8],
-    ) -> Result<VerifiedRetainedImageDirectory, PersistError> {
-        if bytes.len() > Self::MAX_BYTES + 30 || !expected.matches(expected.revision, bytes) {
+    ) -> Result<VerifiedRetainedImageDirectory<'a>, PersistError> {
+        if expected.revision > authority.revision
+            || bytes.len() > Self::MAX_BYTES + 30
+            || !expected.matches(expected.revision, bytes)
+        {
             return Err(PersistError::Corrupt);
         }
         let identity = hex::encode(group.as_slice());
-        let directory: Self = cipher.open(
-            Self::scope(generation, expected.revision, &identity),
+        let directory: Self = authority.cipher.open(
+            Self::scope(authority.generation, expected.revision, &identity),
             bytes,
             Self::MAX_BYTES,
         )?;
@@ -134,7 +166,10 @@ impl RetainedImageDirectory {
             return Err(PersistError::Corrupt);
         }
         directory.validate()?;
-        Ok(VerifiedRetainedImageDirectory(directory))
+        Ok(VerifiedRetainedImageDirectory {
+            authority,
+            directory,
+        })
     }
 
     fn validate(&self) -> Result<(), PersistError> {
@@ -170,6 +205,7 @@ pub struct RetainedImageCommit {
 
 #[derive(Clone, Default)]
 pub(crate) struct Overlay {
+    binding: [u8; 32],
     scopes: HashSet<GroupId>,
     edits: HashSet<RetainedImageId>,
 }
@@ -179,6 +215,7 @@ impl Document {
     /// resulting base has no public path back to a legacy snapshot writer.
     pub fn split_retained_images(
         mut self,
+        binding: crate::SealBinding<'_>,
     ) -> Result<(RetainedImageBase, Vec<RetainedImageRecord>), PersistError> {
         if !self.state.journal.is_empty() {
             return Err(PersistError::Corrupt);
@@ -210,6 +247,7 @@ impl Document {
         }
         Ok((
             RetainedImageBase {
+                binding: crate::persist::record_binding(binding)?,
                 protocol_without_retained_images: self,
             },
             records,
@@ -232,19 +270,21 @@ impl RetainedImageRecord {
         )
     }
 
-    pub fn open(
-        cipher: &crate::RecordCipher,
-        generation: u64,
+    pub fn open<'a>(
+        authority: RetainedImageAuthority<'a>,
         expected: &RetainedImageMember,
         bytes: &[u8],
-    ) -> Result<VerifiedRetainedImageRecord, PersistError> {
+    ) -> Result<VerifiedRetainedImageRecord<'a>, PersistError> {
         let point = &expected.pointer;
-        if bytes.len() > crate::MAX_DOCUMENT_BYTES + 30 || !point.matches(point.revision, bytes) {
+        if point.revision > authority.revision
+            || bytes.len() > crate::MAX_DOCUMENT_BYTES + 30
+            || !point.matches(point.revision, bytes)
+        {
             return Err(PersistError::Corrupt);
         }
         let identity = expected.entry.id.identity()?;
-        let record: Self = cipher.open_compressed(
-            image_scope(generation, point.revision, &identity),
+        let record: Self = authority.cipher.open_compressed(
+            image_scope(authority.generation, point.revision, &identity),
             bytes,
             crate::MAX_DOCUMENT_BYTES,
         )?;
@@ -252,6 +292,7 @@ impl RetainedImageRecord {
             return Err(PersistError::Corrupt);
         }
         Ok(VerifiedRetainedImageRecord {
+            authority,
             member: expected.clone(),
             record,
         })
@@ -358,11 +399,15 @@ impl MemoryMdkStorage {
     /// Open an owned operation view. The authenticated directory and supplied
     /// bodies must be read from the same authority revision by the host.
     pub fn from_retained_image_base(
+        authority: RetainedImageAuthority<'_>,
         base: RetainedImageBase,
-        directories: Vec<VerifiedRetainedImageDirectory>,
-        records: Vec<VerifiedRetainedImageRecord>,
+        directories: Vec<VerifiedRetainedImageDirectory<'_>>,
+        records: Vec<VerifiedRetainedImageRecord<'_>>,
         journal: Vec<crate::PreparedPublication>,
     ) -> Result<Self, PersistError> {
+        if base.binding != authority.cipher.binding() {
+            return Err(PersistError::Corrupt);
+        }
         let mut document = base.protocol_without_retained_images;
         if !document.state.snapshots.is_empty()
             || !document.state.checkpoints.is_empty()
@@ -375,11 +420,14 @@ impl MemoryMdkStorage {
         {
             let mut bag = storage.lock().map_err(|_| PersistError::Busy)?;
             let mut overlay = Overlay::default();
+            overlay.binding = base.binding;
             let mut committed_images = HashMap::new();
-            for VerifiedRetainedImageDirectory(RetainedImageDirectory { group, entries }) in
-                directories
+            for VerifiedRetainedImageDirectory {
+                authority: directory_authority,
+                directory: RetainedImageDirectory { group, entries },
+            } in directories
             {
-                if !overlay.scopes.insert(group) {
+                if !directory_authority.same_view(authority) || !overlay.scopes.insert(group) {
                     return Err(PersistError::Corrupt);
                 }
                 for member in entries {
@@ -394,7 +442,15 @@ impl MemoryMdkStorage {
                     committed_images.insert(entry.id.clone(), member);
                 }
             }
-            for VerifiedRetainedImageRecord { member, record } in records {
+            for VerifiedRetainedImageRecord {
+                authority: body_authority,
+                member,
+                record,
+            } in records
+            {
+                if !body_authority.same_view(authority) {
+                    return Err(PersistError::Corrupt);
+                }
                 let epoch = record.entry.checkpoint_epoch;
                 let (id, image) = record.decode()?;
                 if committed_images.remove(&id).as_ref() != Some(&member) {
@@ -437,6 +493,7 @@ impl MemoryMdkStorage {
         Ok(RetainedImageCommit {
             publications,
             base: RetainedImageBase {
+                binding: overlay.binding,
                 protocol_without_retained_images: Document {
                     format: crate::persist::FORMAT_VERSION,
                     state: bag.state.save_inner(&mls, false, false)?,

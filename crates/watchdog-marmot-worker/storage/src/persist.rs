@@ -375,15 +375,29 @@ impl RecordCommitment {
     }
 }
 
-pub struct RecordCipher(Zeroizing<[u8; 32]>);
+pub struct RecordCipher {
+    key: Zeroizing<[u8; 32]>,
+    binding: [u8; 32],
+}
+
+pub(crate) fn record_binding(binding: SealBinding<'_>) -> Result<[u8; 32], PersistError> {
+    use sha2::Digest;
+    Ok(sha2::Sha256::digest(associated_data(binding, FORMAT_VERSION)?).into())
+}
 
 impl RecordCipher {
     pub fn new(master: &[u8; 32], binding: SealBinding<'_>) -> Result<Self, PersistError> {
+        use sha2::Digest;
+        let context = associated_data(binding, FORMAT_VERSION)?;
         let mut key = Zeroizing::new([0u8; 32]);
         hkdf::Hkdf::<sha2::Sha256>::new(Some(b"watchdog/marmot/granular-publication/v1"), master)
-            .expand(&associated_data(binding, FORMAT_VERSION)?, &mut *key)
+            .expand(&context, &mut *key)
             .map_err(|_| PersistError::Corrupt)?;
-        Ok(Self(key))
+        Ok(Self { key, binding: sha2::Sha256::digest(&context).into() })
+    }
+
+    pub(crate) fn binding(&self) -> [u8; 32] {
+        self.binding
     }
 
     fn context(scope: &RecordScope<'_>) -> Result<Vec<u8>, PersistError> {
@@ -409,7 +423,7 @@ impl RecordCipher {
         if bytes.len() > limit { return Err(PersistError::Capacity); }
         let mut nonce = [0u8; 12];
         getrandom::getrandom(&mut nonce).map_err(|_| PersistError::Random)?;
-        let cipher = ChaCha20Poly1305::new((&*self.0).into());
+        let cipher = ChaCha20Poly1305::new((&*self.key).into());
         let sealed = cipher.encrypt(&Nonce::from(nonce), Payload { msg: bytes, aad: &Self::context(&scope)? })
             .map_err(|_| PersistError::Corrupt)?;
         let mut output = vec![1, KEY_VERSION];
@@ -435,7 +449,7 @@ impl RecordCipher {
             return Err(PersistError::Corrupt);
         }
         let nonce = Nonce::try_from(&bytes[2..14]).map_err(|_| PersistError::Corrupt)?;
-        let cipher = ChaCha20Poly1305::new((&*self.0).into());
+        let cipher = ChaCha20Poly1305::new((&*self.key).into());
         let value = cipher.decrypt(&nonce, Payload { msg: &bytes[14..], aad: &Self::context(&scope)? })
             .map_err(|_| PersistError::Corrupt)?;
         Ok(Zeroizing::new(value))
@@ -444,7 +458,7 @@ impl RecordCipher {
     /// Use a separate derivation domain for the SQL operation lookup key.
     pub fn operation_key(&self, operation: &str) -> Result<String, PersistError> {
         let mut tag = [0u8; 32];
-        hkdf::Hkdf::<sha2::Sha256>::new(Some(b"watchdog/marmot/publication-index/v1"), &*self.0)
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(b"watchdog/marmot/publication-index/v1"), &*self.key)
             .expand(operation.as_bytes(), &mut tag).map_err(|_| PersistError::Corrupt)?;
         Ok(hex::encode(tag))
     }

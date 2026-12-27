@@ -9,7 +9,7 @@ mod roster;
 use roster::Admission;
 pub use roster::{test_id as roster_test_id, welcome_id as roster_welcome_id};
 pub use mdk_do_storage::{
-    RetainedImageBase, RetainedImageCommit, RetainedImageDirectory, RetainedImageEdit,
+    RetainedImageAuthority, RetainedImageBase, RetainedImageCommit, RetainedImageDirectory, RetainedImageEdit,
     RetainedImageEntry, RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
     VerifiedRetainedImageDirectory, VerifiedRetainedImageRecord,
 };
@@ -161,7 +161,7 @@ impl Session {
         sealed: &[u8],
     ) -> Result<(RetainedImageBase, Vec<RetainedImageRecord>), SessionError> {
         mdk_do_storage::open_sealed(storage_key, binding, sealed)
-            .and_then(|document| document.split_retained_images())
+            .and_then(|document| document.split_retained_images(binding))
             .map_err(persist)
     }
 
@@ -169,12 +169,13 @@ impl Session {
     /// The caller authenticates its directories against the current authority.
     pub fn open_retained_image_view(
         account_hex: &str,
+        authority: RetainedImageAuthority<'_>,
         base: RetainedImageBase,
-        directories: Vec<VerifiedRetainedImageDirectory>,
-        records: Vec<VerifiedRetainedImageRecord>,
+        directories: Vec<VerifiedRetainedImageDirectory<'_>>,
+        records: Vec<VerifiedRetainedImageRecord<'_>>,
         journal: Vec<PreparedPublication>,
     ) -> Result<Self, SessionError> {
-        let storage = MemoryMdkStorage::from_retained_image_base(base, directories, records, journal)
+        let storage = MemoryMdkStorage::from_retained_image_base(authority, base, directories, records, journal)
             .map_err(persist)?;
         Self::bind_committed_storage(storage, None, account_hex)
     }

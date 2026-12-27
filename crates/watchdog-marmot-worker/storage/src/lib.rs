@@ -55,7 +55,7 @@ use state::{
 };
 
 pub use retained_images::{
-    RetainedImageBase, RetainedImageCommit, RetainedImageDirectory, RetainedImageEdit,
+    RetainedImageAuthority, RetainedImageBase, RetainedImageCommit, RetainedImageDirectory, RetainedImageEdit,
     RetainedImageEntry, RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
     VerifiedRetainedImageDirectory, VerifiedRetainedImageRecord,
 };
