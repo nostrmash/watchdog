@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Update the native Linux and BSD Marmot Secret Service dependency to the patched D-Bus release for RUSTSEC-2026-0724.
+
 ## 0.5.4 - 2026-12-26
 
 - Add a compatible reader for Marmot’s authenticated publication and retirement format. Existing conversations stay on their current storage until an authorized account migration.
