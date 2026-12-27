@@ -130,6 +130,29 @@ pub struct PublicationChanges {
 }
 
 impl PublicationChanges {
+    fn capture(state: &State) -> Option<Self> {
+        state.edited_publications.as_ref().map(|edited| {
+            let mut changes = PublicationChanges {
+                order: Vec::with_capacity(state.journal.len()),
+                edited: HashMap::new(),
+                unresolved: 0,
+                retirable: 0,
+            };
+            for row in &state.journal {
+                changes.order.push(row.alert_id.clone());
+                if edited.contains(&row.alert_id) {
+                    changes.edited.insert(row.alert_id.clone(), row.clone());
+                }
+                if !row.settled() {
+                    changes.unresolved += 1;
+                } else if row.operation_kind != "welcome" {
+                    changes.retirable += 1;
+                }
+            }
+            changes
+        })
+    }
+
     pub fn all(rows: Vec<PreparedPublication>) -> Self {
         let unresolved = rows.iter().filter(|row| !row.settled()).count();
         let retirable = rows.iter().filter(|row| row.operation_kind != "welcome" && row.settled()).count();
@@ -610,28 +633,7 @@ impl MemoryMdkStorage {
     }
 
     pub fn publication_changes(&self) -> StorageResult<Option<PublicationChanges>> {
-        let bag = self.lock()?;
-        let state = &bag.state;
-        Ok(state.edited_publications.as_ref().map(|edited| {
-            let mut changes = PublicationChanges {
-                order: Vec::with_capacity(state.journal.len()),
-                edited: HashMap::new(),
-                unresolved: 0,
-                retirable: 0,
-            };
-            for row in &state.journal {
-                changes.order.push(row.alert_id.clone());
-                if edited.contains(&row.alert_id) {
-                    changes.edited.insert(row.alert_id.clone(), row.clone());
-                }
-                if !row.settled() {
-                    changes.unresolved += 1;
-                } else if row.operation_kind != "welcome" {
-                    changes.retirable += 1;
-                }
-            }
-            changes
-        }))
+        Ok(PublicationChanges::capture(&self.lock()?.state))
     }
 
     pub fn take_retired_attempts(&self) -> StorageResult<HashMap<String, Vec<PublicationRecord>>> {
@@ -2417,7 +2419,7 @@ fn checkpoint_same(left: &GroupImage, right: &GroupImage) -> bool {
     left.group == right.group
         && left.marker == right.marker
         && left.mls == right.mls
-        && left.checkpoint_epoch == right.checkpoint_epoch
+        && left.checkpoint_epoch.unwrap_or(left.group.epoch) == right.checkpoint_epoch.unwrap_or(right.group.epoch)
 }
 
 #[allow(dead_code)]

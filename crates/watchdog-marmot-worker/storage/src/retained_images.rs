@@ -71,7 +71,9 @@ pub enum RetainedImageEdit {
     Delete(RetainedImageId),
 }
 
+/// The host must commit these changes together with the protocol base.
 pub struct RetainedImageCommit {
+    pub publications: crate::PublicationChanges,
     pub base: RetainedImageBase,
     pub edits: Vec<RetainedImageEdit>,
 }
@@ -133,7 +135,7 @@ impl RetainedImageRecord {
         revision: u64,
     ) -> Result<Vec<u8>, PersistError> {
         let identity = self.entry.id.identity()?;
-        cipher.seal(
+        cipher.seal_compressed(
             image_scope(generation, revision, &identity),
             self,
             crate::MAX_DOCUMENT_BYTES,
@@ -148,7 +150,7 @@ impl RetainedImageRecord {
         bytes: &[u8],
     ) -> Result<Self, PersistError> {
         let identity = expected.id.identity()?;
-        let record: Self = cipher.open(
+        let record: Self = cipher.open_compressed(
             image_scope(generation, revision, &identity),
             bytes,
             crate::MAX_DOCUMENT_BYTES,
@@ -316,6 +318,7 @@ impl MemoryMdkStorage {
                 }
                 slot.image = Some(std::sync::Arc::new(image));
             }
+            bag.state.edited_publications = Some(Default::default());
             bag.state.retained = Some(overlay);
         }
         Ok(storage)
@@ -339,7 +342,10 @@ impl MemoryMdkStorage {
             edits.push(edit);
         }
         let mls = crate::export_mls(&self.shared.mls).map_err(|_| PersistError::Capacity)?;
+        let publications =
+            crate::PublicationChanges::capture(&bag.state).ok_or(PersistError::Corrupt)?;
         Ok(RetainedImageCommit {
+            publications,
             base: RetainedImageBase {
                 protocol_without_retained_images: Document {
                     format: crate::persist::FORMAT_VERSION,

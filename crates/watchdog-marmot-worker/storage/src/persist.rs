@@ -372,11 +372,24 @@ impl RecordCipher {
 
     pub fn seal<T: Serialize>(&self, scope: RecordScope<'_>, value: &T, limit: usize) -> Result<Vec<u8>, PersistError> {
         let bytes = Zeroizing::new(serde_json::to_vec(value).map_err(|_| PersistError::Corrupt)?);
+        self.seal_record_bytes(scope, &bytes, limit)
+    }
+
+    pub(crate) fn seal_compressed<T: Serialize>(&self, scope: RecordScope<'_>, value: &T, limit: usize) -> Result<Vec<u8>, PersistError> {
+        let plain = Zeroizing::new(serde_json::to_vec(value).map_err(|_| PersistError::Corrupt)?);
+        if plain.len() > limit {
+            return Err(PersistError::Capacity);
+        }
+        let compressed = Zeroizing::new(miniz_oxide::deflate::compress_to_vec_zlib(&plain, 3));
+        self.seal_record_bytes(scope, &compressed, limit)
+    }
+
+    fn seal_record_bytes(&self, scope: RecordScope<'_>, bytes: &[u8], limit: usize) -> Result<Vec<u8>, PersistError> {
         if bytes.len() > limit { return Err(PersistError::Capacity); }
         let mut nonce = [0u8; 12];
         getrandom::getrandom(&mut nonce).map_err(|_| PersistError::Random)?;
         let cipher = ChaCha20Poly1305::new((&*self.0).into());
-        let sealed = cipher.encrypt(&Nonce::from(nonce), Payload { msg: &bytes, aad: &Self::context(&scope)? })
+        let sealed = cipher.encrypt(&Nonce::from(nonce), Payload { msg: bytes, aad: &Self::context(&scope)? })
             .map_err(|_| PersistError::Corrupt)?;
         let mut output = vec![1, KEY_VERSION];
         output.extend_from_slice(&nonce);
@@ -385,14 +398,26 @@ impl RecordCipher {
     }
 
     pub fn open<T: serde::de::DeserializeOwned>(&self, scope: RecordScope<'_>, bytes: &[u8], limit: usize) -> Result<T, PersistError> {
+        let value = self.open_record_bytes(scope, bytes, limit)?;
+        serde_json::from_slice(&value).map_err(|_| PersistError::Corrupt)
+    }
+
+    pub(crate) fn open_compressed<T: serde::de::DeserializeOwned>(&self, scope: RecordScope<'_>, bytes: &[u8], limit: usize) -> Result<T, PersistError> {
+        let compressed = self.open_record_bytes(scope, bytes, limit)?;
+        let value = Zeroizing::new(miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&compressed, limit)
+            .map_err(|_| PersistError::Corrupt)?);
+        serde_json::from_slice(&value).map_err(|_| PersistError::Corrupt)
+    }
+
+    fn open_record_bytes(&self, scope: RecordScope<'_>, bytes: &[u8], limit: usize) -> Result<Zeroizing<Vec<u8>>, PersistError> {
         if !(30..=limit + 30).contains(&bytes.len()) || bytes[..2] != [1, KEY_VERSION] {
             return Err(PersistError::Corrupt);
         }
         let nonce = Nonce::try_from(&bytes[2..14]).map_err(|_| PersistError::Corrupt)?;
         let cipher = ChaCha20Poly1305::new((&*self.0).into());
-        let value = Zeroizing::new(cipher.decrypt(&nonce, Payload { msg: &bytes[14..], aad: &Self::context(&scope)? })
-            .map_err(|_| PersistError::Corrupt)?);
-        serde_json::from_slice(&value).map_err(|_| PersistError::Corrupt)
+        let value = cipher.decrypt(&nonce, Payload { msg: &bytes[14..], aad: &Self::context(&scope)? })
+            .map_err(|_| PersistError::Corrupt)?;
+        Ok(Zeroizing::new(value))
     }
 
     /// Use a separate derivation domain for the SQL operation lookup key.
@@ -401,6 +426,23 @@ impl RecordCipher {
         hkdf::Hkdf::<sha2::Sha256>::new(Some(b"watchdog/marmot/publication-index/v1"), &*self.0)
             .expand(operation.as_bytes(), &mut tag).map_err(|_| PersistError::Corrupt)?;
         Ok(hex::encode(tag))
+    }
+}
+
+#[cfg(test)]
+mod compressed_record_tests {
+    use super::*;
+
+    #[test]
+    fn retained_record_enforces_the_authenticated_decompression_limit() {
+        let binding = SealBinding { project_id: "images", account_hex: &"a1".repeat(32) };
+        let cipher = RecordCipher::new(&[8; 32], binding).unwrap();
+        let scope = || RecordScope { generation: 1, revision: 3, family: "retained_fixture", identity: "one" };
+        let value = "synthetic repeated record".repeat(256);
+        let sealed = cipher.seal_compressed(scope(), &value, 8192).unwrap();
+        assert!(sealed.len() < 512);
+        assert!(matches!(cipher.open_compressed::<String>(scope(), &sealed, 512), Err(PersistError::Corrupt)));
+        assert_eq!(cipher.open_compressed::<String>(scope(), &sealed, 8192).unwrap(), value);
     }
 }
 

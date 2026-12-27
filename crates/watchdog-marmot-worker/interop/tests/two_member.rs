@@ -910,6 +910,26 @@ async fn a_direct_conversation_refuses_a_roster_transition() {
 
 #[tokio::test]
 async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_images() {
+    use cgka_traits::{
+        GroupEvent,
+        message::{MessageRecord, MessageState},
+    };
+    let welcome_source = |group: &GroupId, id| MessageRecord {
+        id: MessageId::new(vec![id; 32]),
+        group_id: group.clone(),
+        epoch: EpochId(0),
+        state: MessageState::Processed,
+        payload: vec![id],
+        deferred_peel: None,
+    };
+    let join_output = |row: &MessageRecord| GroupEvent::GroupJoined {
+        group_id: row.group_id.clone(),
+        via_welcome: row.id.clone(),
+        welcomer: None,
+        explicitly_confirmed: false,
+        forwarded: Default::default(),
+    };
+
     let owner = Session::generate().unwrap();
     let peer = OfficialRecipient::generate().unwrap();
     let peer_hex = peer.public_key_hex();
@@ -944,6 +964,13 @@ async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_im
             group
         );
         let store = owner.storage();
+        store.put_message(&welcome_source(&group, 90 + index)).unwrap();
+        peer.storage()
+            .put_message(&welcome_source(&group, 90 + index))
+            .unwrap();
+        peer.storage()
+            .create_group_snapshot(&group, "native-full")
+            .unwrap();
         store.create_group_snapshot(&group, "full").unwrap();
         store.create_group_state_snapshot(&group, "state").unwrap();
         store
@@ -958,6 +985,7 @@ async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_im
         groups.push(group);
     }
 
+    let source_journal = owner.storage().publications().unwrap();
     let account = owner.public_key_hex();
     let master = [87; 32];
     let binding = SealBinding {
@@ -1097,7 +1125,7 @@ async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_im
         reopen_base(&base),
         vec![directory(selected), directory(other)],
         selected_records,
-        Vec::new(),
+        source_journal.clone(),
     )
     .unwrap();
     let store = view.storage();
@@ -1141,11 +1169,42 @@ async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_im
         ids(&store.list_messages(selected, EpochId(0)).unwrap()),
         ids(&after_input)
     );
+    let keep = welcome_source(selected, 90);
+    let unrelated = welcome_source(other, 91);
+    let discard = welcome_source(selected, 92);
+    for backend in [
+        store as &dyn MessageStorage,
+        peer.storage() as &dyn MessageStorage,
+    ] {
+        backend.put_message(&discard).unwrap();
+        for row in [&keep, &unrelated, &discard] {
+            backend
+                .put_pending_application_event(&join_output(row))
+                .unwrap();
+        }
+    }
     store.rollback_group_to_snapshot(selected, "full").unwrap();
     assert_eq!(
         ids(&store.list_messages(selected, EpochId(0)).unwrap()),
         ids(&old_messages)
     );
+    peer.storage()
+        .rollback_group_to_snapshot(selected, "native-full")
+        .unwrap();
+    let pending = |backend: &dyn MessageStorage| {
+        backend
+            .list_pending_application_events()
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event {
+                GroupEvent::GroupJoined { via_welcome, .. } => Some(via_welcome),
+                _ => None,
+            })
+            .filter(|id| id == &keep.id || id == &unrelated.id || id == &discard.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pending(store), vec![keep.id.clone(), unrelated.id.clone()]);
+    assert_eq!(pending(store), pending(peer.storage()));
     assert!(
         view.seal_protocol_state(&master, binding.project_id)
             .is_err()
@@ -1156,17 +1215,25 @@ async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_im
         .send_chat("after-image-restore", selected, "restored peer exchange")
         .await
         .unwrap();
-    assert_eq!(
-        peer.ingest(event).await.unwrap(),
-        ["restored peer exchange"]
-    );
     assert!(store.retained_image_commit().unwrap().edits.is_empty());
     store.release_group_snapshot(selected, "state").unwrap();
-    let commit = store.retained_image_commit().unwrap();
+    let mut commit = store.retained_image_commit().unwrap();
     assert!(
         matches!(commit.edits.as_slice(), [RetainedImageEdit::Delete(id)]
         if id.kind == RetainedImageKind::Snapshot && id.name == "state" && &id.group == selected)
     );
+    assert_eq!(commit.publications.edited.len(), 1);
+    let mut journal = source_journal
+        .into_iter()
+        .map(|row| (row.alert_id.clone(), row))
+        .collect::<std::collections::HashMap<_, _>>();
+    journal.extend(std::mem::take(&mut commit.publications.edited));
+    let journal = commit
+        .publications
+        .order
+        .iter()
+        .map(|id| journal.remove(id).unwrap())
+        .collect();
     let mut selected_directory = directory(selected);
     selected_directory
         .entries
@@ -1176,9 +1243,18 @@ async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_im
         commit.base,
         vec![selected_directory, directory(other)],
         Vec::new(),
-        Vec::new(),
+        journal,
     )
     .unwrap();
+    let retry = reopened
+        .send_chat("after-image-restore", selected, "restored peer exchange")
+        .await
+        .unwrap();
+    assert_eq!(retry, event);
+    assert_eq!(
+        peer.ingest(retry).await.unwrap(),
+        ["restored peer exchange"]
+    );
     assert_eq!(names(&reopened, selected), ["full"]);
     assert_eq!(names(&reopened, other), ["full", "state"]);
     println!(

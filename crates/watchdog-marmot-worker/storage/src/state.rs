@@ -430,10 +430,9 @@ impl State {
                 self.messages.extend(records.iter().cloned());
                 if self.retained.is_some() {
                     let restored: std::collections::HashSet<_> = records.iter().map(|record| &record.id).collect();
-                    self.pending_events.retain(|event| !matches!(event,
-                        GroupEvent::MessageReceived {group_id: group, message_id, ..}
-                        if group == group_id && !restored.contains(message_id)
-                    ));
+                    self.pending_events.retain(|event| {
+                        !event_ids(event).is_ok_and(|(group, id)| &group == group_id && !restored.contains(&id))
+                    });
                     self.authorities.retain(|authority| &authority.group_id != group_id
                         || restored.contains(&authority.message_id));
                 }
