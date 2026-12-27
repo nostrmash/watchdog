@@ -2952,5 +2952,70 @@
         "sha256": "ca02ac1eebbc177f052fb8aa8bfc5be6033b2bf362beaac9c27a334c7befeaf4"
       }
     ]
+  },
+  "replacementCutover": {
+    "sourceRevision": "68e8094f45225c39b923d5028644618a95768a7a",
+    "workerdTests": [
+      "canonical_mdk_buffered_replay_restarts_through_authenticated_pages",
+      "typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer",
+      "replacement_welcome_commits_a_bounded_refused_repair_wake",
+      "authoritative_replay_completes_previously_admitted_large_record",
+      "authoritative_two_group_replay_isolates_pending_pages",
+      "authoritative_replay_leaves_native_output_in_its_own_group",
+      "authoritative_consent_cutover_replaces_newer_copy_and_accepts_fresh_commit"
+    ],
+    "testedEnvironment": "local optimized workerd using disposable pinned sources",
+    "replacementWelcome": {
+      "abortedCommit": {
+        "revision": 1,
+        "rolledBack": true
+      },
+      "abortedRepair": {
+        "revision": 2,
+        "rolledBack": true
+      },
+      "delivered": 64,
+      "installed": {
+        "epoch": 3,
+        "floor": 2,
+        "repairPending": true,
+        "revision": 2,
+        "supersessionPending": true
+      },
+      "missingBeforeRelayPublication": {
+        "behindCursor": true,
+        "deferred": true,
+        "releasePending": true,
+        "revision": 118
+      },
+      "oldestReleasedRediscovered": 2,
+      "released": 2,
+      "remaining": 0,
+      "reopened": 64,
+      "supersession": {
+        "audited": 66,
+        "logicalInvalidations": 66,
+        "maximumProofNodes": 3,
+        "physicalPages": 16,
+        "physicalRows": 64,
+        "writeThrough": 2
+      }
+    },
+    "explicitConsent": {
+      "auditCount": 3,
+      "before": 5,
+      "installed": 3,
+      "postCutover": 4,
+      "restart": true,
+      "retired": 3,
+      "staleRefused": true
+    },
+    "trustedFixtureIdentities": {
+      "originalNative": 1,
+      "syntheticUsingAuthenticCommitBytes": 65
+    },
+    "replayProof": "Mixed Created and Retryable superseded prefix, two genuine reopened raw inputs selected from the active tail before materialization.",
+    "projectionLimit": "The Worker exercises the native consent seam. Production host epoch projection remains open.",
+    "reviewDecision": "The focused independent review permits isolated draft publication. Final production provider and format approval remain outstanding."
   }
 }
