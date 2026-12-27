@@ -5,14 +5,15 @@ use cgka_traits::storage::{
     BufferedReplayPage, BufferedReplayWindow, RefusedRepairWindow, BUFFERED_REPLAY_STATES,
 };
 use cgka_traits::{GroupId, MessageId};
+use marmot_worker_runtime::{message_content, MessageContent, MessageQuery};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const WIDTH: u8 = 16;
-const DEPTH: u8 = 8;
+const DEPTH: u8 = 16;
 const SEAL_OVERHEAD: usize = 30;
-const NODE_BYTES: usize = 8 * 1024;
+const NODE_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,16 +22,86 @@ struct Link {
     bytes: usize,
     replay: bool,
     refused_epoch: Option<u64>,
+    summary: Vec<Summary>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Ledger {
     head: Option<Link>,
-    last: u32,
+    last: u64,
+    root_depth: u8,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self {
+            head: None,
+            last: 0,
+            root_depth: DEPTH - 1,
+        }
+    }
+}
+
+fn depth_for(ordinal: u64) -> u8 {
+    u8::try_from(ordinal.leading_zeros() / 4)
+        .unwrap_or(DEPTH)
+        .min(DEPTH - 1)
 }
 
 type Children = BTreeMap<u8, Link>;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Summary {
+    state: MessageState,
+    content: MessageContent,
+    from_record: u64,
+    through_record: u64,
+    from_wire: u64,
+    through_wire: u64,
+}
+
+impl Summary {
+    fn row(row: &MessageRecord) -> Self {
+        let (content, epoch) = message_content(row);
+        Self {
+            state: row.state,
+            content,
+            from_record: row.epoch.0,
+            through_record: row.epoch.0,
+            from_wire: epoch,
+            through_wire: epoch,
+        }
+    }
+
+    fn could_match(&self, query: &MessageQuery) -> bool {
+        query.could_match(
+            self.state,
+            self.through_record,
+            self.from_record,
+            self.content,
+            self.from_wire,
+            self.through_wire,
+        )
+    }
+}
+
+fn summarize(children: &Children) -> Vec<Summary> {
+    let mut ranges: BTreeMap<_, Summary> = BTreeMap::new();
+    for summary in children.values().flat_map(|child| &child.summary) {
+        ranges
+            .entry((summary.state as u8, summary.content))
+            .and_modify(|range| {
+                range.from_record = range.from_record.min(summary.from_record);
+                range.through_record = range.through_record.max(summary.through_record);
+                range.from_wire = range.from_wire.min(summary.from_wire);
+                range.through_wire = range.through_wire.max(summary.through_wire);
+            })
+            .or_insert_with(|| summary.clone());
+    }
+    ranges.into_values().collect()
+}
 
 fn eligible(record: &MessageRecord) -> bool {
     BUFFERED_REPLAY_STATES.contains(&record.state)
@@ -47,6 +118,7 @@ fn check_leaf(row: &MessageRecord, link: &Link, group: &GroupId) -> Fallible<()>
     if &row.group_id != group
         || eligible(row) != link.replay
         || refused_raw_epoch(row) != link.refused_epoch
+        || link.summary != [Summary::row(row)]
     {
         return Err("message differs from the selector commitment".into());
     }
@@ -59,11 +131,11 @@ fn scope(db: &Store<'_>, group: &GroupId) -> Fallible<String> {
         .map_err(display)
 }
 
-fn path(owner: &str, position: u32, depth: u8) -> String {
+fn path(owner: &str, position: u64, depth: u8) -> String {
     if depth == DEPTH {
-        return format!("mdk-message/{owner}/{position:08x}");
+        return format!("mdk-message/{owner}/{position:016x}");
     }
-    let prefix = format!("{position:08x}");
+    let prefix = format!("{position:016x}");
     format!("mdk-selector/{owner}/{}", &prefix[..usize::from(depth)])
 }
 
@@ -96,6 +168,7 @@ fn write<T: Serialize>(
     replay: bool,
     refused_epoch: Option<u64>,
     limit: usize,
+    summary: Vec<Summary>,
 ) -> Fallible<Link> {
     let size = serde_json::to_vec(value).map_err(display)?.len();
     if size > limit {
@@ -106,6 +179,7 @@ fn write<T: Serialize>(
         bytes: size + SEAL_OVERHEAD,
         replay,
         refused_epoch,
+        summary,
     })
 }
 
@@ -122,6 +196,7 @@ fn branch(db: &mut Store<'_>, name: &str, link: &Link) -> Fallible<Children> {
             .filter_map(|child| child.refused_epoch)
             .max()
             != link.refused_epoch
+        || summarize(&children) != link.summary
     {
         return Err("invalid message selector branch".into());
     }
@@ -129,7 +204,7 @@ fn branch(db: &mut Store<'_>, name: &str, link: &Link) -> Fallible<Children> {
 }
 
 impl Ledger {
-    pub(super) fn last(&self) -> u32 {
+    pub(super) fn last(&self) -> u64 {
         self.last
     }
 
@@ -139,7 +214,7 @@ impl Ledger {
         revision: i64,
         group: &GroupId,
         row: &MessageRecord,
-    ) -> Fallible<u32> {
+    ) -> Fallible<u64> {
         let ordinal = self
             .last
             .checked_add(1)
@@ -149,12 +224,20 @@ impl Ledger {
         Ok(ordinal)
     }
 
+    pub(super) fn advance_to(&mut self, ordinal: u64) -> Fallible<()> {
+        if ordinal < self.last || ordinal > i64::MAX as u64 {
+            return Err("invalid message insertion high-water mark".into());
+        }
+        self.last = ordinal;
+        Ok(())
+    }
+
     pub(super) fn edit(
         &mut self,
         db: &mut Store<'_>,
         revision: i64,
         group: &GroupId,
-        ordinal: u32,
+        ordinal: u64,
         expected: Option<&MessageId>,
         replacement: Option<&MessageRecord>,
     ) -> Fallible<()> {
@@ -175,7 +258,29 @@ impl Ledger {
             expected,
             replacement,
         };
-        self.head = change.apply(db, 0, self.head.as_ref())?;
+        let required = depth_for(ordinal);
+        while self.root_depth > required {
+            self.root_depth -= 1;
+            if let Some(old) = self.head.take() {
+                let name = path(&owner, 0, self.root_depth);
+                if db.raw_bounded(&name, NODE_BYTES + SEAL_OVERHEAD)?.is_some() {
+                    return Err("unreferenced parent during message selector expansion".into());
+                }
+                let children = BTreeMap::from([(0, old)]);
+                let old = &children[&0];
+                self.head = Some(write(
+                    db,
+                    &name,
+                    revision,
+                    &children,
+                    old.replay,
+                    old.refused_epoch,
+                    NODE_BYTES,
+                    old.summary.clone(),
+                )?);
+            }
+        }
+        self.head = change.apply(db, self.root_depth, self.head.as_ref())?;
         Ok(())
     }
 
@@ -183,11 +288,17 @@ impl Ledger {
         &self,
         db: &mut Store<'_>,
         group: &GroupId,
-        ordinal: u32,
+        ordinal: u64,
     ) -> Fallible<Option<MessageRecord>> {
         let owner = scope(db, group)?;
         let mut current = self.head.clone();
-        for depth in 0..DEPTH {
+        if ordinal == 0 || depth_for(ordinal) < self.root_depth {
+            if db.raw(&path(&owner, ordinal, DEPTH))?.is_some() {
+                return Err("unreferenced message outside the ordered selector range".into());
+            }
+            return Ok(None);
+        }
+        for depth in self.root_depth..DEPTH {
             let name = path(&owner, ordinal, depth);
             let Some(link) = current else {
                 if db.raw(&name)?.is_some() || db.raw(&path(&owner, ordinal, DEPTH))?.is_some() {
@@ -221,7 +332,7 @@ impl Ledger {
         window: BufferedReplayWindow,
     ) -> Fallible<BufferedReplayPage> {
         window.validate().map_err(display)?;
-        if window.through > u64::from(self.last) {
+        if window.through > self.last {
             return Err("message replay window exceeds the committed arrival ceiling".into());
         }
         self.select(
@@ -233,6 +344,7 @@ impl Ledger {
                 rows: window.rows,
                 bytes: window.bytes,
                 refused_floor: None,
+                message_query: None,
             },
         )
     }
@@ -244,7 +356,7 @@ impl Ledger {
         window: RefusedRepairWindow,
     ) -> Fallible<BufferedReplayPage> {
         if window.before == 0
-            || window.through > u64::from(self.last)
+            || window.through > self.last
             || window.rows == 0
             || window.rows > 64
             || window.bytes == 0
@@ -260,8 +372,56 @@ impl Ledger {
                 rows: window.rows,
                 bytes: window.bytes,
                 refused_floor: Some(window.floor.0),
+                message_query: None,
             },
         )
+    }
+
+    pub(super) fn has_replay_after(
+        &self,
+        db: &mut Store<'_>,
+        group: &GroupId,
+        after: u64,
+    ) -> Fallible<bool> {
+        if after >= self.last {
+            return Ok(false);
+        }
+        let page = self.select(
+            db,
+            group,
+            QueryBounds {
+                first: after + 1,
+                last: self.last,
+                rows: 1,
+                bytes: LIMIT + SEAL_OVERHEAD,
+                refused_floor: None,
+                message_query: None,
+            },
+        )?;
+        Ok(!page.records.is_empty())
+    }
+
+    pub(super) fn complete_selection(
+        &self,
+        db: &mut Store<'_>,
+        query: &MessageQuery,
+    ) -> Fallible<Vec<(u64, MessageRecord)>> {
+        let page = self.select(
+            db,
+            &query.group,
+            QueryBounds {
+                first: 1,
+                last: self.last,
+                rows: 64,
+                bytes: 512 * 1024 + SEAL_OVERHEAD,
+                refused_floor: None,
+                message_query: Some(query),
+            },
+        )?;
+        if page.more {
+            return Err("complete MDK selector exceeds its operation envelope".into());
+        }
+        Ok(page.records)
     }
 
     pub(super) fn check_faults(
@@ -278,7 +438,7 @@ impl Ledger {
             .next()
             .ok_or("no dynamic replay record to qualify")?;
         let owner = scope(db, group)?;
-        let name = path(&owner, u32::try_from(first.0).map_err(display)?, DEPTH);
+        let name = path(&owner, first.0, DEPTH);
         let mut cases = Vec::new();
         for remove in [true, false] {
             let mutation = db.sql.transaction(|| {
@@ -324,7 +484,7 @@ impl Ledger {
         &self,
         db: &mut Store<'_>,
         group: &GroupId,
-        bounds: QueryBounds,
+        bounds: QueryBounds<'_>,
     ) -> Fallible<BufferedReplayPage> {
         let owner = scope(db, group)?;
         let mut query = Query {
@@ -332,13 +492,17 @@ impl Ledger {
             group,
             bounds,
             remaining: bounds.bytes,
+            proof_nodes: 0,
             result: BufferedReplayPage {
                 records: Vec::new(),
                 more: false,
             },
         };
         if let Some(head) = &self.head {
-            query.visit(db, head, 0, 0)?;
+            if self.root_depth >= DEPTH {
+                return Err("invalid ordered selector authority depth".into());
+            }
+            query.visit(db, head, 0, self.root_depth)?;
         }
         Ok(query.result)
     }
@@ -348,7 +512,7 @@ struct Change<'a> {
     owner: &'a str,
     group: &'a GroupId,
     revision: i64,
-    ordinal: u32,
+    ordinal: u64,
     expected: Option<&'a MessageId>,
     replacement: Option<&'a MessageRecord>,
 }
@@ -375,6 +539,7 @@ impl Change<'_> {
                 self.replacement.is_some_and(eligible),
                 self.replacement.and_then(refused_raw_epoch),
                 LIMIT,
+                self.replacement.into_iter().map(Summary::row).collect(),
             );
         }
         let mut children = match link {
@@ -403,6 +568,7 @@ impl Change<'_> {
                 .filter_map(|child| child.refused_epoch)
                 .max(),
             NODE_BYTES,
+            summarize(&children),
         )
     }
 
@@ -414,9 +580,20 @@ impl Change<'_> {
         replay: bool,
         refused_epoch: Option<u64>,
         limit: usize,
+        summary: Vec<Summary>,
     ) -> Fallible<Option<Link>> {
         if let Some(value) = value {
-            return write(db, name, self.revision, value, replay, refused_epoch, limit).map(Some);
+            return write(
+                db,
+                name,
+                self.revision,
+                value,
+                replay,
+                refused_epoch,
+                limit,
+                summary,
+            )
+            .map(Some);
         }
         db.sql
             .exec("DELETE FROM probe_record WHERE name=?", vec![name.into()])
@@ -430,38 +607,49 @@ impl Change<'_> {
 }
 
 #[derive(Clone, Copy)]
-struct QueryBounds {
+struct QueryBounds<'a> {
     first: u64,
     last: u64,
     rows: usize,
     bytes: usize,
     refused_floor: Option<u64>,
+    message_query: Option<&'a MessageQuery>,
 }
 
 struct Query<'a> {
     owner: &'a str,
     group: &'a GroupId,
-    bounds: QueryBounds,
+    bounds: QueryBounds<'a>,
     remaining: usize,
+    proof_nodes: usize,
     result: BufferedReplayPage,
 }
 
 impl Query<'_> {
-    fn visit(&mut self, db: &mut Store<'_>, link: &Link, base: u32, depth: u8) -> Fallible<()> {
-        let width = 1u64 << (4 * (DEPTH - depth));
-        let eligible = self.bounds.refused_floor.map_or(link.replay, |floor| {
+    fn visit(&mut self, db: &mut Store<'_>, link: &Link, base: u64, depth: u8) -> Fallible<()> {
+        let width = 1u128 << (4 * (DEPTH - depth));
+        let eligible = if let Some(query) = self.bounds.message_query {
+            link.summary.iter().any(|entry| entry.could_match(query))
+        } else if let Some(floor) = self.bounds.refused_floor {
             link.refused_epoch.is_some_and(|epoch| epoch >= floor)
-        });
+        } else {
+            link.replay
+        };
         if !eligible
             || self.result.more
-            || u64::from(base) > self.bounds.last
-            || u64::from(base) + width <= self.bounds.first
+            || base > self.bounds.last
+            || u128::from(base) + width <= u128::from(self.bounds.first)
         {
             return Ok(());
         }
         let name = path(self.owner, base, depth);
         if depth == DEPTH {
-            if self.result.records.len() == self.bounds.rows || link.bytes > self.remaining {
+            let single_large_row = self.bounds.message_query.is_none()
+                && self.result.records.is_empty()
+                && link.bytes <= LIMIT + SEAL_OVERHEAD;
+            if self.result.records.len() == self.bounds.rows
+                || (link.bytes > self.remaining && !single_large_row)
+            {
                 if self.result.records.is_empty() {
                     return Err("authenticated replay row exceeds the query envelope".into());
                 }
@@ -470,17 +658,21 @@ impl Query<'_> {
             }
             let row: MessageRecord = read(db, &name, link, LIMIT)?;
             check_leaf(&row, link, self.group)?;
-            self.remaining -= link.bytes;
-            self.result.records.push((u64::from(base), row));
+            self.remaining = self.remaining.saturating_sub(link.bytes);
+            self.result.records.push((base, row));
             return Ok(());
         }
         let shift = 4 * (DEPTH - depth - 1);
+        self.proof_nodes += 1;
+        if self.proof_nodes > 256 {
+            return Err("message query exceeded its authenticated route envelope".into());
+        }
         let mut children = branch(db, &name, link)?.into_iter().collect::<Vec<_>>();
         if self.bounds.refused_floor.is_some() {
             children.reverse();
         }
         for (digit, child) in children {
-            self.visit(db, &child, base | (u32::from(digit) << shift), depth + 1)?;
+            self.visit(db, &child, base | (u64::from(digit) << shift), depth + 1)?;
             if self.result.more {
                 break;
             }

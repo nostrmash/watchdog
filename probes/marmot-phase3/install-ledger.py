@@ -1,0 +1,239 @@
+"""Install the authoritative message path in the existing isolated Worker."""
+from pathlib import Path
+import shutil
+
+fixtures = Path(__file__).resolve().parent
+workspace = Path("crates/watchdog-marmot-worker")
+assert not Path(".git").exists()
+
+
+def replace(file, old, new):
+    source = file.read_text()
+    if source.count(old) != 1:
+        raise ValueError(f"Unexpected pinned baseline in {file}: {old[:80]}")
+    file.write_text(source.replace(old, new))
+
+
+storage = workspace / "storage/src"
+provider = storage / "lib.rs"
+state = storage / "state.rs"
+shutil.copyfile(fixtures / "message-overlay.rs", storage / "message_overlay.rs")
+replace(provider, "mod buffered_provider;", """mod buffered_provider;
+mod message_overlay;
+pub use message_overlay::{message_content, with_message_reader, MessageContent, MessageMutation,
+    MessageQuery, MessageRead, OrderedMessage};""")
+replace(state, "    pub(crate) probe_replay_enabled: bool,", """    pub(crate) probe_replay_enabled: bool,
+    pub(crate) probe_read_depth: usize,
+    pub(crate) message_overlay: Option<super::message_overlay::MessageOverlay>,""")
+replace(state, "            probe_replay_enabled: false,", """            probe_replay_enabled: false,
+            probe_read_depth: 0,
+            message_overlay: None,""")
+with (workspace / "runtime/src/lib.rs").open("a") as runtime:
+    runtime.write("""
+pub use mdk_do_storage::{message_content, with_message_reader, MessageContent, MessageMutation,
+    MessageQuery, MessageRead, OrderedMessage};
+""")
+
+for method, code in {
+    "put_message": "return self.scoped_message_write(&record.id, Some(record));",
+    "get_message": "return self.scoped_message_point(id)?.map(|(_, row)| row).ok_or(StorageError::NotFound);",
+    "delete_message": "return self.scoped_message_write(id, None);",
+    "update_message_state": """let Some((_, mut row)) = self.scoped_message_point(id)? else {
+                self.shared.probe_trace.call("update_absent_message")?;
+                return Err(StorageError::NotFound);
+            };
+            row.state = new_state;
+            return self.scoped_message_write(id, Some(&row));""",
+    "list_messages": """return self.scoped_message_select(MessageQuery {
+                group: group_id.clone(), states: Vec::new(), after_epoch: at_or_after_epoch,
+                through_epoch: None, content: None,
+            });""",
+}.items():
+    anchor = f'        self.shared.probe_trace.call("{method}")?;'
+    replace(provider, anchor, anchor + f"""
+        if self.probe_message_ledger_bound()? {{
+            {code}
+        }}""")
+
+replace(provider, "impl MessageStorage for MemoryMdkStorage {", """impl MessageStorage for MemoryMdkStorage {
+    fn release_message_for_replay(&self, record: &MessageRecord) -> StorageResult<()> {
+        if self.probe_message_ledger_bound()? {
+            return self.scoped_message_release(record);
+        }
+        self.delete_message(&record.id)
+    }
+""")
+replace(provider, """        _filter: OpenMlsContentFilter,
+    ) -> StorageResult<Vec<MessageRecord>> {
+        self.list_messages_in_states(group_id, states, at_or_after_epoch)
+    }""", """        filter: OpenMlsContentFilter,
+    ) -> StorageResult<Vec<MessageRecord>> {
+        if self.probe_message_ledger_bound()? {
+            if states.is_empty() { return Ok(Vec::new()); }
+            return self.scoped_message_select(MessageQuery { group: group_id.clone(),
+                states: states.to_vec(), after_epoch: at_or_after_epoch, through_epoch: None,
+                content: Some(filter) });
+        }
+        self.list_messages_in_states(group_id, states, at_or_after_epoch)
+    }
+
+    fn list_messages_in_states(&self, group_id: &GroupId, states: &[MessageState],
+        epoch: EpochId) -> StorageResult<Vec<MessageRecord>> {
+        if states.is_empty() { return Ok(Vec::new()); }
+        if self.probe_message_ledger_bound()? {
+            return self.scoped_message_select(MessageQuery { group: group_id.clone(),
+                states: states.to_vec(), after_epoch: epoch, through_epoch: None, content: None });
+        }
+        Ok(self.list_messages(group_id, epoch)?.into_iter().filter(|row| states.contains(&row.state)).collect())
+    }
+
+    fn list_messages_in_states_at_epoch(&self, group_id: &GroupId, states: &[MessageState],
+        epoch: EpochId) -> StorageResult<Vec<MessageRecord>> {
+        if states.is_empty() { return Ok(Vec::new()); }
+        if self.probe_message_ledger_bound()? {
+            return self.scoped_message_select(MessageQuery { group: group_id.clone(),
+                states: states.to_vec(), after_epoch: epoch, through_epoch: Some(epoch), content: None });
+        }
+        Ok(self.list_messages_in_states(group_id, states, epoch)?.into_iter().filter(|row| row.epoch == epoch).collect())
+    }""")
+replace(provider, """    fn put_pending_application_event(&self, event: &GroupEvent) -> StorageResult<()> {
+        self.mutate(|state| state.put_pending_event(event))
+    }""", """    fn put_pending_application_event(&self, event: &GroupEvent) -> StorageResult<()> {
+        if self.probe_message_ledger_bound()? {
+            let (group, id) = state::event_ids(event)?;
+            let known = self.scoped_message_point(&id)?.is_some_and(|(_, row)| row.group_id == group);
+            let result = self.mutate(|state| state.put_pending_event(event, Some(known)));
+            if result.is_err() { self.shared.probe_trace.refuse()?; }
+            return result;
+        }
+        self.mutate(|state| state.put_pending_event(event, None))
+    }""")
+replace(state, "fn event_ids(event: &GroupEvent)", "pub(super) fn event_ids(event: &GroupEvent)")
+replace(state,
+        "pub(crate) fn put_pending_event(&mut self, event: &GroupEvent) -> StorageResult<()> {",
+        "pub(crate) fn put_pending_event(&mut self, event: &GroupEvent, ledger_known: Option<bool>) -> StorageResult<()> {")
+replace(state, """        let known = self
+            .messages
+            .iter()
+            .any(|record| record.id == message_id && record.group_id == group_id);""", """        let known = ledger_known.unwrap_or_else(|| self.messages.iter().any(|record|
+            record.id == message_id && record.group_id == group_id));
+""")
+
+replace(provider, "    fn has_atomic_group_savepoints(&self) -> bool {", """    fn with_read_snapshot<T,E,F>(&self, f: F) -> Result<T,E>
+    where E: From<StorageError>, F: FnOnce(&Self) -> Result<T,E> {
+        if self.probe_message_ledger_bound().map_err(E::from)? {
+            self.with_probe_read_snapshot(f)
+        } else {
+            self.with_transaction(f)
+        }
+    }
+
+    fn rollback_group_state_keeping_live_records(
+        &self, group: &GroupId, name: &str,
+    ) -> StorageResult<()> {
+        self.rollback_group_state_to_snapshot(group, name)
+    }
+
+    fn has_atomic_group_savepoints(&self) -> bool {""")
+
+# These paths directly manipulate the old live vector instead of MessageStorage.
+# Reject them in the new authority until there is a bounded granular equivalent.
+for signature in [
+    "fn delete_group(&self, id: &GroupId) -> StorageResult<()> {",
+    "fn forget_group_local(&self, id: &GroupId, at: cgka_traits::Timestamp) -> StorageResult<bool> {",
+]:
+    replace(provider, signature, signature + """
+        if self.probe_message_ledger_bound()? {
+            return self.refuse_message_operation("granular group deletion must reconcile its message index");
+        }""")
+replace(provider, """        _checkpoint: bool,
+    ) -> StorageResult<()> {
+        let image =""", """        _checkpoint: bool,
+    ) -> StorageResult<()> {
+        if full_messages && self.probe_message_ledger_bound()? {
+            return self.refuse_message_operation("granular full image capture is unavailable");
+        }
+        let image =""")
+replace(provider, """        .ok_or_else(|| StorageError::SnapshotMissing(name.to_owned()))?;
+        bag.state
+            .restore_image""", """        .ok_or_else(|| StorageError::SnapshotMissing(name.to_owned()))?;
+        if messages && image.messages.is_some() && bag.state.message_overlay.is_some() {
+            return self.refuse_message_operation("granular full image restore is unavailable");
+        }
+        bag.state
+            .restore_image""")
+
+directory = workspace / "worker/src/durable/vertical"
+shutil.copyfile(fixtures / "message-identities.rs", directory / "message_identities.rs")
+vertical = directory.with_suffix(".rs")
+replace(vertical, "mod message_ledger;", "mod message_ledger;\nmod message_identities;")
+replace(vertical, "struct Authority {\n    group: String,", """struct Authority {
+    group: String,
+    #[serde(default)]
+    message_ledger: bool,""")
+replace(vertical, "    if action == \"seed\" {", '    if matches!(action, "seed" | "seed_ledger") {')
+replace(vertical, "            expected: BTreeMap::new(),", """            expected: BTreeMap::new(),
+            message_ledger: action == "seed_ledger",""")
+replace(vertical, """            let journal = db.save_protocol(&mut root, 1, &sender, MlsIndex::default(), &[])?;""", """            if root.message_ledger {
+                dynamic::import_messages(&mut db, &mut root, 1, &group, &sender)?;
+            }
+            let journal = db.save_protocol(&mut root, 1, &sender, MlsIndex::default(), &[])?;""")
+replace(vertical, """        let history: Vec<Value> = if omit_history {""", """        if root.message_ledger && root.expected.contains_key("protocol-messages/selected") {
+            return Err("message authority contains a compatibility snapshot".into());
+        }
+        let history: Vec<Value> = if omit_history || root.message_ledger {""")
+replace(vertical, """        self.put(root, "protocol-messages/selected", rev, &messages)?;""", """        if root.message_ledger {
+            if messages.as_array().is_none_or(|rows| !rows.is_empty()) {
+                return Err("granular message write tried to serialize a live compatibility vector".into());
+            }
+        } else {
+            self.put(root, "protocol-messages/selected", rev, &messages)?;
+        }""")
+replace(vertical, """    if let Some(replay_action) = action.strip_prefix("replay_") {""", """    if root.message_ledger && !action.starts_with("dynamic_")
+        && !matches!(action, "update_stage" | "update_receipt" | "ack" | "receipt") {
+        return Err("loopback operation has no authorized granular message scope".into());
+    }
+    if let Some(replay_action) = action.strip_prefix("replay_") {""")
+replace(vertical, "    let dynamic_confirm = matches!(action,", """    let mut message_control = if root.message_ledger {
+        Some(dynamic::read(db, root)?)
+    } else {
+        None
+    };
+    let message_scope = message_control.as_ref().map(|control| {
+        dynamic::MessageScope::bind(db, root, rev, control, &session)
+    }).transpose()?;
+    let dynamic_confirm = matches!(action,""")
+replace(vertical, """    if stage {
+        session
+            .self_update("update", &group)
+            .await
+            .map_err(display)?;
+    } else {
+        session.confirm("update").await.map_err(display)?;
+    }
+    let next_epoch""", """    let execute = async {
+        if stage {
+            session.self_update("update", &group).await.map_err(display)?;
+        } else {
+            session.confirm("update").await.map_err(display)?;
+        }
+        Ok::<(), String>(())
+    };
+    if let Some(scope) = &message_scope {
+        scope.run(&session, execute).await?;
+        scope.collect(db)?;
+    } else {
+        execute.await?;
+    }
+    let next_epoch""")
+replace(vertical, """        if dynamic_confirm {
+            dynamic::stage_wake(db, root, rev + 1, &group, session.storage().probe_replay_wake().map_err(display)?)?;
+        }""", """        if let Some(control) = message_control.as_mut() {
+            dynamic::commit_messages(db, rev + 1, &group, control, &session)?;
+            if dynamic_confirm {
+                dynamic::stage_wake(control, rev + 1, &group, session.storage().probe_replay_wake().map_err(display)?)?;
+            }
+            dynamic::write_control(db, root, rev + 1, control)?;
+        }""")
+replace(vertical, '                "UPDATE probe_head SET revision=? WHERE id=1 AND revision=?",\n                vec![next.into(), expected.into()],', '''                "UPDATE probe_head SET revision=? WHERE id=1 AND revision=? AND generation=? AND account=?",
+                vec![next.into(), expected.into(), i64::try_from(self.generation).map_err(display)?.into(), self.account.as_str().into()],''')

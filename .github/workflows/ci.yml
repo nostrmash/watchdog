@@ -769,6 +769,22 @@ jobs:
             CARGO_TARGET_DIR="$marmot_workspace/target" \
             sh probes/marmot-phase3/run.sh workerd
 
+      - name: Verify authoritative MDK replay, replacement repair and typed import
+        run: |
+          marmot_workspace="$PWD/crates/watchdog-marmot-worker"
+          metadata=$(cargo metadata --locked --format-version 1 --manifest-path "$marmot_workspace/Cargo.toml")
+          pinned_checkout() {
+            local crate="$1"
+            local manifest
+            manifest=$(jq -er --arg crate "$crate" '.packages[] | select(.name == $crate) | .manifest_path' <<< "$metadata")
+            git -C "$(dirname "$manifest")" rev-parse --show-toplevel
+          }
+          WATCHDOG_PHASE3_NODE_MODULES="$marmot_workspace/worker/node_modules" \
+            WATCHDOG_PHASE3_MDK_SOURCE="$(pinned_checkout cgka-engine)" \
+            WATCHDOG_PHASE3_OPENMLS_SOURCE="$(pinned_checkout openmls_memory_storage)" \
+            CARGO_TARGET_DIR="$marmot_workspace/target" \
+            sh probes/marmot-phase3/run.sh workerd-buffered
+
       - name: Install Chrome
         id: chrome
         uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0

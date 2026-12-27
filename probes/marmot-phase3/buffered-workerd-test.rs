@@ -18,7 +18,7 @@ async fn canonical_mdk_buffered_replay_restarts_through_authenticated_pages() {
         event_id: MessageId::new([14; 32]),
     });
     let seed = post(json!({
-        "op":"probe_seed",
+        "op":"probe_seed_ledger",
         "text":serde_json::to_string(&(native.public_key_hex(), package)).unwrap()
     }));
     assert_eq!(seed["revision"], 1, "{seed}");
@@ -28,24 +28,45 @@ async fn canonical_mdk_buffered_replay_restarts_through_authenticated_pages() {
         .unwrap();
     call("probe_update_stage");
     let mut relay_event = None;
+    let mut ordinals = Vec::new();
+    let mut wrapper_ids = Vec::new();
     for index in 0..7 {
         let message = native
             .send_chat(&group, &format!("actual buffered {index}"))
             .await
             .unwrap();
+        wrapper_ids.push(hex::encode(message.id.as_slice()));
         if index == 5 {
             relay_event = Some(serde_json::from_slice::<Value>(&message.payload).unwrap());
         }
         let buffer = post(
             json!({"op":"probe_dynamic_ingest","text":serde_json::to_string(&message).unwrap()}),
         );
-        assert_eq!(buffer["ordinal"], index + 1, "{buffer}");
+        let ordinal = buffer["ordinal"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{buffer}"));
+        assert!(ordinals.last().is_none_or(|last| *last < ordinal));
+        assert!(buffer["trace"].get("protocol-messages").is_none());
+        ordinals.push(ordinal);
     }
-    let refused = post(json!({"op":"probe_dynamic_fixture_refuse","text":"1"}));
+    let existent = post(json!({"op":"probe_dynamic_point","text":wrapper_ids[1]}));
+    assert_eq!(existent["present"], true, "{existent}");
+    assert!(existent["trace"].get("protocol-messages").is_none());
+    let absent = post(json!({"op":"probe_dynamic_point","text":"ab".repeat(32)}));
+    assert_eq!(absent["present"], false, "{absent}");
+    let missing_index =
+        post(json!({"op":"probe_dynamic_missing_identity_proof","text":wrapper_ids[1]}));
+    assert_eq!(missing_index["refused"], true, "{missing_index}");
+    let nested = post(json!({"op":"probe_dynamic_overlay_checks","text":wrapper_ids[1]}));
+    assert_eq!(nested["sticky"], true, "{nested}");
+    assert_eq!(nested["rolledBack"], true, "{nested}");
+    let refused = post(json!({"op":"probe_dynamic_fixture_refuse","text":ordinals[0].to_string()}));
     assert_eq!(refused["state"], "Failed", "{refused}");
-    let refused_suffix = post(json!({"op":"probe_dynamic_fixture_refuse","text":"6"}));
+    let refused_suffix =
+        post(json!({"op":"probe_dynamic_fixture_refuse","text":ordinals[5].to_string()}));
     assert_eq!(refused_suffix["state"], "Failed", "{refused_suffix}");
-    let idle_input = post(json!({"op":"probe_dynamic_fixture_refuse","text":"7"}));
+    let idle_input =
+        post(json!({"op":"probe_dynamic_fixture_refuse","text":ordinals[6].to_string()}));
     assert_eq!(idle_input["state"], "Failed", "{idle_input}");
 
     let aborted = call("probe_dynamic_confirm_abort");
@@ -72,7 +93,8 @@ async fn canonical_mdk_buffered_replay_restarts_through_authenticated_pages() {
         first["output"]["chats"],
         json!(["actual buffered 1", "actual buffered 2"])
     );
-    assert_eq!(first["trace"]["mdk-message"]["rowsRead"], 4, "{first}");
+    assert!(first["trace"].get("protocol-messages").is_none(), "{first}");
+    assert!(first["messageMutations"].as_u64().unwrap() > 2, "{first}");
     assert_eq!(first["calls"]["buffered_replay_page"], 1);
     stop_child(&mut server);
     server = start_workerd(&worker_dir, &persist.0);
@@ -87,11 +109,18 @@ async fn canonical_mdk_buffered_replay_restarts_through_authenticated_pages() {
         assert_ne!(ack["ok"], false, "{ack}");
     };
     acknowledge(&first);
-    let reopened_older = post(json!({"op":"probe_dynamic_fixture_reopen","text":"1"}));
+    let reopened_older =
+        post(json!({"op":"probe_dynamic_fixture_reopen","text":ordinals[0].to_string()}));
     assert_eq!(reopened_older["state"], "Retryable", "{reopened_older}");
     assert_eq!(reopened_older["calls"]["refused_raw_repair_page"], 1);
-    let release = post(json!({"op":"probe_dynamic_fixture_release","text":"6"}));
+    let release =
+        post(json!({"op":"probe_dynamic_fixture_release","text":ordinals[5].to_string()}));
     assert_eq!(release["releasePending"], true, "{release}");
+    let absent_after_release = post(json!({"op":"probe_dynamic_point","text":wrapper_ids[5]}));
+    assert_eq!(
+        absent_after_release["present"], false,
+        "{absent_after_release}"
+    );
 
     let second = call("probe_dynamic_step");
     assert_eq!(
@@ -103,9 +132,10 @@ async fn canonical_mdk_buffered_replay_restarts_through_authenticated_pages() {
     assert_eq!(third["output"]["chats"], json!(["actual buffered 0"]));
     acknowledge(&third);
     let complete = call("probe_dynamic_step");
-    assert_eq!(complete["complete"], true);
+    assert_eq!(complete["complete"], true, "{complete}");
     assert!(complete["trace"].get("protocol-group").is_none());
-    let restored_while_idle = post(json!({"op":"probe_dynamic_fixture_reopen","text":"7"}));
+    let restored_while_idle =
+        post(json!({"op":"probe_dynamic_fixture_reopen","text":ordinals[6].to_string()}));
     assert_eq!(
         restored_while_idle["state"], "Retryable",
         "{restored_while_idle}"
@@ -114,7 +144,7 @@ async fn canonical_mdk_buffered_replay_restarts_through_authenticated_pages() {
     assert_eq!(from_idle["output"]["chats"], json!(["actual buffered 6"]));
     acknowledge(&from_idle);
     let complete = call("probe_dynamic_step");
-    assert_eq!(complete["complete"], true);
+    assert_eq!(complete["complete"], true, "{complete}");
 
     // Lose the process after the upstream release commits. The authenticated
     // release obligation survives and no ordinary cursor rewind is needed.
@@ -208,8 +238,8 @@ async fn typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer() 
 async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
     use cgka_traits::message::MessageState;
     use cgka_traits::storage::{GroupStorage, MessageStorage};
-    use cgka_traits::{MemberId, SendIntent};
-    use marmot_worker_runtime::Session;
+    use cgka_traits::{EpochId, MemberId, SendIntent};
+    use marmot_worker_runtime::{message_content, MessageContent, Session};
 
     let _standalone = choose_standalone_port();
     let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
@@ -269,6 +299,27 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
         "canonical removal has to precede the replacement"
     );
 
+    let retained = member.storage().list_messages(&group, EpochId(0)).unwrap();
+    let obsolete = retained
+        .iter()
+        .find(|row| message_content(row).0 == MessageContent::Commit)
+        .unwrap();
+    let historical_application = retained
+        .iter()
+        .find(|row| {
+            message_content(row).0 == MessageContent::Application
+                && row.state == MessageState::Processed
+        })
+        .unwrap();
+    // Model an unresolved legacy disposition on authentic prior-epoch commit
+    // content. The replacement alone is responsible for making it terminal.
+    member
+        .storage()
+        .update_message_state(&obsolete.id, MessageState::Sent)
+        .unwrap();
+    let obsolete = hex::encode(obsolete.id.as_slice());
+    let preserved = hex::encode(historical_application.id.as_slice());
+
     let mut recovery = member.fresh_key_package().await.unwrap();
     recovery.source = Some(cgka_traits::KeyPackageSource {
         event_id: MessageId::new([17; 32]),
@@ -282,7 +333,9 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
         .await
         .unwrap();
     let payload = serde_json::to_string(&welcome.pop().unwrap()).unwrap();
-    for number in 0..5 {
+    let mut release_events = Vec::new();
+    let mut received = Vec::new();
+    for number in 0..66 {
         let chat = owner
             .send_chat(
                 &format!("during-removal-{number}"),
@@ -291,6 +344,12 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
             )
             .await
             .unwrap();
+        let event: Value = serde_json::from_slice(&chat.payload).unwrap();
+        let event_id = hex::encode(chat.id.as_slice());
+        received.push((event["created_at"].as_u64().unwrap(), event_id));
+        if number < 2 {
+            release_events.push(event);
+        }
         assert!(member.ingest(chat.clone()).await.unwrap().is_empty());
         // Emulate the old local disposition on real raw bytes. Current native
         // MDK writes Retryable for this path, so a modern source has no Failed
@@ -302,6 +361,10 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
             .update_message_state(&chat.id, MessageState::Failed)
             .unwrap();
     }
+    let cursor = received.iter().map(|(stamp, _)| *stamp).max().unwrap() + 1;
+    member
+        .note_sync_page("group-445", &[(cursor, "ab".repeat(32))], 20, true)
+        .unwrap();
     let source = member.seal_protocol_state(&freeze_key, SENDER).unwrap();
     let initial = post(json!({
         "op":"probe_seed_removed",
@@ -312,11 +375,15 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
     let interrupted = post(json!({"op":"probe_dynamic_replace_abort","text":payload}));
     assert_eq!(interrupted["rolledBack"], true, "{interrupted}");
     assert_eq!(interrupted["revision"], 1);
+    let point = |id: &str| post(json!({"op":"probe_dynamic_point", "text":id}));
+    assert_eq!(point(&obsolete)["state"], "Sent");
     let installed = post(json!({"op":"probe_dynamic_replace","text":payload}));
     assert_eq!(installed["repairPending"], true, "{installed}");
     assert_eq!(installed["revision"], 2);
     assert!(installed["epoch"].as_u64().unwrap() > removed.epoch.0);
     assert_eq!(installed["floor"], removed.epoch.0);
+    assert_eq!(point(&obsolete)["state"], "EpochInvalidated");
+    assert_eq!(point(&preserved)["state"], "Processed");
     assert_eq!(
         post(json!({"op":"probe_dynamic_step"}))["repairPending"],
         true
@@ -330,35 +397,88 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
     stop_child(&mut server);
     server = start_workerd(&worker_dir, &persist.0);
     guard.0 = server.id();
-    let second = post(json!({"op":"probe_dynamic_repair"}));
-    assert_eq!(second["remaining"], 60, "{second}");
-    assert_eq!(second["reopened"], 2);
-    assert!(second["before"].as_u64().unwrap() < first["before"].as_u64().unwrap());
-    let third = post(json!({"op":"probe_dynamic_repair"}));
-    assert_eq!(third["remaining"], 59, "{third}");
-    assert_eq!(third["reopened"], 1);
-    assert_eq!(third["repairPending"], false);
+    let mut remaining = 62;
+    let mut before = first["before"].as_u64().unwrap();
+    let mut reopened = 2;
+    let mut released = 0;
+    for _ in 0..33 {
+        let page = post(json!({"op":"probe_dynamic_repair"}));
+        let page_reopened = page["reopened"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{page}"));
+        let page_released = page["released"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{page}"));
+        reopened += page_reopened;
+        released += page_released;
+        remaining -= page_reopened;
+        assert_eq!(page["remaining"], remaining, "{page}");
+        if page["repairPending"] == false {
+            assert_eq!(page["releasePending"], true, "{page}");
+            break;
+        }
+        let next = page["before"].as_u64().unwrap_or_else(|| panic!("{page}"));
+        assert!(next < before);
+        before = next;
+    }
+    assert_eq!((reopened, released, remaining), (64, 2, 0));
+    let ack = |page: &Value| {
+        let revision = page["output"]["revision"].as_i64().unwrap();
+        let ack = post(json!({"op":"probe_dynamic_ack","text":revision.to_string()}));
+        assert_ne!(ack["ok"], false, "{ack}");
+    };
     let mut output = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..34 {
         let page = post(json!({"op":"probe_dynamic_step"}));
+        if page["complete"] == true {
+            break;
+        }
         let chats = page["output"]["chats"]
             .as_array()
             .unwrap_or_else(|| panic!("{page}"));
         output.extend(chats.iter().cloned());
-        let token = page["output"]["revision"].as_i64().unwrap().to_string();
-        let ack = post(json!({"op":"probe_dynamic_ack","text":token}));
-        assert_ne!(ack["ok"], false, "{ack}");
+        ack(&page);
     }
     assert_eq!(
         output,
-        (0..5)
+        (2..66)
             .map(|number| json!(format!("removed interval {number}")))
             .collect::<Vec<_>>()
     );
-    assert_eq!(post(json!({"op":"probe_dynamic_step"}))["complete"], true);
+
+    stop_child(&mut server);
+    server = start_workerd(&worker_dir, &persist.0);
+    guard.0 = server.id();
+    let mut relay = start_relay(&worker_dir);
+    let relay_guard = KillProcess(relay.child.id());
+    let missing = post(json!({"op":"probe_dynamic_rediscover","text":relay.url}));
+    assert_eq!(missing["releasePending"], true, "{missing}");
+    assert_eq!(missing["behindCursor"], true, "{missing}");
+    for (number, event) in release_events.iter().enumerate() {
+        let id = event["id"].as_str().unwrap();
+        let absent = post(json!({"op":"probe_dynamic_point", "text":id}));
+        assert_eq!(absent["present"], false, "{absent}");
+        publish_value(&worker_dir, &relay.url, &persist.0, event);
+        let rediscovered = post(json!({"op":"probe_dynamic_rediscover","text":relay.url}));
+        assert_eq!(
+            rediscovered["output"]["chats"],
+            json!([format!("removed interval {number}")]),
+            "{rediscovered}"
+        );
+        assert_eq!(rediscovered["behindCursor"], true);
+        ack(&rediscovered);
+    }
+    assert_eq!(
+        post(json!({"op":"probe_dynamic_rediscover","text":relay.url}))["complete"],
+        true
+    );
+    drop(relay_guard);
+    let _ = relay.child.wait();
     println!(
         "phase3_replacement_welcome {}",
-        json!({"abortedCommit":interrupted,"installed":installed,"abortedRepair":aborted,"orderedRepair":[first,second,third],"delivered":output.len()})
+        json!({"abortedCommit":interrupted,"installed":installed,"abortedRepair":aborted,
+            "reopened":reopened,"released":released,"remaining":remaining,"delivered":output.len(),
+            "oldestReleasedRediscovered":release_events.len(),"missingBeforeRelayPublication":missing})
     );
     drop(guard);
     let _ = server.wait();

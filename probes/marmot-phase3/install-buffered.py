@@ -232,9 +232,10 @@ impl Session {
         group: &GroupId,
         window: cgka_traits::storage::BufferedReplayWindow,
     ) -> Result<(cgka_traits::storage::BufferedReplayProgress, Vec<String>), SessionError> {
-        let mut engine = self.engine()?;
+        let mut engine = self.engine().map_err(|error| map_engine(format!("open buffered replay: {error}")))?;
         let prior = engine.drain_events();
-        let progress = engine.advance_buffered_replay_page(group, window).await.map_err(map_engine)?;
+        let progress = engine.advance_buffered_replay_page(group, window).await
+            .map_err(|error| map_engine(format!("apply buffered replay: {error}")))?;
         let events = engine.drain_events();
         drop(engine);
         let mut chats = self.record_group_events(prior)?;
