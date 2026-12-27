@@ -6606,6 +6606,32 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
         assert_eq!(after_rollback["snapshots"], before_rollback["snapshots"]);
         assert_eq!(post(chat())["message"], committed["message"]);
     }
+    let owned_body_rows = || {
+        let output = Command::new("python3").args(["-c", r#"
+import pathlib, sqlite3, sys
+for path in pathlib.Path(sys.argv[1], 'v3', 'do').rglob('*.sqlite'):
+    with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True) as db:
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='marmot_granular'").fetchone():
+            continue
+        for (name,) in db.execute("SELECT name FROM marmot_granular WHERE family='retained_body_rehearsal'"):
+            print(name)
+        break
+else:
+    raise SystemExit('synthetic granular database not found')
+"#]).arg(&persist.0).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().lines().map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let bodies_before_capture = owned_body_rows();
+    let captured = post(json!({
+        "op":"phase3_retained_rehearsal","groupIdHex":other_group,
+        "message":{"action":"capture_state","image":"retained-other-forget"}
+    }));
+    assert_eq!(captured["captured"], true);
+    let bodies_before_forget = owned_body_rows();
+    let new_body = bodies_before_forget.difference(&bodies_before_capture).collect::<Vec<_>>();
+    assert_eq!(new_body.len(), 1);
     let forget = || json!({
         "op":"phase3_retained_rehearsal","groupIdHex":other_group,
         "message":{"action":"forget_local"}
@@ -6615,6 +6641,7 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     interrupted["fault"] = json!("before_head");
     assert_eq!(post_status(interrupted).0, 400);
     assert_eq!(post(inspect())["revision"], before_forget["revision"]);
+    assert_eq!(owned_body_rows(), bodies_before_forget);
     assert_eq!(post(forget())["forgotten"], true);
     stop_child(&mut server);
     server = start_phase2a(&worker_dir, &persist.0, false);
@@ -6622,6 +6649,8 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     let after_forget = post(inspect());
     assert_eq!(after_forget["trace"]["readsByFamily"]["retained_directory_rehearsal"], 1);
     assert_eq!(after_forget["epoch"], before_forget["epoch"]);
+    assert_eq!(after_forget["snapshots"], before_forget["snapshots"]);
+    assert!(!owned_body_rows().contains(new_body[0]));
     assert_eq!(post(chat())["message"], committed["message"]);
     println!("retained-sqlite source={} imported={} archived={}",
         source_capacity["sqliteDatabaseBytes"], before["databaseBytes"], before["archivedSourceBytes"]);

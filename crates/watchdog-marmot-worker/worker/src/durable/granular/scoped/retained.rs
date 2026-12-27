@@ -211,10 +211,11 @@ pub(in crate::durable) async fn retained_rehearsal(
             )?;
             Ok(json!({"forgotten":true,"trace":trace}))
         }
-        "restore" | "restore_full" | "restore_checkpoint" => {
+        "capture_state" | "restore" | "restore_full" | "restore_checkpoint" => {
             let name = image.ok_or("image name required")?;
             let storage = session.storage();
             match action {
+                "capture_state" => storage.create_group_state_snapshot(&group, name),
                 "restore_full" => storage.rollback_group_to_snapshot(&group, name),
                 "restore_checkpoint" => storage.restore_group_state_checkpoint(&group, name),
                 _ => storage.rollback_group_state_to_snapshot(&group, name),
@@ -226,7 +227,11 @@ pub(in crate::durable) async fn retained_rehearsal(
                 command.fault.as_deref(),
                 Some(ProtocolWrite::Update(directories)),
             )?;
-            Ok(json!({"restored":true,"trace":trace}))
+            if action == "capture_state" {
+                Ok(json!({"captured":true,"trace":trace}))
+            } else {
+                Ok(json!({"restored":true,"trace":trace}))
+            }
         }
         "chat" | "self_update" => {
             let operation = operation.ok_or("operationId required")?;
