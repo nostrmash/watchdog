@@ -963,6 +963,8 @@ async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_im
             peer.join_welcome(offer.pop().unwrap()).await.unwrap(),
             group
         );
+        let chat = peer.send_chat(&group, "message before image import").await.unwrap();
+        assert_eq!(owner.ingest(chat).await.unwrap(), ["message before image import"]);
         let store = owner.storage();
         store
             .put_message(&welcome_source(&group, 90 + index))
@@ -1089,6 +1091,16 @@ async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_im
         Vec::new(),
     )
     .unwrap();
+    let processed = [MessageState::Processed];
+    let all = missing.storage().list_messages_in_states(selected, &processed, EpochId(0)).unwrap();
+    let remaining = missing.storage().list_openmls_messages_in_states(
+        selected, &processed, EpochId(0),
+        cgka_traits::storage::OpenMlsContentFilter::WithoutProcessedApplications,
+    ).unwrap();
+    // The classified application can be skipped. The undecodable historical
+    // row must still reach the engine for canonical interpretation.
+    assert_eq!(all.len(), 2);
+    assert_eq!(remaining, [welcome_source(selected, 90)]);
     let names = |session: &Session, group: &GroupId| {
         session
             .storage()

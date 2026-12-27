@@ -11,6 +11,7 @@
 
 mod openmls_keys;
 mod persist;
+mod message_query;
 mod retained_images;
 mod state;
 
@@ -54,6 +55,7 @@ use state::{
     Forgotten, GroupImage, ImageSlot, SnapKey, State, export_mls, import_mls, is_key_package_storage_key,
 };
 
+use message_query::MessageQuery;
 pub use retained_images::{
     RetainedImageAuthority, RetainedImageBase, RetainedImageCommit, RetainedImageDirectory, RetainedImageEdit,
     RetainedImageEntry, RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
@@ -1218,9 +1220,30 @@ impl MessageStorage for MemoryMdkStorage {
         group_id: &GroupId,
         states: &[MessageState],
         at_or_after_epoch: EpochId,
-        _filter: OpenMlsContentFilter,
+        filter: OpenMlsContentFilter,
     ) -> StorageResult<Vec<MessageRecord>> {
-        self.list_messages_in_states(group_id, states, at_or_after_epoch)
+        let bag = self.lock()?;
+        if bag.state.retained.is_none() {
+            drop(bag);
+            return self.list_messages_in_states(group_id, states, at_or_after_epoch);
+        }
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query = MessageQuery {
+            group: group_id.clone(),
+            states: states.to_vec(),
+            after_epoch: at_or_after_epoch,
+            through_epoch: None,
+            content: Some(filter),
+        };
+        Ok(bag
+            .state
+            .messages
+            .iter()
+            .filter(|row| query.matches(row))
+            .cloned()
+            .collect())
     }
 
     fn put_pending_application_event(&self, event: &GroupEvent) -> StorageResult<()> {

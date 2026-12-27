@@ -18,10 +18,14 @@ storage = workspace / "storage/src"
 provider = storage / "lib.rs"
 state = storage / "state.rs"
 shutil.copyfile(fixtures / "message-overlay.rs", storage / "message_overlay.rs")
+source = fixtures.parents[1] / workspace / "storage/src/message_query.rs"
+shutil.copyfile(source, storage / "message_query.rs")
 replace(provider, "mod buffered_provider;", """mod buffered_provider;
 mod message_overlay;
-pub use message_overlay::{message_content, with_message_reader, MessageContent, MessageMutation,
-    MessageQuery, MessageRead, OrderedMessage, SupersessionDraft};""")
+mod message_query;
+pub use message_overlay::{with_message_reader, MessageMutation, MessageRead, OrderedMessage,
+    SupersessionDraft};
+pub use message_query::{message_content, MessageContent, MessageQuery};""")
 replace(state, "    pub(crate) probe_replay_enabled: bool,", """    pub(crate) probe_replay_enabled: bool,
     pub(crate) probe_read_depth: usize,
     pub(crate) message_overlay: Option<super::message_overlay::MessageOverlay>,""")
