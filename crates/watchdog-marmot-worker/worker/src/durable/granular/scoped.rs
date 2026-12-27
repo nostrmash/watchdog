@@ -3,6 +3,9 @@
 //! the change set are carried forward by the authority head.
 
 use super::*;
+
+mod retained;
+pub(in crate::durable) use retained::retained_rehearsal;
 use marmot_worker_runtime::{
     apply_message_receipt, apply_network_attempt, apply_trigger_receipt, set_push_outcome,
     stage_message_receipt, stage_network_attempt, stage_trigger_receipt, welcome_event_ids,
@@ -914,10 +917,20 @@ impl<'a> ScopedAccount<'a> {
     }
 
     fn commit(
+        self,
+        protocol: Option<&Session>,
+        change: Option<PublicationChange>,
+        fault: Option<&str>,
+    ) -> Result<Trace> {
+        self.commit_protocol_change(protocol, change, fault, None)
+    }
+
+    fn commit_protocol_change(
         mut self,
         protocol: Option<&Session>,
         change: Option<PublicationChange>,
         fault: Option<&str>,
+        retained: Option<retained::ProtocolWrite>,
     ) -> Result<Trace> {
         let next = if let Some(session) = protocol {
             remember_consistent(session)?;
@@ -951,9 +964,18 @@ impl<'a> ScopedAccount<'a> {
                         return Err("protocol-only change modified selected publication evidence".into());
                     }
                 }
-                let bytes = session
-                    .seal_protocol_state(&self.key, self.project)
-                    .map_err(|error| error.to_string())?;
+                let (bytes, image_changes) = match retained {
+                    Some(write) => {
+                        let (base, images) = write.prepare(
+                            session, &self.store.cipher, &self.key,
+                            SealBinding { project_id: self.project, account_hex: &self.row.account_hex },
+                            next, change.as_ref(),
+                        )?;
+                        (base, Some(images))
+                    }
+                    None => (session.seal_protocol_state(&self.key, self.project)
+                        .map_err(|error| error.to_string())?, None),
+                };
                 if bytes.len() > PROTOCOL_LIMIT {
                     return Err("granular protocol capacity exhausted".into());
                 }
@@ -978,7 +1000,7 @@ impl<'a> ScopedAccount<'a> {
                         .compute_readiness(session, self.project, Some(&sides))?;
                 let floors = serde_json::to_string(&floor_map(session)?)
                     .map_err(|error| error.to_string())?;
-                Ok((bytes, readiness, floors))
+                Ok((bytes, readiness, floors, image_changes))
             })
             .transpose()?;
         self.head.writer = writer_id()?;
@@ -1026,7 +1048,10 @@ impl<'a> ScopedAccount<'a> {
                 }
                 None => {}
             }
-            let floors = if let Some((sealed, readiness, floors)) = update {
+            let floors = if let Some((sealed, readiness, floors, image_changes)) = update {
+                if let Some(images) = image_changes {
+                    self.head.retained_images = Some(images.persist(&mut self.store, next)?);
+                }
                 self.head.protocol = self.store.write_raw("protocol", ACCOUNT, next, sealed)?;
                 self.head.readiness =
                     self.store

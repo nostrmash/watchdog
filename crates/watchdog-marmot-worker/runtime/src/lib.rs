@@ -11,7 +11,7 @@ pub use roster::{test_id as roster_test_id, welcome_id as roster_welcome_id};
 pub use mdk_do_storage::{
     RetainedImageAuthority, RetainedImageBase, RetainedImageCommit, RetainedImageDirectory, RetainedImageEdit,
     RetainedImageEntry, RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
-    VerifiedRetainedImageDirectory, VerifiedRetainedImageRecord,
+    VerifiedRetainedImageBase, VerifiedRetainedImageDirectory, VerifiedRetainedImageRecord,
 };
 pub use watchdog_core::marmot_failure;
 pub mod inbox;
@@ -170,7 +170,7 @@ impl Session {
     pub fn open_retained_image_view(
         account_hex: &str,
         authority: RetainedImageAuthority<'_>,
-        base: RetainedImageBase,
+        base: VerifiedRetainedImageBase<'_>,
         directories: Vec<VerifiedRetainedImageDirectory<'_>>,
         records: Vec<VerifiedRetainedImageRecord<'_>>,
         journal: Vec<PreparedPublication>,

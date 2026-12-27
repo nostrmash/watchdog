@@ -1,0 +1,466 @@
+//! Inactive retained-image rehearsal on the real MWG5 transaction machinery.
+//! The live base and image directories are authenticated by the same head
+//! as publication state. Ordinary routes have no selector for this format.
+use super::*;
+use cgka_traits::storage::MessageStorage;
+use marmot_worker_runtime::{
+    RetainedImageAuthority, RetainedImageBase, RetainedImageDirectory, RetainedImageEdit,
+    RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
+};
+
+const ROOT: &str = "retained_root_rehearsal";
+const DIRECTORY: &str = "retained_directory_rehearsal";
+const BODY: &str = "retained_body_rehearsal";
+const DIRECTORY_BYTES: usize = 32 * 1024 + 30;
+// Rehearsal budgets. The final adapter must qualify previously admitted
+// larger images and a resumable import.
+const IMAGE_BYTES: usize = 512 * 1024;
+const MAX_GROUPS: usize = 8;
+const MAX_IMAGE_EDITS: usize = 16;
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ImageRoot {
+    groups: BTreeMap<String, Pointer>,
+}
+
+pub(super) enum ProtocolWrite {
+    Import,
+    Update(ImageDirectories),
+}
+
+pub(super) struct ImageDirectories {
+    root: ImageRoot,
+    previous: Option<Pointer>,
+    loaded: HashMap<cgka_traits::GroupId, RetainedImageDirectory>,
+}
+
+pub(super) struct PreparedImageWrite {
+    directories: ImageDirectories,
+    edits: Vec<RetainedImageEdit>,
+}
+
+pub(in crate::durable) async fn retained_rehearsal(
+    sql: &AccountSql,
+    key: [u8; 32],
+    project: &str,
+    command: &Command,
+) -> Result<Value> {
+    let row = load(sql)?.ok_or("account is not initialized")?;
+    let input = command
+        .message
+        .as_ref()
+        .and_then(Value::as_object)
+        .ok_or("rehearsal input required")?;
+    let action = input
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or("rehearsal action required")?;
+    if action == "import" {
+        let mut scope = ScopedAccount::open(sql, key, project, &row)?.ok_or_else(corrupt)?;
+        if !scope.head.indexed_outcomes {
+            return Err("retained image rehearsal requires MWG5".into());
+        }
+        let session = scope.protocol()?;
+        let trace = scope.commit_protocol_change(
+            Some(&session),
+            None,
+            command.fault.as_deref(),
+            Some(ProtocolWrite::Import),
+        )?;
+        return Ok(json!({"imported":true,"trace":trace}));
+    }
+    if !row.sealed.starts_with(RETAINED_REHEARSAL_MAGIC) {
+        return Err("retained image rehearsal is inactive".into());
+    }
+    let mut store = Store::new(sql, &key, project, &row)?;
+    let head = store.head(&row)?;
+    let mut scope = ScopedAccount {
+        store,
+        row: &row,
+        key,
+        project,
+        head,
+        read_only_publication: None,
+    };
+    let group = parse_group_hex(
+        command
+            .group_id_hex
+            .as_deref()
+            .or(command.group_id_hex_camel.as_deref())
+            .ok_or("groupIdHex required")?,
+    )?;
+    let image = input.get("image").and_then(Value::as_str);
+    let operation = command
+        .operation_id
+        .as_deref()
+        .or(command.operation_id_camel.as_deref());
+    let (active, retired) = if let Some(operation) = operation {
+        find_operation(
+            &mut scope.store,
+            &row,
+            &scope.head,
+            project,
+            &key,
+            operation,
+        )?
+    } else {
+        (None, None)
+    };
+    let mut journal = Vec::new();
+    if let (Some((slot, page)), Some(operation)) = (active, operation) {
+        let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
+        journal.push(scope.preparation_and_receipt(entry, operation)?);
+    }
+    let restore = (action == "restore")
+        .then(|| image.map(|name| (group.clone(), name)))
+        .flatten();
+    let (session, directories) = open_view(&mut scope, restore.as_ref(), journal)?;
+    match action {
+        "inspect" => Ok(json!({
+            "revision":row.revision,
+            "snapshots":session.storage().list_group_snapshots(&group).map_err(|error| error.to_string())?,
+            "trace":scope.store.trace
+        })),
+        "restore" => {
+            session
+                .storage()
+                .rollback_group_state_to_snapshot(&group, image.ok_or("image name required")?)
+                .map_err(|error| error.to_string())?;
+            let trace = scope.commit_protocol_change(
+                Some(&session),
+                None,
+                command.fault.as_deref(),
+                Some(ProtocolWrite::Update(directories)),
+            )?;
+            Ok(json!({"restored":true,"trace":trace}))
+        }
+        "chat" => {
+            let operation = operation.ok_or("operationId required")?;
+            session
+                .storage()
+                .consult_history(operation, retired)
+                .map_err(|error| error.to_string())?;
+            let retry = session
+                .storage()
+                .publication(operation)
+                .map_err(|error| error.to_string())?
+                .is_some();
+            let text = command.text.as_deref().ok_or("chat text required")?;
+            let message = session
+                .send_chat(operation, &group, text)
+                .await
+                .map_err(|error| error.to_string())?;
+            if retry {
+                return Ok(json!({"message":message,"retry":true,"trace":scope.store.trace}));
+            }
+            if let Some(name) = image {
+                session
+                    .storage()
+                    .create_group_state_snapshot(&group, name)
+                    .map_err(|error| error.to_string())?;
+            }
+            let prepared = session
+                .storage()
+                .publication(operation)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(corrupt)?;
+            let trace = scope.commit_protocol_change(
+                Some(&session),
+                Some(PublicationChange::Admit(prepared)),
+                command.fault.as_deref(),
+                Some(ProtocolWrite::Update(directories)),
+            )?;
+            Ok(json!({"message":message,"retry":false,"trace":trace}))
+        }
+        _ => Err("unsupported retained image rehearsal action".into()),
+    }
+}
+
+fn parse_group_hex(text: &str) -> Result<cgka_traits::GroupId> {
+    let bytes = hex::decode(text).map_err(|_| "invalid groupIdHex".to_owned())?;
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err("invalid groupIdHex".into());
+    }
+    Ok(cgka_traits::GroupId::new(bytes))
+}
+
+fn open_view(
+    scope: &mut ScopedAccount<'_>,
+    restore: Option<&(cgka_traits::GroupId, &str)>,
+    journal: Vec<PreparedPublication>,
+) -> Result<(Session, ImageDirectories)> {
+    let root: ImageRoot = scope.store.read(
+        ROOT,
+        ACCOUNT,
+        scope.head.retained_images.as_ref().ok_or_else(corrupt)?,
+        HEAD_LIMIT,
+    )?;
+    if root.groups.len() > MAX_GROUPS {
+        return Err(corrupt());
+    }
+    let history = scope.store.history(&scope.head)?;
+    let revision = u64::try_from(scope.row.revision).map_err(|_| corrupt())?;
+    let base_bytes =
+        scope
+            .store
+            .bytes("protocol", ACCOUNT, &scope.head.protocol, PROTOCOL_LIMIT)?;
+    scope.store.trace.protocol_hydrations += 1;
+    // Read bodies only for explicit restoration. Enumerate the bounded
+    // directory metadata needed for the current upstream startup contract.
+    let mut directory_bytes = Vec::with_capacity(root.groups.len());
+    for (name, pointer) in &root.groups {
+        directory_bytes.push((
+            name,
+            pointer,
+            scope
+                .store
+                .bytes(DIRECTORY, name, pointer, DIRECTORY_BYTES)?,
+        ));
+    }
+    let selected = if let Some((group, name)) = restore {
+        let group_tag = group_key(&scope.store.cipher, group)?;
+        let (_, pointer, bytes) = directory_bytes
+            .iter()
+            .find(|(tag, _, _)| **tag == group_tag)
+            .ok_or_else(corrupt)?;
+        let authority =
+            RetainedImageAuthority::new(&scope.store.cipher, scope.head.generation, revision);
+        let verified = RetainedImageDirectory::open(authority, group, pointer, bytes)
+            .map_err(|_| corrupt())?;
+        let member = verified
+            .directory()
+            .entries
+            .iter()
+            .find(|member| {
+                member.entry.id.kind == RetainedImageKind::Snapshot && member.entry.id.name == *name
+            })
+            .cloned()
+            .ok_or("retained image not found")?;
+        let path = body_key(&scope.store.cipher, &member.entry.id)?;
+        let bytes = scope
+            .store
+            .bytes(BODY, &path, &member.pointer, IMAGE_BYTES)?;
+        Some((member, bytes))
+    } else {
+        None
+    };
+    let authority =
+        RetainedImageAuthority::new(&scope.store.cipher, scope.head.generation, revision);
+    let base = RetainedImageBase::open(authority, &scope.head.protocol, &base_bytes)
+        .map_err(|_| corrupt())?;
+    // The tags are generated by the account-bound cipher from authenticated
+    // group ids and must cover the exact live group set.
+    let groups = base
+        .groups()
+        .map(|group| {
+            let name = group_key(&scope.store.cipher, group)?;
+            Ok((name, group.clone()))
+        })
+        .collect::<Result<HashMap<_, _>>>()?;
+    let mut loaded = HashMap::new();
+    let mut proofs = Vec::new();
+    for (name, pointer, bytes) in &directory_bytes {
+        let group = groups.get(*name).ok_or_else(corrupt)?;
+        let verified = RetainedImageDirectory::open(authority, group, pointer, bytes)
+            .map_err(|_| corrupt())?;
+        loaded.insert(group.clone(), verified.directory().clone());
+        proofs.push(verified);
+    }
+    if loaded.len() != groups.len() {
+        return Err(corrupt());
+    }
+    let bodies = match &selected {
+        Some((member, bytes)) => {
+            vec![RetainedImageRecord::open(authority, member, bytes).map_err(|_| corrupt())?]
+        }
+        None => Vec::new(),
+    };
+    let session = Session::open_retained_image_view(
+        &scope.row.account_hex,
+        authority,
+        base,
+        proofs,
+        bodies,
+        journal,
+    )
+    .map_err(|error| error.to_string())?;
+    let embedded = session
+        .storage()
+        .history_manifest()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(corrupt)?;
+    if embedded.revision != history.revision
+        || embedded.writer != history.writer
+        || embedded.buckets != history.buckets
+        || parse_floors(&scope.row.floors)? != floor_map(&session)?
+    {
+        return Err(corrupt());
+    }
+    hydrate(&session)?;
+    scope.store.sql.protect_in_flight_publications(&session)?;
+    Ok((
+        session,
+        ImageDirectories {
+            root,
+            previous: scope.head.retained_images.clone(),
+            loaded,
+        },
+    ))
+}
+
+impl ProtocolWrite {
+    pub(super) fn prepare(
+        self,
+        session: &Session,
+        cipher: &RecordCipher,
+        key: &[u8; 32],
+        binding: SealBinding<'_>,
+        revision: u64,
+        change: Option<&PublicationChange>,
+    ) -> Result<(Vec<u8>, PreparedImageWrite)> {
+        let (base, writes) = match self {
+            Self::Import => {
+                let source = session
+                    .seal_protocol_state(key, binding.project_id)
+                    .map_err(|error| error.to_string())?;
+                let (base, records) = Session::split_retained_image_source(key, binding, &source)
+                    .map_err(|error| error.to_string())?;
+                let loaded = base
+                    .groups()
+                    .map(|group| {
+                        (
+                            group.clone(),
+                            RetainedImageDirectory {
+                                group: group.clone(),
+                                entries: Vec::new(),
+                            },
+                        )
+                    })
+                    .collect();
+                let directories = ImageDirectories {
+                    root: ImageRoot::default(),
+                    previous: None,
+                    loaded,
+                };
+                let edits = records
+                    .into_iter()
+                    .map(|record| RetainedImageEdit::Put(Box::new(record)))
+                    .collect();
+                (base, PreparedImageWrite { directories, edits })
+            }
+            Self::Update(directories) => {
+                let commit = session
+                    .storage()
+                    .retained_image_commit()
+                    .map_err(|error| error.to_string())?;
+                match change {
+                    Some(PublicationChange::Admit(row))
+                        if commit.publications.edited.len() == 1
+                            && commit
+                                .publications
+                                .edited
+                                .get(&row.alert_id)
+                                .is_some_and(|current| current == row) => {}
+                    None if commit.publications.edited.is_empty() => {}
+                    _ => return Err("retained image commit has unbound publication changes".into()),
+                }
+                (
+                    commit.base,
+                    PreparedImageWrite {
+                        directories,
+                        edits: commit.edits,
+                    },
+                )
+            }
+        };
+        if writes.edits.len() > MAX_IMAGE_EDITS || writes.directories.loaded.len() > MAX_GROUPS {
+            return Err("retained image rehearsal envelope exceeded".into());
+        }
+        let bytes = base
+            .seal(cipher, GENERATION, revision)
+            .map_err(|error| error.to_string())?;
+        Ok((bytes, writes))
+    }
+}
+
+impl PreparedImageWrite {
+    pub(super) fn persist(mut self, store: &mut Store<'_>, revision: u64) -> Result<Pointer> {
+        let mut changed = std::collections::HashSet::new();
+        for group in self.directories.loaded.keys() {
+            if !self
+                .directories
+                .root
+                .groups
+                .contains_key(&group_key(&store.cipher, group)?)
+            {
+                changed.insert(group.clone());
+            }
+        }
+        for edit in self.edits {
+            let id = match &edit {
+                RetainedImageEdit::Put(body) => &body.entry.id,
+                RetainedImageEdit::Delete(id) => id,
+            };
+            let directory = self
+                .directories
+                .loaded
+                .get_mut(&id.group)
+                .ok_or_else(corrupt)?;
+            let name = body_key(&store.cipher, id)?;
+            changed.insert(id.group.clone());
+            directory.entries.retain(|entry| entry.entry.id != *id);
+            match edit {
+                RetainedImageEdit::Put(body) => {
+                    let bytes = body
+                        .seal(&store.cipher, GENERATION, revision)
+                        .map_err(|error| error.to_string())?;
+                    if bytes.len() > IMAGE_BYTES {
+                        return Err("retained image exceeds rehearsal SQL budget".into());
+                    }
+                    let pointer = store.write_raw(BODY, &name, revision, bytes)?;
+                    directory.entries.push(RetainedImageMember {
+                        entry: body.entry,
+                        pointer,
+                    });
+                }
+                RetainedImageEdit::Delete(_) => {
+                    store.sql.exec("DELETE FROM marmot_granular WHERE generation = ? AND family = ? AND name = ?",
+                        vec![(GENERATION as i64).into(), BODY.into(), name.into()])
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+        }
+        if changed.is_empty() {
+            if let Some(previous) = self.directories.previous {
+                return Ok(previous);
+            }
+        }
+        for group in changed {
+            let directory = self.directories.loaded.get(&group).ok_or_else(corrupt)?;
+            let name = group_key(&store.cipher, &group)?;
+            let bytes = directory
+                .seal(&store.cipher, GENERATION, revision)
+                .map_err(|error| error.to_string())?;
+            let pointer = store.write_raw(DIRECTORY, &name, revision, bytes)?;
+            self.directories.root.groups.insert(name, pointer);
+        }
+        store.write(ROOT, ACCOUNT, revision, &self.directories.root, HEAD_LIMIT)
+    }
+}
+
+fn group_key(cipher: &RecordCipher, group: &cgka_traits::GroupId) -> Result<String> {
+    cipher
+        .operation_key(&format!(
+            "retained-directory:{}",
+            hex::encode(group.as_slice())
+        ))
+        .map_err(|error| error.to_string())
+}
+
+fn body_key(cipher: &RecordCipher, id: &RetainedImageId) -> Result<String> {
+    let identity = serde_json::to_string(id).map_err(|_| corrupt())?;
+    cipher
+        .operation_key(&format!("retained-image:{identity}"))
+        .map_err(|error| error.to_string())
+}

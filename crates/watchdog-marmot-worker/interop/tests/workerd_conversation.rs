@@ -6049,3 +6049,97 @@ fn copy_fixture(source: &Path, target: &Path) {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "qualifies inactive retained-image authority in isolated workerd"]
+async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    let persist = TestDirectory::new();
+    write_dev_vars(&worker_dir);
+    let mut server = start_phase2a(&worker_dir, &persist.0, false);
+    let mut guard = KillProcess(server.id());
+    let mut relay = start_relay(&worker_dir);
+    let _relay_guard = KillProcess(relay.child.id());
+    let peer = OfficialRecipient::generate().unwrap();
+    let package = peer.fresh_key_package().await.unwrap();
+    let onboard = post(json!({
+        "op":"onboard","generateTestIdentity":true,"operationId":"retained-onboard",
+        "recipient":peer.public_key_hex(),"relays":[relay.url]
+    }));
+    assert_eq!(onboard["ok"], true);
+    let created = post(json!({
+        "op":"create_group","operationId":"retained-welcome","relays":[relay.url],
+        "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"58".repeat(32)}]
+    }));
+    let group = created["groupIdHex"].as_str().unwrap();
+    let welcome: TransportMessage = serde_json::from_value(created["welcomes"][0].clone()).unwrap();
+    assert_eq!(peer.join_welcome(welcome).await.unwrap(), group_from_hex(group));
+    let migrate = |step| post(json!({"op":"phase2a_migration","text":step}));
+    assert_eq!(migrate("stage")["staged"], true);
+    assert!((0..96).any(|_| migrate("validate_history")["historyReady"] == true));
+    assert_eq!(migrate("promote")["format"], "granular");
+    assert!((0..96).any(|_| post(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true));
+    assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
+        "segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true
+    }}))["active"], true);
+    let inspect = || json!({"op":"phase3_retained_rehearsal","message":{"action":"inspect"},"groupIdHex":group});
+    let chat = || json!({
+        "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"retained-atomic-chat",
+        "text":"atomic retained chat","message":{"action":"chat","image":"retained-atomic-image"}
+    });
+    let mut rejected_import = json!({"op":"phase3_retained_rehearsal","message":{"action":"import"}});
+    rejected_import["fault"] = json!("before_head");
+    assert_eq!(post_status(rejected_import).0, 400);
+    assert_eq!(post(json!({"op":"readiness"}))["storageFormat"], "granular_publications_v5_outcomes");
+    let imported = post(json!({"op":"phase3_retained_rehearsal","message":{"action":"import"}}));
+    assert_eq!(imported["imported"], true);
+    let before = post(inspect());
+    let before_names = before["snapshots"].clone();
+    assert_ne!(post_status(json!({"op":"status"})).0, 200);
+
+    let mut failed = chat();
+    failed["fault"] = json!("before_head");
+    assert_eq!(post_status(failed).0, 400);
+    let still = post(inspect());
+    assert_eq!(still["revision"], before["revision"]);
+    assert_eq!(still["snapshots"], before_names);
+
+    let committed = post(chat());
+    assert_eq!(committed["retry"], false);
+    assert_eq!(committed["trace"]["writesByFamily"]["retained_body_rehearsal"], 1);
+    assert_eq!(committed["trace"]["writesByFamily"]["prepared"], 1);
+    assert!(post(inspect())["snapshots"].as_array().unwrap().iter().any(|name| name == "retained-atomic-image"));
+
+    stop_child(&mut server);
+    server = start_phase2a(&worker_dir, &persist.0, false);
+    guard.0 = server.id();
+    let retry = post(chat());
+    assert_eq!(retry["retry"], true);
+    assert_eq!(retry["message"], committed["message"]);
+    assert_eq!(retry["trace"]["recordsWritten"], 0);
+    assert_eq!(peer.ingest(serde_json::from_value(retry["message"].clone()).unwrap()).await.unwrap(),
+        ["atomic retained chat"]);
+
+    let restored = post(json!({
+        "op":"phase3_retained_rehearsal","groupIdHex":group,
+        "message":{"action":"restore","image":"retained-atomic-image"}
+    }));
+    assert_eq!(restored["restored"], true);
+    assert_eq!(restored["trace"]["readsByFamily"]["retained_body_rehearsal"], 1);
+    let next = post(json!({
+        "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"retained-after-restore",
+        "text":"peer exchange after retained restore","message":{"action":"chat"}
+    }));
+    assert_eq!(peer.ingest(serde_json::from_value(next["message"].clone()).unwrap()).await.unwrap(),
+        ["peer exchange after retained restore"]);
+    for family in ["retained_root_rehearsal", "retained_directory_rehearsal", "retained_body_rehearsal"] {
+        assert_eq!(next["trace"]["writesByFamily"][family].as_u64().unwrap_or(0), 0);
+    }
+    assert_eq!(next["trace"]["readsByFamily"]["retained_body_rehearsal"].as_u64().unwrap_or(0), 0);
+    println!("retained-authority import={} combined={} reopen={} restore={}",
+        imported["trace"]["payloadWritten"], committed["trace"]["payloadWritten"],
+        retry["trace"]["payloadRead"], restored["trace"]["payloadRead"]);
+    stop_child(&mut server);
+    stop_child(&mut relay.child);
+}

@@ -716,6 +716,13 @@ async fn execute(
         let trace = commit_account_traced(sql, storage_key, project, &session, Some(row.revision as u64), command.fault.as_deref())?;
         return Ok(response_gate(json!({"trace":trace})));
     }
+    if command.op == "phase3_retained_rehearsal" {
+        if !allow_loopback {
+            return Err("diagnostic commands are test-only".into());
+        }
+        let rehearsed = granular::retained_rehearsal(sql, storage_key, project, &command).await?;
+        return Ok(response_gate(rehearsed));
+    }
     if matches!(command.op.as_str(), "phase2a_migration" | "phase2a_receipt" | "phase2a_integrity" | "phase2a_history") {
         if !allow_loopback { return Err("diagnostic commands are test-only".into()); }
         if command.op == "phase2a_history" {

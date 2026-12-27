@@ -1281,7 +1281,7 @@ pub struct HistoryManifest {
 
 /// One prepared publication. A retry with the same operation id returns this
 /// message instead of encrypting again.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PreparedPublication {
     pub alert_id: String,
     #[serde(default)]

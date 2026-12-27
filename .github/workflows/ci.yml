@@ -695,6 +695,7 @@ jobs:
           cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
             -p marmot-worker-interop --test workerd_conversation -- --ignored --test-threads=1 \
             --skip public --skip browser_setup_sends_one_test_alert_through_the_operator_page \
+            --skip scoped_retained_images_and_prepared_chat_share_authority_commit \
             --skip legacy_key_package_repairs_real_retirement_across_distinct_builds \
             --skip granular_publications_migrate_and_commit_canonical_receipts \
             --skip adaptive_history_scales_and_fails_closed_in_workerd \
@@ -759,6 +760,7 @@ jobs:
           MARMOT_INTEROP_OVERSIZED_LEGACY_RECEIPT=1 qualify long_lived_attempts_settle_without_a_single_receipt_blob
           qualify persistence_activation_is_fenced_and_default_disabled
           qualify alternate_admission_routes_cannot_bypass_settlement_reserve
+          qualify scoped_retained_images_and_prepared_chat_share_authority_commit
           MARMOT_INTEROP_OUTCOME_AUTONOMOUS=1 qualify autonomous_delivery_discovers_tokens_and_publishes_the_trigger
           MARMOT_INTEROP_PRESSURE=1 qualify granular_publications_migrate_and_commit_canonical_receipts
 

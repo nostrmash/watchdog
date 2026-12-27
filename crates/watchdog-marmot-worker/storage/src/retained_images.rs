@@ -67,7 +67,7 @@ pub struct RetainedImageMember {
     pub pointer: crate::RecordCommitment,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RetainedImageDirectory {
     pub group: GroupId,
     pub entries: Vec<RetainedImageMember>,
@@ -98,6 +98,76 @@ impl<'a> RetainedImageAuthority<'a> {
     }
 }
 
+pub struct VerifiedRetainedImageBase<'a> {
+    authority: RetainedImageAuthority<'a>,
+    base: RetainedImageBase,
+}
+
+impl VerifiedRetainedImageBase<'_> {
+    pub fn groups(&self) -> impl Iterator<Item = &GroupId> {
+        self.base.groups()
+    }
+}
+
+impl RetainedImageBase {
+    pub fn groups(&self) -> impl Iterator<Item = &GroupId> {
+        self.protocol_without_retained_images
+            .state
+            .groups
+            .iter()
+            .map(|group| &group.id)
+    }
+
+    fn scope(generation: u64, revision: u64) -> crate::RecordScope<'static> {
+        crate::RecordScope {
+            generation,
+            revision,
+            identity: "account",
+            family: "protocol_retained_base_v1",
+        }
+    }
+
+    pub fn seal(
+        &self,
+        cipher: &crate::RecordCipher,
+        generation: u64,
+        revision: u64,
+    ) -> Result<Vec<u8>, PersistError> {
+        if self.binding != cipher.binding() {
+            return Err(PersistError::Corrupt);
+        }
+        cipher.seal_compressed(
+            Self::scope(generation, revision),
+            self,
+            crate::MAX_DOCUMENT_BYTES,
+        )
+    }
+
+    /// The expected pointer must come from the current authenticated DO
+    /// root. A previously verified base cannot cross into another view.
+    pub fn open<'a>(
+        authority: RetainedImageAuthority<'a>,
+        expected: &crate::RecordCommitment,
+        bytes: &[u8],
+    ) -> Result<VerifiedRetainedImageBase<'a>, PersistError> {
+        if expected.revision > authority.revision
+            || bytes.len() > crate::MAX_DOCUMENT_BYTES + 30
+            || !expected.matches(expected.revision, bytes)
+        {
+            return Err(PersistError::Corrupt);
+        }
+        let base: Self = authority.cipher.open_compressed(
+            Self::scope(authority.generation, expected.revision),
+            bytes,
+            crate::MAX_DOCUMENT_BYTES,
+        )?;
+        if base.binding != authority.cipher.binding() {
+            return Err(PersistError::Corrupt);
+        }
+        Ok(VerifiedRetainedImageBase { authority, base })
+    }
+}
+
 pub struct VerifiedRetainedImageDirectory<'a> {
     authority: RetainedImageAuthority<'a>,
     directory: RetainedImageDirectory,
@@ -106,6 +176,12 @@ pub struct VerifiedRetainedImageRecord<'a> {
     authority: RetainedImageAuthority<'a>,
     member: RetainedImageMember,
     record: RetainedImageRecord,
+}
+
+impl VerifiedRetainedImageDirectory<'_> {
+    pub fn directory(&self) -> &RetainedImageDirectory {
+        &self.directory
+    }
 }
 
 impl RetainedImageDirectory {
@@ -400,14 +476,15 @@ impl MemoryMdkStorage {
     /// bodies must be read from the same authority revision by the host.
     pub fn from_retained_image_base(
         authority: RetainedImageAuthority<'_>,
-        base: RetainedImageBase,
+        base: VerifiedRetainedImageBase<'_>,
         directories: Vec<VerifiedRetainedImageDirectory<'_>>,
         records: Vec<VerifiedRetainedImageRecord<'_>>,
         journal: Vec<crate::PreparedPublication>,
     ) -> Result<Self, PersistError> {
-        if base.binding != authority.cipher.binding() {
+        if !base.authority.same_view(authority) {
             return Err(PersistError::Corrupt);
         }
+        let base = base.base;
         let mut document = base.protocol_without_retained_images;
         if !document.state.snapshots.is_empty()
             || !document.state.checkpoints.is_empty()

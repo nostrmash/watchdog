@@ -14,13 +14,17 @@ mod outcomes;
 mod settlement;
 pub(super) use settlement::{settle_due, settled_preparation};
 
-pub(super) use scoped::{mutate_attempt, ScopedAccount, ScopedPush};
+pub(super) use scoped::{mutate_attempt, retained_rehearsal, ScopedAccount, ScopedPush};
 
 const MAGIC: &[u8] = b"MWGP";
 const ADAPTIVE_MAGIC: &[u8] = b"MWG2";
 const SEGMENTED_MAGIC: &[u8] = b"MWG3";
 const INDEXED_MAGIC: &[u8] = b"MWG4";
 const OUTCOMES_MAGIC: &[u8] = b"MWG5";
+// The inactive workerd rehearsal has a distinct envelope. Only its explicit
+// loopback entry point accepts this marker.
+const RETAINED_REHEARSAL_MAGIC: &[u8] = b"MWIR";
+const RETAINED_REHEARSAL_SCOPE: &str = "head_retained_rehearsal_v1";
 // Earlier MWG5 experiments never served an authoritative production account.
 // The authenticated head pins the supported attempt and expiry evidence shape.
 const OUTCOME_EVIDENCE_SCHEMA: u8 = 1;
@@ -94,6 +98,8 @@ struct Head {
     generation: u64,
     writer: String,
     protocol: Pointer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained_images: Option<Pointer>,
     history: Pointer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     adaptive: Option<history::History>,
@@ -387,7 +393,7 @@ impl<'a> Store<'a> {
             cipher,
             trace: Trace::default(),
             attempt_owner: None,
-            indexed_outcomes: row.sealed.starts_with(OUTCOMES_MAGIC),
+            indexed_outcomes: row.sealed.starts_with(OUTCOMES_MAGIC) || row.sealed.starts_with(RETAINED_REHEARSAL_MAGIC),
         })
     }
 
@@ -499,11 +505,14 @@ impl<'a> Store<'a> {
     }
 
     fn head(&mut self, row: &Row) -> Result<Head> {
-        let outcomes = row.sealed.starts_with(OUTCOMES_MAGIC);
+        let retained = row.sealed.starts_with(RETAINED_REHEARSAL_MAGIC);
+        let outcomes = retained || row.sealed.starts_with(OUTCOMES_MAGIC);
         let indexed = outcomes || row.sealed.starts_with(INDEXED_MAGIC);
         let segmented = indexed || row.sealed.starts_with(SEGMENTED_MAGIC);
         let adaptive = segmented || row.sealed.starts_with(ADAPTIVE_MAGIC);
-        let marker = if outcomes {
+        let marker = if retained {
+            RETAINED_REHEARSAL_MAGIC
+        } else if outcomes {
             OUTCOMES_MAGIC
         } else if indexed {
             INDEXED_MAGIC
@@ -523,12 +532,13 @@ impl<'a> Store<'a> {
         let head: Head = self
             .cipher
             .open(
-                Self::scope(if outcomes { OUTCOME_HEAD_SCOPE } else { "head" }, ACCOUNT, row.revision as u64),
+                Self::scope(if retained { RETAINED_REHEARSAL_SCOPE } else if outcomes { OUTCOME_HEAD_SCOPE } else { "head" }, ACCOUNT, row.revision as u64),
                 sealed,
                 HEAD_LIMIT,
             )
             .map_err(|_| corrupt())?;
-        if outcomes != head.indexed_outcomes
+        if retained != head.retained_images.is_some()
+            || outcomes != head.indexed_outcomes
             || head.outcome_evidence != outcomes.then_some(OUTCOME_EVIDENCE_SCHEMA)
             || indexed != head.indexed_attempts
             || segmented != head.segmented
@@ -689,7 +699,9 @@ impl<'a> Store<'a> {
 
     fn set_head(&mut self, previous: &Row, next: u64, floors: &str, head: &Head) -> Result<()> {
         verify_history_hold(self.sql)?;
-        let mut bytes = if head.indexed_outcomes {
+        let mut bytes = if head.retained_images.is_some() {
+            RETAINED_REHEARSAL_MAGIC
+        } else if head.indexed_outcomes {
             OUTCOMES_MAGIC
         } else if head.indexed_attempts {
             INDEXED_MAGIC
@@ -703,7 +715,7 @@ impl<'a> Store<'a> {
         .to_vec();
         bytes.extend(
             self.cipher
-                .seal(Self::scope(if head.indexed_outcomes { OUTCOME_HEAD_SCOPE } else { "head" }, ACCOUNT, next), head, HEAD_LIMIT)
+                .seal(Self::scope(if head.retained_images.is_some() { RETAINED_REHEARSAL_SCOPE } else if head.indexed_outcomes { OUTCOME_HEAD_SCOPE } else { "head" }, ACCOUNT, next), head, HEAD_LIMIT)
                 .map_err(|error| error.to_string())?,
         );
         self.trace.authority_bytes = bytes.len();
@@ -2278,6 +2290,7 @@ pub(super) fn migrate(
             generation: GENERATION,
             writer: row.writer.clone(),
             protocol: placeholder.clone(),
+            retained_images: None,
             history: placeholder.clone(),
             adaptive: None,
             admission_budget: None,
