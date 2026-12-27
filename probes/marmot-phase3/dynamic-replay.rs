@@ -20,8 +20,19 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, future::Future, rc::Rc};
 
-const DRIVER: &str = "mdk-replay/control";
-const OUTPUT: &str = "mdk-replay/output";
+const ACCOUNT_MESSAGES: &str = "mdk-replay/account-messages";
+
+fn group_path(db: &Store<'_>, group: &GroupId, kind: &str) -> Fallible<String> {
+    let owner = db
+        .cipher()?
+        .operation_key(&format!(
+            "mdk-work-group\0{}",
+            hex::encode(group.as_slice())
+        ))
+        .map_err(display)?;
+    Ok(format!("mdk-replay/{kind}/{owner}"))
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ReleasePointer {
@@ -36,8 +47,9 @@ struct ReleaseEntry {
     previous: Option<ReleasePointer>,
 }
 
-fn release_name(position: u64) -> String {
-    format!("mdk-release/{position:016x}")
+fn release_name(db: &Store<'_>, group: &GroupId, position: u64) -> Fallible<String> {
+    let base = group_path(db, group, "release")?;
+    Ok(format!("{base}/{position:016x}"))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -55,7 +67,10 @@ const BYTES: usize = 256 * 1024;
 #[serde(deny_unknown_fields)]
 pub(super) struct Control {
     ledger: Ledger,
-    identities: IdIndex,
+    #[serde(skip)]
+    account: AccountMessages,
+    #[serde(skip)]
+    group: Option<GroupId>,
     pass: Option<Pass>,
     repair: Option<Repair>,
     released: Option<ReleasePointer>,
@@ -63,6 +78,20 @@ pub(super) struct Control {
     release_next: u64,
 }
 
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AccountMessages {
+    identities: IdIndex,
+    last: u64,
+}
+
+impl Control {
+    fn group(&self) -> Fallible<&GroupId> {
+        self.group
+            .as_ref()
+            .ok_or_else(|| "missing replay control group".into())
+    }
+}
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Pass {
@@ -127,6 +156,7 @@ pub(super) fn seed_removed(
         group: hex::encode(source.group.as_slice()),
         expected: Default::default(),
         message_ledger: true,
+        secondary: None,
     };
     let mut db = Store {
         sql,
@@ -154,11 +184,17 @@ pub(super) fn seed_removed(
     Ok(json!({"revision":1,"removed":true,"epoch":record.epoch.0,"messages":messages}))
 }
 
-pub(super) fn read(db: &mut Store<'_>, root: &Authority) -> Fallible<Control> {
+pub(super) fn read(db: &mut Store<'_>, root: &Authority, group: &GroupId) -> Fallible<Control> {
     if !root.message_ledger {
         return Err("operation requires authoritative granular messages".into());
     }
-    db.read(root, DRIVER)
+    let mut control: Control = db.read(root, &group_path(db, group, "control")?)?;
+    control.group = Some(group.clone());
+    control.account = db.read(root, ACCOUNT_MESSAGES)?;
+    if control.account.last < control.ledger.last() {
+        return Err("group arrival ceiling exceeds the account authority".into());
+    }
+    Ok(control)
 }
 
 pub(super) fn write_control(
@@ -167,7 +203,13 @@ pub(super) fn write_control(
     revision: i64,
     control: &Control,
 ) -> Fallible<()> {
-    db.put(root, DRIVER, revision, control)
+    db.put(
+        root,
+        &group_path(db, control.group()?, "control")?,
+        revision,
+        control,
+    )?;
+    db.put(root, ACCOUNT_MESSAGES, revision, &control.account)
 }
 
 pub(super) fn import_messages(
@@ -181,24 +223,56 @@ pub(super) fn import_messages(
         .storage()
         .take_probe_import_messages()
         .map_err(display)?;
-    let mut control = Control::default();
+    let mut account = AccountMessages::default();
+    let mut controls = std::collections::BTreeMap::new();
+    controls.insert(
+        hex::encode(group.as_slice()),
+        Control {
+            group: Some(group.clone()),
+            ..Default::default()
+        },
+    );
+    if let Some(secondary) = &root.secondary {
+        controls.insert(
+            secondary.clone(),
+            Control {
+                group: Some(GroupId::new(hex::decode(secondary).map_err(display)?)),
+                ..Default::default()
+            },
+        );
+    }
     for row in &source {
-        let ordinal = control.ledger.append(db, revision, group, row)?;
-        control.identities.edit(
+        let control = controls
+            .get_mut(&hex::encode(row.group_id.as_slice()))
+            .ok_or("source contains an unauthorized group")?;
+        account.last += 1;
+        let ordinal = account.last;
+        control
+            .ledger
+            .edit(db, revision, &row.group_id, ordinal, None, Some(row))?;
+        control.ledger.advance_to(ordinal)?;
+        account.identities.edit(
             db,
             revision,
             &row.id,
             None,
             Some(Location {
-                group: group.clone(),
+                group: row.group_id.clone(),
                 ordinal,
             }),
         )?;
     }
-    write_control(db, root, revision, &control)?;
+    for control in controls.values() {
+        db.put(
+            root,
+            &group_path(db, control.group()?, "control")?,
+            revision,
+            control,
+        )?;
+    }
+    db.put(root, ACCOUNT_MESSAGES, revision, &account)?;
     Ok(source.len())
 }
-
 pub(super) fn stage_wake(
     control: &mut Control,
     revision: i64,
@@ -271,9 +345,13 @@ pub(super) fn commit_messages(
             return Err("message delta conflicts with its bound scope".into());
         }
         if old_location != new_location {
-            control
-                .identities
-                .edit(db, revision, id, old_location.as_ref(), new_location)?;
+            control.account.identities.edit(
+                db,
+                revision,
+                id,
+                old_location.as_ref(),
+                new_location,
+            )?;
         }
         if let Some((ordinal, old)) = previous {
             if current.is_none_or(|(new_ordinal, _)| ordinal != new_ordinal) {
@@ -305,6 +383,7 @@ pub(super) fn commit_messages(
     for row in session.storage().message_releases().map_err(display)? {
         queue_released(db, revision, control, release_ticket(&row)?, false)?;
     }
+    control.account.last = last;
     control.ledger.advance_to(last)
 }
 
@@ -328,7 +407,15 @@ fn queue_released(
         ticket,
         previous: head.take(),
     };
-    let point = db.write(&release_name(position), revision, &entry)?;
+    let point = db.write(
+        &release_name(
+            db,
+            &GroupId::new(hex::decode(&entry.ticket.group).map_err(display)?),
+            position,
+        )?,
+        revision,
+        &entry,
+    )?;
     *head = Some(ReleasePointer { position, point });
     control.release_next = position;
     Ok(())
@@ -367,15 +454,15 @@ pub(super) struct MessageScope(Rc<RefCell<MessageReader>>);
 impl MessageScope {
     pub(super) fn bind(
         db: &Store<'_>,
-        root: &Authority,
+        _root: &Authority,
         revision: i64,
         control: &Control,
         session: &Session,
     ) -> Fallible<Self> {
-        let group = GroupId::new(hex::decode(&root.group).map_err(display)?);
+        let group = control.group()?.clone();
         session
             .storage()
-            .bind_message_ledger(group.clone(), control.ledger.last())
+            .bind_message_ledger(group.clone(), control.account.last)
             .map_err(display)?;
         Ok(Self(Rc::new(RefCell::new(MessageReader {
             sql: db.sql.clone(),
@@ -386,7 +473,7 @@ impl MessageScope {
             revision,
             group,
             ledger: control.ledger.clone(),
-            identities: control.identities.clone(),
+            identities: control.account.identities.clone(),
             reads: 0,
             decoded_bytes: 0,
             remaining_proof_bytes: 8 * 1024 * 1024,
@@ -539,10 +626,25 @@ pub(super) async fn run(
     action: &str,
     input: Option<&str>,
 ) -> Fallible<Value> {
-    let group = GroupId::new(hex::decode(&root.group).map_err(display)?);
-    let mut control = read(db, root)?;
+    let (group, action) = if let Some(action) = action.strip_prefix("secondary_") {
+        let secondary = root
+            .secondary
+            .as_ref()
+            .ok_or("missing admitted secondary group")?;
+        (
+            GroupId::new(hex::decode(secondary).map_err(display)?),
+            action,
+        )
+    } else {
+        (
+            GroupId::new(hex::decode(&root.group).map_err(display)?),
+            action,
+        )
+    };
+    let mut control = read(db, root, &group)?;
+    let output_path = group_path(db, &group, "output")?;
     let next = revision.checked_add(1).ok_or("replay revision exhausted")?;
-    let pending: Option<Output> = db.maybe_read(root, OUTPUT)?;
+    let pending: Option<Output> = db.maybe_read(root, &output_path)?;
     if action == "ack" {
         let expected = input.and_then(|token| token.parse::<i64>().ok());
         if pending.as_ref().map(|output| output.revision) != expected || expected.is_none() {
@@ -551,10 +653,13 @@ pub(super) async fn run(
         db.sql.transaction(|| {
             let removed = db
                 .sql
-                .exec("DELETE FROM probe_record WHERE name=?", vec![OUTPUT.into()])
+                .exec(
+                    "DELETE FROM probe_record WHERE name=?",
+                    vec![output_path.as_str().into()],
+                )
                 .map_err(display)?
                 .rows_written();
-            if removed != 1 || root.expected.remove(OUTPUT).is_none() {
+            if removed != 1 || root.expected.remove(&output_path).is_none() {
                 return Err("committed replay output is missing".into());
             }
             db.activate(revision, root)
@@ -642,7 +747,7 @@ pub(super) async fn run(
         let id =
             MessageId::new(hex::decode(input.ok_or("missing exact message ID")?).map_err(display)?);
         if action == "missing_identity_proof" {
-            control.identities.check_missing_proof(db, &id)?;
+            control.account.identities.check_missing_proof(db, &id)?;
             return Ok(json!({"revision":revision,"refused":true}));
         }
         let (session, _, _) = db.hydrate(root, false)?;
@@ -727,8 +832,13 @@ pub(super) async fn run(
                 digest.update(revision.to_be_bytes());
                 digest.update(number.to_be_bytes());
                 row.id = MessageId::new(digest.finalize().to_vec());
-                let ordinal = control.ledger.append(db, next, &group, &row)?;
-                control.identities.edit(
+                control.account.last += 1;
+                let ordinal = control.account.last;
+                control
+                    .ledger
+                    .edit(db, next, &group, ordinal, None, Some(&row))?;
+                control.ledger.advance_to(ordinal)?;
+                control.account.identities.edit(
                     db,
                     next,
                     &row.id,
@@ -818,6 +928,7 @@ pub(super) async fn run(
         let ordinal = db.sql.transaction(|| {
             commit_messages(db, next, &group, &mut control, &session)?;
             let ordinal = control
+                .account
                 .identities
                 .find(db, &id)?
                 .ok_or("ingested message has no authoritative location")?
@@ -893,7 +1004,7 @@ pub(super) async fn run(
         let result = db.sql.transaction(|| {
             commit_messages(db, next, &group, &mut control, &session)?;
             db.save_protocol(root, next, &session, index, &before)?;
-            db.put(root, DRIVER, next, &control)?;
+            write_control(db, root, next, &control)?;
             if action == "replace_abort" {
                 return Err("injected abort before replacement authority".into());
             }
@@ -926,7 +1037,7 @@ pub(super) async fn run(
             reopen_remaining: repair.remaining,
         };
         let page = control.ledger.refused_page(db, &group, window)?;
-        verify_selected(&control.identities, db, &group, &page.records)?;
+        verify_selected(&control.account.identities, db, &group, &page.records)?;
         let (session, index, before) = db.hydrate(root, false)?;
         let installed = session.storage().get_group(&group).map_err(display)?;
         let admission = session
@@ -963,7 +1074,7 @@ pub(super) async fn run(
         let result = db.sql.transaction(|| {
             commit_messages(db, next, &group, &mut control, &session)?;
             db.save_protocol(root, next, &session, index, &before)?;
-            db.put(root, DRIVER, next, &control)?;
+            write_control(db, root, next, &control)?;
             if action == "repair_abort" {
                 return Err("injected abort before repair authority".into());
             }
@@ -1033,7 +1144,7 @@ pub(super) async fn run(
             if page.records.len() != 1 || page.records[0].0 != ordinal {
                 return Err("wrong refused fixture row selected".into());
             }
-            verify_selected(&control.identities, db, &group, &page.records)?;
+            verify_selected(&control.account.identities, db, &group, &page.records)?;
             session
                 .storage()
                 .bind_probe_refused_page(group.clone(), window, page)
@@ -1087,7 +1198,7 @@ pub(super) async fn run(
         db.sql.transaction(|| {
             commit_messages(db, next, &group, &mut control, &session)?;
             db.save_protocol(root, next, &session, index, &before)?;
-            db.put(root, DRIVER, next, &control)?;
+            write_control(db, root, next, &control)?;
             db.activate(revision, root)
         })?;
         return Ok(json!({
@@ -1125,7 +1236,7 @@ pub(super) async fn run(
         return control.ledger.check_faults(db, &group, window, revision);
     }
     let page = control.ledger.page(db, &group, window)?;
-    verify_selected(&control.identities, db, &group, &page.records)?;
+    verify_selected(&control.account.identities, db, &group, &page.records)?;
     let (session, index, before) = db.hydrate(root, false)?;
     let scope = MessageScope::bind(db, root, revision, &control, &session)?;
     if action != "omit" {
@@ -1203,12 +1314,12 @@ pub(super) async fn run(
         }
         db.save_protocol(root, next, &session, index, &before)?;
         if let Some(output) = &output {
-            db.put(root, OUTPUT, next, output)?;
+            db.put(root, &output_path, next, output)?;
         }
         if action == "abort" {
             return Err("injected abort before replay progress".into());
         }
-        db.put(root, DRIVER, next, &control)?;
+        write_control(db, root, next, &control)?;
         db.activate(revision, root)
     });
     if action == "abort"
@@ -1234,7 +1345,9 @@ async fn rediscover(
     input: Option<&str>,
     mut control: Control,
 ) -> Fallible<Value> {
-    if let Some(output) = db.maybe_read::<Output>(root, OUTPUT)? {
+    let group = control.group()?.clone();
+    let output_path = group_path(db, &group, "output")?;
+    if let Some(output) = db.maybe_read::<Output>(root, &output_path)? {
         if output.rediscovered {
             return Ok(json!({
                 "revision":revision,"behindCursor":true,"output":output,
@@ -1250,7 +1363,7 @@ async fn rediscover(
     let Some(pointer) = control.released.take() else {
         return Ok(json!({"complete":true,"revision":revision}));
     };
-    let path = release_name(pointer.position);
+    let path = release_name(db, &group, pointer.position)?;
     let entry: ReleaseEntry = db.read_point(&pointer.point, &path)?;
     if pointer.position > control.release_next
         || entry.previous.as_ref().is_some_and(|previous| {
@@ -1261,7 +1374,7 @@ async fn rediscover(
         return Err("invalid exact release continuation".into());
     }
     let ticket = entry.ticket;
-    if ticket.group != root.group
+    if ticket.group != hex::encode(group.as_slice())
         || ticket.id.len() != 64
         || !ticket.id.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
@@ -1328,7 +1441,6 @@ async fn rediscover(
     if disposition != IngestOutcome::Processed {
         return Ok(json!({"releasePending":true,"revision":revision,"disposition":disposition}));
     }
-    let group = GroupId::new(hex::decode(&root.group).map_err(display)?);
     let next = revision
         .checked_add(1)
         .ok_or("rediscovery revision exhausted")?;
@@ -1343,7 +1455,7 @@ async fn rediscover(
         write_control(db, root, next, &control)?;
         db.save_protocol(root, next, &session, index, &before)?;
         if let Some(output) = &output {
-            db.put(root, OUTPUT, next, output)?;
+            db.put(root, &output_path, next, output)?;
         }
         delete_release_node(db, &path)?;
         db.activate(revision, root)

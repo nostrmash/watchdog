@@ -314,3 +314,92 @@ replace(vertical, """        if dynamic_confirm {
         }""")
 replace(vertical, '                "UPDATE probe_head SET revision=? WHERE id=1 AND revision=?",\n                vec![next.into(), expected.into()],', '''                "UPDATE probe_head SET revision=? WHERE id=1 AND revision=? AND generation=? AND account=?",
                 vec![next.into(), expected.into(), i64::try_from(self.generation).map_err(display)?.into(), self.account.as_str().into()],''')
+
+# A compatible account document still carries group and OpenMLS metadata.
+# The authoritative message roots and continuation/output slots are scoped
+# separately, and the engine uses the pinned lazy startup API in this mode.
+replace(runtime_path, "        engine.hydrate_all_stored_groups().map_err(map_engine)?;", """        if self.storage.probe_message_ledger_bound().map_err(map_storage)? {
+            engine.hydrate_stable_groups_from_storage().map_err(map_engine)?;
+        } else {
+            engine.hydrate_all_stored_groups().map_err(map_engine)?;
+        }""")
+replace(vertical, "    message_ledger: bool,", "    message_ledger: bool,\n    #[serde(default)]\n    secondary: Option<String>,")
+replace(vertical, 'if matches!(action, "seed" | "seed_ledger") {',
+        'if matches!(action, "seed" | "seed_ledger" | "seed_two_ledgers") {')
+replace(vertical, """        let (recipient, package): (String, KeyPackage) =
+            serde_json::from_str(seed.ok_or("missing synthetic native peer")?).map_err(display)?;""", """        let args = seed.ok_or("missing synthetic native peer")?;
+        let (recipient, package, additional) = if action == "seed_two_ledgers" {
+            let (identity, [primary, secondary]): (String, [KeyPackage; 2]) =
+                serde_json::from_str(args).map_err(display)?;
+            (identity, primary, Some(secondary))
+        } else {
+            let (identity, package): (String, KeyPackage) = serde_json::from_str(args).map_err(display)?;
+            (identity, package, None)
+        };""")
+replace(vertical, """            .create_group("welcome", "qualification", vec![package], relays)""",
+        """            .create_group("welcome", "qualification", vec![package], relays.clone())""")
+replace(vertical, """        let welcome = welcomes.pop().ok_or("missing welcome")?;
+        let mut root""", """        let welcome = welcomes.pop().ok_or("missing welcome")?;
+        let secondary = if let Some(package) = additional {
+            let source = hex::encode(group.as_slice());
+            let (group, mut welcomes) = sender.create_conversation("welcome-secondary", "second qualification group",
+                vec![package], relays, Some(("second-fixture-conversation", &source))).await.map_err(display)?;
+            Some((hex::encode(group.as_slice()), welcomes.pop().ok_or("missing secondary welcome")?))
+        } else {
+            None
+        };
+        let mut root""")
+replace(vertical, '            message_ledger: action == "seed_ledger",',
+        '            message_ledger: action != "seed",\n            secondary: secondary.as_ref().map(|(group, _)| group.clone()),')
+replace(vertical, """            db.put(&mut root, "prepared/welcome", 1, &journal[0])?;""", """            for name in if root.secondary.is_some() { &["welcome", "welcome-secondary"][..] } else { &["welcome"][..] } {
+                let row = journal.as_array().and_then(|rows| rows.iter().find(|row| row["alert_id"] == *name))
+                    .ok_or("missing ready group preparation")?;
+                db.put(&mut root, &format!("prepared/{name}"), 1, row)?;
+            }""")
+replace(vertical, '''        return Ok(json!({"revision": 1, "welcome": welcome, "trace": db.io}));''',
+        '''        return Ok(json!({"revision":1,"welcome":welcome,"secondaryWelcome":secondary.map(|(_, welcome)| welcome),"trace":db.io}));''')
+replace(vertical, '''for name in ["welcome", "alert", "alert-scale", "update"]''',
+        '''for name in ["welcome", "welcome-secondary", "alert", "alert-scale", "update", "update-secondary"]''')
+replace(vertical, '''                if name == "update" {
+                    let control: Value = self.read(root, "receipt/update")?;''',
+        '''                if matches!(name, "update" | "update-secondary") {
+                    let control: Value = self.read(root, &format!("receipt/{name}"))?;''')
+replace(vertical, '''if matches!(dynamic_action, "confirm" | "confirm_abort")''',
+        '''if matches!(dynamic_action, "confirm" | "confirm_abort" | "secondary_confirm" | "secondary_confirm_abort" | "secondary_update_stage")''')
+replace(vertical, '''    let group = GroupId::new(hex::decode(&root.group).map_err(display)?);
+    let epoch = session.epoch(&group).map_err(display)?;
+    let stage = action == "update_stage";''',
+        '''    let secondary = action.starts_with("dynamic_secondary_");
+    let group_hex = if secondary { root.secondary.as_ref().ok_or("missing secondary group")? } else { &root.group };
+    let group = GroupId::new(hex::decode(group_hex).map_err(display)?);
+    let operation = if secondary { "update-secondary" } else { "update" };
+    let epoch = session.epoch(&group).map_err(display)?;
+    let stage = matches!(action, "update_stage" | "dynamic_secondary_update_stage");''')
+replace(vertical, "Some(dynamic::read(db, root)?)", "Some(dynamic::read(db, root, &group)?)")
+replace(vertical, '''matches!(action, "dynamic_confirm" | "dynamic_confirm_abort")''',
+        '''matches!(action, "dynamic_confirm" | "dynamic_confirm_abort" | "dynamic_secondary_confirm" | "dynamic_secondary_confirm_abort")''')
+replace(vertical, 'session.self_update("update", &group).await.map_err(display)?;',
+        'session.self_update(operation, &group).await.map_err(display)?;')
+replace(vertical, 'session.confirm("update").await.map_err(display)?;',
+        'session.confirm(operation).await.map_err(display)?;')
+replace(vertical, 'rows.iter().find(|row| row["alert_id"] == "update")',
+        'rows.iter().find(|row| row["alert_id"] == operation)')
+replace(vertical, 'db.put(root, "prepared/update", rev + 1, row)?;',
+        'db.put(root, &format!("prepared/{operation}"), rev + 1, row)?;')
+replace(vertical, '''            "receipt/update",
+            rev + 1,''','''            &format!("receipt/{operation}"),
+            rev + 1,''')
+vertical.write_text(vertical.read_text().replace('matches!(action, "update_abort" | "dynamic_confirm_abort")',
+    'matches!(action, "update_abort" | "dynamic_confirm_abort" | "dynamic_secondary_confirm_abort")'))
+replace(runtime_path, """        let mut engine = self.engine()?;
+        // A restarted engine restores a staged evolution under a new pending""", """        let mut engine = self.engine()?;
+        if self.storage.probe_message_ledger_bound().map_err(map_storage)? {
+            engine.ensure_hydrated(&existing.group_id).map_err(map_engine)?;
+        }
+        // A restarted engine restores a staged evolution under a new pending""")
+replace(runtime_path, """        let mut engine = self.engine()?;
+        let allowed = member_ids_for(&self.public_key_hex(), &admission.roster);""", """        let mut engine = self.engine()?;
+        if self.storage.probe_message_ledger_bound().map_err(map_storage)? {
+            engine.ensure_hydrated(group_id).map_err(map_engine)?;
+        }
+        let allowed = member_ids_for(&self.public_key_hex(), &admission.roster);""")

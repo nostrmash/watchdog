@@ -279,22 +279,6 @@ impl Ledger {
         self.last
     }
 
-    pub(super) fn append(
-        &mut self,
-        db: &mut Store<'_>,
-        revision: i64,
-        group: &GroupId,
-        row: &MessageRecord,
-    ) -> Fallible<u64> {
-        let ordinal = self
-            .last
-            .checked_add(1)
-            .ok_or("message arrival ordinal exhausted")?;
-        self.edit(db, revision, group, ordinal, None, Some(row))?;
-        self.last = ordinal;
-        Ok(ordinal)
-    }
-
     pub(super) fn advance_to(&mut self, ordinal: u64) -> Fallible<()> {
         if ordinal < self.last || ordinal > i64::MAX as u64 {
             return Err("invalid message insertion high-water mark".into());

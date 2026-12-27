@@ -609,3 +609,146 @@ async fn authoritative_replay_completes_previously_admitted_large_record() {
     drop(guard);
     let _ = server.wait();
 }
+
+#[tokio::test]
+#[ignore = "requires the isolated authoritative ledger WASM build"]
+async fn authoritative_two_group_replay_isolates_pending_pages() {
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    write_dev_vars(&worker_dir);
+    let persist = TestDirectory::new();
+    let mut server = start_workerd(&worker_dir, &persist.0);
+    let mut guard = KillProcess(server.id());
+    let native = OfficialRecipient::generate().unwrap();
+    let mut one = native.fresh_key_package().await.unwrap();
+    let mut two = native.fresh_key_package().await.unwrap();
+    for (number, package) in [(44, &mut one), (45, &mut two)] {
+        package.source = Some(cgka_traits::KeyPackageSource {
+            event_id: MessageId::new([number; 32]),
+        });
+    }
+    let seed = post(json!({
+        "op":"probe_seed_two_ledgers",
+        "text":serde_json::to_string(&(native.public_key_hex(), [one,two])).unwrap()
+    }));
+    assert_eq!(seed["revision"], 1, "{seed}");
+    let first = native
+        .join_welcome(serde_json::from_value(seed["welcome"].clone()).unwrap())
+        .await
+        .unwrap();
+    let second = native
+        .join_welcome(serde_json::from_value(seed["secondaryWelcome"].clone()).unwrap())
+        .await
+        .unwrap();
+    assert_ne!(first, second);
+    let call = |op: &str| {
+        let reply = post(json!({"op":op}));
+        assert_ne!(reply["ok"], false, "{op}: {reply}");
+        reply
+    };
+    call("probe_update_stage");
+    call("probe_dynamic_secondary_update_stage");
+    let mut last_ordinal = 0;
+    let mut first_id = None;
+    for number in 0..3 {
+        for (group, side, op) in [
+            (&first, "first", "probe_dynamic_ingest"),
+            (&second, "second", "probe_dynamic_secondary_ingest"),
+        ] {
+            let input = native
+                .send_chat(group, &format!("{side} {number}"))
+                .await
+                .unwrap();
+            if side == "first" && first_id.is_none() {
+                first_id = Some(hex::encode(input.id.as_slice()));
+            }
+            let staged = post(json!({"op":op, "text":serde_json::to_string(&input).unwrap()}));
+            let ordinal = staged["ordinal"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{staged}"));
+            assert!(ordinal > last_ordinal);
+            last_ordinal = ordinal;
+        }
+    }
+    let foreign = post(json!({"op":"probe_dynamic_secondary_point","text":first_id.unwrap()}));
+    assert_eq!(foreign["ok"], false, "{foreign}");
+    assert!(
+        foreign["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unloaded group"),
+        "{foreign}"
+    );
+    assert_eq!(call("probe_dynamic_confirm")["epochAfter"], 2);
+    assert_eq!(call("probe_dynamic_secondary_confirm")["epochAfter"], 2);
+    let first_page = call("probe_dynamic_step");
+    let second_page = call("probe_dynamic_secondary_step");
+    assert_eq!(first_page["output"]["chats"], json!(["first 0", "first 1"]));
+    assert_eq!(
+        second_page["output"]["chats"],
+        json!(["second 0", "second 1"])
+    );
+    assert!(first_page["trace"].get("protocol-messages").is_none());
+    assert!(second_page["trace"].get("protocol-messages").is_none());
+    stop_child(&mut server);
+    server = start_workerd(&worker_dir, &persist.0);
+    guard.0 = server.id();
+    let ack = |op: &str, page: &Value| {
+        let revision = page["output"]["revision"].as_i64().unwrap();
+        let reply = post(json!({"op":op,"text":revision.to_string()}));
+        assert_ne!(reply["ok"], false, "{op}: {reply}");
+    };
+    for (side, step, ack_op, page) in [
+        (
+            "first",
+            "probe_dynamic_step",
+            "probe_dynamic_ack",
+            first_page,
+        ),
+        (
+            "second",
+            "probe_dynamic_secondary_step",
+            "probe_dynamic_secondary_ack",
+            second_page,
+        ),
+    ] {
+        let resumed = call(step);
+        assert_eq!(resumed["reopenedOutput"], true);
+        assert_eq!(resumed["output"], page["output"]);
+        ack(ack_op, &resumed);
+        let last = call(step);
+        assert_eq!(last["output"]["chats"], json!([format!("{side} 2")]));
+        ack(ack_op, &last);
+        assert_eq!(call(step)["complete"], true);
+    }
+    let rows = std::env::var("WATCHDOG_PHASE3_HISTORY_ROWS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|rows| (96..=16_384).contains(rows))
+        .unwrap_or(96);
+    let cold_before = post(json!({"op":"probe_dynamic_cold_send","text":"alert"}));
+    assert_ne!(cold_before["ok"], false, "{cold_before}");
+    for offset in (0..rows).step_by(64) {
+        let amount = (rows - offset).min(64);
+        let added = post(json!({"op":"probe_dynamic_secondary_history","text":amount.to_string()}));
+        assert_eq!(added["seeded"], amount, "{added}");
+    }
+    let cold_after = post(json!({"op":"probe_dynamic_cold_send","text":"alert-scale"}));
+    assert_ne!(cold_after["ok"], false, "{cold_after}");
+    let before_reads = cold_before["trace"]["mdk-message"]["rowsRead"]
+        .as_u64()
+        .unwrap_or(0);
+    let after_reads = cold_after["trace"]["mdk-message"]["rowsRead"]
+        .as_u64()
+        .unwrap_or(0);
+    assert_eq!(after_reads, before_reads);
+    assert!(cold_after["trace"].get("protocol-messages").is_none());
+    println!(
+        "phase3_two_group_replay {}",
+        json!({"independentOutputs":true,"sharedAccountArrival":true,"unrelatedTerminalRows":rows,
+            "messageReadsBefore":before_reads,"messageReadsAfter":after_reads,
+            "coldBefore":cold_before,"coldAfter":cold_after})
+    );
+    drop(guard);
+    let _ = server.wait();
+}
