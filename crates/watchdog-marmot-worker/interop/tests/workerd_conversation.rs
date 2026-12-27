@@ -6569,12 +6569,16 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     for field in ["protocolHydrations", "protocolSerializations", "protocolWrites"] {
         assert_eq!(acknowledgement_only["trace"][field], 0, "{field}");
     }
+    // Create a guard after preparing the chat. The next engine open,
+    // from readiness projection inside commit, must recover and release it.
+    let guard_name = "peel-restore-retained-readiness";
     let after_checkpoint = post(json!({
         "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"retained-checkpoint-peer",
-        "text":"peer exchange after checkpoint restore","message":{"action":"chat"}
+        "text":"peer exchange after checkpoint restore","message":{"action":"chat","image":guard_name}
     }));
     assert_eq!(peer.ingest(serde_json::from_value(after_checkpoint["message"].clone()).unwrap()).await.unwrap(),
         ["peer exchange after checkpoint restore"]);
+    assert!(!post(inspect())["snapshots"].as_array().unwrap().iter().any(|name| name == guard_name));
 
     if let Some(reader) = std::env::var_os("MARMOT_HISTORY_READER_WORKER").map(PathBuf::from) {
         assert_ne!(reader.canonicalize().unwrap(), worker_dir.canonicalize().unwrap());

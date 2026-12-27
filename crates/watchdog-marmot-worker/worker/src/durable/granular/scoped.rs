@@ -932,78 +932,77 @@ impl<'a> ScopedAccount<'a> {
         fault: Option<&str>,
         retained: Option<retained::ProtocolWrite>,
     ) -> Result<Trace> {
-        let next = if let Some(session) = protocol {
+        let admission = matches!(change, Some(PublicationChange::Admit(_)));
+        let importing = matches!(&retained, Some(retained::ProtocolWrite::Import { .. }));
+        let (next, update) = if let Some(session) = protocol {
+            // Constructing the engine for readiness can recover upstream
+            // checkpoints and pending work. Project it before capturing the
+            // write set and checking the final epoch and journal.
+            let edit = match change.as_ref() {
+                Some(PublicationChange::Receipt(edit)) => Some(edit),
+                _ => None,
+            };
+            let mut sides = self.publication_readiness(session, edit)?;
+            if let Some(PublicationChange::Admit(publication)) = change.as_ref() {
+                if publication.operation_kind == "welcome" {
+                    sides.welcomes.entry(hex::encode(publication.group_id.as_slice()))
+                        .or_insert_with(|| commands::WelcomeEvidence {
+                            operation: publication.alert_id.clone(),
+                            accepted: publication.message_phase == "relay_accepted",
+                            started_at_ms: publication.started_at_ms,
+                        });
+                }
+            }
+            let readiness =
+                self.store
+                    .compute_readiness(session, self.project, Some(&sides))?;
             remember_consistent(session)?;
-            advance(session, Some(self.row.revision as u64))?
+            let next = advance(session, Some(self.row.revision as u64))?;
+            if session
+                .storage()
+                .journal_len()
+                .map_err(|error| error.to_string())?
+                != usize::from(admission) + usize::from(self.read_only_publication.is_some())
+                || !session
+                    .storage()
+                    .take_pending_tombstones()
+                    .map_err(|error| error.to_string())?
+                    .is_empty()
+            {
+                return Err("protocol-only change contains journal mutations".into());
+            }
+            if let Some(selected) = &self.read_only_publication {
+                let edits = session.storage().publication_changes().map_err(|error| error.to_string())?
+                    .ok_or_else(corrupt)?;
+                if admission || edits.order.as_slice() != [selected.clone()] || !edits.edited.is_empty() {
+                    return Err("protocol-only change modified selected publication evidence".into());
+                }
+            }
+            let floors = serde_json::to_string(&floor_map(session)?)
+                .map_err(|error| error.to_string())?;
+            let (bytes, image_changes) = match retained {
+                Some(write) => {
+                    let (base, images) = write.prepare(
+                        session, &self.store.cipher,
+                        SealBinding { project_id: self.project, account_hex: &self.row.account_hex },
+                        next, change.as_ref(),
+                    )?;
+                    (base, Some(images))
+                }
+                None => (session.seal_protocol_state(&self.key, self.project)
+                    .map_err(|error| error.to_string())?, None),
+            };
+            if bytes.len() > PROTOCOL_LIMIT {
+                return Err("granular protocol capacity exhausted".into());
+            }
+            self.store.trace.protocol_serializations += 1;
+            (next, Some((bytes, readiness, floors, image_changes)))
         } else {
-            next_revision(self.row)?
+            (next_revision(self.row)?, None)
         };
         if !(1..(1u64 << 53)).contains(&next) {
             return Err("account revision exhausted".into());
         }
-        let admission = matches!(change, Some(PublicationChange::Admit(_)));
-        let importing = matches!(&retained, Some(retained::ProtocolWrite::Import { .. }));
-        let update = protocol
-            .map(|session| -> Result<_> {
-                if session
-                    .storage()
-                    .journal_len()
-                    .map_err(|error| error.to_string())?
-                    != usize::from(admission) + usize::from(self.read_only_publication.is_some())
-                    || !session
-                        .storage()
-                        .take_pending_tombstones()
-                        .map_err(|error| error.to_string())?
-                        .is_empty()
-                {
-                    return Err("protocol-only change contains journal mutations".into());
-                }
-                if let Some(selected) = &self.read_only_publication {
-                    let edits = session.storage().publication_changes().map_err(|error| error.to_string())?
-                        .ok_or_else(corrupt)?;
-                    if admission || edits.order.as_slice() != [selected.clone()] || !edits.edited.is_empty() {
-                        return Err("protocol-only change modified selected publication evidence".into());
-                    }
-                }
-                let (bytes, image_changes) = match retained {
-                    Some(write) => {
-                        let (base, images) = write.prepare(
-                            session, &self.store.cipher,
-                            SealBinding { project_id: self.project, account_hex: &self.row.account_hex },
-                            next, change.as_ref(),
-                        )?;
-                        (base, Some(images))
-                    }
-                    None => (session.seal_protocol_state(&self.key, self.project)
-                        .map_err(|error| error.to_string())?, None),
-                };
-                if bytes.len() > PROTOCOL_LIMIT {
-                    return Err("granular protocol capacity exhausted".into());
-                }
-                self.store.trace.protocol_serializations += 1;
-                let edit = match change.as_ref() {
-                    Some(PublicationChange::Receipt(edit)) => Some(edit),
-                    _ => None,
-                };
-                let mut sides = self.publication_readiness(session, edit)?;
-                if let Some(PublicationChange::Admit(publication)) = change.as_ref() {
-                    if publication.operation_kind == "welcome" {
-                        sides.welcomes.entry(hex::encode(publication.group_id.as_slice()))
-                            .or_insert_with(|| commands::WelcomeEvidence {
-                                operation: publication.alert_id.clone(),
-                                accepted: publication.message_phase == "relay_accepted",
-                                started_at_ms: publication.started_at_ms,
-                            });
-                    }
-                }
-                let readiness =
-                    self.store
-                        .compute_readiness(session, self.project, Some(&sides))?;
-                let floors = serde_json::to_string(&floor_map(session)?)
-                    .map_err(|error| error.to_string())?;
-                Ok((bytes, readiness, floors, image_changes))
-            })
-            .transpose()?;
         self.head.writer = writer_id()?;
         self.head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
         let sql = self.store.sql;
