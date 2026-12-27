@@ -1076,6 +1076,16 @@ async fn authoritative_consent_cutover_replaces_newer_copy_and_accepts_fresh_com
 #[tokio::test]
 #[ignore = "requires the isolated authoritative ledger WASM build"]
 async fn authoritative_exact_raw_recovery_transfers_to_replay_atomically() {
+    phase3_recovery_through_sync(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated authoritative ledger WASM build"]
+async fn authoritative_ordinary_watchdog_sync_wins_exact_recovery_race() {
+    phase3_recovery_through_sync(true).await;
+}
+
+async fn phase3_recovery_through_sync(ordinary_wins: bool) {
     let _standalone = choose_standalone_port();
     let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
     write_dev_vars(&worker_dir);
@@ -1113,18 +1123,39 @@ async fn authoritative_exact_raw_recovery_transfers_to_replay_atomically() {
     );
     let ordinal = staged["ordinal"].to_string();
     call("probe_dynamic_fixture_refuse", Some(ordinal.clone()));
-    let released = call("probe_dynamic_fixture_release", Some(ordinal));
+    let release = if ordinary_wins {
+        "probe_dynamic_fixture_release_keep_cursor"
+    } else {
+        "probe_dynamic_fixture_release"
+    };
+    let released = call(release, Some(ordinal));
     assert_eq!(released["releasePending"], true);
 
     let mut relay = start_relay(&worker_dir);
     let relay_guard = KillProcess(relay.child.id());
-    let missing = call("probe_dynamic_rediscover", Some(relay.url.clone()));
+    let sync = |url: &str| {
+        let result = post(json!({"op":"sync","relays":[url]}));
+        assert_eq!(result["ok"], true, "{result}");
+        result
+    };
+    let recovery_page = |response: &Value| {
+        response["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|page| page.get("recovery"))
+            .cloned()
+            .unwrap_or_else(|| panic!("{response}"))
+    };
+    let missing = recovery_page(&sync(&relay.url));
     assert_eq!(missing["revision"], released["revision"]);
     assert_eq!(missing["releasePending"], true);
     publish_value(&worker_dir, &relay.url, &persist.0, &raw);
-    let aborted = call("probe_dynamic_rediscover_abort", Some(relay.url.clone()));
-    assert_eq!(aborted["revision"], released["revision"], "{aborted}");
-    assert_eq!(aborted["rolledBack"], true);
+    if !ordinary_wins {
+        let aborted = call("probe_dynamic_rediscover_abort", Some(relay.url.clone()));
+        assert_eq!(aborted["revision"], released["revision"], "{aborted}");
+        assert_eq!(aborted["rolledBack"], true);
+    }
     stop_child(&mut server);
     server = start_workerd(&worker_dir, &persist.0);
     guard.0 = server.id();
@@ -1132,11 +1163,24 @@ async fn authoritative_exact_raw_recovery_transfers_to_replay_atomically() {
         call("probe_dynamic_point", Some(id.clone()))["present"],
         false
     );
-    let transferred = call("probe_dynamic_rediscover", Some(relay.url.clone()));
-    assert_eq!(transferred["rawReplayOwns"], true, "{transferred}");
-    assert_eq!(transferred["releasePending"], false);
-    assert!(transferred["disposition"].get("Buffered").is_some());
-    assert!(transferred["output"].is_null());
+    let synced = sync(&relay.url);
+    let transferred = recovery_page(&synced);
+    if ordinary_wins {
+        let pages = synced["pages"].as_array().unwrap();
+        assert_eq!(transferred["complete"], true, "{synced}");
+        assert!(
+            pages
+                .iter()
+                .any(|page| page["ordinaryRetiredTicket"] == true && page["rawReplayOwns"] == true),
+            "{synced}"
+        );
+    } else {
+        assert_eq!(transferred["rawReplayOwns"], true, "{transferred}");
+        assert_eq!(transferred["behindCursor"], true, "{transferred}");
+        assert_eq!(transferred["releasePending"], false);
+        assert!(transferred["disposition"].get("Buffered").is_some());
+        assert!(transferred["output"].is_null());
+    }
     stop_child(&mut server);
     server = start_workerd(&worker_dir, &persist.0);
     guard.0 = server.id();
@@ -1144,10 +1188,11 @@ async fn authoritative_exact_raw_recovery_transfers_to_replay_atomically() {
         call("probe_dynamic_point", Some(id.clone()))["present"],
         true
     );
-    assert_eq!(
-        call("probe_dynamic_rediscover", Some(relay.url.clone()))["complete"],
-        true
-    );
+    let owner = call("probe_dynamic_replay_owner", None);
+    assert_eq!(owner["replayOwns"], true);
+    assert_eq!(owner["releasePending"], false);
+    drop(relay_guard);
+    let _ = relay.child.wait();
     assert_eq!(call("probe_dynamic_confirm", None)["epochAfter"], 2);
     let replayed = call("probe_dynamic_step", None);
     assert_eq!(
@@ -1165,11 +1210,9 @@ async fn authoritative_exact_raw_recovery_transfers_to_replay_atomically() {
     );
     println!(
         "phase3_raw_recovery_handoff {}",
-        json!({"abortPreservesTicket":true,
+        json!({"ordinaryWon":ordinary_wins,"realSyncDispatch":true,"abortPreservesTicket":!ordinary_wins,
         "restartPreservesOwner":true,"canonicalSettlements":1,"needsRelayAfterHandoff":false})
     );
-    drop(relay_guard);
-    let _ = relay.child.wait();
     drop(guard);
     let _ = server.wait();
 }
