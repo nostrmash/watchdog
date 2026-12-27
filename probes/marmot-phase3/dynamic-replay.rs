@@ -1,11 +1,13 @@
 //! Scratch route that commits canonical MDK replay with the message index and wake.
-use super::{display, message_ledger::Ledger, Authority, Fallible, Store};
+use super::{
+    display, message_ledger::Ledger, AccountSql, Authority, Fallible, MlsIndex, Session, Store,
+};
 use cgka_traits::message::{MessageState, StoredMessagePayload};
 use cgka_traits::storage::{
-    BufferedReplayProgress, BufferedReplayWindow, MessageStorage, RefusedRepairWindow,
-    BUFFERED_REPLAY_STATES,
+    BufferedReplayProgress, BufferedReplayWindow, GroupStorage, MessageStorage,
+    RefusedRepairWindow, BUFFERED_REPLAY_STATES,
 };
-use cgka_traits::{GroupId, TransportMessage};
+use cgka_traits::{EpochId, GroupId, MessageId, TransportMessage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -29,6 +31,7 @@ const BYTES: usize = 256 * 1024;
 struct Control {
     ledger: Ledger,
     pass: Option<Pass>,
+    repair: Option<Repair>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -47,6 +50,79 @@ struct Output {
     revision: i64,
     chats: Vec<String>,
     rediscovered: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Repair {
+    before: u64,
+    ceiling: u32,
+    floor: EpochId,
+    remaining: usize,
+    installed_epoch: EpochId,
+    admission_generation: [u8; 32],
+    welcome_id: MessageId,
+}
+
+#[derive(Deserialize)]
+struct RemovedSource {
+    account: String,
+    group: GroupId,
+    sealed: Vec<u8>,
+}
+
+pub(super) fn seed_removed(
+    sql: &AccountSql,
+    master: &[u8; 32],
+    project: &str,
+    input: Option<&str>,
+) -> Fallible<Value> {
+    let source: RemovedSource =
+        serde_json::from_str(input.ok_or("missing sealed removed copy")?).map_err(display)?;
+    let session =
+        Session::open_publications(master, project, &source.account, &source.sealed, Vec::new())
+            .map_err(display)?;
+    let record = session
+        .storage()
+        .get_group(&source.group)
+        .map_err(display)?;
+    if !record.removed {
+        return Err("sealed fixture must be a removed group copy".into());
+    }
+    let mut root = Authority {
+        group: hex::encode(source.group.as_slice()),
+        expected: Default::default(),
+    };
+    let mut db = Store {
+        sql,
+        master,
+        project,
+        account: source.account,
+        generation: 1,
+        io: Default::default(),
+    };
+    let mut control = Control::default();
+    let messages = session
+        .storage()
+        .list_messages(&source.group, EpochId(0))
+        .map_err(display)?;
+    sql.transaction(|| {
+        sql.exec(
+            "INSERT INTO probe_head VALUES (1, ?, 1, 0)",
+            vec![db.account.as_str().into()],
+        )
+        .map_err(display)?;
+        for row in &messages {
+            control.ledger.append(&mut db, 1, &source.group, row)?;
+        }
+        let journal = db.save_protocol(&mut root, 1, &session, MlsIndex::default(), &[])?;
+        if journal.as_array().is_none_or(|journal| !journal.is_empty()) {
+            return Err("removed recipient has an unexpected publication".into());
+        }
+        db.put(&mut root, DRIVER, 1, &control)?;
+        db.activate(0, &root)
+    })?;
+    Ok(json!({"revision":1,"removed":true,"epoch":record.epoch.0,"messages":messages.len()}))
 }
 
 fn read(db: &mut Store<'_>, root: &Authority) -> Fallible<Control> {
@@ -130,6 +206,165 @@ pub(super) async fn run(
             hook();
         }
         return Ok(json!({"revision":next,"ordinal":ordinal,"state":row.state}));
+    }
+    if matches!(action, "replace" | "replace_abort") {
+        if control.repair.is_some() {
+            return Err("finish the already committed replacement repair first".into());
+        }
+
+        let welcome: TransportMessage =
+            serde_json::from_str(input.ok_or("missing replacement Welcome")?).map_err(display)?;
+        let (session, index, before) = db.hydrate(root, false)?;
+        session
+            .storage()
+            .enable_probe_replay_wakes()
+            .map_err(display)?;
+        session.join_welcome(welcome).await.map_err(display)?;
+        let (woken_group, floor) = session
+            .storage()
+            .probe_refused_repair()
+            .map_err(display)?
+            .ok_or("replacement Welcome did not atomically stage required raw repair")?;
+        if woken_group != group
+            || session.storage().probe_replay_wake().map_err(display)? != Some(group.clone())
+        {
+            return Err("replacement Welcome staged the wrong group scope".into());
+        }
+        let installed = session.storage().get_group(&group).map_err(display)?;
+        let installed_epoch = installed.local_copy_install_epoch;
+        let admission = session
+            .storage()
+            .invitation_admission(&group)
+            .map_err(display)?
+            .ok_or("missing canonical replacement admission")?;
+        let welcome_id = admission
+            .via_welcome
+            .ok_or("installation has no exact Welcome identity")?;
+        if installed.removed || installed.unrecoverable || installed.epoch != installed_epoch {
+            return Err("replacement did not install a healthy local copy".into());
+        }
+        let ceiling = control.ledger.last();
+        control.pass = Some(Pass {
+            after: 0,
+            through: ceiling,
+            wake_revision: next,
+            revisit: false,
+            parked: false,
+        });
+        control.repair = Some(Repair {
+            before: u64::from(ceiling) + 1,
+            ceiling,
+            floor,
+            remaining: 64,
+            installed_epoch,
+            admission_generation: admission.generation,
+            welcome_id,
+        });
+        let result = db.sql.transaction(|| {
+            db.save_protocol(root, next, &session, index, &before)?;
+            db.put(root, DRIVER, next, &control)?;
+            if action == "replace_abort" {
+                return Err("injected abort before replacement authority".into());
+            }
+            db.activate(revision, root)
+        });
+        if action == "replace_abort"
+            && result.as_ref().err().map(String::as_str)
+                == Some("injected abort before replacement authority")
+        {
+            return Ok(json!({"revision":revision,"rolledBack":true}));
+        }
+        result?;
+        for hook in session.take_commit_hooks() {
+            hook();
+        }
+        return Ok(
+            json!({"revision":next,"epoch":installed_epoch.0,"repairPending":true,"floor":floor.0}),
+        );
+    }
+    if matches!(action, "repair" | "repair_abort") {
+        let Some(mut repair) = control.repair.take() else {
+            return Ok(json!({"revision":revision,"complete":true}));
+        };
+        let window = RefusedRepairWindow {
+            floor: repair.floor,
+            before: repair.before,
+            through: u64::from(repair.ceiling),
+            rows: ROWS,
+            bytes: BYTES,
+            reopen_remaining: repair.remaining,
+        };
+        let page = control.ledger.refused_page(db, &group, window)?;
+        let selected = page.records.clone();
+        let (session, index, before) = db.hydrate(root, false)?;
+        let installed = session.storage().get_group(&group).map_err(display)?;
+        let admission = session
+            .storage()
+            .invitation_admission(&group)
+            .map_err(display)?;
+        if installed.removed
+            || installed.unrecoverable
+            || installed.local_copy_install_epoch != repair.installed_epoch
+            || !admission.is_some_and(|admission| {
+                admission.generation == repair.admission_generation
+                    && admission.via_welcome.as_ref() == Some(&repair.welcome_id)
+            })
+        {
+            return Err("refused repair lost the replacement installation fence".into());
+        }
+        for (_, row) in &selected {
+            if session.storage().get_message(&row.id).map_err(display)? != *row {
+                return Err("refused repair input diverged from committed scope".into());
+            }
+        }
+        session
+            .storage()
+            .bind_probe_refused_page(group.clone(), window, page)
+            .map_err(display)?;
+        let progress = session
+            .probe_advance_refused_repair(&group, window)
+            .map_err(display)?;
+        if progress.released != 0 {
+            return Err("replacement fixture exceeds its reopen-only repair scope".into());
+        }
+        control.repair = progress.before.map(|before| {
+            repair.remaining = progress.reopen_remaining;
+            repair.before = before;
+            repair
+        });
+        let result = db.sql.transaction(|| {
+            for (ordinal, old) in &selected {
+                let revised = session.storage().get_message(&old.id).map_err(display)?;
+                control.ledger.edit(
+                    db,
+                    next,
+                    &group,
+                    u32::try_from(*ordinal).map_err(display)?,
+                    Some(&old.id),
+                    Some(&revised),
+                )?;
+            }
+            db.save_protocol(root, next, &session, index, &before)?;
+            db.put(root, DRIVER, next, &control)?;
+            if action == "repair_abort" {
+                return Err("injected abort before repair authority".into());
+            }
+            db.activate(revision, root)
+        });
+        if action == "repair_abort"
+            && result.as_ref().err().map(String::as_str)
+                == Some("injected abort before repair authority")
+        {
+            return Ok(json!({"revision":revision,"rolledBack":true}));
+        }
+        result?;
+        for hook in session.take_commit_hooks() {
+            hook();
+        }
+        return Ok(json!({
+            "revision":next,"reopened":progress.reopened,"before":progress.before,
+            "remaining":progress.reopen_remaining,"repairPending":control.repair.is_some()
+        }));
     }
     if action == "rediscover" {
         return rediscover(db, root, revision, input).await;
@@ -276,6 +511,9 @@ pub(super) async fn run(
         return Ok(
             json!({"revision":revision,"output":output,"reopenedOutput":true,"trace":db.io}),
         );
+    }
+    if control.repair.is_some() {
+        return Ok(json!({"revision":revision,"repairPending":true}));
     }
     let Some(mut pass) = control.pass else {
         return Ok(json!({"revision":revision,"complete":true,"trace":db.io}));

@@ -37,6 +37,10 @@ replace(vertical, '''for slot in prior.values() {
             let name = format!("mls-item/{}/{}", root.group, slot.ordinal);''',
         '''for (key, slot) in &prior {
             let name = mls_row_name(self, key, slot.ordinal)?;''')
+replace(vertical, '    if action == "seed" {', """    if action == "seed_removed" {
+        return dynamic::seed_removed(sql, master, project, seed);
+    }
+    if action == "seed" {""")
 replace(vertical, '    if action == "ack" || action == "receipt" {',
         '''    if let Some(typed_action) = action.strip_prefix("typed_") {
         return typed_images::run(&mut db, &mut root, revision, typed_action);
@@ -147,17 +151,23 @@ impl MessageStorage for MemoryMdkStorage {
     fn stage_buffered_replay_wake(&self, group: &GroupId) -> StorageResult<bool> {
         self.queue_probe_replay_wake(group)
     }
+
+    fn stage_refused_repair_wake(&self, group: &GroupId, floor: EpochId) -> StorageResult<bool> {
+        self.queue_probe_refused_repair(group, floor)
+    }
 """)
 replace(storage / "state.rs", "pub(crate) struct State {", """
 pub(crate) struct State {
     pub(crate) probe_replay_enabled: bool,
     pub(crate) probe_replay_wake: Option<GroupId>,
+    pub(crate) probe_refused_repair: Option<(GroupId, EpochId)>,
 """)
 replace(storage / "state.rs", "    pub(crate) fn new() -> Self {\n        Self {", """
     pub(crate) fn new() -> Self {
         Self {
             probe_replay_enabled: false,
             probe_replay_wake: None,
+            probe_refused_repair: None,
 """)
 replace(storage / "provider_trace.rs", "    pub(super) fn require_covered", """
     pub(super) fn refuse(&self) -> StorageResult<()> {
@@ -181,6 +191,34 @@ pub fn probe_openmls_owner(key_hex: &str) -> Result<String, String> {
 }
 
 impl Session {
+    pub async fn probe_evolve_membership(
+        &self, intent: SendIntent,
+    ) -> Result<(TransportMessage, Vec<TransportMessage>), SessionError> {
+        let mut engine = self.engine()?;
+        let SendResult::GroupEvolution { msg, welcomes, pending, .. } = engine.send(intent).await.map_err(map_engine)? else {
+            return Err(SessionError::Engine("qualification expected a prepared evolution".into()));
+        };
+        engine.confirm_published(pending).await.map_err(map_engine)?;
+        Ok((msg, welcomes))
+    }
+
+    pub async fn probe_realize_removal(
+        &self, group: &GroupId, message: TransportMessage,
+    ) -> Result<(), SessionError> {
+        let mut engine = self.engine()?;
+        let disposition = engine.ingest(message).await.map_err(map_engine)?;
+        let result = engine.converge_stored_openmls_messages_at(group, 1_000_000).map_err(map_engine)?;
+        if result.convergence_status != cgka_engine::canonicalization::ConvergenceStatus::Settled
+            || !engine.group_record(group).map_err(map_engine)?.removed
+        {
+            return Err(SessionError::Engine(format!(
+                "qualification removal did not settle: {:?}, {:?}", disposition, result.convergence_status
+            )));
+        }
+        self.record_group_events(engine.drain_events())?;
+        self.note_epochs()
+    }
+
     pub fn probe_advance_refused_repair(
         &self,
         group: &GroupId,

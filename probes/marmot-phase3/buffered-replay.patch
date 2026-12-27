@@ -65,13 +65,19 @@
  /// Messages + epoch-scoped snapshot/rollback hooks.
  ///
  /// Snapshots are name-keyed per-group: the engine's `EpochManager` creates
-@@ -401,6 +459,32 @@
+@@ -401,6 +459,38 @@
  /// and the removed copy's retention ring treats the first row visited as the
  /// oldest. A backend that cannot retain arrival order is not conforming.
  pub trait MessageStorage {
 +    /// A host with durable replay scheduling can accept the wake inside the
 +    /// lifecycle transaction. Returning false keeps the existing inline path.
 +    fn stage_buffered_replay_wake(&self, _group: &GroupId) -> StorageResult<bool> {
++        Ok(false)
++    }
++
++    /// Transfer the post-join refused-row repair to the host inside the
++    /// authoritative replacement transaction. False keeps inline repair.
++    fn stage_refused_repair_wake(&self, _group: &GroupId, _floor: EpochId) -> StorageResult<bool> {
 +        Ok(false)
 +    }
 +
@@ -682,31 +688,42 @@
  
 --- a/crates/cgka-engine/src/group_lifecycle.rs
 +++ b/crates/cgka-engine/src/group_lifecycle.rs
-@@ -2140,6 +2140,7 @@
+@@ -2140,6 +2140,10 @@
                  .filter(|group| group.removed)
                  .map(|group| group.epoch);
  
 +            let host_owns_replay = storage.stage_buffered_replay_wake(&group_id)?;
++            let host_owns_refused_repair = reopen_refused_rows_at_or_above
++                .map(|floor| storage.stage_refused_repair_wake(&group_id, floor))
++                .transpose()?.unwrap_or(false);
              Ok::<_, EngineError>((
                  group_id,
                  mls_group,
-@@ -2147,6 +2148,7 @@
+@@ -2147,6 +2151,8 @@
                  repaired_unrecoverable,
                  superseded,
                  reopen_refused_rows_at_or_above,
 +                host_owns_replay,
++                host_owns_refused_repair,
              ))
          });
          if let Some(candidate) = pending_rejoin {
-@@ -2201,6 +2203,7 @@
+@@ -2201,6 +2207,8 @@
              repaired_unrecoverable,
              superseded,
              reopen_refused_rows_at_or_above,
 +            host_owns_replay,
++            host_owns_refused_repair,
          ) = result?;
  
          // #740: index this joined group's transport routing id for O(1) inbound
-@@ -2361,7 +2364,7 @@
+@@ -2334,4 +2342,4 @@
+-        if let Some(floor) = reopen_refused_rows_at_or_above {
++        if !host_owns_refused_repair && let Some(floor) = reopen_refused_rows_at_or_above {
+             // Best-effort, deliberately: the join above has already committed,
+             // and this repair's failure mode is the status quo — the rows stay
+             // `Failed`, exactly as they were before the re-join. Failing the
+@@ -2361,7 +2369,7 @@
                  ),
              }
          }

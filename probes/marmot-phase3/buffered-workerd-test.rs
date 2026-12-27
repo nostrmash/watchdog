@@ -202,3 +202,164 @@ async fn typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer() 
     drop(guard);
     let _ = server.wait();
 }
+
+#[tokio::test]
+#[ignore = "requires isolated replacement-Welcome qualification"]
+async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
+    use cgka_traits::message::MessageState;
+    use cgka_traits::storage::{GroupStorage, MessageStorage};
+    use cgka_traits::{MemberId, SendIntent};
+    use marmot_worker_runtime::Session;
+
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    write_dev_vars(&worker_dir);
+    let freeze_key: [u8; 32] = hex::decode(
+        std::fs::read_to_string(worker_dir.join(".dev.vars"))
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("MARMOT_STORAGE_KEY="))
+            .unwrap(),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    let persist = TestDirectory::new();
+    let mut server = start_workerd(&worker_dir, &persist.0);
+    let mut guard = KillProcess(server.id());
+    let owner = Session::generate().unwrap();
+    let member = Session::generate().unwrap();
+    let relays = vec!["wss://relay.example".to_owned()];
+    owner
+        .configure(SENDER, &member.public_key_hex(), &relays, false)
+        .unwrap();
+    member
+        .configure(SENDER, &owner.public_key_hex(), &relays, false)
+        .unwrap();
+    let mut package = member.fresh_key_package().await.unwrap();
+    package.source = Some(cgka_traits::KeyPackageSource {
+        event_id: MessageId::new([32; 32]),
+    });
+    let (group, mut welcomes) = owner
+        .create_group("welcome", "replacement fixture", vec![package], relays)
+        .await
+        .unwrap();
+    member.join_welcome(welcomes.pop().unwrap()).await.unwrap();
+    let historical = owner
+        .send_chat("historical", &group, "retained historical application")
+        .await
+        .unwrap();
+    assert_eq!(
+        member.ingest(historical.clone()).await.unwrap(),
+        ["retained historical application"]
+    );
+
+    let identity = MemberId::new(hex::decode(member.public_key_hex()).unwrap());
+    let (removal, _) = owner
+        .probe_evolve_membership(SendIntent::RemoveMembers {
+            group_id: group.clone(),
+            members: vec![identity],
+        })
+        .await
+        .unwrap();
+    member.probe_realize_removal(&group, removal).await.unwrap();
+    let removed = member.storage().get_group(&group).unwrap();
+    assert!(
+        removed.removed,
+        "canonical removal has to precede the replacement"
+    );
+
+    let mut recovery = member.fresh_key_package().await.unwrap();
+    recovery.source = Some(cgka_traits::KeyPackageSource {
+        event_id: MessageId::new([17; 32]),
+    });
+    let (_, mut welcome) = owner
+        .probe_evolve_membership(SendIntent::Invite {
+            group_id: group.clone(),
+            key_packages: vec![recovery],
+            initial_admins: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let payload = serde_json::to_string(&welcome.pop().unwrap()).unwrap();
+    for number in 0..5 {
+        let chat = owner
+            .send_chat(
+                &format!("during-removal-{number}"),
+                &group,
+                &format!("removed interval {number}"),
+            )
+            .await
+            .unwrap();
+        assert!(member.ingest(chat.clone()).await.unwrap().is_empty());
+        // Emulate the old local disposition on real raw bytes. Current native
+        // MDK writes Retryable for this path, so a modern source has no Failed
+        // legacy backlog for the replacement-repair selector to exercise.
+        let row = member.storage().get_message(&chat.id).unwrap();
+        assert_eq!(row.state, MessageState::Retryable);
+        member
+            .storage()
+            .update_message_state(&chat.id, MessageState::Failed)
+            .unwrap();
+    }
+    let source = member.seal_protocol_state(&freeze_key, SENDER).unwrap();
+    let initial = post(json!({
+        "op":"probe_seed_removed",
+        "text":json!({"sealed":source,"account":member.public_key_hex(),"group":group}).to_string()
+    }));
+    assert_eq!(initial["revision"], 1, "{initial}");
+    assert_eq!(initial["removed"], true);
+    let interrupted = post(json!({"op":"probe_dynamic_replace_abort","text":payload}));
+    assert_eq!(interrupted["rolledBack"], true, "{interrupted}");
+    assert_eq!(interrupted["revision"], 1);
+    let installed = post(json!({"op":"probe_dynamic_replace","text":payload}));
+    assert_eq!(installed["repairPending"], true, "{installed}");
+    assert_eq!(installed["revision"], 2);
+    assert!(installed["epoch"].as_u64().unwrap() > removed.epoch.0);
+    assert_eq!(installed["floor"], removed.epoch.0);
+    assert_eq!(
+        post(json!({"op":"probe_dynamic_step"}))["repairPending"],
+        true
+    );
+    let aborted = post(json!({"op":"probe_dynamic_repair_abort"}));
+    assert_eq!(aborted["rolledBack"], true, "{aborted}");
+    assert_eq!(aborted["revision"], 2);
+    let first = post(json!({"op":"probe_dynamic_repair"}));
+    assert_eq!(first["remaining"], 62, "{first}");
+    assert_eq!(first["reopened"], 2);
+    stop_child(&mut server);
+    server = start_workerd(&worker_dir, &persist.0);
+    guard.0 = server.id();
+    let second = post(json!({"op":"probe_dynamic_repair"}));
+    assert_eq!(second["remaining"], 60, "{second}");
+    assert_eq!(second["reopened"], 2);
+    assert!(second["before"].as_u64().unwrap() < first["before"].as_u64().unwrap());
+    let third = post(json!({"op":"probe_dynamic_repair"}));
+    assert_eq!(third["remaining"], 59, "{third}");
+    assert_eq!(third["reopened"], 1);
+    assert_eq!(third["repairPending"], false);
+    let mut output = Vec::new();
+    for _ in 0..3 {
+        let page = post(json!({"op":"probe_dynamic_step"}));
+        let chats = page["output"]["chats"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{page}"));
+        output.extend(chats.iter().cloned());
+        let token = page["output"]["revision"].as_i64().unwrap().to_string();
+        let ack = post(json!({"op":"probe_dynamic_ack","text":token}));
+        assert_ne!(ack["ok"], false, "{ack}");
+    }
+    assert_eq!(
+        output,
+        (0..5)
+            .map(|number| json!(format!("removed interval {number}")))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(post(json!({"op":"probe_dynamic_step"}))["complete"], true);
+    println!(
+        "phase3_replacement_welcome {}",
+        json!({"abortedCommit":interrupted,"installed":installed,"abortedRepair":aborted,"orderedRepair":[first,second,third],"delivered":output.len()})
+    );
+    drop(guard);
+    let _ = server.wait();
+}

@@ -128,7 +128,7 @@ case "$mode" in
   workerd) qualified_test=granular_records_in_workerd_survive_restart_and_reject_corruption ;;
   workerd-buffered)
     python3 "$fixtures/install-buffered.py"
-    qualified_test="canonical_mdk_buffered_replay_restarts_through_authenticated_pages typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer"
+    qualified_test="canonical_mdk_buffered_replay_restarts_through_authenticated_pages typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer replacement_welcome_commits_a_bounded_refused_repair_wake"
     ;;
 
   *) printf 'usage: %s [native|native-query-experiment|native-upstream|native-upstream-patched|workerd|workerd-buffered]\n' "$0" >&2; exit 2 ;;

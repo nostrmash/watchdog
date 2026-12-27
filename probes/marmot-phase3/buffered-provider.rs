@@ -1,7 +1,7 @@
 //! Scratch-installed owned provider binding for an authenticated replay page.
 use super::{MemoryMdkStorage, StorageError, StorageResult};
 use cgka_traits::storage::{BufferedReplayPage, BufferedReplayWindow, RefusedRepairWindow};
-use cgka_traits::GroupId;
+use cgka_traits::{EpochId, GroupId};
 
 pub(super) struct BoundPage {
     group: GroupId,
@@ -93,6 +93,33 @@ impl MemoryMdkStorage {
 
     pub fn probe_replay_wake(&self) -> StorageResult<Option<GroupId>> {
         Ok(self.lock()?.state.probe_replay_wake.clone())
+    }
+
+    pub fn probe_refused_repair(&self) -> StorageResult<Option<(GroupId, EpochId)>> {
+        Ok(self.lock()?.state.probe_refused_repair.clone())
+    }
+
+    pub(super) fn queue_probe_refused_repair(
+        &self,
+        group: &GroupId,
+        floor: EpochId,
+    ) -> StorageResult<bool> {
+        self.mutate(|state| {
+            if !state.probe_replay_enabled {
+                return Ok(false);
+            }
+            if state
+                .probe_refused_repair
+                .as_ref()
+                .is_some_and(|prior| prior != &(group.clone(), floor))
+            {
+                return Err(StorageError::Backend(
+                    "multiple refused repair generations in probe".into(),
+                ));
+            }
+            state.probe_refused_repair = Some((group.clone(), floor));
+            Ok(true)
+        })
     }
 
     pub(super) fn queue_probe_replay_wake(&self, group: &GroupId) -> StorageResult<bool> {

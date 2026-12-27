@@ -1515,6 +1515,11 @@
     }
   },
   "sharedProviderSlices": {
+    "independentDecision": {
+      "publication": "Isolated draft evidence approved",
+      "productionArchitectureApproved": false,
+      "reviewScope": "Canonical replay, installation fence, real replacement, typed image import and remaining authority gaps"
+    },
     "startingPrHead": "08b80f0ad3702ea9fbdf9cf639af14b3a0a38ca0",
     "archivedProduct": "09cb6818f57367d7902c38e929687cafaeb6b5b0",
     "upstreamPins": {
@@ -1524,15 +1529,15 @@
     "fixtureSources": [
       {
         "file": "buffered-provider.rs",
-        "sha256": "ff9534c1f125eee646943f637495efeb5952bc9d1c3496c1e1e47050715b1faa"
+        "sha256": "bedb5377c6c138267774890a3b001f0cc68eba1b5fe5aa95a02a12b12c03d2eb"
       },
       {
         "file": "buffered-replay.patch",
-        "sha256": "d54ff78579d748929c1fb64352691591eee11e026fd4b8c357ca0ae6c95d8388"
+        "sha256": "330ce2d922e4a1a5ca050244dbddf7dcfc0f222aa5963a97a54f49568b7dfe06"
       },
       {
         "file": "buffered-workerd-test.rs",
-        "sha256": "2f6049caddd1cdb53a60811b1269026133f89520cbdf8c4b8abddf77b061da53"
+        "sha256": "9510cfa4ae05ade29c68dc214c8dd79f3082485d9ac4d5628bda3c10c242ce2a"
       },
       {
         "file": "cold-hydration.patch",
@@ -1540,7 +1545,7 @@
       },
       {
         "file": "dynamic-replay.rs",
-        "sha256": "2aa1db8c314855720863d73e1c9f330476e724d30c7808d2e410a41220b0b790"
+        "sha256": "bc093e17757a4c60784e43ec4d7474285a917b0361f597f61df407d01fd20861"
       },
       {
         "file": "epoch-key-test.rs",
@@ -1548,7 +1553,7 @@
       },
       {
         "file": "install-buffered.py",
-        "sha256": "08b5c2b621748e9601922cc0e76780ee8df98e2da978f142abeb181775ad0353"
+        "sha256": "a40d37348aafbdc7ad160f5a3504fbe3a71d208ce9defa1de3acf9d440e04743"
       },
       {
         "file": "install-openmls-memory.py",
@@ -1592,7 +1597,7 @@
       },
       {
         "file": "run.sh",
-        "sha256": "0a33a18dbecab5053727f8274a5159c17fdea706d4cb96776f2f93fb21049e66"
+        "sha256": "71d5e3b46626df09acbee7989d34d0cb1249ced790361fb26634f7f464406137"
       },
       {
         "file": "semantic-queries.patch",
@@ -1635,6 +1640,11 @@
         "logSha256": "86b6ba25adbae005d4954e9cd1e32942626493cad9d389cd5df96216a887209c"
       },
       {
+        "test": "rejoin_reopens_refused_rows_and_catches_up_without_redelivery",
+        "passed": true,
+        "logSha256": "90119f781be8f85ee096b6b6bb39e77453210ef0d1bbf5bcfd95a5c68967bf43"
+      },
+      {
         "test": "phase3_paged_removal_preserves_the_applied_row_and_retained_suffix",
         "passed": true,
         "logSha256": "2f609fb23c012a9b78ca03ef0728d83fcc0946b4fd3fed09683c4a9a03e48199"
@@ -1643,10 +1653,11 @@
     "workerd": {
       "tests": [
         "canonical_mdk_buffered_replay_restarts_through_authenticated_pages",
-        "typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer"
+        "typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer",
+        "replacement_welcome_commits_a_bounded_refused_repair_wake"
       ],
-      "wasmBytes": 14319746,
-      "logSha256": "b61dacd584947af3773f4d75ce76f0a75cd1219847e0d4ff927cb801efa14046",
+      "wasmBytes": 14312968,
+      "logSha256": "f6ae0854f4e124dd24852d1a1ced5b1da042dcc47b5e5f83919f6a9ef57cd427",
       "replay": {
         "pageInputs": [
           2,
@@ -1660,8 +1671,8 @@
               "rowsRead": 50,
               "rowsWritten": 26,
               "rowsDeleted": 0,
-              "sealedBytesRead": 273884,
-              "sealedBytesWritten": 207499
+              "sealedBytesRead": 275482,
+              "sealedBytesWritten": 208748
             },
             "families": {
               "authority": {
@@ -1669,70 +1680,70 @@
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
                 "sealedBytesRead": 1602,
-                "sealedBytesWritten": 1771
+                "sealedBytesWritten": 1779
               },
               "mdk-message": {
                 "rowsRead": 4,
                 "rowsWritten": 2,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 14648,
-                "sealedBytesWritten": 7324
+                "sealedBytesRead": 14798,
+                "sealedBytesWritten": 7399
               },
               "mdk-replay": {
                 "rowsRead": 1,
                 "rowsWritten": 2,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 331,
-                "sealedBytesWritten": 449
+                "sealedBytesRead": 346,
+                "sealedBytesWritten": 463
               },
               "mdk-selector": {
                 "rowsRead": 24,
                 "rowsWritten": 16,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 9153,
-                "sealedBytesWritten": 6099
+                "sealedBytesRead": 9222,
+                "sealedBytesWritten": 6160
               },
               "mls-item": {
                 "rowsRead": 13,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 32423,
-                "sealedBytesWritten": 14505
+                "sealedBytesRead": 32631,
+                "sealedBytesWritten": 14583
               },
               "prepared": {
                 "rowsRead": 2,
                 "rowsWritten": 0,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 42529,
+                "sealedBytesRead": 42720,
                 "sealedBytesWritten": 0
               },
               "protocol-account": {
                 "rowsRead": 1,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 1425,
-                "sealedBytesWritten": 1425
+                "sealedBytesRead": 1423,
+                "sealedBytesWritten": 1423
               },
               "protocol-group": {
                 "rowsRead": 1,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 112123,
-                "sealedBytesWritten": 112694
+                "sealedBytesRead": 112785,
+                "sealedBytesWritten": 113367
               },
               "protocol-messages": {
                 "rowsRead": 1,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 54689,
-                "sealedBytesWritten": 58330
+                "sealedBytesRead": 54926,
+                "sealedBytesWritten": 58618
               },
               "protocol-mls": {
                 "rowsRead": 1,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 4899,
-                "sealedBytesWritten": 4902
+                "sealedBytesRead": 4967,
+                "sealedBytesWritten": 4956
               },
               "receipt": {
                 "rowsRead": 1,
@@ -1757,79 +1768,79 @@
               "rowsRead": 50,
               "rowsWritten": 26,
               "rowsDeleted": 0,
-              "sealedBytesRead": 275463,
-              "sealedBytesWritten": 207864
+              "sealedBytesRead": 276935,
+              "sealedBytesWritten": 209036
             },
             "families": {
               "authority": {
                 "rowsRead": 1,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 1779,
-                "sealedBytesWritten": 1928
+                "sealedBytesRead": 1781,
+                "sealedBytesWritten": 1927
               },
               "mdk-message": {
                 "rowsRead": 4,
                 "rowsWritten": 2,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 14798,
-                "sealedBytesWritten": 7399
+                "sealedBytesRead": 14818,
+                "sealedBytesWritten": 7409
               },
               "mdk-replay": {
                 "rowsRead": 1,
                 "rowsWritten": 2,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 329,
-                "sealedBytesWritten": 448
+                "sealedBytesRead": 351,
+                "sealedBytesWritten": 465
               },
               "mdk-selector": {
                 "rowsRead": 24,
                 "rowsWritten": 16,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 8543,
-                "sealedBytesWritten": 5710
+                "sealedBytesRead": 8578,
+                "sealedBytesWritten": 5731
               },
               "mls-item": {
                 "rowsRead": 13,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 33613,
-                "sealedBytesWritten": 14503
+                "sealedBytesRead": 33797,
+                "sealedBytesWritten": 14603
               },
               "prepared": {
                 "rowsRead": 2,
                 "rowsWritten": 0,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 42529,
+                "sealedBytesRead": 42720,
                 "sealedBytesWritten": 0
               },
               "protocol-account": {
                 "rowsRead": 1,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 1425,
-                "sealedBytesWritten": 1425
+                "sealedBytesRead": 1423,
+                "sealedBytesWritten": 1423
               },
               "protocol-group": {
                 "rowsRead": 1,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 112813,
-                "sealedBytesWritten": 113217
+                "sealedBytesRead": 113486,
+                "sealedBytesWritten": 113890
               },
               "protocol-messages": {
                 "rowsRead": 1,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 54670,
-                "sealedBytesWritten": 58328
+                "sealedBytesRead": 54963,
+                "sealedBytesWritten": 58624
               },
               "protocol-mls": {
                 "rowsRead": 1,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 4902,
-                "sealedBytesWritten": 4906
+                "sealedBytesRead": 4956,
+                "sealedBytesWritten": 4964
               },
               "receipt": {
                 "rowsRead": 1,
@@ -1854,30 +1865,30 @@
               "rowsRead": 40,
               "rowsWritten": 17,
               "rowsDeleted": 0,
-              "sealedBytesRead": 269272,
-              "sealedBytesWritten": 202946
+              "sealedBytesRead": 270734,
+              "sealedBytesWritten": 204124
             },
             "families": {
               "authority": {
                 "rowsRead": 1,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 1766,
-                "sealedBytesWritten": 1932
+                "sealedBytesRead": 1767,
+                "sealedBytesWritten": 1927
               },
               "mdk-message": {
                 "rowsRead": 2,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 7362,
-                "sealedBytesWritten": 3681
+                "sealedBytesRead": 7384,
+                "sealedBytesWritten": 3692
               },
               "mdk-replay": {
                 "rowsRead": 1,
                 "rowsWritten": 2,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 332,
-                "sealedBytesWritten": 362
+                "sealedBytesRead": 349,
+                "sealedBytesWritten": 377
               },
               "mdk-selector": {
                 "rowsRead": 16,
@@ -1890,43 +1901,43 @@
                 "rowsRead": 13,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 33611,
-                "sealedBytesWritten": 14213
+                "sealedBytesRead": 33817,
+                "sealedBytesWritten": 14329
               },
               "prepared": {
                 "rowsRead": 2,
                 "rowsWritten": 0,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 42529,
+                "sealedBytesRead": 42720,
                 "sealedBytesWritten": 0
               },
               "protocol-account": {
                 "rowsRead": 1,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 1425,
-                "sealedBytesWritten": 1425
+                "sealedBytesRead": 1423,
+                "sealedBytesWritten": 1423
               },
               "protocol-group": {
                 "rowsRead": 1,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 113217,
-                "sealedBytesWritten": 113417
+                "sealedBytesRead": 113890,
+                "sealedBytesWritten": 114093
               },
               "protocol-messages": {
                 "rowsRead": 1,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 58328,
-                "sealedBytesWritten": 60150
+                "sealedBytesRead": 58624,
+                "sealedBytesWritten": 60451
               },
               "protocol-mls": {
                 "rowsRead": 1,
                 "rowsWritten": 1,
                 "rowsDeleted": 0,
-                "sealedBytesRead": 4906,
-                "sealedBytesWritten": 4898
+                "sealedBytesRead": 4964,
+                "sealedBytesWritten": 4964
               },
               "receipt": {
                 "rowsRead": 1,
@@ -1952,79 +1963,79 @@
             "rowsRead": 40,
             "rowsWritten": 17,
             "rowsDeleted": 0,
-            "sealedBytesRead": 271003,
-            "sealedBytesWritten": 205289
+            "sealedBytesRead": 272520,
+            "sealedBytesWritten": 206488
           },
           "families": {
             "authority": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 1761,
-              "sealedBytesWritten": 1928
+              "sealedBytesRead": 1773,
+              "sealedBytesWritten": 1922
             },
             "mdk-message": {
               "rowsRead": 2,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 7322,
-              "sealedBytesWritten": 3661
+              "sealedBytesRead": 7378,
+              "sealedBytesWritten": 3689
             },
             "mdk-replay": {
               "rowsRead": 1,
               "rowsWritten": 2,
               "rowsDeleted": 0,
-              "sealedBytesRead": 339,
-              "sealedBytesWritten": 365
+              "sealedBytesRead": 348,
+              "sealedBytesWritten": 382
             },
             "mdk-selector": {
               "rowsRead": 16,
               "rowsWritten": 8,
               "rowsDeleted": 0,
-              "sealedBytesRead": 5776,
-              "sealedBytesWritten": 2886
+              "sealedBytesRead": 5762,
+              "sealedBytesWritten": 2891
             },
             "mls-item": {
               "rowsRead": 13,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 33321,
-              "sealedBytesWritten": 14527
+              "sealedBytesRead": 33543,
+              "sealedBytesWritten": 14633
             },
             "prepared": {
               "rowsRead": 2,
               "rowsWritten": 0,
               "rowsDeleted": 0,
-              "sealedBytesRead": 42529,
+              "sealedBytesRead": 42720,
               "sealedBytesWritten": 0
             },
             "protocol-account": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 1425,
-              "sealedBytesWritten": 1425
+              "sealedBytesRead": 1423,
+              "sealedBytesWritten": 1423
             },
             "protocol-group": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 113417,
-              "sealedBytesWritten": 113614
+              "sealedBytesRead": 114093,
+              "sealedBytesWritten": 114294
             },
             "protocol-messages": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 60153,
-              "sealedBytesWritten": 61979
+              "sealedBytesRead": 60454,
+              "sealedBytesWritten": 62292
             },
             "protocol-mls": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 4898,
-              "sealedBytesWritten": 4904
+              "sealedBytesRead": 4964,
+              "sealedBytesWritten": 4962
             },
             "receipt": {
               "rowsRead": 1,
@@ -2041,8 +2052,8 @@
             "rowsRead": 50,
             "rowsWritten": 24,
             "rowsDeleted": 0,
-            "sealedBytesRead": 273909,
-            "sealedBytesWritten": 205414
+            "sealedBytesRead": 275470,
+            "sealedBytesWritten": 206605
           },
           "families": {
             "authority": {
@@ -2056,64 +2067,64 @@
               "rowsRead": 4,
               "rowsWritten": 2,
               "rowsDeleted": 0,
-              "sealedBytesRead": 14648,
-              "sealedBytesWritten": 7324
+              "sealedBytesRead": 14798,
+              "sealedBytesWritten": 7399
             },
             "mdk-replay": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 331,
+              "sealedBytesRead": 346,
               "sealedBytesWritten": 116
             },
             "mdk-selector": {
               "rowsRead": 24,
               "rowsWritten": 16,
               "rowsDeleted": 0,
-              "sealedBytesRead": 9178,
-              "sealedBytesWritten": 6118
+              "sealedBytesRead": 9210,
+              "sealedBytesWritten": 6136
             },
             "mls-item": {
               "rowsRead": 13,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 32423,
-              "sealedBytesWritten": 14505
+              "sealedBytesRead": 32631,
+              "sealedBytesWritten": 14583
             },
             "prepared": {
               "rowsRead": 2,
               "rowsWritten": 0,
               "rowsDeleted": 0,
-              "sealedBytesRead": 42529,
+              "sealedBytesRead": 42720,
               "sealedBytesWritten": 0
             },
             "protocol-account": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 1425,
-              "sealedBytesWritten": 1425
+              "sealedBytesRead": 1423,
+              "sealedBytesWritten": 1423
             },
             "protocol-group": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 112123,
-              "sealedBytesWritten": 112694
+              "sealedBytesRead": 112785,
+              "sealedBytesWritten": 113367
             },
             "protocol-messages": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 54689,
-              "sealedBytesWritten": 58330
+              "sealedBytesRead": 54926,
+              "sealedBytesWritten": 58618
             },
             "protocol-mls": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 4899,
-              "sealedBytesWritten": 4902
+              "sealedBytesRead": 4967,
+              "sealedBytesWritten": 4963
             },
             "receipt": {
               "rowsRead": 1,
@@ -2130,7 +2141,7 @@
             "rowsRead": 3,
             "rowsWritten": 0,
             "rowsDeleted": 0,
-            "sealedBytesRead": 2220,
+            "sealedBytesRead": 2242,
             "sealedBytesWritten": 0
           },
           "families": {
@@ -2138,14 +2149,14 @@
               "rowsRead": 1,
               "rowsWritten": 0,
               "rowsDeleted": 0,
-              "sealedBytesRead": 1771,
+              "sealedBytesRead": 1779,
               "sealedBytesWritten": 0
             },
             "mdk-replay": {
               "rowsRead": 2,
               "rowsWritten": 0,
               "rowsDeleted": 0,
-              "sealedBytesRead": 449,
+              "sealedBytesRead": 463,
               "sealedBytesWritten": 0
             }
           }
@@ -2156,7 +2167,7 @@
             "rowsRead": 2,
             "rowsWritten": 0,
             "rowsDeleted": 0,
-            "sealedBytesRead": 2036,
+            "sealedBytesRead": 2048,
             "sealedBytesWritten": 0
           },
           "families": {
@@ -2164,14 +2175,14 @@
               "rowsRead": 1,
               "rowsWritten": 0,
               "rowsDeleted": 0,
-              "sealedBytesRead": 1767,
+              "sealedBytesRead": 1762,
               "sealedBytesWritten": 0
             },
             "mdk-replay": {
               "rowsRead": 1,
               "rowsWritten": 0,
               "rowsDeleted": 0,
-              "sealedBytesRead": 269,
+              "sealedBytesRead": 286,
               "sealedBytesWritten": 0
             }
           }
@@ -2183,10 +2194,53 @@
           "outputsCommitted": 1
         }
       },
+      "replacementWelcome": {
+        "abortedCommit": {
+          "revision": 1,
+          "rolledBack": true
+        },
+        "abortedRepair": {
+          "revision": 2,
+          "rolledBack": true
+        },
+        "delivered": 5,
+        "installed": {
+          "epoch": 3,
+          "floor": 2,
+          "repairPending": true,
+          "revision": 2
+        },
+        "orderedRepair": [
+          {
+            "before": 7,
+            "remaining": 62,
+            "reopened": 2,
+            "repairPending": true,
+            "revision": 3
+          },
+          {
+            "before": 5,
+            "remaining": 60,
+            "reopened": 2,
+            "repairPending": true,
+            "revision": 4
+          },
+          {
+            "before": null,
+            "remaining": 59,
+            "reopened": 1,
+            "repairPending": false,
+            "revision": 5
+          }
+        ],
+        "legacyFailedState": "Fixture state applied to encrypted raw messages retained by the real removed copy.",
+        "scopeFence": "Local installation epoch, admission generation and exact Welcome identity.",
+        "defaultNativeInlineRepairRegression": "rejoin_reopens_refused_rows_and_catches_up_without_redelivery"
+      },
       "images": {
         "protocolSeal": {
-          "plainBytes": 174508,
-          "sealedBytes": 23263
+          "plainBytes": 174579,
+          "sealedBytes": 27931
         },
         "typedImport": {
           "revision": 2,
@@ -2194,58 +2248,58 @@
             "rowsRead": 19,
             "rowsWritten": 8,
             "rowsDeleted": 0,
-            "sealedBytesRead": 118853,
-            "sealedBytesWritten": 155357
+            "sealedBytesRead": 118886,
+            "sealedBytesWritten": 155493
           },
           "families": {
             "authority": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 1126,
-              "sealedBytesWritten": 1121
+              "sealedBytesRead": 1114,
+              "sealedBytesWritten": 1126
             },
             "mls-item": {
               "rowsRead": 13,
               "rowsWritten": 3,
               "rowsDeleted": 0,
-              "sealedBytesRead": 26797,
-              "sealedBytesWritten": 775
+              "sealedBytesRead": 26803,
+              "sealedBytesWritten": 787
             },
             "prepared": {
               "rowsRead": 1,
               "rowsWritten": 0,
               "rowsDeleted": 0,
-              "sealedBytesRead": 37056,
+              "sealedBytesRead": 37048,
               "sealedBytesWritten": 0
             },
             "protocol-account": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 1433,
-              "sealedBytesWritten": 1433
+              "sealedBytesRead": 1422,
+              "sealedBytesWritten": 1422
             },
             "protocol-group": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 28998,
-              "sealedBytesWritten": 127509
+              "sealedBytesRead": 29011,
+              "sealedBytesWritten": 127567
             },
             "protocol-messages": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 18516,
-              "sealedBytesWritten": 18516
+              "sealedBytesRead": 18522,
+              "sealedBytesWritten": 18522
             },
             "protocol-mls": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 4927,
-              "sealedBytesWritten": 6003
+              "sealedBytesRead": 4966,
+              "sealedBytesWritten": 6069
             }
           }
         },
@@ -2255,58 +2309,58 @@
             "rowsRead": 22,
             "rowsWritten": 5,
             "rowsDeleted": 2,
-            "sealedBytesRead": 219210,
-            "sealedBytesWritten": 153846
+            "sealedBytesRead": 219344,
+            "sealedBytesWritten": 153959
           },
           "families": {
             "authority": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 1121,
-              "sealedBytesWritten": 1108
+              "sealedBytesRead": 1126,
+              "sealedBytesWritten": 1117
             },
             "mls-item": {
               "rowsRead": 16,
               "rowsWritten": 0,
               "rowsDeleted": 2,
-              "sealedBytesRead": 27572,
+              "sealedBytesRead": 27590,
               "sealedBytesWritten": 0
             },
             "prepared": {
               "rowsRead": 1,
               "rowsWritten": 0,
               "rowsDeleted": 0,
-              "sealedBytesRead": 37056,
+              "sealedBytesRead": 37048,
               "sealedBytesWritten": 0
             },
             "protocol-account": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 1433,
-              "sealedBytesWritten": 1433
+              "sealedBytesRead": 1422,
+              "sealedBytesWritten": 1422
             },
             "protocol-group": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 127509,
-              "sealedBytesWritten": 127509
+              "sealedBytesRead": 127567,
+              "sealedBytesWritten": 127567
             },
             "protocol-messages": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 18516,
-              "sealedBytesWritten": 18516
+              "sealedBytesRead": 18522,
+              "sealedBytesWritten": 18522
             },
             "protocol-mls": {
               "rowsRead": 1,
               "rowsWritten": 1,
               "rowsDeleted": 0,
-              "sealedBytesRead": 6003,
-              "sealedBytesWritten": 5280
+              "sealedBytesRead": 6069,
+              "sealedBytesWritten": 5331
             }
           }
         },
@@ -2400,7 +2454,7 @@
       "Complete authoritative point-by-ID membership and absence, including all canonical writes",
       "Remove the complete compatibility message snapshot from replay hydration",
       "Real hosted or workerd context-changing and partial-fork coverage, generic error policy and durable reactivation",
-      "Bounded atomic replacement Welcome supersession and durable whole repair pass with host receipts",
+      "Bounded atomic replacement Welcome supersession and repair allowance exhaustion with authoritative release and host receipts",
       "Real multi-group typed import and bounded retained image storage",
       "Bounded startup output and exact deferred accounting",
       "Admitted oversized-row progress and production numerical envelopes",
