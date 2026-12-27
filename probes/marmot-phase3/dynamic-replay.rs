@@ -1412,7 +1412,7 @@ pub(super) async fn run(
     }
     if matches!(
         action,
-        "repair_fixture_remove" | "repair_fixture_key_package"
+        "repair_fixture_remove" | "repair_fixture_key_package" | "repair_fixture_late_refuse"
     ) {
         let (session, index, before) = db.hydrate(root, false)?;
         let scope = MessageScope::bind(db, root, revision, &control, &session)?;
@@ -1427,6 +1427,25 @@ pub(super) async fn run(
                         .await
                         .map_err(display)?;
                     Ok::<_, String>(None)
+                } else if action == "repair_fixture_late_refuse" {
+                    let id = MessageId::new(
+                        hex::decode(input.ok_or("missing exact late refusal")?).map_err(display)?,
+                    );
+                    let row = session.storage().get_message(&id).map_err(display)?;
+                    if row.group_id != group
+                        || row.state != MessageState::Retryable
+                        || !StoredMessagePayload::decode(&row.payload)
+                            .is_ok_and(|payload| payload.as_raw_transport().is_some())
+                    {
+                        return Err(
+                            "late-refusal fixture requires an existing retryable raw row".into(),
+                        );
+                    }
+                    session
+                        .storage()
+                        .update_message_state(&id, MessageState::Failed)
+                        .map_err(display)?;
+                    Ok(None)
                 } else {
                     session.fresh_key_package().await.map(Some).map_err(display)
                 }

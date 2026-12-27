@@ -437,6 +437,18 @@ async fn phase3_replacement_fixture(repeat_replacement: bool) {
             .update_message_state(&chat.id, MessageState::Failed)
             .unwrap();
     }
+    let after_source = if repeat_replacement {
+        let event = owner
+            .send_chat("late-refusal", &group, "outside the original repair source")
+            .await
+            .unwrap();
+        member.ingest(event.clone()).await.unwrap();
+        let row = member.storage().get_message(&event.id).unwrap();
+        assert_eq!(row.state, MessageState::Retryable);
+        Some(hex::encode(event.id.as_slice()))
+    } else {
+        None
+    };
     let cursor = received.iter().map(|(stamp, _)| *stamp).max().unwrap() + 1;
     member
         .note_sync_page("group-445", &[(cursor, "ab".repeat(32))], 20, true)
@@ -527,6 +539,10 @@ async fn phase3_replacement_fixture(repeat_replacement: bool) {
         );
         assert_eq!(removed["removed"], true, "{removed}");
         assert_eq!(removed["oldRepairPending"], true);
+        let late_id = after_source.as_ref().unwrap();
+        let late = post(json!({"op":"probe_dynamic_repair_fixture_late_refuse","text":late_id}));
+        assert_ne!(late["ok"], false, "{late}");
+        assert_eq!(point(late_id)["state"], "Failed");
         let prepared = post(json!({"op":"probe_dynamic_repair_fixture_key_package"}));
         let mut package: cgka_traits::KeyPackage =
             serde_json::from_value(prepared["keyPackage"].clone()).unwrap();
@@ -568,6 +584,7 @@ async fn phase3_replacement_fixture(repeat_replacement: bool) {
             }
         }
         assert_eq!((reopened, released), (62, 2));
+        assert_eq!(point(late_id)["state"], "Failed");
         let installed = post(json!({"op":"probe_dynamic_replace","text":second}));
         assert_eq!(installed["epoch"], 5, "{installed}");
         assert_eq!(post(json!({"op":"probe_dynamic_repair"}))["reopened"], 0);
@@ -592,7 +609,7 @@ async fn phase3_replacement_fixture(repeat_replacement: bool) {
         println!(
             "phase3_repeat_replacement {}",
             json!({"firstEpoch":3,"secondEpoch":5,
-            "reopenedWithRemovedCopy":reopened,"priorReleaseTickets":released,"secondSignedRetry":true,"peerDelivered":true})
+            "reopenedWithRemovedCopy":reopened,"priorReleaseTickets":released,"laterOldOrdinalExcluded":true,"secondSignedRetry":true,"peerDelivered":true})
         );
         drop(guard);
         let _ = server.wait();
