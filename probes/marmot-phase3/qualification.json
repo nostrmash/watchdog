@@ -3017,5 +3017,201 @@
     "replayProof": "Mixed Created and Retryable superseded prefix, two genuine reopened raw inputs selected from the active tail before materialization.",
     "projectionLimit": "The Worker exercises the native consent seam. Production host epoch projection remains open.",
     "reviewDecision": "The focused independent review permits isolated draft publication. Final production provider and format approval remain outstanding."
+  },
+  "consolidatedProvider": {
+    "combined": {
+      "revision": "cfe8f2f7ec87840f9850162ba4536b1e344e415a",
+      "namedTests": [
+        "canonical_mdk_buffered_replay_restarts_through_authenticated_pages",
+        "typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer",
+        "replacement_welcome_commits_a_bounded_refused_repair_wake",
+        "authoritative_replay_completes_previously_admitted_large_record",
+        "authoritative_two_group_replay_isolates_pending_pages",
+        "authoritative_replay_leaves_native_output_in_its_own_group",
+        "authoritative_consent_cutover_replaces_newer_copy_and_accepts_fresh_commit",
+        "authoritative_exact_raw_recovery_transfers_to_replay_atomically",
+        "authoritative_ordinary_watchdog_sync_wins_exact_recovery_race",
+        "authoritative_prior_repair_progresses_after_a_second_real_removal"
+      ],
+      "phase3_repeat_replacement": [
+        {
+          "firstEpoch": 3,
+          "peerDelivered": true,
+          "priorReleaseTickets": 2,
+          "reopenedWithRemovedCopy": 62,
+          "secondEpoch": 5,
+          "secondSignedRetry": true
+        }
+      ],
+      "phase3_raw_recovery_handoff": [
+        {
+          "abortPreservesTicket": true,
+          "canonicalSettlements": 1,
+          "needsRelayAfterHandoff": false,
+          "ordinaryWon": false,
+          "realSyncDispatch": true,
+          "restartPreservesOwner": true
+        },
+        {
+          "abortPreservesTicket": false,
+          "canonicalSettlements": 1,
+          "needsRelayAfterHandoff": false,
+          "ordinaryWon": true,
+          "realSyncDispatch": true,
+          "restartPreservesOwner": true
+        }
+      ],
+      "phase3_explicit_consent_cutover": [
+        {
+          "auditCount": 3,
+          "before": 5,
+          "installed": 3,
+          "postCutover": 4,
+          "restart": true,
+          "retired": 3,
+          "staleRefused": true
+        }
+      ]
+    },
+    "typedDense": {
+      "revision": "94239b19de86c28ad4034662bf83f85779874e14",
+      "namedTests": [
+        "canonical_mdk_buffered_replay_restarts_through_authenticated_pages",
+        "typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer",
+        "replacement_welcome_commits_a_bounded_refused_repair_wake",
+        "authoritative_replay_completes_previously_admitted_large_record",
+        "authoritative_two_group_replay_isolates_pending_pages",
+        "authoritative_replay_leaves_native_output_in_its_own_group",
+        "authoritative_consent_cutover_replaces_newer_copy_and_accepts_fresh_commit"
+      ],
+      "phase3_dense_supersession": [
+        {
+          "activeTail": 2,
+          "firstMaterialization": 4,
+          "oldRows": 3971,
+          "payloadRows": 3,
+          "selectorRows": 10,
+          "typedSelectors": {
+            "absent": true,
+            "combinedPayloadRows": 6,
+            "combinedProofRows": 25
+          }
+        }
+      ],
+      "phase3_explicit_consent_cutover": [
+        {
+          "auditCount": 3,
+          "before": 5,
+          "installed": 3,
+          "postCutover": 4,
+          "restart": true,
+          "retired": 3,
+          "staleRefused": true
+        }
+      ]
+    },
+    "lateRefusal": {
+      "revision": "e4096c40c29b52a55ebe3c5470eaa53b8f7540a7",
+      "namedTests": [
+        "canonical_mdk_buffered_replay_restarts_through_authenticated_pages",
+        "typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer",
+        "replacement_welcome_commits_a_bounded_refused_repair_wake",
+        "authoritative_replay_completes_previously_admitted_large_record",
+        "authoritative_two_group_replay_isolates_pending_pages",
+        "authoritative_replay_leaves_native_output_in_its_own_group",
+        "authoritative_consent_cutover_replaces_newer_copy_and_accepts_fresh_commit",
+        "authoritative_prior_repair_progresses_after_a_second_real_removal"
+      ],
+      "successiveReplacement": {
+        "firstEpoch": 3,
+        "laterOldOrdinalExcluded": true,
+        "peerDelivered": true,
+        "priorReleaseTickets": 2,
+        "reopenedWithRemovedCopy": 62,
+        "secondEpoch": 5,
+        "secondSignedRetry": true
+      }
+    },
+    "pinnedNative": {
+      "revision": "4f39bfcafbe1d8568c96fbe1cfb699b318d179c5",
+      "result": [
+        "test phase3_explicit_consent_supersedes_newer_copy_without_fencing_new_ingress ... phase3_pinned_consent prior_epoch=5 installed_epoch=3 invalidated=3 post_cutover_epoch=4",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 147 filtered out; finished in 0.46s"
+      ]
+    },
+    "groupPayload": {
+      "byField": {
+        "admissions": 245,
+        "authorities": 2,
+        "changes": 2,
+        "checkpoints": 32303,
+        "deferred": 2,
+        "disband_candidates": 2,
+        "disband_requests": 2,
+        "evolutions": 638,
+        "expectations": 2,
+        "fanouts": 2,
+        "features": 2,
+        "floors": 84,
+        "forgotten": 2,
+        "group_maintenance": 249,
+        "groups": 856,
+        "history_keys": 2,
+        "leaves": 2,
+        "markers": 194,
+        "obligations": 2,
+        "observed_leaves": 177,
+        "own_commits": 2,
+        "passes": 2,
+        "pending_events": 2,
+        "processed": 409,
+        "queued": 2,
+        "rosters": 322,
+        "routes": 222,
+        "snapshots": 76567,
+        "sync_cursors": 2,
+        "tombstones": 2,
+        "transport_fanouts": 2,
+        "wakes": 2,
+        "welcomes": 2
+      },
+      "plainBytes": 112768,
+      "revision": 14,
+      "trace": {
+        "authority": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 1938,
+          "sealedBytesWritten": 0
+        },
+        "mdk-replay": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 3,
+          "rowsWritten": 0,
+          "sealedBytesRead": 897,
+          "sealedBytesWritten": 0
+        },
+        "protocol-group": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 112798,
+          "sealedBytesWritten": 0
+        }
+      },
+      "firstPageProtocolGroup": {
+        "plainBytesWritten": 112768,
+        "rowsDeleted": 0,
+        "rowsRead": 1,
+        "rowsWritten": 1,
+        "sealedBytesRead": 112220,
+        "sealedBytesWritten": 112798
+      }
+    },
+    "scope": "Local optimized workerd archive tests except pinnedNative. Synthetic authority and locally reproduced data. Neither hosted qualification nor production deployment."
   }
 }

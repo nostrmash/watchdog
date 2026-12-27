@@ -77,3 +77,7 @@ Run the pinned explicit-consent reference with the existing native test harness.
 WATCHDOG_PHASE3_UPSTREAM_TEST=superseded_invite_retains_recovery_material_after_reporting \
   sh probes/marmot-phase3/run.sh native-upstream
 ```
+
+## Consolidated regressions
+
+`workerd-buffered` runs ten named cases at the default scale, including ordinary and exact ingress through the Watchdog sync planner, pager and ingest gate. Set `WATCHDOG_PHASE3_SUPERSESSION_SCALE_ROWS=3970` for the separate synthetic dense-source replay and typed-selector proof. That case stops after the first materialization page. The default trusted-removal cases cover full repair and release, and the successive case verifies the source revision of a later refusal. The D1 cycle, production-shaped authority, hosted limits and migration are separate gates. Exact source revisions, case names and counters are in [qualification.json](qualification.json).
