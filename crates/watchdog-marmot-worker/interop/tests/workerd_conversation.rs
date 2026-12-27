@@ -6606,6 +6606,23 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
         assert_eq!(after_rollback["snapshots"], before_rollback["snapshots"]);
         assert_eq!(post(chat())["message"], committed["message"]);
     }
+    let forget = || json!({
+        "op":"phase3_retained_rehearsal","groupIdHex":other_group,
+        "message":{"action":"forget_local"}
+    });
+    let before_forget = post(inspect());
+    let mut interrupted = forget();
+    interrupted["fault"] = json!("before_head");
+    assert_eq!(post_status(interrupted).0, 400);
+    assert_eq!(post(inspect())["revision"], before_forget["revision"]);
+    assert_eq!(post(forget())["forgotten"], true);
+    stop_child(&mut server);
+    server = start_phase2a(&worker_dir, &persist.0, false);
+    guard.0 = server.id();
+    let after_forget = post(inspect());
+    assert_eq!(after_forget["trace"]["readsByFamily"]["retained_directory_rehearsal"], 1);
+    assert_eq!(after_forget["epoch"], before_forget["epoch"]);
+    assert_eq!(post(chat())["message"], committed["message"]);
     println!("retained-sqlite source={} imported={} archived={}",
         source_capacity["sqliteDatabaseBytes"], before["databaseBytes"], before["archivedSourceBytes"]);
     println!("retained-authority import={} combined={} reopen={} restore={}",

@@ -607,6 +607,11 @@ impl Session {
         Ok((hex::encode(routing.nostr_group_id), routing.relays))
     }
 
+    /// Apply MDK's local-forget transition in an isolated retained rehearsal.
+    pub fn forget_retained_rehearsal_group(&self, group: &GroupId) -> Result<bool, SessionError> {
+        self.engine()?.forget_group_local(group).map_err(map_engine)
+    }
+
     pub async fn join_welcome(&self, welcome: TransportMessage) -> Result<(), SessionError> {
         let mut engine = self.engine()?;
         let _joined = engine.join_welcome(welcome).await.map_err(map_engine)?;

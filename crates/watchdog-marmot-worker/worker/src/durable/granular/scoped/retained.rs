@@ -40,6 +40,7 @@ pub(super) struct ImageDirectories {
 pub(super) struct PreparedImageWrite {
     directories: ImageDirectories,
     edits: Vec<RetainedImageEdit>,
+    removed: Vec<cgka_traits::GroupId>,
     source: Option<Vec<u8>>,
 }
 
@@ -194,6 +195,21 @@ pub(in crate::durable) async fn retained_rehearsal(
             Ok(
                 json!({"sourceBytes":sealed.len(),"sourceRevision":pointer.revision,"trace":scope.store.trace}),
             )
+        }
+        "forget_local" => {
+            let forgotten = session
+                .forget_retained_rehearsal_group(&group)
+                .map_err(|error| error.to_string())?;
+            if !forgotten {
+                return Ok(json!({"forgotten":false,"trace":scope.store.trace}));
+            }
+            let trace = scope.commit_protocol_change(
+                Some(&session),
+                None,
+                command.fault.as_deref(),
+                Some(ProtocolWrite::Update(directories)),
+            )?;
+            Ok(json!({"forgotten":true,"trace":trace}))
         }
         "restore" | "restore_full" | "restore_checkpoint" => {
             let name = image.ok_or("image name required")?;
@@ -496,6 +512,7 @@ impl ProtocolWrite {
                     PreparedImageWrite {
                         directories,
                         edits,
+                        removed: Vec::new(),
                         source: Some(sealed),
                     },
                 )
@@ -517,11 +534,32 @@ impl ProtocolWrite {
                         if commit.publications.edited.is_empty() => {}
                     _ => return Err("retained image commit has unbound publication changes".into()),
                 }
+                let live: std::collections::HashSet<_> = commit.base.groups().cloned().collect();
+                if live.iter().any(|group| !directories.loaded.contains_key(group)) {
+                    return Err("retained image commit has an unopened group directory".into());
+                }
+                let removed: Vec<_> = directories
+                    .loaded
+                    .keys()
+                    .filter(|group| !live.contains(*group))
+                    .cloned()
+                    .collect();
+                let mut edits = Vec::new();
+                for edit in commit.edits {
+                    match edit {
+                        RetainedImageEdit::Delete(id) if removed.contains(&id.group) => {}
+                        RetainedImageEdit::Put(ref record) if removed.contains(&record.entry.id.group) => {
+                            return Err("retained image edit recreates a forgotten group".into());
+                        }
+                        edit => edits.push(edit),
+                    }
+                }
                 (
                     commit.base,
                     PreparedImageWrite {
                         directories,
-                        edits: commit.edits,
+                        edits,
+                        removed,
                         source: None,
                     },
                 )
@@ -589,7 +627,26 @@ impl PreparedImageWrite {
                 }
             }
         }
-        if changed.is_empty() {
+        for group in &self.removed {
+            let directory = self.directories.loaded.remove(group).ok_or_else(corrupt)?;
+            // Directory validation bounds these exact deletions by the
+            // native per-group image limit. Body materialization is unnecessary.
+            for member in directory.entries {
+                let name = body_key(&store.cipher, &member.entry.id)?;
+                store.sql.exec(
+                    "DELETE FROM marmot_granular WHERE generation = ? AND family = ? AND name = ?",
+                    vec![(GENERATION as i64).into(), BODY.into(), name.into()],
+                ).map_err(|error| error.to_string())?;
+            }
+            let name = group_key(&store.cipher, group)?;
+            self.directories.root.groups.remove(&name).ok_or_else(corrupt)?;
+            changed.remove(group);
+            store.sql.exec(
+                "DELETE FROM marmot_granular WHERE generation = ? AND family = ? AND name = ?",
+                vec![(GENERATION as i64).into(), DIRECTORY.into(), name.into()],
+            ).map_err(|error| error.to_string())?;
+        }
+        if changed.is_empty() && self.removed.is_empty() {
             if let Some(previous) = self.directories.previous {
                 return Ok(previous);
             }
