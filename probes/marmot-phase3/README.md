@@ -68,3 +68,12 @@ The `workerd-buffered` mode installs the isolated authoritative MDK message ledg
 `typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer` uses the real v0.5.4 protocol seal and authenticated reopen with a separate publication journal. It restores exact legacy bytes and distinct tuple values in the same project SQLite fixture. Group ownership comes from the pinned key grammar, including the first self-delimiting legacy group ID. The decimal suffix is retained as opaque bytes. The fixture exercises nested rollback, state-only, full and checkpoint restore, and a real peer after reopening. Retained images still use their compatibility image payloads.
 
 The authoritative fixture still uses compatibility documents for non-message account and group state and retains the prototype OpenMLS inventory. Complete mandatory selectors can refuse outside the isolated resource envelope. The largest replacement supersession, multi-group message operations and lifecycle interleavings, safe transfer of deferred zero-chat inputs to convergence, retained images, and bounded startup defer and output recovery remain qualification gates. The 256 KiB routine budget and 512 KiB maximum sealed payload are experiment parameters. The exact largest admitted-row behavior needs measured qualification.
+
+`authoritative_replay_completes_previously_admitted_large_record` uses a real signed native-peer message whose sealed record exceeds 256 KiB. It verifies single-record progress, ordinary following input and completion. This is measured under the current numeric JSON payload codec and its isolated 512 KiB plaintext encoding cap.
+
+Run the pinned explicit-consent reference with the existing native test harness.
+
+```sh
+WATCHDOG_PHASE3_UPSTREAM_TEST=superseded_invite_retains_recovery_material_after_reporting \
+  sh probes/marmot-phase3/run.sh native-upstream
+```

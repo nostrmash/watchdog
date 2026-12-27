@@ -31,10 +31,14 @@ async fn canonical_mdk_buffered_replay_restarts_through_authenticated_pages() {
     let mut ordinals = Vec::new();
     let mut wrapper_ids = Vec::new();
     for index in 0..7 {
-        let message = native
-            .send_chat(&group, &format!("actual buffered {index}"))
-            .await
-            .unwrap();
+        let message = if index == 5 {
+            native.send_app(&group, 7, "+").await.unwrap()
+        } else {
+            native
+                .send_chat(&group, &format!("actual buffered {index}"))
+                .await
+                .unwrap()
+        };
         wrapper_ids.push(hex::encode(message.id.as_slice()));
         if index == 5 {
             relay_event = Some(serde_json::from_slice::<Value>(&message.payload).unwrap());
@@ -159,12 +163,14 @@ async fn canonical_mdk_buffered_replay_restarts_through_authenticated_pages() {
     publish_value(&worker_dir, &relay.url, &persist.0, &relay_event.unwrap());
     let found = post(json!({"op":"probe_dynamic_rediscover","text":relay.url}));
     assert_eq!(found["behindCursor"], true, "{found}");
-    assert_eq!(found["output"]["chats"], json!(["actual buffered 5"]));
-    assert_eq!(found["releasePending"], false);
-    let resumed = post(json!({"op":"probe_dynamic_rediscover","text":relay.url}));
-    assert_eq!(resumed["reopenedOutput"], true);
-    assert_eq!(resumed["output"], found["output"]);
-    acknowledge(&found);
+    assert_eq!(found["disposition"], "Processed", "{found}");
+    assert_eq!(found["output"], Value::Null, "{found}");
+    assert_eq!(found["releasePending"], false, "{found}");
+    stop_child(&mut server);
+    server = start_workerd(&worker_dir, &persist.0);
+    guard.0 = server.id();
+    let terminal = post(json!({"op":"probe_dynamic_point", "text":wrapper_ids[5]}));
+    assert_eq!(terminal["processedTransport"], true, "{terminal}");
 
     assert_eq!(
         post(json!({"op":"probe_dynamic_rediscover","text":relay.url}))["complete"],
@@ -504,6 +510,14 @@ async fn replacement_welcome_commits_a_bounded_refused_repair_wake() {
             "{rediscovered}"
         );
         assert_eq!(rediscovered["behindCursor"], true);
+        assert_eq!(
+            rediscovered["releasePending"],
+            number == 1,
+            "{rediscovered}"
+        );
+        let reopened = post(json!({"op":"probe_dynamic_rediscover","text":relay.url}));
+        assert_eq!(reopened["reopenedOutput"], true, "{reopened}");
+        assert_eq!(reopened["releasePending"], number == 1, "{reopened}");
         ack(&rediscovered);
     }
     assert_eq!(

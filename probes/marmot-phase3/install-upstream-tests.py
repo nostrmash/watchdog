@@ -14,6 +14,9 @@ for name in ('invite_leave', 'publish_lifecycle', 'support'):
     shutil.copytree(source / name, suite / name)
 for name in ('invite_leave.rs', 'two_phase_hydration.rs', 'deferred_peel_lifecycle.rs', 'update_group_data.rs', 'publish_lifecycle.rs'):
     shutil.copyfile(source / name, suite / name)
+if os.environ.get("WATCHDOG_PHASE3_UPSTREAM_TEST") == "superseded_invite_retains_recovery_material_after_reporting":
+    shutil.copytree(source / "distributed_convergence", suite / "distributed_convergence")
+    shutil.copyfile(source / "distributed_convergence.rs", suite / "distributed_convergence.rs")
 
 with (suite / 'two_phase_hydration.rs').open('a') as combined:
     for filename in ('epoch-key-test.rs', 'output-page-test.rs'):

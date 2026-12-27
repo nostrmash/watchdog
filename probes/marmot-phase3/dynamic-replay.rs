@@ -692,9 +692,10 @@ pub(super) async fn run(
             })
             .await?;
         storage.require_probe_coverage().map_err(display)?;
+        let processed = storage.has_processed_transport_id(&id).map_err(display)?;
         scope.collect(db)?;
         return Ok(
-            json!({"revision":revision,"present":state.is_some(),"state":state,"trace":db.io}),
+            json!({"revision":revision,"present":state.is_some(),"state":state,"processedTransport":processed,"trace":db.io}),
         );
     }
     if action == "history" {
@@ -1237,7 +1238,8 @@ async fn rediscover(
         if output.rediscovered {
             return Ok(json!({
                 "revision":revision,"behindCursor":true,"output":output,
-                "releasePending":false,"reopenedOutput":true,"trace":db.io
+                "releasePending":control.released.is_some() || control.deferred_release.is_some(),
+                "reopenedOutput":true,"trace":db.io
             }));
         }
         return Err("finish the earlier committed replay output first".into());
@@ -1327,11 +1329,6 @@ async fn rediscover(
         return Ok(json!({"releasePending":true,"revision":revision,"disposition":disposition}));
     }
     let group = GroupId::new(hex::decode(&root.group).map_err(display)?);
-    if chats.len() != 1 {
-        return Err(
-            "rediscovered wrapper did not produce the expected canonical projection".into(),
-        );
-    }
     let next = revision
         .checked_add(1)
         .ok_or("rediscovery revision exhausted")?;
@@ -1355,6 +1352,6 @@ async fn rediscover(
         hook();
     }
     Ok(
-        json!({"revision":next,"behindCursor":true,"output":output,"releasePending":control.released.is_some()}),
+        json!({"revision":next,"behindCursor":true,"output":output,"disposition":disposition,"releasePending":control.released.is_some() || control.deferred_release.is_some()}),
     )
 }

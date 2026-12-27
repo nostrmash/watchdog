@@ -14,7 +14,7 @@ const WIDTH: u8 = 16;
 const DEPTH: u8 = 16;
 const SEAL_OVERHEAD: usize = 30;
 const NODE_BYTES: usize = 16 * 1024;
-const MAX_LINK_JSON_BYTES: usize = 800;
+const MAX_LINK_JSON_BYTES: usize = 832;
 const _: () = assert!(16 * (MAX_LINK_JSON_BYTES + 8) + 2 < NODE_BYTES);
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -164,6 +164,9 @@ pub(super) fn maximum_node_encoding() -> Fallible<usize> {
         },
     };
     let children: Children = (0..WIDTH).map(|digit| (digit, largest.clone())).collect();
+    if serde_json::to_vec(&largest).map_err(display)?.len() > MAX_LINK_JSON_BYTES {
+        return Err("largest selector child exceeds its encoded bound".into());
+    }
     let bytes = serde_json::to_vec(&children).map_err(display)?.len();
     if bytes > NODE_BYTES {
         return Err("largest mixed message selector node exceeds its envelope".into());
