@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.5.6 - 2026-12-27
+
+- Keep Marmot chat preparation moving when a pending optional notification payload cannot be decoded. Preserve the authenticated input and replay evidence.
+- Give due Marmot deliveries precedence over earlier deliveries that were rescheduled later, within the existing severity order.
+- Report a fixed admission check and reason in authorized diagnostics, with no change to retry handling.
+
 ## 0.5.5 - 2026-12-27
 
 - Fix Marmot relay synchronization so a recoverable ingress or relay failure preserves the unresolved query window. Historical catch-up keeps its high-water mark across restarts. A saturated one-second window remains visible in diagnostics, and other synchronization streams continue independently.

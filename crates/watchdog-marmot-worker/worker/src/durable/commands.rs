@@ -9,7 +9,7 @@ pub(super) async fn dispatch(
     project: &str,
     allow_loopback: bool,
     command: &Command,
-) -> std::result::Result<Value, String> {
+) -> std::result::Result<Value, GateFailure> {
     let operation_id = command
         .operation_id
         .clone()
@@ -18,6 +18,9 @@ pub(super) async fn dispatch(
         && matches!(operation_id.as_deref(), Some(KEY_PACKAGE_OPERATION | KEY_PACKAGE_RECOVERY))
     {
         return Err("operation id is reserved for KeyPackage maintenance".into());
+    }
+    if matches!(command.op.as_str(), "send" | "deliver" | "migrate_test") {
+        return op_send(session, project, command, operation_id, &mut LegacyMigrationEvidence).await;
     }
     let project_field = command
         .project_id
@@ -35,7 +38,6 @@ pub(super) async fn dispatch(
         "roster_commit" => op_roster_commit(session, operation_id),
         "roster_cancel" => op_roster_cancel(session, operation_id, None),
         "roster_test" => op_roster_test(session, command, operation_id).await,
-        "send" | "deliver" | "migrate_test" => op_send(session, project, command, operation_id, &mut LegacyMigrationEvidence).await,
         "self_update" => op_self_update(session, command, operation_id).await,
         "ack" | "confirm" => op_acknowledge_synthetic(session, allow_loopback, command, operation_id).await,
         "publication" => op_stored_publication(session, operation_id),
@@ -43,7 +45,7 @@ pub(super) async fn dispatch(
         "readiness" => op_readiness(session, project, command),
         "stage_push" => op_stage_push(session, allow_loopback, command, operation_id).await,
         other => Err(format!("unknown operation {other}")),
-    }
+    }.map_err(GateFailure::from)
 }
 
 /// Binds the account to its project and recipient.
@@ -337,7 +339,7 @@ async fn op_roster_test(
 pub(super) async fn op_send(
     session: &Session, project: &str, command: &Command, operation_id: Option<String>,
     evidence: &mut impl MigrationEvidence,
-) -> std::result::Result<Value, String> {
+) -> std::result::Result<Value, GateFailure> {
     let operation = operation_id.ok_or("operationId is required")?;
     if matches!(operation.as_str(), marmot_worker_runtime::KEY_PACKAGE_OPERATION | marmot_worker_runtime::KEY_PACKAGE_RECOVERY) {
         return Err("operation id is reserved for KeyPackage maintenance".into());
@@ -378,13 +380,17 @@ pub(super) async fn op_send(
     if text.len() > 16 * 1024 {
         return Err("alert text is too large".into());
     }
-    let message = match session.send_chat(&operation, &group_id, &text).await {
-        Ok(message) => message,
+    let prepared = match session.prepare_chat(&operation, &group_id, &text).await {
+        Ok(prepared) => prepared,
         Err(marmot_worker_runtime::SessionError::Retired(_)) => {
-            return retired_outcome(session, &operation);
+            return retired_outcome(session, &operation).map_err(GateFailure::from);
         }
-        Err(error) => return Err(error.to_string()),
+        Err(error) => {
+            let (check, reason) = error.admission_observation();
+            return Err(GateFailure::observed(error.to_string(), check, reason));
+        }
     };
+    let message = prepared.message;
     let stored = session
         .storage()
         .publication(&operation)
@@ -401,7 +407,8 @@ pub(super) async fn op_send(
         with_counters(
             json!({
                 "message": message,
-                "groupIdHex": hex::encode(group_id.as_slice())
+                "groupIdHex": hex::encode(group_id.as_slice()),
+                "skippedNotificationOutputs": prepared.skipped_notification_outputs
             }),
             stored.message_attempts,
             stored.push_attempts,

@@ -68,6 +68,17 @@ pub struct RelayIngress {
     pub needs_relay_retry: bool,
 }
 
+pub struct PreparedChat {
+    pub message: TransportMessage,
+    pub skipped_notification_outputs: usize,
+}
+
+#[derive(Default)]
+struct GroupProjection {
+    chats: Vec<String>,
+    skipped_notification_outputs: usize,
+}
+
 /// A query result may narrow the old range, prove completion, or hold it.
 pub enum SyncPage<'a> {
     Backfill { until: u64, newest: u64, boundary_ids: &'a [String] },
@@ -85,8 +96,15 @@ pub struct VerifiedRelayEvent {
 pub enum SessionError {
     #[error("storage: {0}")]
     Storage(String),
+    #[error("storage: {0}")]
+    Provider(cgka_traits::StorageError),
     #[error("engine: {0}")]
     Engine(String),
+    #[error("engine: {error}")]
+    Protocol {
+        step: &'static str,
+        error: Box<cgka_traits::EngineError>,
+    },
     #[error("alert {alert_id} is already bound to a different payload")]
     AlertConflict { alert_id: String },
     #[error("publication {0} is missing")]
@@ -119,6 +137,42 @@ pub enum SessionError {
     RemovedAccount,
     #[error("{0}")]
     Roster(&'static str),
+}
+
+impl SessionError {
+    fn protocol(step: &'static str, error: cgka_traits::EngineError) -> Self {
+        Self::Protocol { step, error: Box::new(error) }
+    }
+
+    /// Stable observations for the authenticated admission boundary. Display
+    /// text belongs to the local error and may contain protocol data.
+    pub fn admission_observation(&self) -> (&'static str, &'static str) {
+        use cgka_traits::EngineError;
+        match self {
+            Self::Protocol { step, error } => (*step, match error.as_ref() {
+                EngineError::Storage(error) => storage_error_kind(error),
+                other => other.privacy_safe_kind(),
+            }),
+            Self::Provider(error) => ("chat_storage", storage_error_kind(error)),
+            Self::Storage(_) => ("chat_storage", "storage"),
+            Self::Engine(_) => ("prepare_chat", "engine"),
+            Self::AlertConflict { .. } | Self::OperationConflict { .. } => ("operation_binding", "operation_conflict"),
+            Self::MissingPublication(_) => ("operation_binding", "publication_missing"),
+            Self::Retired(_) => ("operation_binding", "operation_retired"),
+            Self::Random => ("prepare_chat", "randomness"),
+            Self::IdentityMismatch => ("conversation", "identity_mismatch"),
+            Self::PushBeforeAcceptance => ("prepare_chat", "push_before_acceptance"),
+            Self::RecipientAbsent => ("conversation", "recipient_absent"),
+            Self::UnauthorizedMember => ("conversation", "unauthorized_member"),
+            Self::EpochUnsettled => ("send_application", "app_message_epoch_unsettled"),
+            Self::EpochChanged => ("send_application", "app_message_epoch_mismatch"),
+            Self::EpochRepairRequired => ("send_application", "epoch_repair_required"),
+            Self::MembershipHeld => ("roster_admission", "membership_held"),
+            Self::TransitionPending => ("roster_admission", "transition_pending"),
+            Self::RemovedAccount => ("roster_admission", "removed_account"),
+            Self::Roster(_) => ("roster_admission", "roster_refused"),
+        }
+    }
 }
 
 pub struct Session {
@@ -615,14 +669,14 @@ impl Session {
         let events = engine.drain_events();
         drop(engine);
         self.record_group_events(prior)?;
-        let chats = self.record_group_events(events)?;
+        let chats = self.record_group_events(events)?.chats;
         self.note_epochs()?;
         let _ = self.storage.bump_revision().map_err(map_storage)?;
         Ok(RelayIngress { position: None, outcome: Some(outcome), chats, needs_relay_retry })
     }
 
-    fn record_group_events(&self, events: Vec<GroupEvent>) -> Result<Vec<String>, SessionError> {
-        let mut chats = Vec::new();
+    fn record_group_events(&self, events: Vec<GroupEvent>) -> Result<GroupProjection, SessionError> {
+        let mut projection = GroupProjection::default();
         for event in &events {
             match event {
                 GroupEvent::GroupMemberLeavesRemoved {
@@ -660,13 +714,19 @@ impl Session {
                     }
                     if let Ok(app) = MarmotAppEvent::decode(payload) {
                         if app.kind == MARMOT_APP_EVENT_KIND_CHAT {
-                            chats.push(app.content.clone());
+                            projection.chats.push(app.content.clone());
                         }
                         if matches!(app.kind, 447 | 448 | 449) {
+                            let group_hex = hex::encode(group_id.as_slice());
+                            let Ok(records) = push::records_from_gossip(app.kind, &group_hex, &app.content) else {
+                                // MDK has already authenticated and retained the input. An
+                                // unsupported notification payload cannot update the token directory.
+                                projection.skipped_notification_outputs += 1;
+                                continue;
+                            };
                             self.observe_gossip(
                                 group_id,
-                                app.kind,
-                                &app.content,
+                                records,
                                 *sender_leaf_index,
                                 &sender_hex,
                                 *epoch,
@@ -680,7 +740,7 @@ impl Session {
         self.storage
             .acknowledge_projected_application_events(&events)
             .map_err(map_storage)?;
-        Ok(chats)
+        Ok(projection)
     }
 
     /// Encrypt one chat alert. The same alert id and text returns the original
@@ -691,6 +751,17 @@ impl Session {
         group_id: &GroupId,
         text: &str,
     ) -> Result<TransportMessage, SessionError> {
+        Ok(self.prepare_chat(alert_id, group_id, text).await?.message)
+    }
+
+    /// Prepare a signed chat together with the observations made while
+    /// projecting pending output. The host reports these after commit.
+    pub async fn prepare_chat(
+        &self,
+        alert_id: &str,
+        group_id: &GroupId,
+        text: &str,
+    ) -> Result<PreparedChat, SessionError> {
         let payload_sha256 = hash_text(text);
         if let Some(retired) = self.storage.tombstone(alert_id).map_err(map_storage)? {
             if retired.payload_sha256 != payload_sha256
@@ -714,7 +785,7 @@ impl Session {
                     operation_id: alert_id.to_owned(),
                 });
             }
-            return Ok(existing.message);
+            return Ok(PreparedChat { message: existing.message, skipped_notification_outputs: 0 });
         }
         let admission = self.prepare_admission(alert_id, group_id, text)?;
         self.encrypt_chat(alert_id, group_id, text, payload_sha256, admission)
@@ -728,7 +799,7 @@ impl Session {
         text: &str,
         payload_sha256: [u8; 32],
         admission: Admission,
-    ) -> Result<TransportMessage, SessionError> {
+    ) -> Result<PreparedChat, SessionError> {
         let binding = self.binding()?;
         if binding.recipient_hex.len() != 64 {
             return Err(SessionError::RecipientAbsent);
@@ -745,14 +816,16 @@ impl Session {
         let payload = app.encode().map_err(|error| SessionError::Engine(error.to_string()))?;
         let recipients = admission.roster.clone();
         let intent = |engine: &Engine<MemoryMdkStorage>| {
-            let members = engine.members(group_id).map_err(map_engine)?;
+            let members = engine.members(group_id)
+                .map_err(|error| SessionError::protocol("group_members", error))?;
             if recipients.iter().any(|id| !members.iter().any(|member| member_hex(member) == *id)) {
                 return Err(SessionError::RecipientAbsent);
             }
             if members.iter().any(|member| !allowed.iter().any(|id| id == &member.id)) {
                 return Err(SessionError::UnauthorizedMember);
             }
-            let pin = engine.epoch_pin(group_id).map_err(map_engine)?;
+            let pin = engine.epoch_pin(group_id)
+                .map_err(|error| SessionError::protocol("epoch_pin", error))?;
             Ok(SendIntent::AppMessage {
                 group_id: group_id.clone(),
                 payload: payload.clone(),
@@ -780,7 +853,7 @@ impl Session {
                 EngineError::InvalidTransition(ref transition) if transition.from == "RestoredEpoch" => {
                     SessionError::EpochRepairRequired
                 }
-                other => map_engine(other),
+                other => SessionError::protocol("send_application", other),
             }
         })?;
         let SendResult::ApplicationMessage { msg, .. } = result else {
@@ -792,7 +865,7 @@ impl Session {
         drop(engine);
         // A send's convergence pass can deliver previously retained token
         // updates and member removals. Apply them before preparing a trigger.
-        self.record_group_events(events)?;
+        let projection = self.record_group_events(events)?;
         let mut publication = blank_publication(
             alert_id,
             "chat",
@@ -815,7 +888,7 @@ impl Session {
             .map_err(map_storage)?;
         self.note_epochs()?;
         let _ = self.storage.bump_revision().map_err(map_storage)?;
-        Ok(msg)
+        Ok(PreparedChat { message: msg, skipped_notification_outputs: projection.skipped_notification_outputs })
     }
 
     pub async fn self_update(
@@ -1371,15 +1444,11 @@ impl Session {
     fn observe_gossip(
         &self,
         group_id: &GroupId,
-        kind: u64,
-        content: &str,
+        records: Vec<push::TokenRecord>,
         sender_leaf: Option<u32>,
         sender_hex: &str,
         epoch: EpochId,
     ) -> Result<(), SessionError> {
-        let group_hex = hex::encode(group_id.as_slice());
-        let records = push::records_from_gossip(kind, &group_hex, content)
-            .map_err(|error| SessionError::Engine(error))?;
         let leaves = self.active_leaves(group_id)?;
         let newest_epoch = self.storage.get_group(group_id).map_err(map_storage)?.epoch;
         let previous = self.storage.wakes().map_err(map_storage)?;
@@ -1733,8 +1802,9 @@ impl Session {
             .monotonic_clock(Arc::new(clock::PortableMonotonic::new()))
             .convergence_clock(Arc::new(clock::PortableConvergence::new()))
             .build()
-            .map_err(map_engine)?;
-        engine.hydrate_all_stored_groups().map_err(map_engine)?;
+            .map_err(|error| SessionError::protocol("open_engine", error))?;
+        engine.hydrate_all_stored_groups()
+            .map_err(|error| SessionError::protocol("hydrate_groups", error))?;
         Ok(engine)
     }
 
@@ -2691,7 +2761,24 @@ fn blank_publication(
 }
 
 fn map_storage(error: cgka_traits::StorageError) -> SessionError {
-    SessionError::Storage(error.to_string())
+    SessionError::Provider(error)
+}
+
+fn storage_error_kind(error: &cgka_traits::StorageError) -> &'static str {
+    use cgka_traits::StorageError;
+    match error {
+        StorageError::NotFound | StorageError::SnapshotMissing(_) => "storage_not_found",
+        StorageError::AlreadyExists => "storage_already_exists",
+        StorageError::TimelineCursorExpired => "storage_cursor_expired",
+        StorageError::InvalidAttachmentBody(_) => "storage_invalid_attachment",
+        StorageError::Busy(_) => "storage_busy",
+        StorageError::Corruption(_) => "storage_corruption",
+        StorageError::Capacity(_) => "storage_capacity",
+        StorageError::Closed(_) => "storage_closed",
+        StorageError::UnsupportedSchemaVersion { .. } => "storage_unsupported_schema",
+        StorageError::Backend(_) => "storage_backend",
+        StorageError::Serialization(_) => "storage_serialization",
+    }
 }
 
 fn map_engine(error: impl ToString) -> SessionError {
@@ -2710,6 +2797,81 @@ fn _epoch(epoch: EpochId) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cgka_traits::storage::MessageStorage;
+
+    #[tokio::test]
+    async fn malformed_optional_notification_output_does_not_block_chat_after_reopen() {
+        let sender = Session::generate().unwrap();
+        let peer = Session::generate().unwrap();
+        let relays = vec!["wss://relay.example".to_owned()];
+        sender.configure("admission-fixture", &peer.public_key_hex(), &relays, false).unwrap();
+        let mut package = peer.fresh_key_package().await.unwrap();
+        package.source = Some(cgka_traits::KeyPackageSource {
+            event_id: cgka_traits::MessageId::new(vec![39; 32]),
+        });
+        let (group, mut welcomes) = sender.create_group("welcome", "admission fixture", vec![package], relays).await.unwrap();
+        peer.join_welcome(welcomes.pop().unwrap()).await.unwrap();
+        sender.note_publication("welcome", true).await.unwrap();
+        let (update, _) = sender.self_update("update", &group).await.unwrap();
+        let payload = MarmotAppEvent::new(peer.public_key_hex(), unix_now(), 447, vec![], "invalid optional content")
+            .encode().unwrap();
+        let mut engine = peer.engine().unwrap();
+        let SendResult::ApplicationMessage { msg, .. } = engine.send(SendIntent::AppMessage {
+            group_id: group.clone(), payload, expected_epoch: None, only_to_members: None,
+        }).await.unwrap() else { panic!("expected a peer application message") };
+        let id = msg.id.clone();
+        let buffered = sender.ingest_observed(msg.clone()).await.unwrap();
+        assert!(matches!(buffered.outcome, Some(IngestOutcome::Buffered { .. })));
+        sender.note_publication("update", true).await.unwrap();
+        let committed_input = sender.storage().get_message(&id).unwrap();
+        let wakes = sender.storage().wakes().unwrap();
+        let output_id = sender.storage().list_pending_application_events().unwrap().into_iter()
+            .find_map(|event| match event {
+                GroupEvent::MessageReceived { message_id, payload, .. }
+                    if MarmotAppEvent::decode(&payload).is_ok_and(|app| app.kind == 447) => Some(message_id),
+                _ => None,
+            }).expect("the canonical replay leaves the notification output pending");
+
+        let key = [13; 32];
+        let committed = sender.seal(&key, "admission-fixture").unwrap();
+        let reopen = |snapshot| Session::open(&key, "admission-fixture", &sender.public_key_hex(), snapshot).unwrap();
+        let sender = reopen(&committed);
+        assert_eq!(sender.conversation_membership(&group).unwrap(), Some(1));
+        let prepared = sender.prepare_chat("first-chat", &group, "normal alert").await.unwrap();
+        assert_eq!(prepared.skipped_notification_outputs, 1);
+        assert_eq!(sender.storage().get_message(&id).unwrap(), committed_input);
+        assert_eq!(sender.storage().wakes().unwrap(), wakes);
+        assert!(!sender.storage().list_pending_application_events().unwrap().iter().any(|event| matches!(
+            event, GroupEvent::MessageReceived { message_id, .. } if message_id == &output_id
+        )));
+
+        let settled = sender.seal(&key, "admission-fixture").unwrap();
+        let sender = reopen(&settled);
+        let retry = sender.prepare_chat("first-chat", &group, "normal alert").await.unwrap();
+        assert_eq!(retry.message, prepared.message);
+        assert_eq!(retry.skipped_notification_outputs, 0);
+        let _ = sender.ingest_observed(msg).await.unwrap();
+        assert_eq!(sender.storage().get_message(&id).unwrap(), committed_input);
+        peer.ingest(update).await.unwrap();
+        let mut engine = peer.engine().unwrap();
+        if let Some(delay) = engine.prepare_convergence_cutoff_delay_ms(&group).unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(delay + 50)).await;
+        }
+        engine.advance_convergence(&group).await.unwrap();
+        drop(engine);
+        assert_eq!(peer.ingest(retry.message).await.unwrap(), ["normal alert"]);
+    }
+
+    #[test]
+    fn admission_observation_names_typed_errors_without_their_details() {
+        let error = SessionError::protocol("send_application", cgka_traits::EngineError::Storage(
+            cgka_traits::StorageError::Capacity("fixture storage detail".into()),
+        ));
+        assert_eq!(error.admission_observation(), ("send_application", "storage_capacity"));
+        assert_eq!(SessionError::TransitionPending.admission_observation(), ("roster_admission", "transition_pending"));
+        assert_eq!(SessionError::Provider(cgka_traits::StorageError::Busy("fixture database detail".into()))
+            .admission_observation(), ("chat_storage", "storage_busy"));
+    }
 
     #[test]
     fn a_stale_host_projection_does_not_acknowledge_a_newer_same_id_output() {
@@ -2747,14 +2909,14 @@ mod tests {
         let prior = session.storage().list_pending_application_events().unwrap();
         let resolved = output(Some(AppMessageAuthority { source_context: [6; 32], moderation_grant: true }));
         session.storage().put_pending_application_event(&resolved).unwrap();
-        assert!(session.record_group_events(prior).unwrap().is_empty());
+        assert!(session.record_group_events(prior).unwrap().chats.is_empty());
 
         let key = [7; 32];
         let bytes = session.seal(&key, "output-reopen").unwrap();
         let reopened = Session::open(&key, "output-reopen", &session.public_key_hex(), &bytes).unwrap();
         let pending = reopened.storage().list_pending_application_events().unwrap();
         assert_eq!(pending, [resolved]);
-        assert!(reopened.record_group_events(pending).unwrap().is_empty());
+        assert!(reopened.record_group_events(pending).unwrap().chats.is_empty());
         assert!(reopened.storage().list_pending_application_events().unwrap().is_empty());
     }
 
