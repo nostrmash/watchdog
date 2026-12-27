@@ -67,8 +67,8 @@ WHERE id = ?2 AND "
 pub const SETTLEMENT_PREDICATE: &str = settlement_predicate!();
 
 statements! {
-    /// Rows of one claim kind (`?3`) that are due and unclaimed, critical first and then oldest
-    /// first.
+    /// Due, unclaimed rows of one claim kind (`?3`), ordered by severity. Marmot deliveries
+    /// that have been due longest go first so a rescheduled retry yields to waiting work.
     CLAIM_CANDIDATES = "SELECT id FROM alert_outbox
 WHERE state IN ('queued', 'retrying') AND next_attempt_at <= ?1
   AND settled_at IS NULL
@@ -89,7 +89,9 @@ WHERE state IN ('queued', 'retrying') AND next_attempt_at <= ?1
        AND (transport_disposition = 'reconcile' OR (transport_disposition IS NULL AND COALESCE(push_state, 'unknown') IN ('unknown', 'pending', 'unobservable', 'not_attempted', 'token_unavailable', 'prepared', 'publication_attempted', '')))
        AND COALESCE(operation_started_at, created_at) >= ?4)
   )
-ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, created_at
+ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END,
+  CASE WHEN destination = 'marmot' AND ?3 != 'push' THEN next_attempt_at ELSE created_at END,
+  created_at
 LIMIT ?5";
 
     /// Claims one row for a sender. No row changes when another sender claimed it first.
