@@ -1130,7 +1130,33 @@ pub(super) async fn run(
             .iter()
             .map(|(_, row)| hex::encode(row.id.as_slice()))
             .collect::<Vec<_>>();
-        return Ok(json!({"ids":ids,"any":any,"more":page.more,"trace":db.io}));
+        let replay_trace = serde_json::to_value(&db.io).map_err(display)?;
+        let (session, _, _) = db.hydrate(root, false)?;
+        let scope = MessageScope::bind(db, root, revision, &control, &session)?;
+        let (typed_exists, typed_selection, typed_absent) = scope
+            .run(&session, async {
+                let storage = session.storage();
+                let present =
+                    storage.has_messages_in_states(&group, &BUFFERED_REPLAY_STATES, EpochId(0))?;
+                let rows =
+                    storage.list_messages_in_states(&group, &BUFFERED_REPLAY_STATES, EpochId(0))?;
+                let absent = !storage.has_messages_in_states(
+                    &group,
+                    &[MessageState::Created],
+                    EpochId(50),
+                )?;
+                Ok::<_, StorageError>((present, rows, absent))
+            })
+            .await?;
+        scope.collect(db)?;
+        let typed_ids = typed_selection
+            .iter()
+            .map(|row| hex::encode(row.id.as_slice()))
+            .collect::<Vec<_>>();
+        return Ok(
+            json!({"ids":ids,"any":any,"more":page.more,"trace":replay_trace,
+            "typedExists":typed_exists,"typedIds":typed_ids,"typedAbsent":typed_absent,"combinedTrace":db.io}),
+        );
     }
     if action == "replay_owner" {
         return Ok(

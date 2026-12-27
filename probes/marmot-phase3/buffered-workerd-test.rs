@@ -600,6 +600,9 @@ async fn phase3_replacement_fixture(repeat_replacement: bool) {
     }
     let tail = post(json!({"op":"probe_dynamic_supersession_replay_tail"}));
     assert_eq!(tail["any"], true, "{tail}");
+    assert_eq!(tail["typedExists"], true, "{tail}");
+    assert_eq!(tail["typedAbsent"], true, "{tail}");
+    assert_eq!(tail["typedIds"], tail["ids"], "{tail}");
     assert_eq!(
         tail["ids"],
         json!([received[64].1, received[65].1]),
@@ -618,7 +621,9 @@ async fn phase3_replacement_fixture(repeat_replacement: bool) {
         println!(
             "phase3_dense_supersession {}",
             json!({"oldRows":dense + 1,"activeTail":2,
-            "selectorRows":proof,"payloadRows":tail["trace"]["mdk-message"]["rowsRead"],"firstMaterialization":4})
+            "selectorRows":proof,"payloadRows":tail["trace"]["mdk-message"]["rowsRead"],"firstMaterialization":4,
+            "typedSelectors": {"combinedProofRows":tail["combinedTrace"]["mdk-selector"]["rowsRead"],
+                "combinedPayloadRows":tail["combinedTrace"]["mdk-message"]["rowsRead"],"absent":tail["typedAbsent"]}})
         );
         drop(guard);
         let _ = server.wait();

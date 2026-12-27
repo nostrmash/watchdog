@@ -205,6 +205,25 @@ impl Summary {
         })
     }
 
+    fn project_old_commit_states(&self, before_epoch: u64) -> Self {
+        let mut effective = self.clone();
+        if self
+            .convergence_epochs
+            .is_some_and(|(_, high)| high < before_epoch)
+        {
+            let terminal = MessageState::EpochInvalidated as usize;
+            for state in SUPERSEDED_STATES.map(|state| state as usize) {
+                if self.state_content[state] == 1 << (MessageContent::Commit as u8) {
+                    let epochs = effective.state_epochs[state].take();
+                    union(&mut effective.state_epochs[terminal], epochs);
+                    let content = std::mem::take(&mut effective.state_content[state]);
+                    effective.state_content[terminal] |= content;
+                }
+            }
+        }
+        effective
+    }
+
     fn all_replay_rows_are_old_commits(&self, before_epoch: u64) -> bool {
         self.convergence_epochs
             .is_some_and(|(_, high)| high < before_epoch)
@@ -1053,12 +1072,24 @@ impl<'a> Query<'a> {
                 .message_query
                 .is_some_and(|query| link.summary.invalidated_leaf().could_match(query))
         } else if let Some(query) = self.bounds.message_query {
-            link.summary.could_match(query)
-                || (maybe_superseded
-                    && link
-                        .summary
-                        .plus_effective_invalidations()
-                        .could_match(query))
+            if let Some(cutover) = self.cutover.filter(|cutover| {
+                cutover.includes(base.max(self.bounds.first), link.point.revision)
+                    && through <= cutover.through
+            }) {
+                let effective = link
+                    .summary
+                    .project_old_commit_states(cutover.intent.before_epoch);
+                effective.could_match(query)
+                    || (effective.may_be_superseded(cutover.intent.before_epoch)
+                        && effective.plus_effective_invalidations().could_match(query))
+            } else {
+                link.summary.could_match(query)
+                    || (maybe_superseded
+                        && link
+                            .summary
+                            .plus_effective_invalidations()
+                            .could_match(query))
+            }
         } else if let Some(floor) = self.bounds.refused_floor {
             link.refused_epoch.is_some_and(|epoch| epoch >= floor)
                 && (depth != DEPTH
