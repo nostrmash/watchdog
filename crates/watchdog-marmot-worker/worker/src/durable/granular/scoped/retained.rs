@@ -11,6 +11,7 @@ use marmot_worker_runtime::{
 const ROOT: &str = "retained_root_rehearsal";
 const DIRECTORY: &str = "retained_directory_rehearsal";
 const BODY: &str = "retained_body_rehearsal";
+const SOURCE: &str = "retained_mwg5_source_rehearsal";
 const DIRECTORY_BYTES: usize = 32 * 1024 + 30;
 // Rehearsal budgets. The final adapter must qualify previously admitted
 // larger images and a resumable import.
@@ -18,14 +19,15 @@ const IMAGE_BYTES: usize = 512 * 1024;
 const MAX_GROUPS: usize = 8;
 const MAX_IMAGE_EDITS: usize = 16;
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ImageRoot {
     groups: BTreeMap<String, Pointer>,
+    legacy_protocol: Pointer,
 }
 
 pub(super) enum ProtocolWrite {
-    Import,
+    Import { source: Pointer, sealed: Vec<u8> },
     Update(ImageDirectories),
 }
 
@@ -38,6 +40,7 @@ pub(super) struct ImageDirectories {
 pub(super) struct PreparedImageWrite {
     directories: ImageDirectories,
     edits: Vec<RetainedImageEdit>,
+    source: Option<Vec<u8>>,
 }
 
 pub(in crate::durable) async fn retained_rehearsal(
@@ -62,11 +65,15 @@ pub(in crate::durable) async fn retained_rehearsal(
             return Err("retained image rehearsal requires MWG5".into());
         }
         let session = scope.protocol()?;
+        let source = scope.head.protocol.clone();
+        let sealed = scope
+            .store
+            .bytes("protocol", ACCOUNT, &source, PROTOCOL_LIMIT)?;
         let trace = scope.commit_protocol_change(
             Some(&session),
             None,
             command.fault.as_deref(),
-            Some(ProtocolWrite::Import),
+            Some(ProtocolWrite::Import { source, sealed }),
         )?;
         return Ok(json!({"imported":true,"trace":trace}));
     }
@@ -166,8 +173,19 @@ pub(in crate::durable) async fn retained_rehearsal(
             "snapshots":session.storage().list_group_snapshots(&group).map_err(|error| error.to_string())?,
             "checkpoints":session.storage().list_group_state_checkpoints(&group).map_err(|error| error.to_string())?,
             "epoch":session.epoch(&group).map_err(|error| error.to_string())?,
+            "archivedSourceBytes":directories.root.legacy_protocol.sealed_bytes,
+            "databaseBytes":sql.database_bytes()?,
             "trace":scope.store.trace
         })),
+        "verify_source" => {
+            let pointer = &directories.root.legacy_protocol;
+            let sealed = scope
+                .store
+                .bytes(SOURCE, ACCOUNT, pointer, PROTOCOL_LIMIT)?;
+            Ok(
+                json!({"sourceBytes":sealed.len(),"sourceRevision":pointer.revision,"trace":scope.store.trace}),
+            )
+        }
         "restore" | "restore_full" | "restore_checkpoint" => {
             let name = image.ok_or("image name required")?;
             let storage = session.storage();
@@ -373,17 +391,14 @@ impl ProtocolWrite {
         self,
         session: &Session,
         cipher: &RecordCipher,
-        key: &[u8; 32],
         binding: SealBinding<'_>,
         revision: u64,
         change: Option<&PublicationChange>,
     ) -> Result<(Vec<u8>, PreparedImageWrite)> {
         let (base, writes) = match self {
-            Self::Import => {
-                let source = session
-                    .seal_protocol_state(key, binding.project_id)
-                    .map_err(|error| error.to_string())?;
-                let (base, records) = Session::split_retained_image_source(key, binding, &source)
+            Self::Import { source, sealed } => {
+                let (base, records) = session
+                    .retained_image_import(binding)
                     .map_err(|error| error.to_string())?;
                 let loaded = base
                     .groups()
@@ -398,7 +413,10 @@ impl ProtocolWrite {
                     })
                     .collect();
                 let directories = ImageDirectories {
-                    root: ImageRoot::default(),
+                    root: ImageRoot {
+                        groups: BTreeMap::new(),
+                        legacy_protocol: source,
+                    },
                     previous: None,
                     loaded,
                 };
@@ -406,7 +424,14 @@ impl ProtocolWrite {
                     .into_iter()
                     .map(|record| RetainedImageEdit::Put(Box::new(record)))
                     .collect();
-                (base, PreparedImageWrite { directories, edits })
+                (
+                    base,
+                    PreparedImageWrite {
+                        directories,
+                        edits,
+                        source: Some(sealed),
+                    },
+                )
             }
             Self::Update(directories) => {
                 let commit = session
@@ -430,6 +455,7 @@ impl ProtocolWrite {
                     PreparedImageWrite {
                         directories,
                         edits: commit.edits,
+                        source: None,
                     },
                 )
             }
@@ -446,6 +472,18 @@ impl ProtocolWrite {
 
 impl PreparedImageWrite {
     pub(super) fn persist(mut self, store: &mut Store<'_>, revision: u64) -> Result<Pointer> {
+        if let Some(source) = self.source {
+            let expected = &self.directories.root.legacy_protocol;
+            if !expected.matches(expected.revision, &source) {
+                return Err(corrupt());
+            }
+            // Keep the original encrypted source under a separate authenticated
+            // pointer. No live operation opens it once the image root is selected.
+            let saved = store.write_raw(SOURCE, ACCOUNT, expected.revision, source)?;
+            if &saved != expected {
+                return Err(corrupt());
+            }
+        }
         let mut changed = std::collections::HashSet::new();
         for group in self.directories.loaded.keys() {
             if !self

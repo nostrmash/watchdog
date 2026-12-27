@@ -967,7 +967,7 @@ impl<'a> ScopedAccount<'a> {
                 let (bytes, image_changes) = match retained {
                     Some(write) => {
                         let (base, images) = write.prepare(
-                            session, &self.store.cipher, &self.key,
+                            session, &self.store.cipher,
                             SealBinding { project_id: self.project, account_hex: &self.row.account_hex },
                             next, change.as_ref(),
                         )?;

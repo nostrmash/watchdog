@@ -6109,12 +6109,16 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     let mut rejected_import = json!({"op":"phase3_retained_rehearsal","message":{"action":"import"}});
     rejected_import["fault"] = json!("before_head");
     assert_eq!(post_status(rejected_import).0, 400);
-    assert_eq!(post(json!({"op":"readiness"}))["storageFormat"], "granular_publications_v5_outcomes");
+    let source = post(json!({"op":"readiness"}));
+    assert_eq!(source["storageFormat"], "granular_publications_v5_outcomes");
+    let source_capacity = &source["storageCapacity"];
     let imported = post(json!({"op":"phase3_retained_rehearsal","message":{"action":"import"}}));
     assert_eq!(imported["imported"], true);
     assert_eq!(imported["trace"]["writesByFamily"]["retained_directory_rehearsal"], 2);
     let before = post(inspect());
     assert_eq!(before["trace"]["readsByFamily"]["retained_directory_rehearsal"], 2);
+    assert_eq!(before["archivedSourceBytes"], source_capacity["granularProtocolSealedBytes"]["used"]);
+    assert_eq!(imported["trace"]["writesByFamily"]["retained_mwg5_source_rehearsal"], 1);
     let before_names = before["snapshots"].clone();
     for command in [
         json!({"op":"status"}),
@@ -6152,6 +6156,12 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     assert_eq!(retry["retry"], true);
     assert_eq!(retry["message"], committed["message"]);
     assert_eq!(retry["trace"]["recordsWritten"], 0);
+    assert_eq!(retry["trace"]["readsByFamily"]["retained_mwg5_source_rehearsal"].as_u64().unwrap_or(0), 0);
+    let archive = post(json!({
+        "op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"verify_source"}
+    }));
+    assert_eq!(archive["sourceBytes"], before["archivedSourceBytes"]);
+    assert_eq!(archive["trace"]["readsByFamily"]["retained_mwg5_source_rehearsal"], 1);
     assert_eq!(peer.ingest(serde_json::from_value(retry["message"].clone()).unwrap()).await.unwrap(),
         ["atomic retained chat"]);
 
@@ -6268,6 +6278,8 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
         assert_eq!(after_rollback["snapshots"], before_rollback["snapshots"]);
         assert_eq!(post(chat())["message"], committed["message"]);
     }
+    println!("retained-sqlite source={} imported={} archived={}",
+        source_capacity["sqliteDatabaseBytes"], before["databaseBytes"], before["archivedSourceBytes"]);
     println!("retained-authority import={} combined={} reopen={} restore={}",
         imported["trace"]["payloadWritten"], committed["trace"]["payloadWritten"],
         retry["trace"]["payloadRead"], restored["trace"]["payloadRead"]);

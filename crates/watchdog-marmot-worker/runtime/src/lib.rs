@@ -165,6 +165,17 @@ impl Session {
             .map_err(persist)
     }
 
+    /// Capture the already verified live state for the inactive image importer.
+    /// The caller commits the original sealed source separately from this view.
+    pub fn retained_image_import(
+        &self,
+        binding: SealBinding<'_>,
+    ) -> Result<(RetainedImageBase, Vec<RetainedImageRecord>), SessionError> {
+        let mut document = self.storage.to_document().map_err(persist)?;
+        drop(document.take_publications());
+        document.split_retained_images(binding).map_err(persist)
+    }
+
     /// Open an inactive granular retained-image view with the real MDK engine.
     /// The caller authenticates its directories against the current authority.
     pub fn open_retained_image_view(
