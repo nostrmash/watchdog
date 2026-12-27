@@ -6101,6 +6101,11 @@ async fn sync_cursor_ignores_invalid_relay_timestamp_after_restart() {
         .custom_created_at(Timestamp::from_secs(first["created_at"].as_u64().unwrap() + 7200))
         .finalize(peer.keys()).unwrap();
     publish(&serde_json::to_value(&out_of_scope).unwrap());
+    let failure = post(json!({"op":"sync","relays":[relay.url],"fault":"sync_after_ingress"}));
+    assert_eq!(failure["ok"], false, "{failure}");
+    assert_eq!(failure["chats"], json!([]));
+    assert!(failure["pages"].as_array().unwrap().iter().any(|page|
+        page["stream"] == "group-445" && page["failed"] == true));
     let sync = || post(json!({"op":"sync","relays":[relay.url]}));
     let page = sync();
     assert_eq!(page["ok"], true, "{page}");

@@ -142,6 +142,7 @@ impl MarmotSender {
 
     /// Reads each sync stream and ingests its page in a gated step.
     async fn sync_pulled(&self, storage_key: [u8; 32], project: &str, pull: Pull) -> Result<Response> {
+        let fail_after_ingress = self.allow_loopback && pull.fault.as_deref() == Some(TEST_SYNC_AFTER_INGRESS);
         let mut pages = Vec::new();
         let mut chats = Vec::new();
         for (index, filter) in pull.filters.iter().enumerate() {
@@ -168,6 +169,7 @@ impl MarmotSender {
                         found,
                         &stream_for_sync,
                         &verified_filter,
+                        fail_after_ingress,
                     )
                     .await)
                 })

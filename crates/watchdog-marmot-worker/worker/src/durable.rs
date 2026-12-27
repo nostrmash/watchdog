@@ -1331,6 +1331,8 @@ fn migration_target_ready_with_onboarding(session: &Session, saved: &Conversatio
     Ok(onboarding["conversationReady"] == true && members.is_some() && !tokens.is_empty())
 }
 
+const TEST_SYNC_AFTER_INGRESS: &str = "sync_after_ingress";
+
 fn sync_plan(
     sql: &AccountSql,
     storage_key: [u8; 32],
@@ -1404,7 +1406,9 @@ fn sync_plan(
             streams,
             purpose: "sync".into(),
             operation_id: String::new(),
-            fault: None,
+            fault: command.fault.as_ref()
+                .filter(|fault| allow_loopback && fault.as_str() == TEST_SYNC_AFTER_INGRESS)
+                .cloned(),
             conversation: ConversationConfig::default(),
             migration_source: None,
         }),
@@ -1420,6 +1424,7 @@ async fn ingest_pulled(
     events: Vec<Value>,
     stream: &str,
     filter: &marmot_worker_runtime::RelayFilter,
+    fail_after_ingress: bool,
 ) -> std::result::Result<Value, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
     let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
@@ -1433,7 +1438,15 @@ async fn ingest_pulled(
     let mut positions = Vec::new();
     let mut retry = false;
     for event in events {
-        let ingress = match session.ingest_relay_event(event, filter).await {
+        let staged = session.ingest_relay_event(event, filter).await
+            .map_err(|error| error.to_string())
+            .and_then(|ingress| {
+                if fail_after_ingress && !ingress.chats.is_empty() {
+                    return Err("injected late ingress failure".to_owned());
+                }
+                Ok(ingress)
+            });
+        let ingress = match staged {
             Ok(ingress) => ingress,
             Err(error) => {
                 // Ingress can fail after tentative changes. Discard its
@@ -1441,7 +1454,7 @@ async fn ingest_pulled(
                 drop(session);
                 drop(scoped);
                 clear_sync_ready(sql, storage_key, project, stream)?;
-                return Err(error.to_string());
+                return Err(error);
             }
         };
         retry |= ingress.needs_relay_retry;
