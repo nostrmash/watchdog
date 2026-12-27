@@ -122,6 +122,7 @@ pub(in crate::durable) async fn retained_rehearsal(
             },
             false,
             command.fault.as_deref(),
+            Some(&group),
         )
         .await?;
         let Some((AttemptMutationResult::Receipt(phase), trace)) = result else {

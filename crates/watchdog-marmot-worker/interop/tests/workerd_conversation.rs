@@ -6199,6 +6199,12 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     });
     let ack = || acknowledgement("retained-mls-update", &update["messageEventId"], "retained-update-attempt");
     let before_update = post(inspect());
+    let mut wrong_group = ack();
+    wrong_group["groupIdHex"] = json!(other_group);
+    let (status, error) = post_status(wrong_group);
+    assert_eq!(status, 400);
+    assert!(error.contains("acknowledgement group does not match"), "{error}");
+    assert_eq!(post(inspect())["revision"], before_update["revision"]);
     for fault in ["before_head", "sqlite_full", "lose_history_cas"] {
         let mut interrupted = ack();
         interrupted["fault"] = json!(fault);

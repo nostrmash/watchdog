@@ -1392,7 +1392,7 @@ pub(in crate::durable) async fn mutate_attempt(
     let Some(account) = ScopedAccount::open(sql, key, project, row)? else {
         return Ok(None);
     };
-    mutate_open_attempt(account, operation, attempt, action, push, fault).await
+    mutate_open_attempt(account, operation, attempt, action, push, fault, None).await
 }
 
 async fn mutate_open_attempt(
@@ -1402,6 +1402,7 @@ async fn mutate_open_attempt(
     action: AttemptMutation<'_>,
     push: bool,
     fault: Option<&str>,
+    expected_group: Option<&GroupId>,
 ) -> Result<Option<(AttemptMutationResult, Trace)>> {
     let row = account.row;
     let project = account.project;
@@ -1502,6 +1503,9 @@ async fn mutate_open_attempt(
         }
     };
     let mut current = join(&material, &receipt)?;
+    if expected_group.is_some_and(|group| &current.group_id != group) {
+        return Err("acknowledgement group does not match the prepared publication".into());
+    }
     if account.head.indexed_outcomes && !push && matches!(action, AttemptMutation::Start)
         && settlement::window_elapsed(&current, marmot_worker_runtime::clock::unix_ms())
         && !settlement::TransitionEvidence::new(row, project, &key)
