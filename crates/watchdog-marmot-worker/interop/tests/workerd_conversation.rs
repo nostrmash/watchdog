@@ -6059,7 +6059,7 @@ async fn sync_cursor_ignores_invalid_relay_timestamp_after_restart() {
     write_dev_vars(&worker_dir);
     let mut server = start_phase2a(&worker_dir, &persist.0, false);
     let mut guard = KillProcess(server.id());
-    let mut relay = start_relay(&worker_dir);
+    let mut relay = start_relay_with(&worker_dir, Some("sync-over-return"));
     let _relay_guard = KillProcess(relay.child.id());
     let peer = OfficialRecipient::generate().unwrap();
     let package = peer.fresh_key_package().await.unwrap();
@@ -6095,6 +6095,12 @@ async fn sync_cursor_ignores_invalid_relay_timestamp_after_restart() {
     malformed["id"] = json!("f1".repeat(32));
     malformed["created_at"] = json!(first["created_at"].as_u64().unwrap() + 3600);
     publish(&malformed);
+    use nostr::event::FinalizeEvent;
+    use nostr::prelude::{EventBuilder, Kind, Timestamp};
+    let out_of_scope = EventBuilder::new(Kind::Custom(999), "wrong synchronization stream")
+        .custom_created_at(Timestamp::from_secs(first["created_at"].as_u64().unwrap() + 7200))
+        .finalize(peer.keys()).unwrap();
+    publish(&serde_json::to_value(&out_of_scope).unwrap());
     let sync = || post(json!({"op":"sync","relays":[relay.url]}));
     let page = sync();
     assert_eq!(page["ok"], true, "{page}");

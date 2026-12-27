@@ -1419,6 +1419,7 @@ async fn ingest_pulled(
     project: &str,
     events: Vec<Value>,
     stream: &str,
+    filter: &marmot_worker_runtime::RelayFilter,
 ) -> std::result::Result<Value, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
     let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
@@ -1432,7 +1433,7 @@ async fn ingest_pulled(
     let mut positions = Vec::new();
     let mut retry = false;
     for event in events {
-        let ingress = match session.ingest_relay_event(event).await {
+        let ingress = match session.ingest_relay_event(event, filter).await {
             Ok(ingress) => ingress,
             Err(error) => {
                 // Ingress can fail after tentative changes. Discard its

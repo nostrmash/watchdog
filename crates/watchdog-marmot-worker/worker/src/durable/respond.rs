@@ -156,6 +156,8 @@ impl MarmotSender {
             let sql = self.sql.clone();
             let project_for_sync = project.to_owned();
             let stream_for_sync = stream.clone();
+            let verified_filter = serde_json::from_value(filter.clone())
+                .map_err(|_| Error::RustError("invalid synchronization filter".into()))?;
             let ingested = self
                 .state
                 .block_concurrency_while(async move {
@@ -165,6 +167,7 @@ impl MarmotSender {
                         &project_for_sync,
                         found,
                         &stream_for_sync,
+                        &verified_filter,
                     )
                     .await)
                 })

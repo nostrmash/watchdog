@@ -49,6 +49,8 @@ use nostr::key::{Keys, SecretKey};
 use sha2::{Digest, Sha256};
 use transport_nostr_peeler::NostrMlsPeeler;
 
+pub use nostr::filter::Filter as RelayFilter;
+
 /// A relay page may advance only when MDK owns every recoverable input.
 #[derive(Debug)]
 pub struct RelayIngress {
@@ -508,14 +510,16 @@ impl Session {
 
     /// Only deterministic envelope rejection is terminal here. An error after
     /// entering MDK leaves the caller's staging session unusable for commit.
-    pub async fn ingest_relay_event(&self, event: serde_json::Value) -> Result<RelayIngress, SessionError> {
+    pub async fn ingest_relay_event(
+        &self, event: serde_json::Value, filter: &RelayFilter,
+    ) -> Result<RelayIngress, SessionError> {
         let mut rejected = RelayIngress {
             position: None, outcome: None, chats: Vec::new(), needs_relay_retry: false,
         };
         let Ok(signed) = serde_json::from_value::<nostr::event::Event>(event.clone()) else {
             return Ok(rejected);
         };
-        if signed.verify().is_err() {
+        if !filter.match_event(&signed, nostr::filter::MatchEventOptions::new()) || signed.verify().is_err() {
             return Ok(rejected);
         }
         let position = (signed.created_at.as_secs(), signed.id.to_hex());
@@ -3196,6 +3200,8 @@ mod tests {
 
     #[tokio::test]
     async fn relay_ingress_reports_native_unowned_signed_input_and_accepts_it_after_join() {
+        let group_filter: RelayFilter = serde_json::from_value(serde_json::json!({"kinds":[445]})).unwrap();
+        let gossip_filter: RelayFilter = serde_json::from_value(serde_json::json!({"kinds":[447]})).unwrap();
         let recipient = Session::generate().unwrap();
         let sender = Session::generate().unwrap();
         let known_sender = Session::generate().unwrap();
@@ -3218,8 +3224,8 @@ mod tests {
         let fresh = known_sender.send_chat("newer", &groups[1], "already joined").await.unwrap();
         let old = serde_json::from_slice::<serde_json::Value>(&old.payload).unwrap();
         let fresh = serde_json::from_slice::<serde_json::Value>(&fresh.payload).unwrap();
-        let unowned = recipient.ingest_relay_event(old.clone()).await.unwrap();
-        let owned = recipient.ingest_relay_event(fresh.clone()).await.unwrap();
+        let unowned = recipient.ingest_relay_event(old.clone(), &group_filter).await.unwrap();
+        let owned = recipient.ingest_relay_event(fresh.clone(), &group_filter).await.unwrap();
         assert!(unowned.needs_relay_retry);
         assert_eq!(owned.outcome, Some(IngestOutcome::Processed));
         assert_eq!(owned.chats, ["already joined"]);
@@ -3234,13 +3240,15 @@ mod tests {
         let rejected_event = EventBuilder::new(Kind::Custom(447), "")
             .custom_created_at(Timestamp::from_secs(77))
             .finalize(&Keys::generate()).unwrap();
-        let rejection = recipient.ingest_relay_event(serde_json::to_value(&rejected_event).unwrap()).await.unwrap();
+        let rejection = recipient.ingest_relay_event(serde_json::to_value(&rejected_event).unwrap(), &gossip_filter).await.unwrap();
         assert_eq!(rejection.position, Some((77, rejected_event.id.to_hex())));
         assert_eq!(rejection.outcome, None);
         assert!(!rejection.needs_relay_retry);
+        let other_stream = recipient.ingest_relay_event(serde_json::to_value(&rejected_event).unwrap(), &group_filter).await.unwrap();
+        assert_eq!(other_stream.position, None);
         let mut invalid_event = fresh.clone();
         invalid_event["created_at"] = serde_json::json!(u64::MAX);
-        let invalid = recipient.ingest_relay_event(invalid_event).await.unwrap();
+        let invalid = recipient.ingest_relay_event(invalid_event, &group_filter).await.unwrap();
         assert_eq!(invalid.position, None);
         assert_eq!(invalid.outcome, None);
         recipient.note_sync_page("group-445", &positions, 20, false).unwrap();
@@ -3251,7 +3259,7 @@ mod tests {
         assert_eq!((cursor[0].since, cursor[0].until), (0, None));
         assert!(!cursor[0].caught_up);
         reopened.join_welcome(welcomes.pop().unwrap()).await.unwrap();
-        let retry = reopened.ingest_relay_event(old).await.unwrap();
+        let retry = reopened.ingest_relay_event(old, &group_filter).await.unwrap();
         assert_eq!(retry.outcome, Some(IngestOutcome::Processed));
         assert_eq!(retry.chats, ["delayed until Welcome"]);
         assert!(!retry.needs_relay_retry);

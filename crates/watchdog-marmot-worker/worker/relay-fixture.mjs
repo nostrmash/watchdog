@@ -121,6 +121,9 @@ sockets.on("connection", (socket) => {
       const filters = rest.slice(1).filter((item) => item && typeof item === "object");
       socket.subs.set(sub, filters);
       const found = [...events.values()].filter((event) => matching(filters, event));
+      if (fault === "sync-over-return") {
+        found.push(...[...events.values()].filter((event) => event.kind === 999));
+      }
       for (const event of limited(filters, found)) {
         socket.send(JSON.stringify(["EVENT", sub, event]));
       }
