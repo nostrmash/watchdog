@@ -65,8 +65,8 @@ pub(super) fn window_elapsed(publication: &PreparedPublication, now: u64) -> boo
     elapsed(publication.started_at_ms, now) && independent_chat(publication)
 }
 
-/// A pending conversation transition owns its test publication. Open the
-/// protocol snapshot only if a scan encounters one of these derived IDs.
+/// A pending conversation transition owns its test publication. Read the
+/// binding only if a scan encounters one of these derived IDs.
 pub(super) struct TransitionEvidence<'a> {
     row: &'a Row,
     project: &'a str,
@@ -84,8 +84,7 @@ impl<'a> TransitionEvidence<'a> {
             return Ok(false);
         }
         if self.operations.is_none() {
-            let session = store.open_protocol(self.row, head, self.key, self.project, Vec::new())?;
-            let binding = session.binding().map_err(|error| error.to_string())?;
+            let binding = self.binding(store, head)?;
             let roster = binding.roster_transitions.iter().filter(|(_, row)| row.pending())
                 .map(|(id, _)| marmot_worker_runtime::roster_test_id(id));
             let migrations = binding.migrations.iter().filter(|(_, row)| row.pending())
@@ -93,6 +92,15 @@ impl<'a> TransitionEvidence<'a> {
             self.operations = Some(roster.chain(migrations).collect());
         }
         Ok(self.operations.as_ref().is_some_and(|ids| ids.contains(operation)))
+    }
+
+    fn binding(&self, store: &mut Store<'_>, head: &Head) -> Result<marmot_worker_runtime::AccountBinding> {
+        #[cfg(mdk_selected_queries)]
+        if head.retained_images.is_some() {
+            return Ok(store.retained_sync_state(self.row, head)?.0);
+        }
+        let session = store.open_protocol(self.row, head, self.key, self.project, Vec::new())?;
+        session.binding().map_err(|error| error.to_string())
     }
 }
 

@@ -29,6 +29,19 @@ const IMAGE_BYTES: usize = 512 * 1024;
 const MAX_GROUPS: usize = 8;
 const MAX_IMAGE_EDITS: usize = 16;
 
+#[cfg(mdk_selected_queries)]
+impl Store<'_> {
+    pub(in crate::durable) fn retained_sync_state(
+        &mut self, row: &Row, head: &Head,
+    ) -> Result<(marmot_worker_runtime::AccountBinding, Vec<marmot_worker_runtime::SyncCursor>)> {
+        let revision = u64::try_from(row.revision).map_err(|_| corrupt())?;
+        let bytes = self.bytes(METADATA, ACCOUNT, &head.protocol, PROTOCOL_LIMIT)?;
+        let authority = RetainedImageAuthority::new(&self.cipher, head.generation, revision);
+        let base = RetainedImageBase::open(authority, &head.protocol, &bytes).map_err(|_| corrupt())?;
+        Ok((base.account_binding().clone(), base.sync_cursors().to_vec()))
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ImageRoot {

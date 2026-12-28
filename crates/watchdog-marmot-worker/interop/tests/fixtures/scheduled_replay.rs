@@ -262,7 +262,7 @@ new_sqlite_classes = ["MarmotSender"]
     }).collect::<Vec<_>>();
     assert!(!first.is_empty());
     assert!(expected.starts_with(&first));
-    let delivery = query(&format!("SELECT message_state, message_event_id FROM alert_outbox WHERE id = '{alert}'"));
+    let delivery = query(&format!("SELECT message_state, message_event_id, message_updated_at - created_at AS latency FROM alert_outbox WHERE id = '{alert}'"));
     assert_eq!(delivery[0]["message_state"], "relay_accepted", "{delivery}");
     let first_alert_ms = started.elapsed().as_millis();
     let events = query_relay(&worker_dir, &relay.url, &json!({"kinds":[445],"ids":[delivery[0]["message_event_id"]]}));
@@ -356,7 +356,8 @@ new_sqlite_classes = ["MarmotSender"]
     println!("phase3_scheduled_recovery {}", json!({
         "rows":rows,"signedBytes":signed_bytes,"cycles":cycles,"elapsedMs":started.elapsed().as_millis(),
         "realCadence":real_cadence,
-        "freshAlertObservedMs":first_alert_ms,"settledOutputs":settled+lost_settlement,"lostSettlementOutputs":lost_settlement,
+        "freshAlertObservedMs":first_alert_ms,"freshAlertRelayLatencyMs":delivery[0]["latency"],
+        "settledOutputs":settled+lost_settlement,"lostSettlementOutputs":lost_settlement,
         "settledChats":chats+first.len() as u64,
         "secondGroupRows":4,"secondGroupSignedBytes":second_signed_bytes,"cycleMetrics":metrics,
         "databaseBytes":inspect()["databaseBytes"]

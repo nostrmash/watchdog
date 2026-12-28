@@ -116,18 +116,14 @@ pub(in crate::durable) fn retained_sync_metadata(
 fn sync_metadata(
     scope: &mut ScopedAccount<'_>, command: &Command,
 ) -> Result<(marmot_worker_runtime::AccountBinding, Vec<marmot_worker_runtime::SyncCursor>)> {
-    let revision = u64::try_from(scope.row.revision).map_err(|_| corrupt())?;
-    let bytes = scope.store.bytes(METADATA, ACCOUNT, &scope.head.protocol, PROTOCOL_LIMIT)?;
-    let authority = RetainedImageAuthority::new(&scope.store.cipher, scope.head.generation, revision);
-    let base = RetainedImageBase::open(authority, &scope.head.protocol, &bytes).map_err(|_| corrupt())?;
-    let binding = base.account_binding();
+    let (binding, cursors) = scope.store.retained_sync_state(scope.row, &scope.head)?;
     if command.sender_pubkey.as_ref().is_some_and(|sender| sender != &scope.row.account_hex) {
         return Err("sender identity mismatch".into());
     }
     if command.recipient.as_ref().is_some_and(|recipient| recipient != &binding.recipient_hex) {
         return Err("recipient identity mismatch".into());
     }
-    Ok((binding.clone(), base.sync_cursors().to_vec()))
+    Ok((binding, cursors))
 }
 
 pub(in crate::durable) async fn ingest_sync(
