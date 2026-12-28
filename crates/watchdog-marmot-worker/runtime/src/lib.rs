@@ -730,7 +730,14 @@ impl Session {
         // Run the pinned builder's authority-retry upgrade only for the
         // selected page, before the existing exact-value acknowledgement.
         drop(self.build_engine(self.storage.scoped_startup(Some((group, projected.len()))))?);
-        self.record_group_events(projected)?;
+        // Old output still belongs to the consumer, but it no longer proves
+        // that its sender's leaf participates in the current group copy.
+        let active = match self.storage.get_group(group) {
+            Ok(record) if !record.removed && record.disbanded.is_none() && !record.unrecoverable => self.active_leaves(group)?,
+            Ok(_) | Err(cgka_traits::StorageError::NotFound) => Vec::new(),
+            Err(error) => return Err(map_storage(error)),
+        };
+        self.project_group_events(projected, Some((group, &active)))?;
         Ok(())
     }
 
@@ -749,20 +756,25 @@ impl Session {
     }
 
     fn record_group_events(&self, events: Vec<GroupEvent>) -> Result<GroupProjection, SessionError> {
+        self.project_group_events(events, None)
+    }
+
+    fn project_group_events(
+        &self, events: Vec<GroupEvent>, active: Option<(&GroupId, &[(String, u32)])>,
+    ) -> Result<GroupProjection, SessionError> {
         let mut projection = GroupProjection::default();
         for event in &events {
             match event {
                 GroupEvent::GroupMemberLeavesRemoved {
-                    group_id, epoch, leaves, ..
+                    group_id, leaves, ..
                 } => {
                     let group_hex = hex::encode(group_id.as_slice());
                     for leaf in leaves {
                         self.storage
-                            .retire_leaf_at(
+                            .retire_leaf(
                                 &group_hex,
                                 &hex::encode(leaf.member.as_slice()),
                                 leaf.leaf_index,
-                                epoch.0,
                             )
                             .map_err(map_storage)?;
                     }
@@ -776,7 +788,10 @@ impl Session {
                     ..
                 } => {
                     let sender_hex = hex::encode(sender.as_slice());
-                    if let Some(leaf) = sender_leaf_index {
+                    if let Some(leaf) = sender_leaf_index.as_ref().filter(|leaf| {
+                        active.is_none_or(|(group, leaves)| group == group_id
+                            && leaves.iter().any(|(member, index)| member == &sender_hex && index == *leaf))
+                    }) {
                         self.storage
                             .observe_leaf(
                                 &hex::encode(group_id.as_slice()),
@@ -3034,9 +3049,8 @@ mod tests {
         reopened.acknowledge_output_page(&group, old_page).unwrap();
         assert!(reopened.pending_output_page(&group).unwrap().0.is_empty());
         let observed = reopened.storage().observed_leaves().unwrap();
-        let retired = observed.iter().find(|row| row.member_id_hex == removed.public_key_hex()).unwrap();
-        assert!(retired.removed);
-        assert_eq!(retired.retired_at_epoch, Some(prior_epoch + 1));
+        let retired = observed.iter().find(|row| row.member_id_hex == removed.public_key_hex());
+        assert_eq!(retired.map(|row| row.removed), preobserved.then_some(true));
         assert!(reopened.storage().wakes().unwrap()[0].leaf_retired);
     }
 

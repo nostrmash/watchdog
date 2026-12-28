@@ -763,10 +763,9 @@ impl MemoryMdkStorage {
                     && leaf.member_id_hex == member_id_hex
                     && leaf.leaf_index == leaf_index
             }) {
-                if epoch >= existing.epoch && existing.retired_at_epoch.is_none_or(|retired| epoch > retired) {
+                if epoch >= existing.epoch {
                     existing.epoch = epoch;
                     existing.removed = false;
-                    existing.retired_at_epoch = None;
                 }
                 return Ok(());
             }
@@ -775,7 +774,6 @@ impl MemoryMdkStorage {
                 member_id_hex: member_id_hex.to_owned(),
                 leaf_index,
                 epoch,
-                retired_at_epoch: None,
                 removed: false,
             });
             Ok(())
@@ -788,39 +786,14 @@ impl MemoryMdkStorage {
         member_id_hex: &str,
         leaf_index: u32,
     ) -> StorageResult<()> {
-        self.retire_leaf_with_epoch(group_id_hex, member_id_hex, leaf_index, None)
-    }
-
-    pub fn retire_leaf_at(&self, group_id_hex: &str, member_id_hex: &str, leaf_index: u32, epoch: u64) -> StorageResult<()> {
-        self.retire_leaf_with_epoch(group_id_hex, member_id_hex, leaf_index, Some(epoch))
-    }
-
-    fn retire_leaf_with_epoch(
-        &self, group_id_hex: &str, member_id_hex: &str, leaf_index: u32, epoch: Option<u64>,
-    ) -> StorageResult<()> {
         self.mutate(|state| {
-            let existing = state.observed_leaves.iter_mut().find(|leaf| {
-                leaf.group_id_hex == group_id_hex
+            for leaf in state.observed_leaves.iter_mut() {
+                if leaf.group_id_hex == group_id_hex
                     && leaf.member_id_hex == member_id_hex
                     && leaf.leaf_index == leaf_index
-            });
-            if let Some(leaf) = existing {
-                leaf.removed = true;
-                leaf.retired_at_epoch = leaf.retired_at_epoch.max(epoch);
-            } else if let Some(epoch) = epoch {
-                // The first observation may itself still be queued. Its late
-                // acknowledgement must encounter the same retirement fence.
-                if state.observed_leaves.len() > 1_024 {
-                    return Err(StorageError::Backend("observed leaf table exceeded its bound".into()));
+                {
+                    leaf.removed = true;
                 }
-                state.observed_leaves.push(state::ObservedLeaf {
-                    group_id_hex: group_id_hex.to_owned(),
-                    member_id_hex: member_id_hex.to_owned(),
-                    leaf_index,
-                    epoch,
-                    retired_at_epoch: Some(epoch),
-                    removed: true,
-                });
             }
             for wake in &mut state.wakes {
                 if wake.group_id_hex == group_id_hex
