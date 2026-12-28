@@ -823,13 +823,14 @@ impl Session {
     /// The scheduled consumer applies the authoritative value and removes it
     /// in the same account transaction. The caller commits both effects.
     #[cfg(mdk_selected_queries)]
-    pub fn settle_pending_output(&self, group: &GroupId) -> Result<(usize, usize), SessionError> {
+    pub fn settle_pending_output(&self, group: &GroupId, observe: impl FnOnce(&[GroupEvent])) -> Result<(usize, usize), SessionError> {
         let (page, _) = self.pending_output_page(group)?;
         if page.is_empty() {
             return Ok((0, 0));
         }
         self.refresh_pending_output(group, page.len())?;
         let (page, _) = self.pending_output_page(group)?;
+        observe(&page);
         let count = page.len();
         let projected = self.project_pending_output(group, page)?;
         Ok((count, projected.chats.len()))

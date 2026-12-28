@@ -1,4 +1,11 @@
 use super::*;
+use cgka_traits::storage::MessageStorage;
+
+fn native_output_id(storage: &impl MessageStorage, input: &TransportMessage) -> String {
+    let row = storage.get_message(&input.id).unwrap();
+    let wire = cgka_traits::message::StoredMessagePayload::decode(&row.payload).unwrap();
+    hex::encode(sha2::Sha256::digest(&wire.as_openmls_wire().unwrap().payload))
+}
 
 #[tokio::test]
 #[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
@@ -47,15 +54,30 @@ export class MarmotSender {{
     this.storage = state.storage;
     this.dropRecoveryResponse = env.DROP_RECOVERY_RESPONSE === "1";
     this.dropSettlementResponse = env.DROP_RECOVERY_RESPONSE === "2";
+    this.refuseOutputGroup = env.REFUSE_OUTPUT_GROUP;
   }}
   async fetch(request) {{
     const body = await request.clone().json().catch(() => null);
+    if (body?.op === "recover_replay") {{
+      body.message = {{...body.message, qualificationOutputIds:true}};
+      if (this.refuseOutputGroup && (await this.storage.get("fixture:refused-outputs") || 0) < 2) {{
+        body.message.qualificationOutputFailure = this.refuseOutputGroup;
+      }}
+      request = new Request(request, {{body:JSON.stringify(body)}});
+    }}
     const response = await this.sender.fetch(request);
     if (body?.operationId === "scheduler-replay-update" && body?.message?.action === "ack" && response.ok) {{
       return new Response(null, {{status:503}});
     }}
     if (body?.op === "recover_replay" && response.ok) {{
       const result = await response.clone().json();
+      if (result.recovery?.qualificationOutputIds) {{
+        console.log(JSON.stringify({{fixtureOutput:result.recovery.qualificationOutputIds}}));
+      }}
+      if (result.recovery?.qualificationOutputRolledBack) {{
+        const failures = (await this.storage.get("fixture:refused-outputs") || 0) + 1;
+        await this.storage.put("fixture:refused-outputs", failures);
+      }}
       const fault = this.dropRecoveryResponse && result.recovery?.batches === 1 ? "replay"
         : this.dropSettlementResponse && result.recovery?.settled > 0 ? "output" : null;
       if (fault) {{
@@ -305,9 +327,11 @@ new_sqlite_classes = ["MarmotSender"]
     let content_bytes = std::env::var("MARMOT_INTEROP_REPLAY_CONTENT_BYTES").map_or(0, |value| value.parse::<usize>().unwrap());
     let expected = (0..rows).map(|row| format!("scheduled replay {row} {}", "x".repeat(content_bytes))).collect::<Vec<_>>();
     let mut signed_bytes = 0;
+    let mut expected_ids = Vec::new();
     for text in &expected {
         let incoming = orders.send_chat(&group_id, text).await.unwrap();
         signed_bytes += incoming.payload.len();
+        expected_ids.push(native_output_id(orders.storage(), &incoming));
         let buffered = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
             "message":{"action":"ingest","transport":incoming,"deferProjection":true,"verifyReplayInput":true}}));
         assert_eq!(buffered["retainedRaw"], true);
@@ -315,10 +339,12 @@ new_sqlite_classes = ["MarmotSender"]
     let second_update = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
         "operationId":"replay-second-update","message":{"action":"self_update"}}));
     let mut second_signed_bytes = 0;
+    let mut second_ids = Vec::new();
     for row in 0..4 {
         let incoming = second.send_chat(&format!("second-replay-input-{row}"), &second_group_id,
             &format!("independent conversation {row}")).await.unwrap();
         second_signed_bytes += incoming.payload.len();
+        second_ids.push(native_output_id(second.storage(), &incoming));
         assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"ingest","transport":incoming,"deferProjection":true,"verifyReplayInput":true}}))["retainedRaw"], true);
     }
@@ -424,7 +450,11 @@ new_sqlite_classes = ["MarmotSender"]
     // output from the scheduler request whose response never arrived.
     let first_log = fs::read_to_string(scratch.0.join("watchdog-wrangler.log")).unwrap();
     stop_child(&mut worker.0);
-    fs::write(&config, config_text.replace("DROP_RECOVERY_RESPONSE = \"1\"", "DROP_RECOVERY_RESPONSE = \"2\"")).unwrap();
+    let repeat_failures = std::env::var("MARMOT_INTEROP_REPEATED_OUTPUT_FAILURE").as_deref() == Ok("1");
+    let after_restart = if repeat_failures {
+        format!("DROP_RECOVERY_RESPONSE = \"0\"\nREFUSE_OUTPUT_GROUP = \"{group}\"")
+    } else { "DROP_RECOVERY_RESPONSE = \"2\"".to_owned() };
+    fs::write(&config, config_text.replace("DROP_RECOVERY_RESPONSE = \"1\"", &after_restart)).unwrap();
     worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
     assert_eq!(output()["events"], page["events"]);
     let initial_revision = inspect()["revision"].as_u64().unwrap();
@@ -435,7 +465,15 @@ new_sqlite_classes = ["MarmotSender"]
     make_due();
     tick();
     cycles += 1;
-    let lost_settlement = pending.len() as u64;
+    let lost_settlement = if repeat_failures { 0 } else { pending.len() as u64 };
+    if repeat_failures {
+        for _ in 0..2 {
+            assert_eq!(output()["events"], page["events"], "failed projected output changed committed state");
+            make_due();
+            tick();
+            cycles += 1;
+        }
+    }
     assert_ne!(output()["events"], page["events"], "committed output survived acknowledgement response loss");
     let stale_revision = inspect()["revision"].clone();
     assert_eq!(stale_ack(page["events"].clone()).0, 400);
@@ -482,14 +520,27 @@ new_sqlite_classes = ["MarmotSender"]
     }).collect::<Vec<_>>();
     let settled: u64 = metrics.iter().filter_map(|row| row["settledOutputs"].as_u64()).sum();
     let chats: u64 = metrics.iter().filter_map(|row| row["settledChats"].as_u64()).sum();
-    assert_eq!(chats + first.len() as u64, rows as u64 + 4, "{metrics:?}");
+    let exact_output_ids = |tag: &str| first_log.lines().chain(final_log.lines()).filter_map(|line| {
+        let (_, json) = line.split_once("{\"fixtureOutput\":")?;
+        let row: Value = serde_json::from_str(json.strip_suffix('}')?).ok()?;
+        (row["group"] == tag).then(|| row["ids"].as_array().unwrap().clone())
+    }).flatten().collect::<Vec<_>>();
+    assert_eq!(exact_output_ids(&group), json!(expected_ids).as_array().unwrap().clone());
+    assert_eq!(exact_output_ids(&second_group), json!(second_ids).as_array().unwrap().clone());
+    let lost_chats = if repeat_failures { 0 } else { first.len() as u64 };
+    assert_eq!(chats + lost_chats, rows as u64 + 4, "{metrics:?}");
     assert_eq!(settled + lost_settlement, rows as u64 + 4 + prior_events.len() as u64, "{metrics:?}");
+    if repeat_failures {
+        assert_eq!(metrics.iter().filter(|row| row["blockedGroups"] == 1).count(), 2, "{metrics:?}");
+        assert_eq!(metrics[1]["settledChats"], 4, "independent output did not settle during failure");
+    }
     println!("phase3_scheduled_recovery {}", json!({
         "rows":rows,"signedBytes":signed_bytes,"cycles":cycles,"elapsedMs":started.elapsed().as_millis(),
         "realCadence":real_cadence,
+        "exactOutputSequence":true,
         "freshAlertObservedMs":first_alert_ms,"freshAlertRelayLatencyMs":delivery[0]["latency"],
         "settledOutputs":settled+lost_settlement,"lostSettlementOutputs":lost_settlement,
-        "settledChats":chats+first.len() as u64,
+        "settledChats":chats+lost_chats,"repeatedOutputFailures":repeat_failures,
         "secondGroupRows":4,"secondGroupSignedBytes":second_signed_bytes,"cycleMetrics":metrics,
         "databaseBytes":inspect()["databaseBytes"]
     }));

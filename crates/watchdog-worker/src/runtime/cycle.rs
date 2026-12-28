@@ -273,7 +273,7 @@ pub(super) async fn drive_marmot_lifecycle(
                     }
                     Some("output_blocked" | "resource_refused" | "custody_blocked") => {
                         let Some(group) = recovery["skip"].as_str() else { break; };
-                        if skipped.len() >= 8 || !skipped.insert(group.to_owned()) {
+                        if skipped.len() >= 9 || !skipped.insert(group.to_owned()) {
                             break;
                         }
                     }

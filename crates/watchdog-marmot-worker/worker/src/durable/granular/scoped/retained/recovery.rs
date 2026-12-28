@@ -37,13 +37,24 @@ pub(in crate::durable) async fn recover(
     let images = if output { ImageSelection::Committed(live) } else { ImageSelection::ReplayAnchors(live) };
     let (session, mut directories) = open_with_images(&mut scope, &group, images, Vec::new())?;
     let reader = directories.reader()?;
+    let qualify_output = command.message.as_ref().is_some_and(|input| input["qualificationOutputIds"] == true);
+    let qualify_rollback = output && qualify_output && command.message.as_ref()
+        .and_then(|input| input["qualificationOutputFailure"].as_str()) == Some(tag.as_str());
     let hint = command.message.as_ref().and_then(|input| input.get("selector"));
     let token = hint.filter(|hint| hint["group"] == tag && hint["revision"].as_i64() == Some(row.revision))
         .and_then(|hint| hint["proof"].as_str());
     reader.resume_selectors(token)?;
     let action = reader.run(&session, async {
+        let mut output_ids = Vec::new();
         let (settled, chats) = if output {
-            session.settle_pending_output(&group).map_err(|error| error.to_string())?
+            session.settle_pending_output(&group, |events| {
+                if qualify_output {
+                    output_ids.extend(events.iter().filter_map(|event| match event {
+                        cgka_traits::GroupEvent::MessageReceived {message_id, ..} => Some(hex::encode(message_id.as_slice())),
+                        _ => None,
+                    }));
+                }
+            }).map_err(|error| error.to_string())?
         } else {
             advance_replay(&session, &group, &mut directories, row.revision).await?;
             (0, 0)
@@ -52,9 +63,9 @@ pub(in crate::durable) async fn recover(
             return Err("buffered recovery awaits selector proof".into());
         }
         let trace = scope.commit_protocol_change(
-            Some(&session), None, None, Some(ProtocolWrite::Update(directories)),
+            Some(&session), None, qualify_rollback.then_some("before_head"), Some(ProtocolWrite::Update(directories)),
         )?;
-        Ok::<_, String>((settled, chats, trace))
+        Ok::<_, String>((settled, chats, trace, output_ids))
     }).await;
     if let Some(proof) = reader.pending_selectors()? {
         return Ok(json!({
@@ -65,19 +76,23 @@ pub(in crate::durable) async fn recover(
         }));
     }
     match action {
-        Ok((settled, chats, trace)) => Ok(json!({
+        Ok((settled, chats, trace, output_ids)) => {
+            let mut result = json!({
             "state":"advanced", "batches":usize::from(!output), "settled":settled, "chats":chats,
             "reads":trace.record_reads,"writes":trace.records_written,
             "readBytes":trace.payload_read,"writtenBytes":trace.payload_written,
             "outputPages":usize::from(output),
             "outputReadBytes":trace.read_bytes_by_family.get(output::FAMILY).copied().unwrap_or(0),
             "outputWrittenBytes":trace.write_bytes_by_family.get(output::FAMILY).copied().unwrap_or(0)
-        })),
+            });
+            if qualify_output && output { result["qualificationOutputIds"] = json!({"group":tag,"ids":output_ids}); }
+            Ok(result)
+        }
         // Treat refusal as no ownership transfer. Skip this group for this
         // lease cycle so an independent group can still complete work.
-        Err(error) if recovery_refused(&error) => Ok(json!({
+        Err(error) if recovery_refused(&error) || (qualify_rollback && error == "crash_injected:before_head") => Ok(json!({
             "state":if output {"output_blocked"} else {"resource_refused"},
-            "skip":tag
+            "skip":tag, "qualificationOutputRolledBack":qualify_rollback && error == "crash_injected:before_head"
         })),
         Err(error) => Err(error),
     }
@@ -266,7 +281,7 @@ fn recovery_exclusions(command: &Command) -> Result<BTreeSet<String>> {
     let Some(values) = command.message.as_ref().and_then(|input| input["skip"].as_array()) else {
         return Ok(BTreeSet::new());
     };
-    if values.len() > MAX_GROUPS {
+    if values.len() > MAX_GROUPS + 1 {
         return Err("too many recovery exclusions".into());
     }
     values.iter().map(|value| {
