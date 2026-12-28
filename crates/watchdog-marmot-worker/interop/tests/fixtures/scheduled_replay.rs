@@ -55,8 +55,14 @@ async fn replacement_refuses_a_group_with_an_unsettled_publication() {
     scheduled_fixture(Scenario::PublicationFence).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn terminal_forget_commits_without_history_and_recovers_cleanup_after_restart() {
+    scheduled_fixture(Scenario::Terminal).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, PublicationFence, Outbound, Repeated }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, PublicationFence, Outbound, Repeated, Terminal }
 
 async fn scheduled_fixture(scenario: Scenario) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
@@ -682,6 +688,63 @@ new_sqlite_classes = ["MarmotSender"]
                 assert_eq!(output()["events"], json!([]));
             }
         }
+        stop_child(&mut worker.0);
+        return;
+    }
+    if scenario == Scenario::Terminal {
+        let inspect_request = |group: &str| json!({"op":"phase3_retained_rehearsal",
+            "groupIdHex":group,"message":{"action":"inspect"}});
+        let forget = json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"forget_local"}});
+        let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+        due();
+        tick();
+        let rows = std::env::var("MARMOT_INTEROP_TERMINAL_ROWS")
+            .map_or(65, |value| value.parse::<usize>().unwrap());
+        for index in 0..rows {
+            let text = format!("terminal history {index}");
+            let input = second.send_chat(&format!("terminal-{index}"), &second_group_id, &text).await.unwrap();
+            let reply = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                "message":{"action":"ingest","transport":input}}));
+            assert_eq!(reply["chats"], json!([text]));
+        }
+        let before = post(inspect_request(&second_group));
+        let mut interrupted = forget.clone();
+        interrupted["fault"] = json!("before_head");
+        assert_eq!(post_status(interrupted).0, 400);
+        assert_eq!(post(inspect_request(&second_group))["revision"], before["revision"]);
+        let forgotten = post(forget);
+        assert_eq!(forgotten["forgotten"], true);
+        assert_eq!(forgotten["trace"]["selectedMessageReads"], 0, "{forgotten}");
+        assert_eq!(post_status(inspect_request(&second_group)).0, 400);
+        assert_eq!(post(inspect_request(&group))["terminalCleanup"], true);
+
+        stop_child(&mut worker.0);
+        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+        assert_eq!(post(inspect_request(&group))["terminalCleanup"], true);
+        let incoming = orders.send_chat(&group_id, "continue while forgetting other conversation").await.unwrap();
+        let incoming_id = marmot_worker_runtime::Session::message_id_hex(&incoming);
+        publish_value(&worker_dir, &relay.url, &scratch.0,
+            &marmot_worker_runtime::Session::transport_json(&incoming).unwrap());
+        let started = Instant::now();
+        let mut cycles = 0;
+        for _ in 0..16 {
+            due();
+            tick();
+            cycles += 1;
+            if post(inspect_request(&group))["terminalCleanup"] == false {
+                break;
+            }
+        }
+        let mut inspect = inspect_request(&group);
+        inspect["message"]["transportId"] = json!(incoming_id);
+        let final_state = post(inspect);
+        assert_eq!(final_state["terminalCleanup"], false, "{final_state}");
+        assert_eq!(final_state["processedTransport"], true, "{final_state}");
+        assert_eq!(post_status(inspect_request(&second_group)).0, 400);
+        println!("phase3_terminal_forget {}", json!({"signedHistoryRows":rows,"cycles":cycles,
+            "cleanupMs":started.elapsed().as_millis(),"transitionTrace":forgotten["trace"],
+            "beforeBytes":before["databaseBytes"],"afterBytes":final_state["databaseBytes"]}));
         stop_child(&mut worker.0);
         return;
     }
