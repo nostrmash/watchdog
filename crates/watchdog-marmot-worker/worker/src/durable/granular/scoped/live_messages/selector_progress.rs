@@ -125,9 +125,14 @@ impl SelectorProgress {
         let previous = self.scans.get(&key);
         let mut proof_nodes = 0;
         if let Some(previous) = previous {
-            let (source, nodes) = ledger.prefix_commitment(db, &query.group, previous.through)?;
-            proof_nodes = nodes;
-            if previous.source != source {
+            let source_matches = if previous.through > ledger.last() {
+                false
+            } else {
+                let (source, nodes) = ledger.prefix_commitment(db, &query.group, previous.through)?;
+                proof_nodes = nodes;
+                previous.source == source
+            };
+            if !source_matches {
                 if !self.recheck_changed_source {
                     return Err("selector source changed; restart on the current group view".into());
                 }

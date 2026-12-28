@@ -402,6 +402,9 @@ impl MemoryMdkStorage {
 
     #[cfg(mdk_selected_queries)]
     pub(super) fn detach_scoped_messages(&self, group: &GroupId) -> StorageResult<()> {
+        if self.startup_group.as_ref().is_some_and(|selected| selected != group) {
+            return self.refuse_message_operation("terminal transition outside the active group");
+        }
         self.mutate(|state| {
             let overlay = state.message_overlay.as_mut().ok_or(StorageError::NotFound)?;
             if !overlay.groups.contains_key(group.as_slice()) || state.message_read_depth != 0 {

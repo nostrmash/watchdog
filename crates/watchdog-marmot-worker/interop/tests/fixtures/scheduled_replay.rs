@@ -846,6 +846,8 @@ FIXTURE_SELECTOR_EPOCH = "{epoch}""#);
             "message":{"action":"ingest","transport":other_input}}));
         assert_eq!(handled["chats"], json!(["independent activity while holding proof"]));
         assert!(inspect()["revision"].as_u64().unwrap() > after_lost["revision"].as_u64().unwrap());
+        post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":"fixture_selector_history","start":192,"count":2,"transport":buffered}}));
         stop_child(&mut worker.0);
         worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
         for _ in 0..4 {
