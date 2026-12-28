@@ -1495,6 +1495,8 @@ pub struct ObservedLeaf {
     pub member_id_hex: String,
     pub leaf_index: u32,
     pub epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_at_epoch: Option<u64>,
     pub removed: bool,
 }
 

@@ -753,15 +753,16 @@ impl Session {
         for event in &events {
             match event {
                 GroupEvent::GroupMemberLeavesRemoved {
-                    group_id, leaves, ..
+                    group_id, epoch, leaves, ..
                 } => {
                     let group_hex = hex::encode(group_id.as_slice());
                     for leaf in leaves {
                         self.storage
-                            .retire_leaf(
+                            .retire_leaf_at(
                                 &group_hex,
                                 &hex::encode(leaf.member.as_slice()),
                                 leaf.leaf_index,
+                                epoch.0,
                             )
                             .map_err(map_storage)?;
                     }
@@ -2988,6 +2989,16 @@ mod tests {
             platform: "ios".into(), token_fingerprint: "synthetic-token".into(), server_pubkey_hex: owner.public_key_hex(),
             relay_hint: None, owner_ts: 1, encrypted_token: vec![1], owner_sig: String::new(), removed: false, leaf_retired: false,
         }]).unwrap();
+        let old_chat = MarmotAppEvent::new(removed.public_key_hex(), unix_now(), MARMOT_APP_EVENT_KIND_CHAT, vec![], "message before removal");
+        let SendResult::ApplicationMessage { msg: old_chat, .. } = removed.engine().unwrap().send(SendIntent::AppMessage {
+            group_id: group.clone(), payload: old_chat.encode().unwrap(), expected_epoch: None, only_to_members: None,
+        }).await.unwrap() else { panic!("expected a canonical application message") };
+        let staged = observer.ingest_with_engine(observer.engine().unwrap(), old_chat, true).await.unwrap();
+        assert_eq!(staged.outcome, Some(IngestOutcome::Processed));
+        assert!(staged.chats.is_empty());
+        let (old_page, more) = observer.pending_output_page(&group).unwrap();
+        assert!(!more);
+        assert!(old_page.iter().any(|event| matches!(event, GroupEvent::MessageReceived { .. })));
         let mut engine = owner.engine().unwrap();
         let SendResult::GroupEvolution { msg, pending, .. } = engine.send(SendIntent::RemoveMembers {
             group_id: group.clone(), members: vec![member],
@@ -3011,7 +3022,12 @@ mod tests {
         let key = [29; 32];
         let sealed = observer.seal(&key, "staged-removal").unwrap();
         let reopened = Session::open(&key, "staged-removal", &observer.public_key_hex(), &sealed).unwrap();
-        assert!(reopened.storage().observed_leaves().unwrap()[0].removed);
+        reopened.acknowledge_output_page(&group, old_page).unwrap();
+        assert!(reopened.pending_output_page(&group).unwrap().0.is_empty());
+        let observed = reopened.storage().observed_leaves().unwrap();
+        let retired = observed.iter().find(|row| row.member_id_hex == removed.public_key_hex()).unwrap();
+        assert!(retired.removed);
+        assert_eq!(retired.retired_at_epoch, Some(prior_epoch + 1));
         assert!(reopened.storage().wakes().unwrap()[0].leaf_retired);
     }
 

@@ -763,9 +763,10 @@ impl MemoryMdkStorage {
                     && leaf.member_id_hex == member_id_hex
                     && leaf.leaf_index == leaf_index
             }) {
-                if epoch >= existing.epoch {
+                if epoch >= existing.epoch && existing.retired_at_epoch.is_none_or(|retired| epoch > retired) {
                     existing.epoch = epoch;
                     existing.removed = false;
+                    existing.retired_at_epoch = None;
                 }
                 return Ok(());
             }
@@ -774,6 +775,7 @@ impl MemoryMdkStorage {
                 member_id_hex: member_id_hex.to_owned(),
                 leaf_index,
                 epoch,
+                retired_at_epoch: None,
                 removed: false,
             });
             Ok(())
@@ -786,6 +788,16 @@ impl MemoryMdkStorage {
         member_id_hex: &str,
         leaf_index: u32,
     ) -> StorageResult<()> {
+        self.retire_leaf_with_epoch(group_id_hex, member_id_hex, leaf_index, None)
+    }
+
+    pub fn retire_leaf_at(&self, group_id_hex: &str, member_id_hex: &str, leaf_index: u32, epoch: u64) -> StorageResult<()> {
+        self.retire_leaf_with_epoch(group_id_hex, member_id_hex, leaf_index, Some(epoch))
+    }
+
+    fn retire_leaf_with_epoch(
+        &self, group_id_hex: &str, member_id_hex: &str, leaf_index: u32, epoch: Option<u64>,
+    ) -> StorageResult<()> {
         self.mutate(|state| {
             for leaf in state.observed_leaves.iter_mut() {
                 if leaf.group_id_hex == group_id_hex
@@ -793,6 +805,7 @@ impl MemoryMdkStorage {
                     && leaf.leaf_index == leaf_index
                 {
                     leaf.removed = true;
+                    leaf.retired_at_epoch = leaf.retired_at_epoch.max(epoch);
                 }
             }
             for wake in &mut state.wakes {
