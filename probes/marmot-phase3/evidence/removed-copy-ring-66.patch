@@ -1,0 +1,45 @@
+diff --git a/crates/watchdog-marmot-worker/interop/tests/fixtures/scheduled_replay.rs b/crates/watchdog-marmot-worker/interop/tests/fixtures/scheduled_replay.rs
+index 12625ba..bcc0384 100644
+--- a/crates/watchdog-marmot-worker/interop/tests/fixtures/scheduled_replay.rs
++++ b/crates/watchdog-marmot-worker/interop/tests/fixtures/scheduled_replay.rs
+@@ -546,6 +546,40 @@ new_sqlite_classes = ["MarmotSender"]
+                     group_id: second_group_id.clone(), key_packages: vec![package], initial_admins: Vec::new(),
+                 }).await.unwrap();
+                 let replacement = welcomes.pop().unwrap();
++                if std::env::var("MARMOT_INTEROP_REPRO_REMOVED_RING").as_deref() == Ok("1") {
++                    for index in 0..257 {
++                        let input = second.send_chat(&format!("native-ring-{index}"), &second_group_id,
++                            &format!("native removed copy input {index}")).await.unwrap();
++                        let id = marmot_worker_runtime::Session::message_id_hex(&input);
++                        let mut request = json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
++                            "message":{"action":"ingest","transport":input,"verifyReplayInput":true}});
++                        let revision = inspect()["revision"].clone();
++                        let (status, response) = post_status(request.clone());
++                        assert_eq!(status, 200, "input {}: {response}", index + 1);
++                        let retained: Value = serde_json::from_str(&response).unwrap();
++                        if retained["selectorPending"] == true {
++                            request["message"]["selectorContinuation"] = retained["selectorContinuation"].clone();
++                            let (status, error) = post_status(request);
++                            assert_eq!(inspect()["revision"], revision);
++                            let owner = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
++                                "message":{"action":"fixture_message_arrival","id":id}}));
++                            assert!(owner["ordinal"].is_null(), "{owner}");
++                            println!("phase3_native_removed_ring {}", json!({"previouslyRetained":index,
++                                "matchedRows":retained["matchedRows"],"selectorNodes":retained["selectorNodes"],
++                                "messageReads":retained["selectorTrace"]["readsByFamily"]["mdk-message"],
++                                "continuationStatus":status,"authorityUnchanged":true,"noNewRawOwner":true}));
++                            assert_eq!(status, 400, "{error}");
++                            assert!(error.contains("complete MDK selector exceeds its operation envelope"), "{error}");
++                            return;
++                        }
++                        assert_eq!(retained["retainedRaw"], true, "input {} was not retained", index + 1);
++                        second.note_message_outcome(&format!("native-ring-{index}"), "relay_accepted", &id,
++                            &relay.url, &format!("native-ring-{index}"), "").await.unwrap();
++                        second.storage().expire_operation_push(&format!("native-ring-{index}"),
++                            marmot_worker_runtime::clock::unix_ms()).unwrap();
++                    }
++                    panic!("the removed-copy selector refusal did not reproduce");
++                }
+                 let mut expected = Vec::new();
+                 const ROWS: usize = 66;
+                 for index in 0..ROWS {

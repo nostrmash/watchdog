@@ -239,7 +239,7 @@ The independent Marmot WASM SHA-256 was
 The monitoring WASM was
 `fa93b17004ec763d6a19d014bb5f3154e2999a18636bfa971677f4cf30124e45`.
 
-**Consolidated verdict: Phase 3A not approved.** The reviewer approved the
+**Phase 3A was not approved.** The reviewer approved the
 reproduced custody, proof and single reinstall behavior. Remaining blockers
 include the native removed-copy ring, large matching and collateral lifecycle
 transactions, staged multi-record images, blocked-inbox fairness and native
@@ -300,3 +300,51 @@ cycle work was 48 actions, 24 batches, 6,418 record reads, 3,069 writes and
 case settled 70 exact outputs across four accelerated cycles in 6,569 ms.
 These are local observations using accelerated lease eligibility. The
 [previous normal-cadence run](exact-ingress.md) remains the cadence evidence.
+
+The consolidated independent decision for
+`53512904bdad04b673600085b08a34f19d4829b4` is **Phase 3A not approved**.
+The reviewer approved the narrowed redelivery scope and independently reran
+custody in 25.61 s and selector recovery in 10.22 s. The selector moved from
+229 nodes to 92 after reply loss and appends. A changed examined row
+required a new 234-node step. One exact signed output settled. The earlier
+3 → 4 failure and later successful result are both reproduced. The later
+revision changed both the guard and fixture timing, so the timing results
+do not isolate the cause of the earlier failure. The [closure register](../../../docs/marmot-phase3-canonical-closure.md)
+lists the outstanding architecture requirements.
+
+## Native removed-copy ring limit
+
+An isolated probe applied [this fixture patch](removed-copy-ring-66.patch)
+to `892244ad3809bbd02b3fa5ba0089c9463b1fc873`. A genuine native removal
+left the selected group locally removed. A native peer then prepared signed
+messages for that group. The scoped rehearsal ingress exercised MDK's normal
+removed-copy retention without installing the next Welcome, changing message
+dispositions or publishing these test messages to a relay. This reproduces the
+canonical storage call through the existing scoped rehearsal entry point.
+
+The provider retained the first 65 signed inputs. On input 66 it returned an
+incomplete selector proof with 64 matches, eight selector nodes and 68
+message-body reads. Retrying the identical request with the returned proof
+produced HTTP 400 and `complete MDK selector exceeds its operation envelope`.
+The authoritative revision was unchanged and the input had no new raw owner.
+The optimized test reproduced this safe refusal in 20.78 s. Native MDK's
+intended ring limit is 256. Traversal continuation cannot close a matching
+result envelope that is already full.
+
+The reproducible run uses the selected runner in an isolated worktree. The
+fixture must be committed in that worktree because the runner archives HEAD.
+
+```sh
+git apply /path/to/removed-copy-ring-66.patch
+git add crates/watchdog-marmot-worker/interop/tests/fixtures/scheduled_replay.rs
+git commit -m 'Reproduce the native removed-copy ring limit'
+export WATCHDOG_PHASE3_MDK_SOURCE=/path/to/pinned/mdk
+export WATCHDOG_PHASE3_SCHEDULER_CASES='65:0'
+export WATCHDOG_PHASE3_WORKERD_TEST='scheduled_replay::removed_copy_releases_previously_accepted_inputs_to_autonomous_custody'
+MARMOT_INTEROP_REPRO_REMOVED_RING=1 sh probes/marmot-phase3/run.sh workerd-selected
+```
+
+The AMD64 image check at `892244ad3809bbd02b3fa5ba0089c9463b1fc873` failed
+on Public ECR HTTP 429 responses for the pinned Rust and Debian manifests.
+The job ran its configured retries. The image pins and CI checks are unchanged.
+[AMD64 image job](https://github.com/nostrmash/watchdog/actions/runs/52405229296/job/162103671698)
