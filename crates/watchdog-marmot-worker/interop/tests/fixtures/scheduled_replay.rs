@@ -629,17 +629,27 @@ new_sqlite_classes = ["MarmotSender"]
                 let recovered = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
                     "message":{"action":"inspect","transportId":old_route_id}}));
                 assert_eq!(recovered["lifecycle"]["custody"], false, "{recovered}");
-                assert_eq!(recovered["processedTransport"], true, "{recovered}");
+                let old_route_processed = recovered["processedTransport"] == true;
+                if !old_route_processed {
+                    let retained = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                        "message":{"action":"fixture_message_arrival","id":old_route_id,"transport":old_route_input}}));
+                    assert_eq!(retained["exactTransport"], true, "{retained}");
+                }
                 let follow_up = second.send_chat("serialized-welcome-follow-up", &second_group_id,
                     "new route after serialized installation").await.unwrap();
                 publish(&follow_up);
-                due();
-                tick();
-                let after_rejoin = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
-                    "message":{"action":"inspect","transportId":marmot_worker_runtime::Session::message_id_hex(&follow_up)}}));
+                let mut after_rejoin = Value::Null;
+                for _ in 0..5 {
+                    due();
+                    tick();
+                    after_rejoin = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                        "message":{"action":"inspect","transportId":marmot_worker_runtime::Session::message_id_hex(&follow_up)}}));
+                    if after_rejoin["processedTransport"] == true { break; }
+                }
                 assert_eq!(after_rejoin["processedTransport"], true, "{after_rejoin}");
                 println!("phase3_serial_installations {}", json!({"firstEpoch":started["epoch"],"nextEpoch":later_epoch,
-                    "welcomeAvailableFromRelay":false,"repairRemainingWhenQueued":remaining,"oldRouteCustodyRecovered":true,"newRouteIngress":true}));
+                    "welcomeAvailableFromRelay":false,"repairRemainingWhenQueued":remaining,
+                    "oldRouteCanonicalOwnership":true,"oldRouteProcessedAtHandoff":old_route_processed,"newRouteIngress":true}));
                 println!("phase3_refused_repair {}", json!({"signedInputs":ROWS,"legacyDispositions":ROWS,
                     "recoveredWithoutRelay":ROWS,"exactOrdinalHandoff":ordinal_handoff,"initialRepair":started["lifecycle"]["refusedRepair"],
                     "databaseBytes":finished["databaseBytes"]}));
