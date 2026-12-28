@@ -718,6 +718,10 @@ impl MemoryMdkStorage {
         Ok(())
     }
 
+    pub fn needs_retained_image(&self) -> StorageResult<bool> {
+        Ok(self.lock()?.retained_read_failed)
+    }
+
     pub fn retained_image_commit(&self) -> Result<RetainedImageCommit, PersistError> {
         let bag = self.lock().map_err(|_| PersistError::Busy)?;
         if !bag.frames.is_empty() || bag.retained_read_failed {

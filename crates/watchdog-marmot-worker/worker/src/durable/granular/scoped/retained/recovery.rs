@@ -137,23 +137,33 @@ pub(in crate::durable) async fn ingest_sync(
     fail_after_ingress: bool,
 ) -> Result<Value> {
     let group = parse_group_hex(plan.scoped_group.as_deref().ok_or("scoped sync group is unavailable")?)?;
-    let mut scope = open_scope(sql, key, project, row)?;
-    let live = live::Root::open(&mut scope)?;
-    if live.replay.get(&hex::encode(group.as_slice())).is_some_and(|pass| !pass.parked)
-        || live.has_pending_output(&group, u64::try_from(row.revision).map_err(|_| corrupt())?)?
-    {
-        return Ok(json!({"stream":plan.stream,"failed":true,"hold":"unowned_ingress","ingested":0}));
-    }
-    let (session, directories) = open_with_images(&mut scope, &group, ImageSelection::Committed(live), Vec::new())?;
-    let reader = directories.reader()?;
-    reader.run(&session, async {
-        if !sync_matches(&session, plan)? {
-            return Ok(json!({"stream":plan.stream,"failed":true,"hold":"stale_page","ingested":0}));
+    let mut anchors = false;
+    loop {
+        let mut scope = open_scope(sql, key, project, row)?;
+        let live = live::Root::open(&mut scope)?;
+        if live.replay.get(&hex::encode(group.as_slice())).is_some_and(|pass| !pass.parked)
+            || live.has_pending_output(&group, u64::try_from(row.revision).map_err(|_| corrupt())?)?
+        {
+            return Ok(json!({"stream":plan.stream,"failed":true,"hold":"unowned_ingress","ingested":0}));
         }
-        let result = apply_sync_page(&session, pages, plan, filter, fail_after_ingress, Some(&group)).await?;
-        scope.commit_protocol_change(
-            Some(&session), None, None, Some(ProtocolWrite::Update(directories)),
-        )?;
-        Ok(result)
-    }).await
+        let images = if anchors { ImageSelection::ReplayAnchors(live) } else { ImageSelection::Committed(live) };
+        let (session, directories) = open_with_images(&mut scope, &group, images, Vec::new())?;
+        let reader = directories.reader()?;
+        let attempt = reader.run(&session, async {
+            if !sync_matches(&session, plan)? {
+                return Ok(json!({"stream":plan.stream,"failed":true,"hold":"stale_page","ingested":0}));
+            }
+            let result = apply_sync_page(&session, &pages, plan, filter, fail_after_ingress, Some(&group)).await?;
+            scope.commit_protocol_change(
+                Some(&session), None, None, Some(ProtocolWrite::Update(directories)),
+            )?;
+            Ok(result)
+        }).await;
+        if attempt.is_ok() || anchors || !session.storage().needs_retained_image().map_err(display)? {
+            return attempt;
+        }
+        // The provider refused to commit the partial page. Retry that same
+        // authenticated window once, with the selected group's peel anchors.
+        anchors = true;
+    }
 }

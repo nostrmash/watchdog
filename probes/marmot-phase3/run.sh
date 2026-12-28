@@ -197,6 +197,11 @@ if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_SCHEDULER_CASES:-}"
       worker-build --release crates/watchdog-worker -- --locked
     )
   fi
+  if [ -n "${WATCHDOG_PHASE3_BUNDLE_OUT:-}" ]; then
+    cp -R crates/watchdog-worker/build "$WATCHDOG_PHASE3_BUNDLE_OUT/monitoring-worker"
+    (cd "$WATCHDOG_PHASE3_BUNDLE_OUT/monitoring-worker" &&
+      shasum -a 256 index.js index_bg.wasm worker/shim.mjs > SHA256SUMS)
+  fi
 fi
 if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_HISTORY_CASES:-}" ]; then
   for pair in $WATCHDOG_PHASE3_HISTORY_CASES; do

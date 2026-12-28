@@ -1516,7 +1516,7 @@ async fn ingest_pulled(
     if !sync_matches(&session, plan)? {
         return Ok(json!({"stream":plan.stream,"failed":true,"hold":"stale_page","ingested":0}));
     }
-    let result = match apply_sync_page(&session, relay_pages, plan, filter, fail_after_ingress, None).await {
+    let result = match apply_sync_page(&session, &relay_pages, plan, filter, fail_after_ingress, None).await {
         Ok(result) => result,
         Err(error) => {
             drop(session);
@@ -1546,7 +1546,7 @@ fn sync_matches(session: &Session, plan: &SyncPlan) -> std::result::Result<bool,
 
 async fn apply_sync_page(
     session: &Session,
-    relay_pages: Vec<std::result::Result<Vec<Value>, String>>,
+    relay_pages: &[std::result::Result<Vec<Value>, String>],
     plan: &SyncPlan,
     filter: &marmot_worker_runtime::RelayFilter,
     fail_after_ingress: bool,
@@ -1564,7 +1564,7 @@ async fn apply_sync_page(
         let full = page.len() >= SYNC_PAGE_LIMIT;
         let mut positions = std::collections::BTreeSet::new();
         for event in page {
-            if let Some(event) = Session::verify_relay_event(event, filter) {
+            if let Some(event) = Session::verify_relay_event(event.clone(), filter) {
                 positions.insert(event.position.clone());
                 verified.entry(event.position.clone()).or_insert(event);
             }
