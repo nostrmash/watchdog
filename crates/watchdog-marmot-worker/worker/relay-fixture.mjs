@@ -147,7 +147,9 @@ server.on("request", async (request, response) => {
         body += chunk;
         if (body.length > 4096) throw new Error("fixture control too large");
       }
-      interruptedRecipient = JSON.parse(body).interruptedRecipient || "";
+      const control = JSON.parse(body);
+      interruptedRecipient = control.interruptedRecipient || "";
+      for (const id of control.forgetIds || []) events.delete(id);
       response.end("{}");
     } catch {
       response.statusCode = 400;

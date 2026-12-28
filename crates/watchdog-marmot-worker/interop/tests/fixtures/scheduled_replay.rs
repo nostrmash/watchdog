@@ -287,6 +287,7 @@ new_sqlite_classes = ["MarmotSender"]
     }
 
     let late = orders.send_chat(&group_id, "arrived on the relay during recovery").await.unwrap();
+    let relay_loss = std::env::var("MARMOT_INTEROP_REPLAY_RELAY_LOSS").unwrap_or_default();
     publish_value(&worker_dir, &relay.url, &scratch.0, &marmot_worker_runtime::Session::transport_json(&late).unwrap());
     let cursors_before = inspect()["syncCursors"].clone();
     let transport_id = marmot_worker_runtime::Session::message_id_hex(&late);
@@ -303,6 +304,10 @@ new_sqlite_classes = ["MarmotSender"]
     let stream_cursor = |value: &Value| value.as_array().unwrap().iter()
         .find(|cursor| cursor["stream"] == "group-445").cloned().unwrap_or(Value::Null);
     assert_eq!(stream_cursor(&held_view["syncCursors"]), stream_cursor(&cursors_before));
+    if !relay_loss.is_empty() {
+        worker_json(&format!("{}/control", relay.http), Some(&json!({"forgetIds":[transport_id,old_epoch_id]})));
+        assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[transport_id,old_epoch_id]})).is_empty());
+    }
     // Reopen both the D1 database and the Durable Object on the committed
     // output from the scheduler request whose response never arrived.
     let first_log = fs::read_to_string(scratch.0.join("watchdog-wrangler.log")).unwrap();
@@ -338,6 +343,12 @@ new_sqlite_classes = ["MarmotSender"]
         }
     }
     assert_eq!(output()["events"], json!([]));
+    if relay_loss == "baseline" {
+        assert_eq!(status_for_late()["processedTransport"], false);
+        println!("phase3_ingress_custody_baseline cursor_held=true relay_available=false exact_input_processed=false");
+        stop_child(&mut worker.0);
+        return;
+    }
     assert_eq!(status_for_late()["processedTransport"], true);
     assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
         "message":{"action":"inspect","transportId":old_epoch_id}}))["processedTransport"], true);
