@@ -172,6 +172,13 @@ new_sqlite_classes = ["MarmotSender"]
     assert_eq!(post(json!({"op":"phase3_retained_rehearsal","message":{
         "action":"import","sourceRevision":source["sourceRevision"],"sourceGeneration":source["sourceGeneration"]
     }}))["imported"], true);
+    let second_output = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+        "message":{"action":"output_page"}}));
+    let prior_output = second_output();
+    let prior_events = prior_output["events"].as_array().unwrap();
+    assert_eq!(prior_events.len(), 1);
+    assert!(matches!(serde_json::from_value::<cgka_traits::GroupEvent>(prior_events[0].clone()).unwrap(),
+        cgka_traits::GroupEvent::GroupJoined {group_id, ..} if group_id == second_group_id));
     let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"inspect"}}));
     let output = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"output_page"}}));
     let update = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
@@ -302,8 +309,7 @@ new_sqlite_classes = ["MarmotSender"]
     assert_eq!(inspect()["revision"], stale_revision);
     let inspect_second = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
         "message":{"action":"inspect"}}));
-    let second_pending = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
-        "message":{"action":"output_page"}}))["events"] != json!([]);
+    let second_pending = || second_output()["events"] != json!([]);
     while inspect()["replay"].is_object() || output()["events"] != json!([])
         || inspect_second()["replay"].is_object() || second_pending()
     {
@@ -337,6 +343,7 @@ new_sqlite_classes = ["MarmotSender"]
     let settled: u64 = metrics.iter().filter_map(|row| row["settledOutputs"].as_u64()).sum();
     let chats: u64 = metrics.iter().filter_map(|row| row["settledChats"].as_u64()).sum();
     assert_eq!(chats + first.len() as u64, rows as u64 + 4, "{metrics:?}");
+    assert_eq!(settled + lost_settlement, rows as u64 + 4 + prior_events.len() as u64, "{metrics:?}");
     println!("phase3_scheduled_recovery {}", json!({
         "rows":rows,"signedBytes":signed_bytes,"cycles":cycles,"elapsedMs":started.elapsed().as_millis(),
         "freshAlertObservedMs":first_alert_ms,"settledOutputs":settled+lost_settlement,"lostSettlementOutputs":lost_settlement,

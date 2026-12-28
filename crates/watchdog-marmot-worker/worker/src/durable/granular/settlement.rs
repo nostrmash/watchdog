@@ -332,9 +332,12 @@ pub(in crate::durable) fn settle_due(
     command: &Command,
     now: u64,
     fault: Option<&str>,
-    allow_loopback: bool,
+    _allow_loopback: bool,
 ) -> Result<Value> {
-    let retained = cfg!(mdk_selected_queries) && allow_loopback && is_retained_rehearsal(row);
+    #[cfg(mdk_selected_queries)]
+    let retained = _allow_loopback && is_retained_rehearsal(row);
+    #[cfg(not(mdk_selected_queries))]
+    let retained = false;
     if !row.sealed.starts_with(OUTCOMES_MAGIC) && !retained {
         return Ok(json!({"ok":true,"settled":0}));
     }
