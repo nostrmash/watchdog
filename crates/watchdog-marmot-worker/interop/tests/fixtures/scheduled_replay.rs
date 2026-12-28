@@ -221,10 +221,19 @@ new_sqlite_classes = ["MarmotSender"]
         Some(&json!({"projectId":"nostrmash","transport":"marmot","dispatch":"scheduled"})));
     assert_eq!(notify["queueStatus"], "queued", "{notify}");
     let alert = notify["alertId"].as_str().unwrap();
+    let real_cadence = std::env::var("MARMOT_INTEROP_REPLAY_REAL_CADENCE").as_deref() == Ok("1");
     let make_due = || {
-        // Advance the synthetic cron cadence. Ownership is still claimed and
-        // fenced by the real D1 scheduler on every next cycle.
-        query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+        if real_cadence {
+            let leases = query("SELECT MAX(lease_until) AS due FROM scheduler_leases WHERE job_name LIKE 'marmot-sync:%'");
+            let now = marmot_worker_runtime::clock::unix_ms();
+            if let Some(wait) = leases[0]["due"].as_u64().and_then(|due| due.checked_sub(now)) {
+                std::thread::sleep(Duration::from_millis(wait + 15));
+            }
+        } else {
+            // Advance only the isolated test clock's claim eligibility. The
+            // real D1 lease logic still controls each scheduled invocation.
+            query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+        }
     };
     if std::env::var("MARMOT_INTEROP_REPLAY_EXPECT_MANUAL").as_deref() == Ok("1") {
         let baseline = inspect();
@@ -346,6 +355,7 @@ new_sqlite_classes = ["MarmotSender"]
     assert_eq!(settled + lost_settlement, rows as u64 + 4 + prior_events.len() as u64, "{metrics:?}");
     println!("phase3_scheduled_recovery {}", json!({
         "rows":rows,"signedBytes":signed_bytes,"cycles":cycles,"elapsedMs":started.elapsed().as_millis(),
+        "realCadence":real_cadence,
         "freshAlertObservedMs":first_alert_ms,"settledOutputs":settled+lost_settlement,"lostSettlementOutputs":lost_settlement,
         "settledChats":chats+first.len() as u64,
         "secondGroupRows":4,"secondGroupSignedBytes":second_signed_bytes,"cycleMetrics":metrics,
