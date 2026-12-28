@@ -193,6 +193,14 @@ the `marmot_transport_failure` and `marmot_authority_failure` Workers Logs
 events. `GET /v1/diagnostics/marmot?project=<id>` reports authority readiness
 and includes a sanitized failure when the authority cannot answer.
 
+An authority admission log can also carry `admissionObservation` with a
+fixed check and reason. Use it to distinguish an operation binding conflict,
+roster hold, typed protocol or storage refusal, and a settlement reservation.
+The observation omits upstream error strings and does not change retry
+handling. `marmot_notification_output_skipped` reports a count of malformed
+optional notification outputs handled during a committed chat preparation.
+The authenticated source message and replay evidence remain in place.
+
 `GET /v1/outbox/<id>/authority` checks the same operation ID against the
 authenticated journal and historical index. An `absent` result is the
 authority's answer at the displayed time. An `admitted` result includes

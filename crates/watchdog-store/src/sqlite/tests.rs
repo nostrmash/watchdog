@@ -280,6 +280,65 @@ fn two_failures_open_one_incident_and_a_lost_generation_does_not_duplicate_it() 
 }
 
 #[test]
+fn a_due_marmot_delivery_gets_a_turn_after_an_older_delivery_retries() {
+    let store = SqliteStore::memory().unwrap();
+    for (id, project_id, now) in [
+        ("alt_older", "smartflowsocial", 1_000),
+        ("alt_waiting", "nostrmash", 2_000),
+    ] {
+        store
+            .insert_alert(
+                &AlertDraft {
+                    id: id.into(),
+                    alert_class: AlertClass::Test,
+                    incident_id: None,
+                    monitor_id: "test".into(),
+                    project_id: project_id.into(),
+                    dedupe_key: id.into(),
+                    destination: Destination::Marmot,
+                    severity: Severity::Info,
+                    text: "scheduler test".into(),
+                    envelope_json: None,
+                    bind_error: None,
+                },
+                now,
+            )
+            .unwrap();
+    }
+    let claim = |now| {
+        store
+            .claim_outbox(&OutboxClaim {
+                now,
+                claim_until: now + 5_000,
+                destination: Some(Destination::Marmot),
+                limit: 1,
+                kind: ClaimKind::DeliveryOther,
+                oldest: 0,
+                runtime_id: "test",
+            })
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    let older = claim(60_000);
+    assert_eq!(older.id, "alt_older");
+    assert!(store
+        .finish_delivery(&DeliveryFinish {
+            id: &older.id,
+            token: older.claim_token.as_deref().unwrap(),
+            state: DeliveryState::Retrying,
+            attempt_count: 0,
+            next_attempt_at: 75_100,
+            now: 60_100,
+            report: TransportReport::default(),
+        })
+        .unwrap());
+
+    assert_eq!(claim(120_000).id, "alt_waiting");
+    assert_eq!(claim(120_000).id, "alt_older");
+}
+
+#[test]
 fn claim_fence_rejects_a_stale_token_and_heartbeat_nonce_replays() {
     let store = SqliteStore::memory().unwrap();
     store
