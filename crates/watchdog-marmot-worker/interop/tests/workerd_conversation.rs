@@ -6340,6 +6340,7 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     scoped_retained_images_fixture(None).await;
 }
 
+#[cfg(mdk_selected_queries)]
 #[tokio::test]
 #[ignore = "requires an optimized inactive Worker bundle and local workerd"]
 async fn canonical_receipt_drains_large_buffered_backlog() {

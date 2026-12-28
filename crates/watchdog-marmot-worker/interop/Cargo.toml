@@ -24,3 +24,6 @@ transport-nostr-peeler = { workspace = true }
 base64 = { workspace = true }
 marmot-worker-runtime = { path = "../runtime" }
 serde_json = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mdk_selected_queries)'] }
