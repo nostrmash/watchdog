@@ -231,6 +231,10 @@ impl MemoryMdkStorage {
         storage
     }
 
+    pub fn owns_pending_output(&self, event: &GroupEvent) -> StorageResult<bool> {
+        Ok(self.lock()?.state.pending_events.contains(event))
+    }
+
     pub fn has_pending_group_output(&self, group: &GroupId) -> StorageResult<bool> {
         Ok(self.lock()?.state.pending_events.iter().any(|event| {
             state::event_ids(event).is_ok_and(|(owner, _)| &owner == group)

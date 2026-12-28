@@ -6863,6 +6863,7 @@ else:
             let incoming = other_peer.send_chat(&operation, &other, &text).await.unwrap();
             assert_eq!(post(json!({"op":"ingest","message":incoming}))["chats"], json!([text]));
             other_peer.note_publication(&operation, true).await.unwrap();
+            other_peer.note_push(&operation, "not_required", None).unwrap();
         }
         let comparison_text = "cold chat with unrelated history";
         let history_source = preflight();

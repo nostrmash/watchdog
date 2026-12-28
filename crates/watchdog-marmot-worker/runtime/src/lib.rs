@@ -705,7 +705,7 @@ impl Session {
         let events = engine.drain_events();
         drop(engine);
         let chats = if defer_projection {
-            Vec::new()
+            self.record_unqueued_group_events(prior.into_iter().chain(events))?.chats
         } else {
             self.record_group_events(prior)?;
             self.record_group_events(events)?.chats
@@ -732,6 +732,20 @@ impl Session {
         drop(self.build_engine(self.storage.scoped_startup(Some((group, projected.len()))))?);
         self.record_group_events(projected)?;
         Ok(())
+    }
+
+    fn record_unqueued_group_events(
+        &self, events: impl IntoIterator<Item = GroupEvent>,
+    ) -> Result<GroupProjection, SessionError> {
+        // Only events already owned by MDK's durable output queue can wait
+        // for acknowledgement. Apply immediate host effects before commit.
+        let mut immediate = Vec::new();
+        for event in events {
+            if !self.storage.owns_pending_output(&event).map_err(map_storage)? {
+                immediate.push(event);
+            }
+        }
+        self.record_group_events(immediate)
     }
 
     fn record_group_events(&self, events: Vec<GroupEvent>) -> Result<GroupProjection, SessionError> {
@@ -2942,6 +2956,63 @@ mod tests {
         engine.advance_convergence(&group).await.unwrap();
         drop(engine);
         assert_eq!(peer.ingest(retry.message).await.unwrap(), ["normal alert"]);
+    }
+
+    #[tokio::test]
+    async fn staged_ingress_retires_removed_leaves_before_output_acknowledgement() {
+        let owner = Session::generate().unwrap();
+        let observer = Session::generate().unwrap();
+        let removed = Session::generate().unwrap();
+        let relays = vec!["wss://relay.example".to_owned()];
+        owner.configure("staged-removal", &observer.public_key_hex(), &relays, false).unwrap();
+        owner.note_explicit_members(&[removed.public_key_hex()]).unwrap();
+        let mut packages = Vec::new();
+        for (index, peer) in [&observer, &removed].into_iter().enumerate() {
+            let mut package = peer.fresh_key_package().await.unwrap();
+            package.source = Some(cgka_traits::KeyPackageSource {
+                event_id: cgka_traits::MessageId::new(vec![10 + index as u8; 32]),
+            });
+            packages.push(package);
+        }
+        let (group, welcomes) = owner.create_group("welcome", "staged removal", packages, relays).await.unwrap();
+        observer.join_welcome(welcomes[0].clone()).await.unwrap();
+        removed.join_welcome(welcomes[1].clone()).await.unwrap();
+        owner.note_publication("welcome", true).await.unwrap();
+        let group_hex = hex::encode(group.as_slice());
+        let member = MemberId::new(hex::decode(removed.public_key_hex()).unwrap());
+        let leaf = observer.engine().unwrap().canonical_group_membership(&group).unwrap()
+            .member_leaves.into_iter().find(|leaf| leaf.member == member).unwrap().leaf_index;
+        observer.storage().observe_leaf(&group_hex, &removed.public_key_hex(), leaf, observer.epoch(&group).unwrap()).unwrap();
+        observer.storage().put_wakes(vec![StoredWake {
+            group_id_hex: group_hex.clone(), member_id_hex: removed.public_key_hex(), leaf_index: leaf,
+            platform: "ios".into(), token_fingerprint: "synthetic-token".into(), server_pubkey_hex: owner.public_key_hex(),
+            relay_hint: None, owner_ts: 1, encrypted_token: vec![1], owner_sig: String::new(), removed: false, leaf_retired: false,
+        }]).unwrap();
+        let mut engine = owner.engine().unwrap();
+        let SendResult::GroupEvolution { msg, pending, .. } = engine.send(SendIntent::RemoveMembers {
+            group_id: group.clone(), members: vec![member],
+        }).await.unwrap() else { panic!("expected a canonical removal commit") };
+        engine.confirm_published(pending).await.unwrap();
+
+        let prior_epoch = observer.epoch(&group).unwrap();
+        let mut engine = observer.engine().unwrap();
+        engine.ingest(msg).await.unwrap();
+        if let Some(wait) = engine.prepare_convergence_cutoff_delay_ms(&group).unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(wait + 50)).await;
+        }
+        engine.advance_convergence(&group).await.unwrap();
+        let events = engine.drain_events();
+        assert!(events.iter().any(|event| matches!(event,
+            GroupEvent::GroupMemberLeavesRemoved { leaves, .. } if leaves.iter().any(|item| item.leaf_index == leaf)
+        )));
+        assert_eq!(observer.epoch(&group).unwrap(), prior_epoch + 1);
+        observer.record_unqueued_group_events(events).unwrap();
+        observer.note_epochs().unwrap();
+        let key = [29; 32];
+        let sealed = observer.seal(&key, "staged-removal").unwrap();
+        let reopened = Session::open(&key, "staged-removal", &observer.public_key_hex(), &sealed).unwrap();
+        assert!(reopened.storage().observed_leaves().unwrap()[0].removed);
+        assert!(reopened.storage().wakes().unwrap()[0].leaf_retired);
     }
 
     #[test]
