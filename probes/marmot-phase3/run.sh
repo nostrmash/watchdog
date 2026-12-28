@@ -19,6 +19,7 @@ export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 mkdir "$scratch/candidate"
 git -C "$repo" archive "$baseline" | tar -xf - -C "$scratch/candidate"
 cd "$scratch/candidate"
+if [ "$mode" = workerd-selected ]; then fixtures="$scratch/candidate/probes/marmot-phase3"; fi
 printf 'baseline=%s\n' "$baseline"
 uname -s -m
 node --version
@@ -185,5 +186,12 @@ if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_HISTORY_CASES:-}" ]
 else
   for test_name in ${WATCHDOG_PHASE3_WORKERD_TEST:-$qualified_test}; do
     qualify_workerd "$test_name"
+  done
+fi
+
+if [ "$mode" = workerd-selected ]; then
+  for pair in ${WATCHDOG_PHASE3_REPLAY_CASES:-}; do
+    MARMOT_INTEROP_REPLAY_ROWS="${pair%:*}" MARMOT_INTEROP_REPLAY_CONTENT_BYTES="${pair#*:}" \
+      qualify_workerd canonical_receipt_drains_large_buffered_backlog
   done
 fi

@@ -6322,6 +6322,19 @@ async fn sync_cursor_ignores_invalid_relay_timestamp_after_restart() {
 #[tokio::test]
 #[ignore = "qualifies inactive retained-image authority in isolated workerd"]
 async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
+    scoped_retained_images_fixture(None).await;
+}
+
+#[tokio::test]
+#[ignore = "requires an optimized inactive Worker bundle and local workerd"]
+async fn canonical_receipt_drains_large_buffered_backlog() {
+    let rows = std::env::var("MARMOT_INTEROP_REPLAY_ROWS")
+        .map_or(65, |value| value.parse().unwrap());
+    assert!(rows > 0);
+    scoped_retained_images_fixture(Some(rows)).await;
+}
+
+async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
     let _standalone = choose_standalone_port();
     let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
     let project = "phase2b-history-scale";
@@ -6498,6 +6511,122 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     assert_eq!(before["trace"]["readsByFamily"]["retained_directory_rehearsal"], 2);
     assert_eq!(before["archivedSourceBytes"], source_capacity["granularProtocolSealedBytes"]["used"]);
     assert_eq!(imported["trace"]["writesByFamily"]["retained_mwg5_source_rehearsal"], 1);
+    if let Some(rows) = replay_rows {
+        let group_id = group_from_hex(group);
+        let content_bytes: usize = std::env::var("MARMOT_INTEROP_REPLAY_CONTENT_BYTES")
+            .map_or(0, |value| value.parse().unwrap());
+        let prepare = json!({
+            "op":"phase3_retained_rehearsal","groupIdHex":group,
+            "operationId":"buffered-batch-update","message":{"action":"self_update"}
+        });
+        let (status, response) = post_status(prepare.clone());
+        assert_eq!(status, 200, "preparing replay update: {response}");
+        let update: Value = serde_json::from_str(&response).unwrap();
+        let receipt = acknowledgement("buffered-batch-update", &update["messageEventId"], "buffered-update-confirm");
+        let texts = (0..rows).map(|i| format!("batched peer {i} {}", "b".repeat(content_bytes))).collect::<Vec<_>>();
+        let mut signed_bytes = 0;
+        let mut original = None;
+        for (index, text) in texts.iter().enumerate() {
+            let input = peer.send_chat(&group_id, text).await.unwrap();
+            signed_bytes += input.payload.len();
+            let command = json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+                "message":{"action":"ingest","transport":input,"deferProjection":true,"verifyReplayInput":true}});
+            let (status, response) = post_status(command.clone());
+            assert_eq!(status, 200, "admitting signed replay input {index}: {response}");
+            let buffered: Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(buffered["chats"], json!([]), "{buffered}");
+            assert_eq!(buffered["retainedRaw"], true, "{buffered}");
+            if original.is_none() {
+                original = Some(command);
+            }
+        }
+        if content_bytes != 0 {
+            assert!(signed_bytes > 512 * 1024, "{signed_bytes}");
+        }
+        let before = post(inspect());
+        let mut interrupted = receipt.clone();
+        interrupted["fault"] = json!("before_head");
+        let (status, error) = post_status(interrupted);
+        assert_eq!(status, 400, "{error}");
+        assert!(error.contains("crash_injected:before_head"), "{error}");
+        assert_eq!(post(inspect())["revision"], before["revision"]);
+        assert_eq!(post(inspect())["epoch"], before["epoch"]);
+        assert_eq!(post(inspect())["replay"], before["replay"]);
+        assert_eq!(post(receipt)["phase"], "relay_accepted");
+        let confirmed = post(inspect());
+        assert_eq!(confirmed["epoch"].as_u64().unwrap(), before["epoch"].as_u64().unwrap() + 1);
+        assert_eq!(confirmed["replay"]["after"], 0);
+        assert_eq!(post(prepare)["message"], update["message"]);
+        peer.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
+        peer.settle(&group_id).await.unwrap();
+
+        let output = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"output_page"}}));
+        let mut actual = Vec::new();
+        let mut batches = 0;
+        let mut maximum_output = 0;
+        let mut maximum_read_bytes = 0;
+        while let Some(revision) = post(inspect())["replay"]["revision"].as_u64() {
+            assert!(batches < rows + 8, "buffered replay did not complete");
+            let command = json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+                "message":{"action":"replay_page","replayRevision":revision}});
+            if batches == 0 {
+                let mut interrupted = command.clone();
+                interrupted["fault"] = json!("before_head");
+                let before = post(inspect());
+                let (status, error) = post_status(interrupted);
+                assert_eq!(status, 400, "{error}");
+                assert!(error.contains("crash_injected:before_head"), "{error}");
+                assert_eq!(post(inspect())["revision"], before["revision"]);
+                assert_eq!(post(inspect())["replay"], before["replay"]);
+                assert_eq!(output()["events"], json!([]));
+            }
+            let applied = post(command.clone());
+            assert!(applied["committedRevision"].is_u64(), "{applied}");
+            maximum_read_bytes = maximum_read_bytes.max(applied["trace"]["payloadRead"].as_u64().unwrap());
+            batches += 1;
+            if batches == 1 {
+                stop_child(&mut server);
+                server = start_phase2a(&worker_dir, &persist.0, false);
+                guard.0 = server.id();
+                assert_eq!(post(command.clone())["outputPending"], true);
+                let other_event = other_peer.send_chat("unrelated-during-replay", &other, "unrelated group remains live").await.unwrap();
+                let other_result = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
+                    "message":{"action":"ingest","transport":other_event}}));
+                assert_eq!(other_result["chats"], json!(["unrelated group remains live"]));
+            }
+            let page = output();
+            let events = page["events"].as_array().unwrap();
+            maximum_output = maximum_output.max(events.len());
+            assert!(!page["more"].as_bool().unwrap());
+            for event in events {
+                let event: cgka_traits::GroupEvent = serde_json::from_value(event.clone()).unwrap();
+                if let cgka_traits::GroupEvent::MessageReceived {group_id: output_group, payload, ..} = event {
+                    assert_eq!(output_group, group_id);
+                    actual.push(cgka_traits::app_event::MarmotAppEvent::decode(&payload).unwrap().content);
+                }
+            }
+            if !events.is_empty() {
+                assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+                    "message":{"action":"ack_output","events":events}}))["acknowledged"], true);
+            }
+            if post(inspect())["replay"].is_object() {
+                assert_eq!(post_status(command).0, 400);
+            }
+        }
+        assert_eq!(actual, texts);
+        assert_eq!(output()["events"], json!([]));
+        assert_eq!(post(original.unwrap())["chats"], json!([]));
+        let continuation = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "operationId":"chat-after-replay","text":"after all canonical replay batches","message":{"action":"chat"}}));
+        assert_eq!(peer.ingest(serde_json::from_value(continuation["message"].clone()).unwrap()).await.unwrap(),
+            ["after all canonical replay batches"]);
+        println!("phase3_live_canonical_replay {}", json!({"rows":rows,"signedBytes":signed_bytes,"batches":batches,
+            "largestOutputPage":maximum_output,"maximumReadBytes":maximum_read_bytes}));
+        stop_child(&mut server);
+        stop_child(&mut relay.child);
+        return;
+    }
+
     let before_names = before["snapshots"].clone();
     for command in [
         json!({"op":"status"}),
@@ -6734,115 +6863,6 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     assert_eq!(peer.ingest(serde_json::from_value(after_checkpoint["message"].clone()).unwrap()).await.unwrap(),
         ["peer exchange after checkpoint restore"]);
     assert!(!post(inspect())["snapshots"].as_array().unwrap().iter().any(|name| name == guard_name));
-
-    if let Ok(rows) = std::env::var("MARMOT_INTEROP_REPLAY_ROWS") {
-        let rows: usize = rows.parse().unwrap();
-        let content_bytes: usize = std::env::var("MARMOT_INTEROP_REPLAY_CONTENT_BYTES")
-            .map_or(0, |value| value.parse().unwrap());
-        let prepare = json!({
-            "op":"phase3_retained_rehearsal","groupIdHex":group,
-            "operationId":"buffered-batch-update","message":{"action":"self_update"}
-        });
-        let update = post(prepare.clone());
-        let receipt = acknowledgement("buffered-batch-update", &update["messageEventId"], "buffered-update-confirm");
-        let texts = (0..rows).map(|i| format!("batched peer {i} {}", "b".repeat(content_bytes))).collect::<Vec<_>>();
-        let mut signed_bytes = 0;
-        let mut original = None;
-        for text in &texts {
-            let input = peer.send_chat(&group_id, text).await.unwrap();
-            signed_bytes += input.payload.len();
-            let command = json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
-                "message":{"action":"ingest","transport":input,"deferProjection":true,"verifyReplayInput":true}});
-            let buffered = post(command.clone());
-            assert_eq!(buffered["chats"], json!([]), "{buffered}");
-            assert_eq!(buffered["retainedRaw"], true, "{buffered}");
-            if original.is_none() {
-                original = Some(command);
-            }
-        }
-        let before = post(inspect());
-        let mut interrupted = receipt.clone();
-        interrupted["fault"] = json!("before_head");
-        let (status, error) = post_status(interrupted);
-        assert_eq!(status, 400, "{error}");
-        assert!(error.contains("crash_injected:before_head"), "{error}");
-        assert_eq!(post(inspect())["revision"], before["revision"]);
-        assert_eq!(post(inspect())["epoch"], before["epoch"]);
-        assert_eq!(post(inspect())["replay"], before["replay"]);
-        assert_eq!(post(receipt)["phase"], "relay_accepted");
-        let confirmed = post(inspect());
-        assert_eq!(confirmed["epoch"].as_u64().unwrap(), before["epoch"].as_u64().unwrap() + 1);
-        assert_eq!(confirmed["replay"]["after"], 0);
-        assert_eq!(post(prepare)["message"], update["message"]);
-        peer.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
-        peer.settle(&group_id).await.unwrap();
-
-        let output = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"output_page"}}));
-        let mut actual = Vec::new();
-        let mut batches = 0;
-        let mut maximum_output = 0;
-        let mut maximum_read_bytes = 0;
-        while let Some(revision) = post(inspect())["replay"]["revision"].as_u64() {
-            assert!(batches < rows + 8, "buffered replay did not complete");
-            let command = json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
-                "message":{"action":"replay_page","replayRevision":revision}});
-            if batches == 0 {
-                let mut interrupted = command.clone();
-                interrupted["fault"] = json!("before_head");
-                let before = post(inspect());
-                let (status, error) = post_status(interrupted);
-                assert_eq!(status, 400, "{error}");
-                assert!(error.contains("crash_injected:before_head"), "{error}");
-                assert_eq!(post(inspect())["revision"], before["revision"]);
-                assert_eq!(post(inspect())["replay"], before["replay"]);
-                assert_eq!(output()["events"], json!([]));
-            }
-            let applied = post(command.clone());
-            assert!(applied["committedRevision"].is_u64(), "{applied}");
-            maximum_read_bytes = maximum_read_bytes.max(applied["trace"]["payloadRead"].as_u64().unwrap());
-            batches += 1;
-            if batches == 1 {
-                stop_child(&mut server);
-                server = start_phase2a(&worker_dir, &persist.0, false);
-                guard.0 = server.id();
-                assert_eq!(post(command.clone())["outputPending"], true);
-                let other_event = other_peer.send_chat("unrelated-during-replay", &other, "unrelated group remains live").await.unwrap();
-                let other_result = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
-                    "message":{"action":"ingest","transport":other_event}}));
-                assert_eq!(other_result["chats"], json!(["unrelated group remains live"]));
-            }
-            let page = output();
-            let events = page["events"].as_array().unwrap();
-            maximum_output = maximum_output.max(events.len());
-            assert!(!page["more"].as_bool().unwrap());
-            for event in events {
-                let event: cgka_traits::GroupEvent = serde_json::from_value(event.clone()).unwrap();
-                if let cgka_traits::GroupEvent::MessageReceived {group_id: output_group, payload, ..} = event {
-                    assert_eq!(output_group, group_id);
-                    actual.push(cgka_traits::app_event::MarmotAppEvent::decode(&payload).unwrap().content);
-                }
-            }
-            if !events.is_empty() {
-                assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
-                    "message":{"action":"ack_output","events":events}}))["acknowledged"], true);
-            }
-            if post(inspect())["replay"].is_object() {
-                assert_eq!(post_status(command).0, 400);
-            }
-        }
-        assert_eq!(actual, texts);
-        assert_eq!(output()["events"], json!([]));
-        assert_eq!(post(original.unwrap())["chats"], json!([]));
-        let continuation = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
-            "operationId":"chat-after-replay","text":"after all canonical replay batches","message":{"action":"chat"}}));
-        assert_eq!(peer.ingest(serde_json::from_value(continuation["message"].clone()).unwrap()).await.unwrap(),
-            ["after all canonical replay batches"]);
-        println!("phase3_live_canonical_replay {}", json!({"rows":rows,"signedBytes":signed_bytes,"batches":batches,
-            "largestOutputPage":maximum_output,"maximumReadBytes":maximum_read_bytes}));
-        stop_child(&mut server);
-        stop_child(&mut relay.child);
-        return;
-    }
 
     for reader_env in ["MARMOT_HISTORY_READER_WORKER", "MARMOT_MWIR_READER_WORKER", "MARMOT_MWIL_V1_READER_WORKER", "MARMOT_MWIL_V2_READER_WORKER"] {
         let Some(reader) = std::env::var_os(reader_env).map(PathBuf::from) else { continue };

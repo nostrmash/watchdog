@@ -286,7 +286,7 @@
 +        }
 +        let page = self.storage.buffered_replay_page(group_id, window)?;
 +        if page.records.len() > window.rows || page.examined_through > window.through
-+            || page.examined_through < window.after || (page.more && page.examined_through == window.after) {
++            || page.examined_through < window.after || (page.more && page.examined_through == window.after) || (!page.more && page.examined_through != window.through) {
 +            return Err(StorageError::Backend("invalid buffered replay page size".into()).into());
 +        }
 +        let mut after = window.after;

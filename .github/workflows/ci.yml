@@ -842,6 +842,7 @@ jobs:
             WATCHDOG_PHASE3_MDK_SOURCE="$(git -C "$(dirname "$manifest")" rev-parse --show-toplevel)" \
             CARGO_TARGET_DIR="$marmot_workspace/target" \
             MARMOT_INTEROP_LIVE_HISTORY=1 \
+            WATCHDOG_PHASE3_REPLAY_CASES=65:0 \
             MARMOT_INTEROP_SELECTOR_COLLISION=1 MARMOT_INTEROP_INGRESS_FIFO=1 \
             sh probes/marmot-phase3/run.sh workerd-selected
 
