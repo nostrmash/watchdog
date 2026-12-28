@@ -157,7 +157,8 @@ qualification remain separate.
 ### Canonical buffered replay in the inactive runtime
 
 The selected-runtime bundle also applies `live-buffered-replay.patch` to the
-exact pinned MDK archive. The root identifies MWIL v4. The ordinary MWG5 build
+exact pinned MDK archive. The replay checkpoint used MWIL v4. The current
+selected root uses MWIL v5 with compact message and index records. The ordinary MWG5 build
 continues to use the unmodified pin. Patched native SQLCipher storage retains
 eager replay unless its provider explicitly takes durable ownership.
 
@@ -186,3 +187,15 @@ loopback Durable Object. `WATCHDOG_PHASE3_REPLAY_CASES` accepts space-separated
 `row-count:content-bytes` cases. The selected runner reads patches from the
 archived revision. Optional `WATCHDOG_PHASE3_BUNDLE_OUT` saves the tested Worker
 bundle, its source revision and artifact hashes for local qualification.
+
+An armed replay pass temporarily defers fresh ordinary work in that group in
+the inactive driver. Deferral commits no transport identity or state. Exact
+publication retry, receipt handling and unrelated groups remain available.
+Passes awaiting a publish wake and parked passes do not use that fence.
+Replay discovery consults the committed output pointer before opening output
+or protocol bodies. An actual replay batch can open selected-group retained
+epoch anchors, whose current directory allows at most 32 bodies up to 512 KiB
+each. Hosted qualification and narrower anchor access remain open.
+
+The local baseline reproductions, signed replay results and family allocation
+profiles are recorded in the [batching and density checkpoint](../probes/marmot-phase3/evidence/canonical-batching.md).
