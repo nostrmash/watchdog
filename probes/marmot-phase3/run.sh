@@ -151,6 +151,7 @@ case "$mode" in
     ;;
   workerd) qualified_test=granular_records_in_workerd_survive_restart_and_reject_corruption ;;
   workerd-buffered)
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg archive_ledger --check-cfg=cfg(archive_ledger) --check-cfg=cfg(mdk_selected_queries)"
     python3 "$fixtures/install-buffered.py"
     git -C ../.phase3-mdk apply "$fixtures/replacement-supersession.patch"
     python3 "$fixtures/install-ledger.py"

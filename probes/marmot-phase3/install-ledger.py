@@ -14,17 +14,10 @@ def replace(file, old, new):
     file.write_text(source.replace(old, new))
 
 
-def archive_code(source):
-    return (source.replace("#[cfg(archive_ledger)]", "")
-            .replace("#[cfg(any(archive_ledger, mdk_selected_queries))]", "")
-            .replace("#[cfg(not(archive_ledger))]", "#[cfg(any())]"))
-
-
 storage = workspace / "storage/src"
 provider = storage / "lib.rs"
 state = storage / "state.rs"
 shared_overlay = (fixtures.parents[1] / workspace / "storage/src/message_overlay.rs").read_text()
-shared_overlay = archive_code(shared_overlay)
 (storage / "message_overlay.rs").write_text(shared_overlay + (fixtures / "message-overlay.rs").read_text())
 replace(provider, "struct Shared {", """struct Shared {
     message_read_failed: std::sync::atomic::AtomicBool,""")
@@ -261,8 +254,7 @@ replace(runtime_path, """        let _ = self.storage.bump_revision().map_err(ma
 directory = workspace / "worker/src/durable/vertical"
 def install_shared_index(name, output):
     source = fixtures.parents[1] / workspace / "worker/src/durable/granular/scoped/live_messages" / name
-    text = archive_code(source.read_text())
-    (directory / output).write_text(text)
+    shutil.copyfile(source, directory / output)
 
 
 install_shared_index("identities.rs", "message_identities.rs")
