@@ -4,6 +4,20 @@ use cgka_traits::message::{MessageRecord, MessageState, StoredMessagePayload};
 use cgka_traits::storage::MessageStorage;
 use cgka_traits::{EpochId, GroupId, MessageId, TransportMessage};
 
+// Preserve genuine signed bytes and model only the legacy disposition.
+pub(super) fn mark_legacy_refusal(session: &Session, group: &GroupId, id: &MessageId) -> Result<()> {
+    use cgka_traits::storage::GroupStorage;
+    let storage = session.storage();
+    let row = storage.get_message(id).map_err(|error| error.to_string())?;
+    if !storage.get_group(group).is_ok_and(|group| group.removed) || &row.group_id != group
+        || row.state != MessageState::Retryable || !StoredMessagePayload::decode(&row.payload)
+            .is_ok_and(|payload| payload.as_raw_transport().is_some())
+    {
+        return Err("legacy refusal requires a native retryable input in a removed copy".into());
+    }
+    storage.update_message_state(id, MessageState::Failed).map_err(|error| error.to_string())
+}
+
 fn fixture_id(domain: u8, number: u64) -> MessageId {
     let mut bytes = [domain; 32];
     bytes[..8].copy_from_slice(&number.to_be_bytes());

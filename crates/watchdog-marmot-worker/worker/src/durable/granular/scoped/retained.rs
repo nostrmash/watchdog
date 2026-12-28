@@ -324,7 +324,22 @@ pub(in crate::durable) async fn retained_rehearsal(
             } else {
                 None
             };
+            #[cfg(mdk_selected_queries)]
+            let lifecycle = {
+                use cgka_traits::storage::GroupStorage;
+                let tag = hex::encode(group.as_slice());
+                let view = directories.live.as_ref().ok_or_else(corrupt)?;
+                json!({
+                    "removed":session.storage().get_group(&group).is_ok_and(|group| group.removed),
+                    "supersession":view.root.messages.cutovers().any(|(_, owner)| owner == tag),
+                    "refusedRepair":view.root.repairs.get(&tag),
+                    "custody":view.root.custody.contains(&tag)
+                })
+            };
+            #[cfg(not(mdk_selected_queries))]
+            let lifecycle = Value::Null;
             Ok(json!({
+            "lifecycle":lifecycle,
             "revision":row.revision,
             "syncCursors":session.storage().sync_cursors().map_err(|error| error.to_string())?,
             "processedTransport":processed,
@@ -421,6 +436,10 @@ pub(in crate::durable) async fn retained_rehearsal(
             let defer_projection = input.get("deferProjection").and_then(Value::as_bool) == Some(true);
             let id = incoming.id.clone();
             let ingested = session.ingest_in_group(&group, incoming, defer_projection).await.map_err(|error| error.to_string())?;
+            #[cfg(mdk_selected_queries)]
+            if input.get("fixtureLegacyRefusal") == Some(&Value::Bool(true)) {
+                qualification::mark_legacy_refusal(&session, &group, &id)?;
+            }
             let retained_raw = if input.get("verifyReplayInput").and_then(Value::as_bool) == Some(true) {
                 Some(match session.storage().get_message(&id) {
                     Ok(row) => cgka_traits::message::StoredMessagePayload::decode(&row.payload)

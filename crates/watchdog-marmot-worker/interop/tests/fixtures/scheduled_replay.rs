@@ -37,8 +37,14 @@ async fn replacement_consent_reopens_the_installed_epoch_on_the_scheduler_route(
     scheduled_fixture(Scenario::Replacement).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn removed_copy_releases_previously_accepted_inputs_to_autonomous_custody() {
+    scheduled_fixture(Scenario::Repair).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repeated }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, Repeated }
 
 async fn scheduled_fixture(scenario: Scenario) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
@@ -248,14 +254,14 @@ new_sqlite_classes = ["MarmotSender"]
     let second_group = hex::encode(second_group_id.as_slice());
     assert_ne!(second_group, group);
     let welcome = welcomes.remove(0);
-    if !matches!(scenario, Scenario::Welcome | Scenario::Replacement) {
+    if !matches!(scenario, Scenario::Welcome | Scenario::Replacement | Scenario::Repair) {
         assert_eq!(post(json!({"op":"join_welcome","welcome":welcome}))["joined"], true);
     }
     let source = post(json!({"op":"phase3_retained_rehearsal","message":{"action":"preflight"}}));
     assert_eq!(post(json!({"op":"phase3_retained_rehearsal","message":{
         "action":"import","sourceRevision":source["sourceRevision"],"sourceGeneration":source["sourceGeneration"]
     }}))["imported"], true);
-    if matches!(scenario, Scenario::Welcome | Scenario::Replacement) {
+    if matches!(scenario, Scenario::Welcome | Scenario::Replacement | Scenario::Repair) {
         let update = post(json!({"op":"self_update","groupIdHex":group,"operationId":"welcome-overlapping-update"}));
         let buffered = orders.send_chat(&group_id, "primary history during account ingress").await.unwrap();
         assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
@@ -306,7 +312,7 @@ new_sqlite_classes = ["MarmotSender"]
             cursor["stream"].as_str().is_some_and(|stream| stream.starts_with(&format!("joined:{second_group}:445:")))
                 && cursor["caught_up"] == true
         }), "{after_sync}");
-        if scenario == Scenario::Replacement {
+        if matches!(scenario, Scenario::Replacement | Scenario::Repair) {
             use cgka_traits::{MemberId, SendIntent};
 
             let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
@@ -406,6 +412,72 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(state["processedTransport"], true, "{state}");
             println!("phase3_live_replacement_consent {}", json!({"before":5,"installed":3,"after":4,
                 "staleConsentRejected":true,"rollback":true,"schedulerFollowUp":true,"unsettledPreparationFenced":true}));
+
+            if scenario == Scenario::Repair {
+                let (removal, _) = second.qualification_evolve_membership(SendIntent::RemoveMembers {
+                    group_id: second_group_id.clone(),
+                    members: vec![MemberId::new(hex::decode(account_identity).unwrap())],
+                }).await.unwrap();
+                publish(&removal);
+                for _ in 0..5 {
+                    due();
+                    tick();
+                    if inspect()["lifecycle"]["removed"] == true { break; }
+                    std::thread::sleep(Duration::from_millis(350));
+                }
+                assert_eq!(inspect()["lifecycle"]["removed"], true, "{}", inspect());
+                let package_event = post(json!({"op":"key_package"}));
+                let package = marmot_worker_runtime::Session::key_package_from_relay_event(
+                    &package_event["event"], account_identity,
+                ).unwrap();
+                let (_, mut welcomes) = second.qualification_evolve_membership(SendIntent::Invite {
+                    group_id: second_group_id.clone(), key_packages: vec![package], initial_admins: Vec::new(),
+                }).await.unwrap();
+                let replacement = welcomes.pop().unwrap();
+                let mut expected = Vec::new();
+                const ROWS: usize = 66;
+                for index in 0..ROWS {
+                    let input = second.send_chat(&format!("repair-{index}"), &second_group_id,
+                        &format!("input accepted by the removed copy {index}")).await.unwrap();
+                    expected.push(marmot_worker_runtime::Session::message_id_hex(&input));
+                    let retained = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                        "message":{"action":"ingest","transport":input,"verifyReplayInput":true,"fixtureLegacyRefusal":true}}));
+                    assert_eq!(retained["retainedRaw"], true);
+                }
+                for id in &expected[..2] {
+                    assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[id]})).is_empty());
+                }
+                assert_eq!(post(json!({"op":"ingest","message":replacement}))["custody"], "retained");
+                due();
+                tick();
+                let started = inspect();
+                assert_eq!(started["epoch"], second.epoch(&second_group_id).unwrap(), "{started}");
+                assert_eq!(started["lifecycle"]["removed"], false, "{started}");
+                stop_child(&mut worker.0);
+                worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+                for _ in 0..10 {
+                    due();
+                    tick();
+                    let progress = inspect();
+                    if progress["lifecycle"]["refusedRepair"].is_null() && progress["replay"].is_null()
+                        && progress["lifecycle"]["custody"] == false
+                    {
+                        break;
+                    }
+                }
+                let finished = inspect();
+                assert!(finished["lifecycle"]["refusedRepair"].is_null(), "{finished}");
+                assert!(finished["replay"].is_null(), "{finished}");
+                assert_eq!(finished["lifecycle"]["custody"], false, "{finished}");
+                for id in &expected {
+                    let state = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                        "message":{"action":"inspect","transportId":id}}));
+                    assert_eq!(state["processedTransport"], true, "{id}: {state}");
+                }
+                println!("phase3_refused_repair {}", json!({"signedInputs":ROWS,"legacyDispositions":ROWS,
+                    "recoveredWithoutRelay":ROWS,"initialRepair":started["lifecycle"]["refusedRepair"],
+                    "databaseBytes":finished["databaseBytes"]}));
+            }
         }
         println!("phase3_mwil_inbox_welcome {}", json!({"relayAvailableAtProcessing":false,"epoch":joined["epoch"],
             "imageCount":joined["snapshots"].as_array().unwrap().len(),"custodyTrace":inbox["custodyTrace"],"duplicateAccepted":0}));
