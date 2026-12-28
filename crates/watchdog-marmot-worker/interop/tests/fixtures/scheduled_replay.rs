@@ -13,7 +13,7 @@ async fn scheduled_replay_resumes_and_settles_without_page_commands() {
     let relay = start_relay(&worker_dir);
     let orders = OfficialRecipient::generate().unwrap();
     let other = OfficialRecipient::generate().unwrap();
-    let second = OfficialRecipient::generate().unwrap();
+    let second = marmot_worker_runtime::Session::generate().unwrap();
     let sender = Keys::generate();
     let other_sender = Keys::generate();
 
@@ -155,18 +155,19 @@ new_sqlite_classes = ["MarmotSender"]
             "segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true,"admissionBudgetBytes":27_500_000
         }}))["active"], true);
     }
-    let package = second.fresh_key_package().await.unwrap();
-    let second_created = post(json!({
-        "op":"create_group","operationId":"replay-second-welcome","relays":[relay.url],
-        "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"2d".repeat(32)}]
-    }));
-    let second_group = second_created["groupIdHex"].as_str().unwrap();
+    // Join the second peer's conversation using the existing Watchdog KeyPackage.
+    let account_package = post(json!({"op":"key_package"}));
+    let account_identity = account_package["pubkey"].as_str().unwrap();
+    let package = marmot_worker_runtime::Session::key_package_from_relay_event(
+        &account_package["event"], account_identity,
+    ).unwrap();
+    second.configure("replay-second-peer", account_identity, std::slice::from_ref(&relay.url), false).unwrap();
+    let (second_group_id, mut welcomes) = second.create_group(
+        "replay-second-welcome", "second replay conversation", vec![package], vec![relay.url.clone()],
+    ).await.unwrap();
+    let second_group = hex::encode(second_group_id.as_slice());
     assert_ne!(second_group, group);
-    let second_welcome: TransportMessage = serde_json::from_value(second_created["welcomes"][0].clone()).unwrap();
-    let welcome_event = marmot_worker_runtime::Session::message_id_hex(&second_welcome);
-    let second_group_id = second.join_welcome(second_welcome).await.unwrap();
-    assert_eq!(post(json!({"op":"phase2a_receipt","operationId":"replay-second-welcome",
-        "message":{"eventId":welcome_event,"role":"message","outcome":"relay_accepted","attemptId":"replay-second-welcome","relay":relay.url}}))["phase"], "relay_accepted");
+    assert_eq!(post(json!({"op":"join_welcome","welcome":welcomes.remove(0)}))["joined"], true);
     let source = post(json!({"op":"phase3_retained_rehearsal","message":{"action":"preflight"}}));
     assert_eq!(post(json!({"op":"phase3_retained_rehearsal","message":{
         "action":"import","sourceRevision":source["sourceRevision"],"sourceGeneration":source["sourceGeneration"]
@@ -190,7 +191,8 @@ new_sqlite_classes = ["MarmotSender"]
         "operationId":"replay-second-update","message":{"action":"self_update"}}));
     let mut second_signed_bytes = 0;
     for row in 0..4 {
-        let incoming = second.send_chat(&second_group_id, &format!("independent conversation {row}")).await.unwrap();
+        let incoming = second.send_chat(&format!("second-replay-input-{row}"), &second_group_id,
+            &format!("independent conversation {row}")).await.unwrap();
         second_signed_bytes += incoming.payload.len();
         assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"ingest","transport":incoming,"deferProjection":true,"verifyReplayInput":true}}))["retainedRaw"], true);
@@ -202,7 +204,6 @@ new_sqlite_classes = ["MarmotSender"]
     assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,"operationId":"replay-second-update",
         "message":{"action":"ack","eventId":second_update["messageEventId"],"attemptId":"replay-second-confirm","relay":relay.url}}))["phase"], "relay_accepted");
     second.ingest(serde_json::from_value(second_update["message"].clone()).unwrap()).await.unwrap();
-    second.settle(&second_group_id).await.unwrap();
     let wake = inspect();
     assert_eq!(wake["epoch"].as_u64().unwrap(), before["epoch"].as_u64().unwrap() + 1);
     assert_eq!(wake["replay"]["after"], 0);
