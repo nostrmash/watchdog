@@ -109,20 +109,16 @@ impl Store<'_> {
         Ok(Some(record))
     }
 
-    fn decode<T: DeserializeOwned>(&self, name: &str, revision: i64, bytes: &[u8]) -> Result<T> {
-        self.decode_ledger(name, revision, bytes, None)
-    }
-
-    fn decode_ledger<T: DeserializeOwned>(
-        &self, name: &str, revision: i64, bytes: &[u8], expected_len: Option<usize>,
+    fn decode<T: DeserializeOwned>(
+        &self, name: &str, revision: i64, bytes: &[u8], limit: usize, expected_len: Option<usize>,
     ) -> Result<T> {
         let (family, key) = name.split_once('/').ok_or_else(corrupt)?;
         let revision = u64::try_from(revision).map_err(|_| corrupt())?;
         let scope = super::super::Store::scope(family, key, revision);
         let value = if Self::compact(name) {
-            self.inner.cipher.open_compact(scope, bytes, expected_len.unwrap_or(LIMIT), expected_len)
+            self.inner.cipher.open_compact(scope, bytes, limit, expected_len)
         } else {
-            self.inner.cipher.open(scope, bytes, LIMIT)
+            self.inner.cipher.open(scope, bytes, limit)
         };
         value.map_err(|_| corrupt())
     }
@@ -259,7 +255,7 @@ impl MessageRoot {
                     if !pointer.matches(u64::try_from(revision).map_err(|_| corrupt())?, &bytes) {
                         return Err(corrupt());
                     }
-                    db.decode(&name, revision, &bytes)?
+                    db.decode(&name, revision, &bytes, LIMIT, None)?
                 } else {
                     BTreeMap::new()
                 };

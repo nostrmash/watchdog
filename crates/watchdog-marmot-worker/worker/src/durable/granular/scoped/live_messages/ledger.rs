@@ -415,7 +415,8 @@ fn read<T: serde::de::DeserializeOwned>(
     {
         return Err("message ledger link conflicts with authority".into());
     }
-    db.decode_ledger(name, revision, &sealed, Some(link.bytes - SEAL_OVERHEAD))
+    let logical_len = link.bytes - SEAL_OVERHEAD;
+    db.decode(name, revision, &sealed, logical_len, Some(logical_len))
 }
 
 fn write<T: Serialize>(

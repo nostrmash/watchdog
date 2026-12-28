@@ -65,19 +65,20 @@ impl IndexKind {
 
 fn load(db: &mut Store<'_>, kind: IndexKind, prefix: &str, point: Option<&Pointer>) -> Fallible<Option<Node>> {
     let path = kind.name(prefix);
+    let sealed_limit = NODE_BYTES + 30 + usize::from(Store::compact(&path));
     let Some(point) = point else {
-        if db.raw_bounded(&path, NODE_BYTES + 30)?.is_some() {
+        if db.raw_bounded(&path, sealed_limit)?.is_some() {
             return Err("unreferenced message identity index node".into());
         }
         return Ok(None);
     };
     let (revision, sealed) = db
-        .raw_bounded(&path, NODE_BYTES + 30)?
+        .raw_bounded(&path, sealed_limit)?
         .ok_or("missing message identity index node")?;
     if revision != point.revision || Sha256::digest(&sealed)[..] != point.digest {
         return Err("message identity index proof conflicts with authority".into());
     }
-    let node: Node = db.decode(&path, revision, &sealed)?;
+    let node: Node = db.decode(&path, revision, &sealed, NODE_BYTES, None)?;
     match &node {
         Node::Bucket(entries) => {
             if entries.is_empty() || entries.len() > BUCKET_ENTRIES {
