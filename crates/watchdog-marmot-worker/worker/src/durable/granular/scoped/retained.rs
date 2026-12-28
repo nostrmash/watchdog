@@ -39,6 +39,8 @@ pub(in crate::durable) struct RetainedSyncState {
     pub cursors: Vec<marmot_worker_runtime::SyncCursor>,
     #[cfg(mdk_selected_queries)]
     pub joined: Vec<JoinedRoute>,
+    #[cfg(mdk_selected_queries)]
+    pub groups: Vec<cgka_traits::GroupId>,
 }
 
 impl Store<'_> {
@@ -61,6 +63,8 @@ impl Store<'_> {
             cursors: base.sync_cursors().to_vec(),
             #[cfg(mdk_selected_queries)]
             joined,
+            #[cfg(mdk_selected_queries)]
+            groups: base.groups().cloned().collect(),
         })
     }
 }
@@ -399,6 +403,19 @@ pub(in crate::durable) async fn retained_rehearsal(
                 Some(&session), None, command.fault.as_deref(), Some(ProtocolWrite::Update(directories)),
             )?;
             Ok(json!({"acknowledged": acknowledged, "trace": trace}))
+        }
+        #[cfg(mdk_selected_queries)]
+        "fixture_unbind" => {
+            let mut binding = session.binding().map_err(|error| error.to_string())?;
+            if binding.group_id_hex.as_deref() != Some(&hex::encode(group.as_slice())) {
+                return Err("fixture requires the currently bound conversation".into());
+            }
+            binding.group_id_hex = None;
+            binding.nostr_group_hex = None;
+            binding.welcome_relays.clear();
+            session.storage().set_binding(binding, false).map_err(|error| error.to_string())?;
+            scope.commit_protocol_change(Some(&session), None, None, Some(ProtocolWrite::Update(directories)))?;
+            Ok(json!({"unbound":true}))
         }
         "forget_local" => {
             #[cfg(mdk_selected_queries)]

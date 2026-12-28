@@ -290,7 +290,15 @@ new_sqlite_classes = ["MarmotSender"]
     if let Some((expected_group, expected_welcome)) = prepared_welcome {
         assert_eq!(expected_group, group);
         assert_eq!(serde_json::to_value(welcome(&orders)).unwrap(), expected_welcome);
-        println!("phase3_mwil_new_outbound {}", json!({"restartedBeforePublish":true,"exactWelcome":true,"nativeJoin":true}));
+        assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":"fixture_unbind"}}))["unbound"], true);
+        let rebound = post(json!({"op":"establish","operationId":"reuse-installed-conversation"}));
+        assert_eq!(rebound["groupIdHex"], group, "{rebound}");
+        assert_eq!(rebound["messagePhase"], "relay_accepted", "{rebound}");
+        assert_eq!(rebound["welcomes"], json!([]), "{rebound}");
+        assert_eq!(query_relay(&worker_dir, &relay.url, &json!({"kinds":[1059],"#p":[orders.public_key_hex()]})).len(), 1);
+        println!("phase3_mwil_new_outbound {}", json!({"restartedBeforePublish":true,
+            "exactWelcome":true,"nativeJoin":true,"reusedInstalledConversation":true}));
     } else {
         migrate_orders();
     }

@@ -803,6 +803,60 @@ impl<'a> ScopedAccount<'a> {
     }
 
     #[cfg(mdk_selected_queries)]
+    pub(in crate::durable) async fn reusable_retained_conversation(
+        &mut self, config: &ConversationConfig,
+    ) -> Result<Option<GroupId>> {
+        let state = self.store.retained_sync_state(self.row, &self.head)?;
+        if state.groups.is_empty() {
+            return Ok(None);
+        }
+        let (account, _) = retained::open_view(self, &GroupId::new(Vec::new()))?;
+        let evidence = self.publication_readiness(&account, None)?;
+        let mut candidates = Vec::new();
+        for group in state.groups {
+            let (session, directories) = retained::open_view(self, &group)?;
+            let matches = directories.reader()?.run(&session, async {
+                Ok(session.conversation_profile(&group).map_err(|error| error.to_string())?.as_ref() == Some(config)
+                    && session.conversation_membership(&group).map_err(|error| error.to_string())?.is_some())
+            }).await?;
+            if matches {
+                let tag = hex::encode(group.as_slice());
+                let welcome = evidence.welcomes.get(&tag).ok_or("existing conversation admission is unknown")?;
+                candidates.push((welcome.started_at_ms, tag, group));
+            }
+        }
+        candidates.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        Ok(candidates.pop().map(|(_, _, group)| group))
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(in crate::durable) async fn bind_retained_conversation(
+        mut self, operation: &str, group: &GroupId,
+    ) -> Result<Value> {
+        let tag = hex::encode(group.as_slice());
+        let (session, directories) = retained::open_view(&mut self, group)?;
+        let reader = directories.reader()?;
+        reader.run(&session, async {
+            let mut binding = session.binding().map_err(|error| error.to_string())?;
+            if binding.group_id_hex.is_some() {
+                return Err("conversation binding changed".into());
+            }
+            let (route, welcome_relays) = session.conversation_route(group).map_err(|error| error.to_string())?;
+            binding.group_id_hex = Some(tag.clone());
+            binding.nostr_group_hex = Some(route);
+            binding.welcome_relays = welcome_relays;
+            if binding.membership_generation == 0 {
+                binding.membership_generation = 1;
+            }
+            let relays = if binding.welcome_relays.is_empty() { binding.relays.clone() } else { binding.welcome_relays.clone() };
+            session.storage().set_binding(binding, false).map_err(|error| error.to_string())?;
+            let response = self.recover_welcome(&session, operation, &tag, &relays)?;
+            self.commit_protocol_change(Some(&session), None, None, Some(retained::ProtocolWrite::Update(directories)))?;
+            Ok(response)
+        }).await
+    }
+
+    #[cfg(mdk_selected_queries)]
     pub(in crate::durable) async fn establish_retained(
         mut self, operation: &str, conversation: &ConversationConfig, events: &[Value], relays: Vec<String>,
     ) -> Result<Value> {
@@ -815,6 +869,9 @@ impl<'a> ScopedAccount<'a> {
                 self.recover_welcome(&session, operation, &tag, &relays)
             }).await;
         }
+        if let Some(group) = self.reusable_retained_conversation(conversation).await? {
+            return self.bind_retained_conversation(operation, &group).await;
+        }
         let packages = establishment_packages(&binding, events)?;
         let mut bytes = [0; 32];
         getrandom::getrandom(&mut bytes).map_err(|_| "randomness failed")?;
@@ -822,10 +879,6 @@ impl<'a> ScopedAccount<'a> {
         let (session, directories) = retained::open_new_conversation(&mut self, &group)?;
         let reader = directories.reader()?;
         reader.run(&session, async {
-            use cgka_traits::storage::GroupStorage;
-            if !session.storage().list_groups().map_err(|error| error.to_string())?.is_empty() {
-                return Err("unbound account has existing conversations requiring scoped reuse".into());
-            }
             if self.consult_welcome_admission(&session, operation)?.is_some() {
                 return Err("existing Welcome is not bound to the conversation".into());
             }

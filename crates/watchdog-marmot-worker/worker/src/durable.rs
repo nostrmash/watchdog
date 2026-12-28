@@ -1159,6 +1159,9 @@ async fn establish_plan(
         }
         let operation = command.operation_id.clone().or(command.operation_id_camel.clone())
             .unwrap_or_else(|| "establish".into());
+        if let Some(group) = scope.reusable_retained_conversation(&command.conversation).await? {
+            return Ok(response_gate(scope.bind_retained_conversation(&operation, &group).await?));
+        }
         return establish_relay_plan(&state, &row.account_hex, allow_loopback, command, operation, None);
     }
     let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
