@@ -48,6 +48,28 @@ struct ProgressReport {
     complete: bool,
 }
 
+impl Scan {
+    fn materialize(
+        &self,
+        db: &mut Store<'_>,
+        ledger: &Ledger,
+        query: &MessageQuery,
+    ) -> Result<Vec<OrderedMessage>> {
+        self.matches
+            .iter()
+            .map(|&ordinal| {
+                let row = ledger
+                    .point(db, &query.group, ordinal)?
+                    .ok_or_else(invalid_checkpoint)?;
+                if !query.matches(&row) {
+                    return Err(invalid_checkpoint());
+                }
+                Ok((ordinal, row))
+            })
+            .collect()
+    }
+}
+
 impl SelectorProgress {
     pub(super) fn open(cipher: &RecordCipher, generation: u64, token: &str) -> Result<Self> {
         if token.len() > (TOKEN_BYTES + 30) * 2 {
@@ -93,35 +115,32 @@ impl SelectorProgress {
         // Debug encoding is internal to this token version. The query contains
         // the group, exact stored-epoch interval, states and wire predicate.
         let key = hex::encode(Sha256::digest(format!("{query:?}/{excluded:?}").as_bytes()));
-        let view = serde_json::to_vec(ledger).map_err(|_| invalid_checkpoint())?;
-        let source: [u8; 32] = Sha256::digest(&view).into();
-        if let Some(previous) = self.scans.get(&key) {
+        let previous = self.scans.get(&key);
+        let mut proof_nodes = 0;
+        if let Some(previous) = previous {
+            let (source, nodes) = ledger.prefix_commitment(db, &query.group, previous.through)?;
+            proof_nodes = nodes;
             if previous.source != source {
                 return Err("selector source changed; restart on the current group view".into());
             }
-            if previous.complete {
-                return previous
-                    .matches
-                    .iter()
-                    .map(|&ordinal| {
-                        let row = ledger
-                            .point(db, &query.group, ordinal)?
-                            .ok_or_else(invalid_checkpoint)?;
-                        if !query.matches(&row) {
-                            return Err(invalid_checkpoint());
-                        }
-                        Ok((ordinal, row))
-                    })
-                    .collect();
+            if previous.complete
+                && (previous.through == ledger.last()
+                    || excluded.is_some() && !previous.matches.is_empty())
+            {
+                return previous.materialize(db, ledger, query);
             }
         }
-        let after = self.scans.get(&key).map_or(0, |previous| previous.through);
+        let after = previous.map_or(0, |previous| previous.through);
+        let ready_prefix = previous.is_some_and(|previous| previous.complete);
         let page = ledger.typed_page(db, query, after, excluded)?;
         if excluded.is_some() && !page.selection.records.is_empty() {
             // One authenticated current match proves existence. If this
             // needed continuation, reuse that witness on subsequent retries.
             if let Some(scan) = self.scans.get_mut(&key) {
-                scan.matches = vec![page.selection.records[0].0];
+                let ordinal = page.selection.records[0].0;
+                scan.source = ledger.prefix_commitment(db, &query.group, ordinal)?.0;
+                scan.through = ordinal;
+                scan.matches = vec![ordinal];
                 scan.complete = true;
             }
             return Ok(page.selection.records);
@@ -129,6 +148,8 @@ impl SelectorProgress {
         if after == 0 && !page.selection.more {
             return Ok(page.selection.records);
         }
+        let (source, nodes) = ledger.prefix_commitment(db, &query.group, page.through)?;
+        proof_nodes += nodes + page.nodes;
         if !self.scans.contains_key(&key) && self.scans.len() == MAX_CERTIFICATES {
             return Err("selector retry exceeds its query envelope".into());
         }
@@ -152,13 +173,19 @@ impl SelectorProgress {
         );
         scan.matched_bytes += page.matched_bytes;
         scan.through = page.through;
+        scan.source = source;
         scan.complete = !page.selection.more;
+        if ready_prefix && scan.complete {
+            // Finish on this authority even if a small append arrived between
+            // requests. Requiring a quiet request here could starve the proof.
+            return scan.materialize(db, ledger, query);
+        }
         // Even a completed scan resumes in a fresh request, leaving its full
         // read allowance available for the canonical operation and its writes.
         self.next = Some(ProgressReport {
             through: scan.through,
             count: scan.matches.len(),
-            nodes: page.nodes,
+            nodes: proof_nodes,
             complete: scan.complete,
         });
         Err("complete selector awaits another request".into())

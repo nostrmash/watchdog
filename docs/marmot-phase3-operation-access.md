@@ -89,3 +89,67 @@ The loopback-only `MWIL` format uses authenticated encoding version 2 for the li
 | State-only image and checkpoint restore | Read the exact requested retained body. Scoped canonical restore preserves the live message authority. Ordinary cold send reads and writes no image bodies. | Full-message capture and restore require retained arrival ordinals. General interrupted rewind and group-wipe continuation remain open. |
 
 `scoped_retained_images_and_prepared_chat_share_authority_commit` exercises the optimized two-group Worker with a native SQLCipher peer. `MARMOT_INTEROP_LIVE_HISTORY=1` enables the 65-message reproduction and two-page output test. An explicit row count can extend the real unrelated-history fixture. The optional `MARMOT_MWIL_V1_READER_WORKER` path accepts the exact `1271af759839cbb407366c82c9d30fcaa32f3c71` bundle for paired measurements and refusal checks. The archived workerd suite uses the same selector source for the mixed-state and same-state sparse regressions and keeps its native replay and replacement coverage.
+
+### Selected-group hydration and transport evidence
+
+The selected-runtime qualification archives the candidate itself, applies the
+existing cold-hydration patch and the narrow selected-runtime patch to the
+exact MDK source, and verifies that the resolved package versions and other
+source identities are unchanged. The ordinary release build still uses the
+unmodified pinned engine. The rehearsal is loopback-only in both builds.
+
+| Pinned hydration consumer | Required ordered input | Candidate access and native guard |
+| --- | --- | --- |
+| `leave_request_to_restore_on_hydrate` | Locally sent SelfRemove proposal candidates in their original arrival order. | Select Sent OpenMLS commits and proposals before allocation. The pinned planner still tests membership, source epoch, and proposal author and interprets conservative unclassified results. |
+| `has_unresolved_convergence_inputs_in_records` | Unresolved canonical branch evidence, plus durable pass and disband state. | Select Created, Retryable, ConvergenceDeferred and Processed OpenMLS candidates. Omit delivered applications and known non-OpenMLS payloads. Pinned classification and past/future convergence limits still decide whether the evidence gates traffic. |
+| `canonical_application_from_record` | Existence of eligible inbound application traffic, including applications behind the current epoch. | Use the same candidate set and the original source-epoch, ownership and state checks. Terminal application history does not qualify. |
+| `restore_self_remove_auto_commit_schedules_in_records` | Current-epoch pending proposal evidence, including Processed proposals, retaining applicable order. | Classify the typed candidates under the pinned scheduler. Keep the two filtered lists and the PeelDeferred existence check in a single storage read snapshot. |
+| `mark_consumed_proposal_records_processed`, `transition_staged_invite_welcomes`, `staged_welcomes_for_evolution` | Exact stored epoch and canonical disposition. Welcome handling also needs raw legacy, typed and possibly malformed candidates. | Select the exact **stored** epoch before materializing rows. Run the existing native payload and origin checks. The Welcome query does not use a wire-content filter. |
+| `ensure_peel_deferred_usage_initialized` | Exact encoded payload lengths by current deferred identity, preserving blocked-group rules and per-group peak accounting. | Use the committed deferred metadata and operation-local overlay. This still reads the complete deferred metadata of each known group when the pinned quota code initializes. |
+
+The original selected-group refusal is reproducible with 65 genuine added
+peer applications at `43f7171`, before a new cold send. The native engine
+quarantines the failed hydration and reports `UnknownGroup`. The account
+revision stays unchanged. `workerd-selected` exercises the same actual
+`ScopedAccount` path with a native SQLCipher peer. The optimized candidate
+retains exact prepared retry and tests pre-head rollback and restart of new
+transport evidence, alongside ordinary publication settlement.
+
+| Account evidence | Access after inactive import |
+| --- | --- |
+| Current account configuration, bounded group and retained-image directories, operational synchronization hints and latest readiness | Authenticated account and group metadata. Current OpenMLS body and directory scope is unchanged. Account-wide interrupted rewinds can still need unopened state. |
+| Processed outer transport IDs | Account-wide authenticated exact lookup through the shared identity tree. Canonical message IDs and transport IDs are distinct. Canonical group wipe invalidates the appropriate owner incarnation without scanning old rows. Stale physical rows remain allocated. New evidence commits with the canonical protocol and receipt changes. |
+| Ingress deduplication markers | Account-wide authenticated exact lookup. Recording a new marker updates its bounded FIFO and the point index together, preserving the existing 4,096-marker policy and duplicate ordering. The bounded FIFO is opened on insertion or eviction only. |
+| Pending output and deferred usage | Existing selected-group output page and exact-value acknowledgement. The whole bounded selected-group queue record still opens when required. Deferred initialization reads metadata rather than payloads. |
+| Retained MWG5 source | Exact archived sealed source stays inactive, and is omitted from ordinary reads. The synthetic importer remains limited to 4,096 messages and 4,096 processed IDs with an additional processed-evidence byte bound. This is separate from ongoing live operation. |
+
+The inactive head uses version 3 to fence writers that do not understand the
+separate evidence roots, including the previous receipt-only reader. No new
+retention rule or production representation is introduced. Transport index
+nodes share the existing authenticated identity implementation. The FIFO is an
+ordering structure for the unchanged cap. Ordinary send requires neither the
+FIFO nor transport-evidence lookups in the qualified fixture.
+
+Typed selector traversal can return a sealed continuation before canonical
+application. A step authenticates an ascending arrival prefix under the
+unchanged 256-node proof allowance. Even an empty intermediate page records
+an examined prefix. The continuation binds the exact predicate, exclusions
+for existence queries, account, generation and authenticated commitment to the
+examined group prefix. The caller can carry it through a process restart and retry the same inactive
+operation or protocol-changing receipt command. No protocol mutation or
+partial canonical result accompanies a continuation. A completed proof is
+reopened and its selected IDs are verified before the actual transaction.
+Independent groups may advance, and matching appends in the selected group
+are included in a subsequent suffix. A change within the examined prefix or
+a logical cutover invalidates the checkpoint, including a new match behind
+the old prefix.
+
+This mechanism bounds traversal when a complete canonical result fits the
+existing 64-row and byte envelopes. Larger required result sets still need a
+canonical continuation that can apply work in batches. The token can hold
+up to eight proofs for an operation. It does not pin an old source or ensure
+completion during sustained changes inside the examined prefix, or appends
+that arrive faster than it can prove and materialize them. The existing
+D1 cycle has no continuation owner for this inactive contract. Full restore,
+terminal transitions, distinct-build rollback and hosted resource
+qualification remain separate.

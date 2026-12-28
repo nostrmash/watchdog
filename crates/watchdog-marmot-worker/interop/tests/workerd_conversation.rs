@@ -6765,7 +6765,7 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
                 "retained-checkpoint-peer", &after_checkpoint["messageEventId"], "incompatible-receipt",
             ));
             assert_eq!(status, 400);
-            let expected = if reader_env == "MARMOT_MWIR_READER_WORKER" {
+            let expected = if matches!(reader_env, "MARMOT_MWIR_READER_WORKER" | "MARMOT_MWIL_V2_READER_WORKER") {
                 "retained image rehearsal is inactive"
             } else {
                 "integrity"
@@ -6994,6 +6994,98 @@ else:
             assert_eq!(post(inspect())["epoch"], epoch + 1);
             println!("phase3_selected_history_peer_and_confirm selected={selected_history_rows} unrelated={unrelated_rows} {}",
                 json!({"duplicate":duplicate["trace"],"ingress":applied["trace"],"confirmation":confirmed["trace"]}));
+            if std::env::var_os("MARMOT_INTEROP_SELECTOR_COLLISION").is_some() {
+                let seed = |start, count| json!({
+                    "op":"phase3_retained_rehearsal","groupIdHex":group,
+                    "message":{"action":"fixture_selector_history","start":start,"count":count,"transport":incoming}
+                });
+                for start in (0_u64..3970).step_by(64) {
+                    post(seed(start, (3970 - start).min(64)));
+                }
+                let mut preparation = json!({
+                    "op":"phase3_retained_rehearsal","groupIdHex":group,
+                    "operationId":"collision-mls-update","message":{"action":"self_update"}
+                });
+                let before_preparation = post(inspect())["revision"].clone();
+                let mut update = post(preparation.clone());
+                for _ in 0..8 {
+                    if update["selectorPending"] != true {
+                        break;
+                    }
+                    assert!(update["messageEventId"].is_null());
+                    assert_eq!(post(inspect())["revision"], before_preparation);
+                    preparation["message"]["selectorContinuation"] = update["selectorContinuation"].clone();
+                    update = post(preparation.clone());
+                }
+                assert!(update["messageEventId"].is_string(), "{update}");
+                let mut receipt = acknowledgement("collision-mls-update", &update["messageEventId"], "collision-confirm");
+                let sealing_epoch = post(inspect())["epoch"].clone();
+                let revision = post(inspect())["revision"].as_u64().unwrap();
+                let mut examined = 0;
+                let mut completed = false;
+                for step in 0..8 {
+                    let result = post(receipt.clone());
+                    if result["selectorPending"] != true {
+                        assert_eq!(result["phase"], "relay_accepted", "{result}");
+                        assert_eq!(post(inspect())["revision"], revision + 1);
+                        completed = true;
+                        break;
+                    }
+                    assert!(result["phase"].is_null(), "{result}");
+                    assert_eq!(post(inspect())["revision"], revision);
+                    assert_eq!(post(inspect())["epoch"], sealing_epoch);
+                    let position = result["examinedThrough"].as_u64().unwrap();
+                    assert!(position > examined, "{result}");
+                    examined = position;
+                    assert!(result["selectorNodes"].as_u64().unwrap() <= 256, "{result}");
+                    println!("phase3_canonical_receipt_continuation step={step} {}", json!({
+                        "through":position,"nodes":result["selectorNodes"],"proofComplete":result["proofComplete"],"trace":result["trace"]
+                    }));
+                    receipt["message"]["selectorContinuation"] = result["selectorContinuation"].clone();
+                    if step == 0 {
+                        stop_child(&mut server);
+                        server = start_phase2a(&worker_dir, &compatibility.0, false);
+                        guard.0 = server.id();
+                        assert_eq!(post(inspect())["revision"], revision);
+                    }
+                }
+                assert!(completed && examined > 0);
+                peer.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
+                peer.settle(&group_id).await.unwrap();
+                let settled_epoch = post(inspect())["epoch"].as_u64().unwrap();
+                assert_eq!(peer.epoch(&group_id).unwrap(), settled_epoch);
+                assert_eq!(settled_epoch, sealing_epoch.as_u64().unwrap() + 1);
+                assert_eq!(post(receipt)["phase"], "relay_accepted");
+                assert_eq!(post(inspect())["revision"], revision + 1);
+            }
+            if std::env::var_os("MARMOT_INTEROP_INGRESS_FIFO").is_some() {
+                let markers = |start, count, probes: &[u64]| json!({
+                    "op":"phase3_retained_rehearsal","groupIdHex":group,
+                    "message":{"action":"fixture_ingress_markers","start":start,"count":count,"probes":probes}
+                });
+                for start in (0_u64..4096).step_by(64) {
+                    post(markers(start, 64, &[]));
+                }
+                let duplicate = post(markers(0, 1, &[0, 1, 4096]));
+                assert_eq!(duplicate["markers"], json!([true, true, false]));
+                assert_eq!(duplicate["trace"]["writesByFamily"]["retained_live_ingress_queue"].as_u64().unwrap_or(0), 0);
+                let before = post(inspect())["revision"].clone();
+                let mut failed = markers(4096, 1, &[0, 4096]);
+                failed["fault"] = json!("before_head");
+                assert_eq!(post_status(failed).0, 400);
+                assert_eq!(post(inspect())["revision"], before);
+                stop_child(&mut server);
+                server = start_phase2a(&worker_dir, &compatibility.0, false);
+                guard.0 = server.id();
+                assert_eq!(post(markers(0, 0, &[0, 4096]))["markers"], json!([true, false]));
+                assert_eq!(post(markers(4096, 1, &[0, 1, 4096]))["markers"], json!([false, true, true]));
+                stop_child(&mut server);
+                server = start_phase2a(&worker_dir, &compatibility.0, false);
+                guard.0 = server.id();
+                assert_eq!(post(markers(0, 0, &[0, 1, 4096]))["markers"], json!([false, true, true]));
+                assert_eq!(post(staged_ingress(&original))["chats"], json!([]));
+                println!("phase3_ingress_fifo_preserves_order_and_rollback");
+            }
         }
         stop_child(&mut server);
     }

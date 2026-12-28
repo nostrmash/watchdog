@@ -179,6 +179,7 @@ if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_HISTORY_CASES:-}" ]
     if [ "$unrelated" = 0 ]; then unrelated=; fi
     MARMOT_INTEROP_SELECTED_HISTORY="$selected" MARMOT_INTEROP_LIVE_HISTORY="$unrelated" \
       qualify_workerd "$qualified_test"
+    unset MARMOT_INTEROP_SELECTOR_COLLISION MARMOT_INTEROP_INGRESS_FIFO
   done
 else
   for test_name in ${WATCHDOG_PHASE3_WORKERD_TEST:-$qualified_test}; do

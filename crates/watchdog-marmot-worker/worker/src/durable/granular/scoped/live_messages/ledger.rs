@@ -841,6 +841,30 @@ impl Ledger {
         Ok(!page.records.is_empty())
     }
 
+    /// Reauthenticate the examined prefix against the current group view.
+    /// A later append can alter the ancestors while leaving every fully
+    /// covered subtree unchanged. Only the path crossing the boundary opens.
+    pub(super) fn prefix_commitment(
+        &self,
+        db: &mut Store<'_>,
+        group: &GroupId,
+        through: u64,
+    ) -> Fallible<([u8; 32], usize)> {
+        if through > self.last || self.root_depth >= DEPTH {
+            return Err("selector source changed; restart on the current group view".into());
+        }
+        let owner = scope(db, group)?;
+        let mut hash = Sha256::new();
+        hash.update(b"marmot-selector-prefix-v1");
+        hash.update(through.to_be_bytes());
+        hash.update(serde_json::to_vec(&self.cutover).map_err(display)?);
+        let mut proof = PrefixProof { owner: &owner, through, hash, nodes: 0 };
+        if let Some(head) = &self.head {
+            proof.visit(db, head, 0, self.root_depth)?;
+        }
+        Ok((proof.hash.finalize().into(), proof.nodes))
+    }
+
     /// One prefix of an ascending typed query. The caller must bind `after`
     /// to the same committed ledger and predicate before continuing.
     pub(super) fn typed_page(
@@ -864,7 +888,9 @@ impl Ledger {
             message_query: Some(query),
             excluded,
         }, self.cutover.as_ref(), false);
-        walk.pause_at_proof_limit = true;
+        // Reserve one boundary path each for checking the old and new
+        // prefixes. The traversal and both proofs together stay within 256.
+        walk.page_proof_nodes = Some(256 - 2 * usize::from(DEPTH));
         if let Some(head) = &self.head {
             if self.root_depth >= DEPTH {
                 return Err("invalid ordered selector authority depth".into());
@@ -1014,6 +1040,34 @@ impl Ledger {
     }
 }
 
+struct PrefixProof<'a> {
+    owner: &'a str,
+    through: u64,
+    hash: Sha256,
+    nodes: usize,
+}
+
+impl PrefixProof<'_> {
+    fn visit(&mut self, db: &mut Store<'_>, link: &Link, base: u64, depth: u8) -> Fallible<()> {
+        if base > self.through {
+            return Ok(());
+        }
+        let width = 1u128 << (4 * (DEPTH - depth));
+        if u128::from(base) + width - 1 <= u128::from(self.through) {
+            self.hash.update(base.to_be_bytes());
+            self.hash.update([depth]);
+            self.hash.update(serde_json::to_vec(link).map_err(display)?);
+            return Ok(());
+        }
+        self.nodes += 1;
+        let shift = 4 * (DEPTH - depth - 1);
+        for (digit, child) in branch(db, &path(self.owner, base, depth), link)? {
+            self.visit(db, &child, base | (u64::from(digit) << shift), depth + 1)?;
+        }
+        Ok(())
+    }
+}
+
 struct Change<'a> {
     owner: &'a str,
     group: &'a GroupId,
@@ -1124,7 +1178,7 @@ struct Query<'a> {
     bounds: QueryBounds<'a>,
     cutover: Option<&'a Cutover>,
     materialize: bool,
-    pause_at_proof_limit: bool,
+    page_proof_nodes: Option<usize>,
     remaining: usize,
     proof_nodes: usize,
     payload_reads: usize,
@@ -1147,7 +1201,7 @@ impl<'a> Query<'a> {
             bounds,
             cutover,
             materialize,
-            pause_at_proof_limit: false,
+            page_proof_nodes: None,
             remaining: bounds.bytes,
             proof_nodes: 0,
             payload_reads: 0,
@@ -1260,8 +1314,9 @@ impl<'a> Query<'a> {
             self.result.records.push((base, row));
             return Ok(());
         }
-        if self.proof_nodes == if self.materialize { 64 } else { 256 } {
-            if self.materialize || self.pause_at_proof_limit {
+        let proof_limit = self.page_proof_nodes.unwrap_or(if self.materialize { 64 } else { 256 });
+        if self.proof_nodes == proof_limit {
+            if self.materialize || self.page_proof_nodes.is_some() {
                 self.result.more = true;
                 return Ok(());
             }

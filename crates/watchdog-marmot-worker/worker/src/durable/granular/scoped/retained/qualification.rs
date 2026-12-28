@@ -1,0 +1,91 @@
+//! Bounded synthetic inputs for the explicitly patched local test bundle.
+use super::{Map, Result, Session, Value};
+use cgka_traits::message::{MessageRecord, MessageState, StoredMessagePayload};
+use cgka_traits::storage::MessageStorage;
+use cgka_traits::{EpochId, GroupId, MessageId, TransportMessage};
+
+fn fixture_id(domain: u8, number: u64) -> MessageId {
+    let mut bytes = [domain; 32];
+    bytes[..8].copy_from_slice(&number.to_be_bytes());
+    MessageId::new(bytes)
+}
+
+pub(super) fn stage(
+    session: &Session,
+    group: &GroupId,
+    action: &str,
+    input: &Map<String, Value>,
+) -> Result<Vec<bool>> {
+    let start = input
+        .get("start")
+        .and_then(Value::as_u64)
+        .ok_or("fixture start required")?;
+    let count = input
+        .get("count")
+        .and_then(Value::as_u64)
+        .ok_or("fixture count required")?;
+    let end = start
+        .checked_add(count)
+        .filter(|end| *end <= 4097 && count <= 64)
+        .ok_or("fixture batch exceeds its envelope")?;
+    let storage = session.storage();
+    if action == "fixture_ingress_markers" {
+        for number in start..end {
+            storage
+                .put_ingress_dedup_marker(&fixture_id(0x9e, number))
+                .map_err(|error| error.to_string())?;
+        }
+        let probes: Vec<u64> = serde_json::from_value(
+            input
+                .get("probes")
+                .cloned()
+                .ok_or("marker probes required")?,
+        )
+        .map_err(|error| error.to_string())?;
+        if probes.len() > 4 {
+            return Err("fixture probes exceed their envelope".into());
+        }
+        return probes
+            .into_iter()
+            .map(|number| {
+                storage
+                    .has_ingress_dedup_marker(&fixture_id(0x9e, number))
+                    .map_err(|error| error.to_string())
+            })
+            .collect();
+    }
+    let epoch = session.epoch(group).map_err(|error| error.to_string())?;
+    if epoch == 0 {
+        return Err("fixture requires an established mutable epoch".into());
+    }
+    let mut transport: TransportMessage = serde_json::from_value(
+        input
+            .get("transport")
+            .cloned()
+            .ok_or("fixture envelope required")?,
+    )
+    .map_err(|error| error.to_string())?;
+    // These are synthetic Sent rows. Give them valid storage framing and a
+    // non-OpenMLS content type without retaining any signed fixture payload.
+    transport.payload.clear();
+    let payload = StoredMessagePayload::raw_transport(transport)
+        .encode()
+        .map_err(|error| error.to_string())?;
+    for number in start..end {
+        storage
+            .put_message(&MessageRecord {
+                id: fixture_id(0x9d, number),
+                group_id: group.clone(),
+                epoch: EpochId(if number % 2 == 0 {
+                    epoch - 1
+                } else {
+                    epoch + 64
+                }),
+                state: MessageState::Sent,
+                payload: payload.clone(),
+                deferred_peel: None,
+            })
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(Vec::new())
+}

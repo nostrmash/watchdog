@@ -532,6 +532,9 @@ async fn phase3_replacement_fixture(repeat_replacement: bool, sparse_selection: 
     assert_eq!(aborted["revision"], revision + 1);
     assert_eq!(installed["supersessionPending"], true);
     if sparse_selection == Some(SparseFixture::Collision) {
+        let mut middle = [100u8; 32];
+        middle[..4].copy_from_slice(&1998u32.to_be_bytes());
+        let middle = hex::encode(middle);
         let selector = |token: Option<&Value>| json!({
             "op":"probe_dynamic_supersession_selector_retry", "text":json!([49,token]).to_string()
         });
@@ -541,12 +544,17 @@ async fn phase3_replacement_fixture(repeat_replacement: bool, sparse_selection: 
         assert_eq!(status, 200);
         assert!(error.contains("message query exceeded its authenticated route envelope"), "{error}");
         for include_matches in [false, true] {
-            let before = post(json!({"op":"probe_dynamic_supersession_status"}));
+            let mut before = post(json!({"op":"probe_dynamic_supersession_status"}));
             let first = post(selector(None));
             assert_eq!(first["selectorPending"], true, "{first}");
             let mut last = first["examinedThrough"].as_u64().unwrap();
             assert!(last > 0);
             let mut token = first["selectorContinuation"].clone();
+            let appended = if include_matches {
+                let reply = post(json!({"op":"probe_dynamic_supersession_collision_append","text":synthetic_ids[0]}));
+                before = post(json!({"op":"probe_dynamic_supersession_status"}));
+                Some(reply["id"].clone())
+            } else { None };
             stop_child(&mut server);
             server = start_workerd(&worker_dir, &persist.0);
             guard.0 = server.id();
@@ -557,7 +565,7 @@ async fn phase3_replacement_fixture(repeat_replacement: bool, sparse_selection: 
                     "examinedThrough":result["examinedThrough"], "selectorNodes":result["selectorNodes"], "trace":result["trace"]
                 }));
                 if result["selectorPending"] == false {
-                    let expected = if include_matches {json!([synthetic_ids[0], synthetic_ids[1998]])} else {json!([])};
+                    let expected = if let Some(appended) = appended {json!([synthetic_ids[0], middle, appended])} else {json!([])};
                     assert_eq!(result["range"], expected, "{result}");
                     finished = true;
                     break;
@@ -573,7 +581,7 @@ async fn phase3_replacement_fixture(repeat_replacement: bool, sparse_selection: 
             assert_eq!(post(json!({"op":"probe_dynamic_supersession_status"})), before);
             if !include_matches {
                 let changed = post(json!({"op":"probe_dynamic_supersession_collision_matches",
-                    "text":json!([synthetic_ids[0], synthetic_ids[1998]]).to_string()}));
+                    "text":json!([synthetic_ids[0], middle]).to_string()}));
                 assert!(changed["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap());
                 let (_, stale) = post_raw(standalone_port(), SENDER, &serde_json::to_vec(&selector(Some(&token))).unwrap(), true);
                 assert!(stale.contains("selector source changed"), "{stale}");

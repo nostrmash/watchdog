@@ -1057,6 +1057,22 @@ pub(super) async fn run(
         })?;
         return Ok(json!({"revision":next}));
     }
+    if action == "supersession_collision_append" {
+        let source = MessageId::new(hex::decode(input.ok_or("missing synthetic selector ID")?).map_err(display)?);
+        let at = control.account.identities.find(db, &source)?.ok_or("missing synthetic selector row")?;
+        let mut row = control.ledger.point(db, &group, at.ordinal)?.ok_or("missing synthetic selector row")?;
+        row.id = MessageId::new([0x9a_u8; 32]);
+        db.sql.transaction(|| {
+            control.account.last += 1;
+            let ordinal = control.account.last;
+            control.ledger.edit(db, next, &group, ordinal, None, Some(&row))?;
+            control.ledger.advance_to(ordinal)?;
+            control.account.identities.edit(db, next, &row.id, None, Some(Location {group: group.clone(), ordinal}))?;
+            write_control(db, root, next, &control)?;
+            db.activate(revision, root)
+        })?;
+        return Ok(json!({"revision":next,"id":hex::encode(row.id.as_slice())}));
+    }
     if action == "supersession_selector_retry" {
         let (epoch, token): (u64, Option<String>) =
             serde_json::from_str(input.ok_or("missing selector request")?).map_err(display)?;

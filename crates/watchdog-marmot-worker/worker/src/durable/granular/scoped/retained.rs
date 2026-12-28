@@ -5,6 +5,8 @@ use super::*;
 use cgka_traits::storage::MessageStorage;
 mod live;
 mod output;
+#[cfg(mdk_selected_queries)]
+mod qualification;
 use marmot_worker_runtime::{
     RetainedImageAuthority, RetainedImageBase, RetainedImageDirectory, RetainedImageEdit,
     RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
@@ -196,6 +198,14 @@ pub(in crate::durable) async fn retained_rehearsal(
     reader.resume_selectors(continuation)?;
     let result = reader.run(&session, async {
     match action {
+        #[cfg(mdk_selected_queries)]
+        "fixture_selector_history" | "fixture_ingress_markers" => {
+            let values = qualification::stage(&session, &group, action, input)?;
+            let trace = scope.commit_protocol_change(
+                Some(&session), None, command.fault.as_deref(), Some(ProtocolWrite::Update(directories)),
+            )?;
+            Ok(json!({"markers":values,"trace":trace}))
+        }
         "inspect" => Ok(json!({
             "revision":row.revision,
             "snapshots":session.storage().list_group_snapshots(&group).map_err(|error| error.to_string())?,
