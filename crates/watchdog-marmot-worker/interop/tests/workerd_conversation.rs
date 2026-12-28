@@ -6060,6 +6060,21 @@ fn phase2a_https_for(project: &str, body: Value) -> (u16, Value) {
     (code.parse().unwrap(), serde_json::from_str(body).unwrap_or(Value::Null))
 }
 
+fn profile_phase3_sqlite(fixture: &Path, label: &str, compact: bool) {
+    if std::env::var_os("MARMOT_INTEROP_SQLITE_PROFILE").is_none() {
+        return;
+    }
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap();
+    let mut command = Command::new("python3");
+    command.arg(repo.join("probes/marmot-phase3/profile-sqlite.py")).arg(fixture).arg(label);
+    if compact {
+        command.arg("--compact-models");
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    println!("phase3_sqlite_profile {}", String::from_utf8_lossy(&output.stdout).trim());
+}
+
 fn copy_fixture(source: &Path, target: &Path) {
     for entry in source.read_dir().unwrap() {
         let entry = entry.unwrap();
@@ -7010,6 +7025,8 @@ else:
         }
         let comparison_text = "cold chat after peer history";
         let history_source = preflight();
+        let profile_tag = format!("selected={selected_history_rows},unrelated={unrelated_rows}");
+        profile_phase3_sqlite(&compatibility.0, &format!("{profile_tag},mwg5-source"), false);
         let history_compatibility = TestDirectory::new();
         stop_child(&mut server);
         if let Some(reader) = std::env::var_os("MARMOT_MWIL_V1_READER_WORKER").map(PathBuf::from) {
@@ -7042,6 +7059,7 @@ else:
         }));
         assert_eq!(compatible["trace"]["protocolHydrations"], 1);
         let elapsed = started.elapsed().as_millis();
+        profile_phase3_sqlite(&history_compatibility.0, &format!("{profile_tag},mwg5-steady"), false);
         println!("phase3_mwg5_history selected={selected_history_rows} unrelated={unrelated_rows} {}", json!({
             "elapsedMs":elapsed,"trace":compatible["trace"],"databaseBytes":preflight()["sqliteDatabaseBytes"]
         }));
@@ -7049,6 +7067,7 @@ else:
         server = start_phase2a(&worker_dir, &compatibility.0, false);
         guard.0 = server.id();
         assert_eq!(post(import(&history_source))["imported"], true);
+        profile_phase3_sqlite(&compatibility.0, &format!("{profile_tag},granular-import"), false);
         stop_child(&mut server);
         server = start_phase2a(&worker_dir, &compatibility.0, false);
         guard.0 = server.id();
@@ -7079,6 +7098,7 @@ else:
         let elapsed = started.elapsed().as_millis();
         assert_eq!(live["trace"]["readsByFamily"]["retained_live_processed_transport"].as_u64().unwrap_or(0), 0);
         assert_eq!(live["trace"]["writesByFamily"]["retained_live_processed_transport"].as_u64().unwrap_or(0), 0);
+        profile_phase3_sqlite(&compatibility.0, &format!("{profile_tag},granular-steady"), true);
         println!("phase3_live_history selected={selected_history_rows} unrelated={unrelated_rows} {}", json!({
             "elapsedMs":elapsed,"trace":live["trace"],"databaseBytes":post(inspect())["databaseBytes"]
         }));
