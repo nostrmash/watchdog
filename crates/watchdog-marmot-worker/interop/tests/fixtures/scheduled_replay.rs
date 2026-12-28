@@ -867,6 +867,31 @@ DROP_TERMINAL_RESPONSE = "1""#;
         let interrupted_cleanup = post(inspect_request(&group));
         assert_eq!(interrupted_cleanup["terminalCleanup"], true, "{interrupted_cleanup}");
         assert!(interrupted_cleanup["revision"].as_u64().unwrap() > revision);
+        let reinstall = if std::env::var("MARMOT_INTEROP_REJOIN_AFTER_FORGET").as_deref() == Ok("1") {
+            use cgka_traits::{MemberId, SendIntent};
+            // The Welcome must be newer than the existing forget cutoff.
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            second.qualification_evolve_membership(SendIntent::RemoveMembers {
+                group_id: second_group_id.clone(),
+                members: vec![MemberId::new(hex::decode(account_identity).unwrap())],
+            }).await.unwrap();
+            let package_event = post(json!({"op":"key_package"}));
+            let package = marmot_worker_runtime::Session::key_package_from_relay_event(
+                &package_event["event"], account_identity,
+            ).unwrap();
+            let (_, mut welcomes) = second.qualification_evolve_membership(SendIntent::Invite {
+                group_id: second_group_id.clone(), key_packages: vec![package], initial_admins: Vec::new(),
+            }).await.unwrap();
+            let welcome = welcomes.pop().unwrap();
+            let id = marmot_worker_runtime::Session::message_id_hex(&welcome);
+            assert_eq!(post(json!({"op":"ingest","message":welcome}))["custody"], "retained");
+            assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[id]})).is_empty());
+            assert_eq!(post(inspect_request(&group))["terminalCleanup"], true);
+            assert_eq!(post_status(inspect_request(&second_group)).0, 400);
+            Some(second.epoch(&second_group_id).unwrap())
+        } else {
+            None
+        };
         stop_child(&mut worker.0);
         worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
         let incoming = orders.send_chat(&group_id, "continue while forgetting other conversation").await.unwrap();
@@ -888,10 +913,40 @@ DROP_TERMINAL_RESPONSE = "1""#;
         let final_state = post(inspect);
         assert_eq!(final_state["terminalCleanup"], false, "{final_state}");
         assert_eq!(final_state["processedTransport"], true, "{final_state}");
-        assert_eq!(post_status(inspect_request(&second_group)).0, 400);
+        let cleanup_ms = started.elapsed().as_millis();
+        if let Some(epoch) = reinstall {
+            let mut installed = None;
+            for _ in 0..5 {
+                due();
+                tick();
+                let (status, body) = post_status(inspect_request(&second_group));
+                if status == 200 {
+                    installed = Some(serde_json::from_str::<Value>(&body).unwrap());
+                    break;
+                }
+            }
+            assert_eq!(installed.expect("retained Welcome must install after cleanup")["epoch"], epoch);
+            let fresh = second.send_chat("after-same-id-reinstall", &second_group_id,
+                "same group ID after terminal cleanup").await.unwrap();
+            let id = marmot_worker_runtime::Session::message_id_hex(&fresh);
+            publish_value(&worker_dir, &relay.url, &scratch.0,
+                &marmot_worker_runtime::Session::transport_json(&fresh).unwrap());
+            let mut inspect = inspect_request(&second_group);
+            inspect["message"]["transportId"] = json!(id);
+            for _ in 0..5 {
+                due();
+                tick();
+                if post(inspect.clone())["processedTransport"] == true { break; }
+            }
+            assert_eq!(post(inspect)["processedTransport"], true);
+            println!("phase3_terminal_reinstall {}", json!({"epoch":epoch,"retainedDuringCleanup":true,
+                "sameGroupId":true,"ordinaryPeerIngress":true}));
+        } else {
+            assert_eq!(post_status(inspect_request(&second_group)).0, 400);
+        }
         println!("phase3_terminal_forget {}", json!({"signedHistoryRows":rows,"cycles":cycles,
-            "cleanupMs":started.elapsed().as_millis(),"transitionTrace":forgotten["trace"],
-            "beforeBytes":before["databaseBytes"],"afterBytes":final_state["databaseBytes"]}));
+            "reinstalled":reinstall.is_some(),"cleanupMs":cleanup_ms,
+            "transitionTrace":forgotten["trace"],"beforeBytes":before["databaseBytes"],"afterBytes":final_state["databaseBytes"]}));
         stop_child(&mut worker.0);
         return;
     }
