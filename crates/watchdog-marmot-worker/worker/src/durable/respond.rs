@@ -33,7 +33,9 @@ impl MarmotSender {
         let gate = match gate {
             Ok(gate) => gate,
             Err(error) if legacy_fixture => return Response::error(sanitize(&error.detail), 400),
-            Err(error) => return failure_response(&project, operation.as_deref(), 400, error.classified()),
+            Err(error) => return observed_failure_response(
+                &project, operation.as_deref(), 400, error.classified(), error.admission_observation,
+            ),
         };
         if gate.hide {
             return Response::error("crash_injected:after_store", 500);
@@ -52,6 +54,16 @@ impl MarmotSender {
             return Response::error("pull purpose is not recognized", 400);
         }
         let mut response = gate.response;
+        if let Some(count) = response.as_object_mut()
+            .and_then(|body| body.remove("skippedNotificationOutputs"))
+            .and_then(|count| count.as_u64())
+            .filter(|count| *count > 0)
+        {
+            console_log!("{}", json!({
+                "event": "marmot_notification_output_skipped", "projectId": project,
+                "operationId": operation, "reason": "invalid_notification_gossip", "count": count,
+            }));
+        }
         if response.get("welcomes").and_then(|value| value.as_array()).is_some()
             && response.get("publicationRelays").and_then(|value| value.as_array()).is_some_and(|items| !items.is_empty())
         {
