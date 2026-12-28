@@ -394,11 +394,20 @@ pub(in crate::durable) async fn retained_rehearsal(
             if bytes.len() != 32 {
                 return Err("invalid message ID".into());
             }
-            let ordinal = session.storage().live_message_arrival(&cgka_traits::MessageId::new(bytes), &group)
+            let record = session.storage().live_ordered_message(&cgka_traits::MessageId::new(bytes), &group)
                 .map_err(|error| error.to_string())?;
             let root = &directories.live.as_ref().ok_or_else(corrupt)?.root;
             let queue = root.custody.open(&mut scope.store, &hex::encode(group.as_slice()))?;
-            Ok(json!({"ordinal": ordinal,"custodyOrdinal":queue.original_arrival(id)}))
+            let exact = input.get("transport").map(|value| {
+                let supplied = serde_json::from_value::<TransportMessage>(value.clone()).map_err(|error| error.to_string())?;
+                Ok::<_, String>(record.as_ref().is_some_and(|(_, row)| {
+                    cgka_traits::message::StoredMessagePayload::decode(&row.payload)
+                        .is_ok_and(|payload| payload.as_raw_transport() == Some(&supplied))
+                }))
+            }).transpose()?;
+            Ok(json!({"ordinal":record.as_ref().map(|(ordinal, _)| ordinal),
+                "state":record.as_ref().map(|(_, row)| row.state),
+                "custodyOrdinal":queue.original_arrival(id),"exactTransport":exact}))
         }
         "verify_source" => {
             let pointer = &directories.root.legacy_protocol;

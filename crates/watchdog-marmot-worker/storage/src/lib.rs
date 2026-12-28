@@ -1722,6 +1722,10 @@ impl MemoryMdkStorage {
     ) -> StorageResult<()> {
         #[cfg(mdk_selected_queries)]
         let selected = if full_messages && self.message_ledger_bound()? {
+            // MDK treats this namespace as interrupted canonical apply work.
+            if name.starts_with("openmls-apply-") {
+                return Err(StorageError::Backend("full image name is reserved for native apply recovery".into()));
+            }
             Some(self.scoped_image_messages(group_id)?)
         } else {
             None

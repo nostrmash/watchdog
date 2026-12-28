@@ -6875,6 +6875,11 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
         send(other_peer.send_chat("full-image-first", &other, "included in both images").await.unwrap());
         let first = capture_input_id();
         let first_arrival = arrival(&first);
+        let revision = post(inspect())["revision"].clone();
+        let (status, error) = post_status(image_command("capture_full", "openmls-apply-reserved"));
+        assert_eq!(status, 400);
+        assert!(error.contains("reserved for native apply recovery"), "{error}");
+        assert_eq!(post(inspect())["revision"], revision);
         let first_image = post(image_command("capture_full", "retained-full-first"));
         assert_eq!(first_image["captured"], true);
         assert!(first_image["trace"]["selectedMessageReads"].as_u64().unwrap() >= 65);

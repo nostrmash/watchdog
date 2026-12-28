@@ -617,8 +617,8 @@ impl MemoryMdkStorage {
     }
 
     #[cfg(mdk_selected_queries)]
-    pub fn live_message_arrival(&self, id: &MessageId, group: &GroupId) -> StorageResult<Option<u64>> {
-        Ok(self.scoped_message_point(id)?.filter(|(_, row)| &row.group_id == group).map(|(ordinal, _)| ordinal))
+    pub fn live_ordered_message(&self, id: &MessageId, group: &GroupId) -> StorageResult<Option<OrderedMessage>> {
+        Ok(self.scoped_message_point(id)?.filter(|(_, row)| &row.group_id == group))
     }
 
     pub(super) fn scoped_message_point(
