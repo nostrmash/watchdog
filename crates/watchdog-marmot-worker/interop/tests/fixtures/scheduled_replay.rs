@@ -781,7 +781,7 @@ new_sqlite_classes = ["MarmotSender"]
     if scenario == Scenario::Terminal {
         let inspect_request = |group: &str| json!({"op":"phase3_retained_rehearsal",
             "groupIdHex":group,"message":{"action":"inspect"}});
-        let forget = json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+        let forget = || json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"forget_local"}});
         let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
         due();
@@ -818,7 +818,7 @@ new_sqlite_classes = ["MarmotSender"]
         assert_eq!(retired["bytes"], 0);
         assert_eq!(post(deferred())["rows"], 0);
         let before = post(inspect_request(&second_group));
-        let mut interrupted = forget.clone();
+        let mut interrupted = forget();
         interrupted["fault"] = json!("before_head");
         assert_eq!(post_status(interrupted).0, 400);
         assert_eq!(post(inspect_request(&second_group))["revision"], before["revision"]);
@@ -839,7 +839,7 @@ new_sqlite_classes = ["MarmotSender"]
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(held, "the native relay page was not in flight");
-        let forgotten = post(forget);
+        let forgotten = post(forget());
         worker_json(&format!("{}/control", relay.http), Some(&json!({"releaseChatPage":true})));
         let (status, body) = sync.join().unwrap();
         assert_eq!(status, 200, "{body}");
@@ -917,6 +917,7 @@ DROP_TERMINAL_RESPONSE = "1""#;
         assert_eq!(final_state["processedTransport"], true, "{final_state}");
         let cleanup_ms = started.elapsed().as_millis();
         if let Some(epoch) = reinstall {
+            use cgka_traits::{MemberId, SendIntent};
             let mut installed = None;
             for _ in 0..5 {
                 due();
@@ -941,8 +942,59 @@ DROP_TERMINAL_RESPONSE = "1""#;
                 if post(inspect.clone())["processedTransport"] == true { break; }
             }
             assert_eq!(post(inspect)["processedTransport"], true);
+
+            // Mint a valid but undelivered invitation after the first cutoff.
+            // The second forget must establish its own cutoff and must not
+            // consume the KeyPackage while rejecting that older invitation.
+            let account_member = MemberId::new(hex::decode(account_identity).unwrap());
+            second.qualification_evolve_membership(SendIntent::RemoveMembers {
+                group_id: second_group_id.clone(), members: vec![account_member.clone()],
+            }).await.unwrap();
+            let package_event = post(json!({"op":"key_package"}));
+            let package = marmot_worker_runtime::Session::key_package_from_relay_event(
+                &package_event["event"], account_identity,
+            ).unwrap();
+            let (_, mut welcomes) = second.qualification_evolve_membership(SendIntent::Invite {
+                group_id: second_group_id.clone(), key_packages: vec![package.clone()], initial_admins: Vec::new(),
+            }).await.unwrap();
+            let before_second_cutoff = welcomes.pop().unwrap();
+            let stale_epoch = second.epoch(&second_group_id).unwrap();
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            assert_eq!(post(forget())["forgotten"], true);
+            assert_eq!(post(json!({"op":"ingest","message":before_second_cutoff}))["custody"], "retained");
+            for _ in 0..5 {
+                due();
+                tick();
+                assert_eq!(post_status(inspect_request(&second_group)).0, 400,
+                    "a Welcome dated before the second forget reinstalled the group");
+                if post(inspect_request(&group))["terminalCleanup"] == false { break; }
+            }
+            assert_eq!(post(inspect_request(&group))["terminalCleanup"], false);
+
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            second.qualification_evolve_membership(SendIntent::RemoveMembers {
+                group_id: second_group_id.clone(), members: vec![account_member],
+            }).await.unwrap();
+            let (_, mut welcomes) = second.qualification_evolve_membership(SendIntent::Invite {
+                group_id: second_group_id.clone(), key_packages: vec![package], initial_admins: Vec::new(),
+            }).await.unwrap();
+            assert_eq!(post(json!({"op":"ingest","message":welcomes.pop().unwrap()}))["custody"], "retained");
+            let expected = second.epoch(&second_group_id).unwrap();
+            assert!(expected > stale_epoch);
+            let mut reopened = None;
+            for _ in 0..5 {
+                due();
+                tick();
+                let (status, body) = post_status(inspect_request(&second_group));
+                if status == 200 {
+                    reopened = Some(serde_json::from_str::<Value>(&body).unwrap());
+                    break;
+                }
+            }
+            assert_eq!(reopened.expect("a fresh Welcome must clear the second forget cutoff")["epoch"], expected);
             println!("phase3_terminal_reinstall {}", json!({"epoch":epoch,"retainedDuringCleanup":true,
-                "sameGroupId":true,"ordinaryPeerIngress":true}));
+                "sameGroupId":true,"ordinaryPeerIngress":true,"rejectedBeforeSecondForget":true,
+                "freshAfterSecondForgetEpoch":expected}));
         } else {
             assert_eq!(post_status(inspect_request(&second_group)).0, 400);
         }
