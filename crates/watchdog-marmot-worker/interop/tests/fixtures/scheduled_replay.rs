@@ -345,9 +345,14 @@ new_sqlite_classes = ["MarmotSender"]
             }
             assert_eq!(inspect()["epoch"], 5);
             publish(&replacement);
+            // Gift wrapping can put the signed delivery behind the inbox
+            // cursor. Exercise consent after ordinary direct custody, then
+            // leave owned processing to the D1 scheduler.
+            assert_eq!(post(json!({"op":"ingest","message":replacement}))["custody"], "retained");
             due();
             tick();
-            let offer = offers()[0].clone();
+            let offer = offers().as_array().and_then(|values| values.first()).cloned()
+                .unwrap_or_else(|| panic!("replacement offer did not become available: {}", inspect()));
             assert_eq!(offer["welcomeId"], marmot_worker_runtime::Session::message_id_hex(&replacement));
             assert_eq!(offer["offeredEpoch"], 3);
             let held = inspect();
