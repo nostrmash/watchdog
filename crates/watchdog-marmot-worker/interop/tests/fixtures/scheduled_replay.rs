@@ -11,6 +11,7 @@ async fn scheduled_replay_resumes_and_settles_without_page_commands() {
     let config = scratch.0.join("watchdog.toml");
     let entry = scratch.0.join("fixture.mjs");
     let relay = start_relay(&worker_dir);
+    let _relay_guard = KillProcess(relay.child.id());
     let orders = OfficialRecipient::generate().unwrap();
     let other = OfficialRecipient::generate().unwrap();
     let second = marmot_worker_runtime::Session::generate().unwrap();
