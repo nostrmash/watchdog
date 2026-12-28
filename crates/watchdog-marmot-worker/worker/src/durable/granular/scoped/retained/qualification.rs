@@ -28,12 +28,12 @@ pub(super) fn require_empty_selector(session: &Session, group: &GroupId, epoch: 
 }
 
 pub(super) fn set_deferred_fixture(session: &Session, group: &GroupId, input: &Map<String, Value>) -> Result<()> {
-    let count = input["count"].as_u64().filter(|count| (1..=16).contains(count))
+    let count = input.get("count").and_then(Value::as_u64).filter(|count| (1..=16).contains(count))
         .ok_or("fixture deferred count required")?;
     let storage = session.storage();
     for index in 0..count {
         let id = fixture_id(0x9c, index);
-        if input["retire"] == true {
+        if input.get("retire").and_then(Value::as_bool) == Some(true) {
             storage.update_message_state(&id, MessageState::Failed).map_err(|error| error.to_string())?;
         } else {
             storage.put_message(&MessageRecord {
