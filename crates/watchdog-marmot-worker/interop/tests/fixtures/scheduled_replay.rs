@@ -728,10 +728,14 @@ new_sqlite_classes = ["MarmotSender"]
             .map_or(65, |value| value.parse::<usize>().unwrap());
         for index in 0..rows {
             let text = format!("terminal history {index}");
-            let input = second.send_chat(&format!("terminal-{index}"), &second_group_id, &text).await.unwrap();
+            let operation = format!("terminal-{index}");
+            let input = second.send_chat(&operation, &second_group_id, &text).await.unwrap();
+            let id = marmot_worker_runtime::Session::message_id_hex(&input);
             let reply = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
                 "message":{"action":"ingest","transport":input}}));
             assert_eq!(reply["chats"], json!([text]));
+            second.note_message_outcome(&operation, "relay_accepted", &id, &relay.url, &operation, "").await.unwrap();
+            second.storage().expire_operation_push(&operation, marmot_worker_runtime::clock::unix_ms()).unwrap();
         }
         let deferred = || json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"fixture_deferred_usage"}});
@@ -761,6 +765,10 @@ new_sqlite_classes = ["MarmotSender"]
         assert_eq!(forgotten["trace"]["selectedMessageReads"], 0, "{forgotten}");
         assert_eq!(post_status(inspect_request(&second_group)).0, 400);
         assert_eq!(post(inspect_request(&group))["terminalCleanup"], true);
+        let late = second.send_chat("forgotten-route-late", &second_group_id, "late input to forgotten copy").await.unwrap();
+        let authority = post(inspect_request(&group))["revision"].clone();
+        assert_eq!(post_status(json!({"op":"ingest","message":late})).0, 400);
+        assert_eq!(post(inspect_request(&group))["revision"], authority);
 
         stop_child(&mut worker.0);
         worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);

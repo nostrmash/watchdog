@@ -628,8 +628,13 @@ pub(in crate::durable) fn ingest_direct(
         let routes = binding.nostr_group_hex.zip(binding.group_id_hex).into_iter().chain(binding.migrations.into_values()
             .filter(|migration| migration.pending()).map(|migration| (migration.target_route,migration.target_group)))
             .chain(state.joined.into_iter().map(|route| (route.route, route.group)));
-        let group = routes.filter_map(|(route, group)| hex::decode(route).ok().filter(|route| verified.is_group_transport_for(route)).map(|_| group))
-            .next().ok_or("transport is outside the configured conversation")?;
+        let group = routes.into_iter().find_map(|(route, group)| {
+            let id = parse_group_hex(&group).ok()?;
+            if !state.groups.contains(&id) || !verified.is_group_transport_for(&hex::decode(route).ok()?) {
+                return None;
+            }
+            Some(group)
+        }).ok_or("transport is outside the configured conversation")?;
         if let Some(owner) = live.messages.processed_transport_owner(&mut scope.store, revision, &message.id)? {
             if hex::encode(owner.as_slice()) != group { return Err(corrupt()); }
             return Ok(json!({"chats":[],"custody":"canonical"}));
