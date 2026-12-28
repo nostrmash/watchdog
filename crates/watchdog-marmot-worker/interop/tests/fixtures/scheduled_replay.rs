@@ -84,6 +84,7 @@ export class MarmotSender {{
     this.storage = state.storage;
     this.dropRecoveryResponse = env.DROP_RECOVERY_RESPONSE === "1";
     this.dropSettlementResponse = env.DROP_RECOVERY_RESPONSE === "2";
+    this.dropRepairResponse = env.DROP_REPAIR_RESPONSE === "1";
     this.refuseOutputGroup = env.REFUSE_OUTPUT_GROUP;
     this.dropForegroundPrepare = env.DROP_FOREGROUND_PREPARE === "1";
   }}
@@ -126,10 +127,12 @@ export class MarmotSender {{
         await this.storage.put(`fixture:refused-outputs:${{this.refuseOutputGroup}}`, failures);
       }}
       const fault = this.dropRecoveryResponse && result.recovery?.batches === 1 ? "replay"
-        : this.dropSettlementResponse && result.recovery?.settled > 0 ? "output" : null;
+        : this.dropSettlementResponse && result.recovery?.settled > 0 ? "output"
+        : this.dropRepairResponse && result.recovery?.repair === true ? "repair" : null;
       if (fault) {{
         this.dropRecoveryResponse = false;
         this.dropSettlementResponse = false;
+        this.dropRepairResponse = false;
         // A normal-cadence run lets Workerd evict the DO between ticks.
         // Keep fault injection one-shot for this synthetic account.
         const key = `fixture:drop-response:${{fault}}`;
@@ -191,6 +194,8 @@ new_sqlite_classes = ["MarmotSender"]
 "#, entry = entry.display(), migrations = root.join("migrations").display(), fixture = relay.http, relay = relay.url);
     let config_text = if matches!(scenario, Scenario::Ordinary | Scenario::Outbound) {
         config_text.replace("DROP_RECOVERY_RESPONSE = \"1\"", "DROP_RECOVERY_RESPONSE = \"1\"\nDROP_FOREGROUND_PREPARE = \"1\"")
+    } else if scenario == Scenario::Repair {
+        config_text.replace("DROP_RECOVERY_RESPONSE = \"1\"", "DROP_RECOVERY_RESPONSE = \"1\"\nDROP_REPAIR_RESPONSE = \"1\"")
     } else { config_text };
     fs::write(&config, &config_text).unwrap();
     let recipients = json!({"orders":orders.public_key_hex(),"nostrmash":other.public_key_hex()});
@@ -500,6 +505,8 @@ new_sqlite_classes = ["MarmotSender"]
                 let started = inspect();
                 assert_eq!(started["epoch"], second.epoch(&second_group_id).unwrap(), "{started}");
                 assert_eq!(started["lifecycle"]["removed"], false, "{started}");
+                let remaining = started["lifecycle"]["refusedRepair"]["remaining"].as_u64().unwrap_or(0);
+                assert!((1..64).contains(&remaining), "repair did not checkpoint before the lost reply: {started}");
                 stop_child(&mut worker.0);
                 worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
                 for _ in 0..10 {

@@ -238,6 +238,9 @@ if [ "$mode" = workerd-selected ]; then
     qualify_workerd scheduled_replay::ordinary_mwil_alert_publishes_chat_and_push_through_d1
     qualify_workerd scheduled_replay::account_inbox_welcome_survives_relay_loss_and_restart
     qualify_workerd scheduled_replay::replacement_consent_reopens_the_installed_epoch_on_the_scheduler_route
+    qualify_workerd scheduled_replay::replacement_refuses_a_group_with_an_unsettled_publication
+    qualify_workerd scheduled_replay::ordinary_mwil_establishment_reuses_the_committed_welcome_after_restart
+    qualify_workerd scheduled_replay::removed_copy_releases_previously_accepted_inputs_to_autonomous_custody
     MARMOT_INTEROP_REPLAY_ROWS=65 qualify_workerd scheduled_replay::repeated_output_commit_failures_preserve_order_and_independent_progress
   fi
 fi
