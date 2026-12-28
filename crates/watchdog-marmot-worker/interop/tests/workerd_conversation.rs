@@ -6865,11 +6865,19 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
         };
         let arrival = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
             "message":{"action":"fixture_message_arrival","id":id}}))["ordinal"].clone();
+        for index in 0..65 {
+            let text = format!("retained image history {index}");
+            let input = other_peer.send_chat(&format!("full-image-history-{index}"), &other, &text).await.unwrap();
+            let received = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
+                "message":{"action":"ingest","transport":input}}));
+            assert_eq!(received["chats"], json!([text]));
+        }
         send(other_peer.send_chat("full-image-first", &other, "included in both images").await.unwrap());
         let first = capture_input_id();
         let first_arrival = arrival(&first);
         let first_image = post(image_command("capture_full", "retained-full-first"));
         assert_eq!(first_image["captured"], true);
+        assert!(first_image["trace"]["selectedMessageReads"].as_u64().unwrap() >= 65);
         send(other_peer.send_chat("full-image-second", &other, "included in the later image").await.unwrap());
         let second = capture_input_id();
         let second_arrival = arrival(&second);
@@ -6904,7 +6912,7 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
                 "post-full-image-restore",&other,"native peer after full-image restore").await.unwrap()}}));
         assert_eq!(continued["chats"], json!(["native peer after full-image restore"]));
         assert_eq!(post(chat())["message"], committed["message"]);
-        println!("phase3_small_full_image {}", json!({"originalOrdinals":true,"rollback":true,"nativeIngress":true,
+        println!("phase3_full_image {}", json!({"signedHistoryRows":65,"originalOrdinals":true,"rollback":true,"nativeIngress":true,
             "captureFirst":first_image["trace"],"captureSecond":second_image["trace"],
             "restoreFirst":earlier["trace"],"restoreSecond":later["trace"]}));
     } else {

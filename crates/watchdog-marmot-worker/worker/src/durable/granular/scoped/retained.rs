@@ -462,7 +462,7 @@ pub(in crate::durable) async fn retained_rehearsal(
             let name = image.ok_or("image name required")?;
             let storage = session.storage();
             #[cfg(mdk_selected_queries)]
-            if action == "restore_full" {
+            if matches!(action, "capture_full" | "restore_full") {
                 let tag = hex::encode(group.as_slice());
                 let view = directories.live.as_ref().ok_or_else(corrupt)?;
                 if view.root.custody.contains(&tag) || view.root.repairs.contains_key(&tag)
@@ -470,7 +470,7 @@ pub(in crate::durable) async fn retained_rehearsal(
                     || view.root.messages.cutovers().any(|(_, group)| group == tag)
                     || scope.has_unsettled_group_publication(&tag)?
                 {
-                    return Err("full-image restore requires settled group ownership".into());
+                    return Err("full-image operation requires settled group ownership".into());
                 }
             }
             match action {
@@ -557,6 +557,9 @@ pub(in crate::durable) async fn retained_rehearsal(
             if let Some(name) = image {
                 let storage = session.storage();
                 if input.get("fullImage").and_then(Value::as_bool) == Some(true) {
+                    #[cfg(mdk_selected_queries)]
+                    return Err("full-image capture requires settled group ownership".into());
+                    #[cfg(not(mdk_selected_queries))]
                     storage.create_group_snapshot(&group, name)
                 } else {
                     storage.create_group_state_snapshot(&group, name)
