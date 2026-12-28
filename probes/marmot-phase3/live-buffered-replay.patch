@@ -3,7 +3,7 @@
 @@ -387,6 +387,46 @@
      CommitsAndProposalsBetween { from: EpochId, through: EpochId },
  }
- 
+
 +/// Bounded, arrival-ordered examination of retained buffered replay inputs.
 +/// The host owns the durable pass ceiling and exclusive progress ordinal.
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -489,7 +489,7 @@
 +    }
 +
  }
- 
+
  fn record_group_id(msg: &TransportMessage) -> GroupId {
 --- a/crates/cgka-engine/src/publish.rs
 +++ b/crates/cgka-engine/src/publish.rs
@@ -510,7 +510,7 @@
 +                }
                  Ok(())
              })?;
- 
+
 @@ -499,7 +503,7 @@
          if let Some(prepared) = membership_effects {
              self.finish_canonical_membership_effects(&replay_group_id, prepared);
@@ -538,7 +538,7 @@
 -                Ok(())
 +                Ok(storage.stage_buffered_replay_wake(&group_id)?)
              })?;
- 
+
          if let (Some(fanout), Some(rolled_back)) = (fanout.take(), rolled_back_fanout) {
 @@ -731,7 +735,9 @@
              prior_epoch,
@@ -550,7 +550,7 @@
 +        }
          Ok(())
      }
- 
+
 diff --git a/crates/cgka-engine/src/openmls_projection.rs b/crates/cgka-engine/src/openmls_projection.rs
 --- a/crates/cgka-engine/src/openmls_projection.rs
 +++ b/crates/cgka-engine/src/openmls_projection.rs
