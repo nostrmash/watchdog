@@ -1579,7 +1579,8 @@ async fn apply_sync_page(
     }
     let newest = verified.last_key_value().map(|((stamp, _), _)| *stamp);
     let mut chats = Vec::new();
-    for event in verified.into_values() {
+    let mut remaining = verified.into_values().peekable();
+    while let Some(event) = remaining.next() {
         let ingress = match group {
             Some(group) => session.ingest_verified_relay_event_in_group(group, event).await,
             None => session.ingest_verified_relay_event(event).await,
@@ -1591,6 +1592,18 @@ async fn apply_sync_page(
             hold = Some("unowned_ingress");
         }
         chats.extend(ingress.chats);
+        #[cfg(mdk_selected_queries)]
+        if let Some(group) = group {
+            // An epoch change can release older, already-owned input. Do
+            // not let the next relay event overtake that replay in the
+            // same transaction. The untouched suffix retains its window.
+            if remaining.peek().is_some()
+                && session.storage().buffered_replay_wakes().map_err(|error| error.to_string())?.contains(group)
+            {
+                hold = Some("unowned_ingress");
+                break;
+            }
+        }
     }
 
     use marmot_worker_runtime::SyncPage;
