@@ -6963,6 +6963,15 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
     }
     if scale_history {
         let surviving = TestDirectory::new();
+        if cfg!(mdk_selected_queries) {
+            let (status, error) = post_status(json!({
+                "op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"forget_local"}
+            }));
+            assert_eq!(status, 400);
+            assert!(error.contains("unsettled publication"), "{error}");
+        }
+        assert_eq!(post(acknowledgement("retained-checkpoint-peer", &after_checkpoint["messageEventId"],
+            "retained-checkpoint-terminal-fence"))["phase"], "relay_accepted");
         stop_child(&mut server);
         copy_fixture(&persist.0, &surviving.0);
         server = start_phase2a(&worker_dir, &surviving.0, false);
