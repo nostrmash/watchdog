@@ -26,12 +26,12 @@ pub(in crate::durable) async fn recover(
         return Ok(json!({"state":if parked == 0 {"idle"} else {"parked"}}));
     };
     if tag == ACCOUNT && action == Action::Custody {
-        return recover_inbox(sql, key, project, row, scope, live).await;
+        return recover_inbox(sql, key, project, row, scope, live, command).await;
     }
     let group = parse_group_hex(tag)?;
     let tag = tag.to_owned();
     if action == Action::Custody {
-        return recover_custody(scope, live, &group, &tag).await;
+        return recover_custody(scope, live, &group, &tag, command).await;
     }
     let output = action == Action::Output;
     let images = if output { ImageSelection::Committed(live) } else { ImageSelection::ReplayAnchors(live) };
@@ -164,6 +164,7 @@ async fn capture_inbox(
 
 async fn recover_inbox(
     sql: &AccountSql, key: [u8; 32], project: &str, row: &Row, initial: ScopedAccount<'_>, root: live::Root,
+    command: &Command,
 ) -> Result<Value> {
     const WAITING: &str = "canonical inbox has not taken custody";
     let mut view = Some((initial, root));
@@ -194,14 +195,21 @@ async fn recover_inbox(
             opened => opened?,
         };
         let reader = directories.reader()?;
+        let selector_scope = json!({"group":ACCOUNT,"target":hex::encode(group.as_slice()),"event":event.position.1,"revision":row.revision});
+        resume_custody_selectors(&reader, command, &selector_scope)?;
         let attempt = reader.run(&session, async {
-            if session.ingest_scoped_account_event(event).await.map_err(|error| error.to_string())?.needs_relay_retry {
+            if session.ingest_scoped_account_event(event).await.map_err(|error| error.to_string())?.needs_relay_retry
+                || reader.pending_selectors()?.is_some()
+            {
                 return Err(WAITING.into());
             }
             queue.remove_first();
             directories.live.as_mut().ok_or_else(corrupt)?.custody_edit = Some(queue);
             scope.commit_protocol_change(Some(&session), None, None, Some(ProtocolWrite::Update(directories)))
         }).await;
+        if let Some(pending) = custody_selector_pending(&reader, selector_scope)? {
+            return Ok(pending);
+        }
         if target.is_none() {
             if let Some(discovered) = session.storage().requested_welcome_target().map_err(|error| error.to_string())? {
                 // The pinned join rolled back both the KeyPackage and the
@@ -227,7 +235,9 @@ fn capture_page(
     pages: &[std::result::Result<Vec<Value>, String>], filter: &marmot_worker_runtime::RelayFilter,
 ) -> Result<Value> {
     let mut queue = live.custody.open(&mut scope.store, tag)?;
-    let (mut accepted, mut refused) = queue.accept(candidates(pages, plan, filter, None)?)?;
+    let revision = u64::try_from(scope.row.revision).map_err(|_| corrupt())?;
+    let events = unprocessed_group_events(&live, &mut scope.store, revision, tag, candidates(pages, plan, filter, None)?)?;
+    let (mut accepted, mut refused) = queue.accept(events)?;
     let mut trace = Value::Null;
     let mut pending = live.custody.contains(tag);
     if accepted != 0 {
@@ -248,24 +258,49 @@ fn capture_page(
         "custodyAccepted":accepted,"custodyRefused":refused,"custodyTrace":trace}))
 }
 
+fn unprocessed_group_events(
+    live: &live::Root, store: &mut Store<'_>, revision: u64, tag: &str, events: impl Iterator<Item = Value>,
+) -> Result<Vec<Value>> {
+    let mut unprocessed = Vec::new();
+    for event in events {
+        let id = hex::decode(event["id"].as_str().ok_or_else(corrupt)?).map_err(|_| corrupt())?;
+        match live.messages.processed_transport_owner(store, revision, &cgka_traits::MessageId::new(id))? {
+            None => unprocessed.push(event),
+            Some(owner) if hex::encode(owner.as_slice()) == tag => (),
+            Some(_) => return Err(corrupt()),
+        }
+    }
+    Ok(unprocessed)
+}
+
 async fn recover_custody(
     mut scope: ScopedAccount<'_>, live: live::Root, group: &cgka_traits::GroupId, tag: &str,
+    command: &Command,
 ) -> Result<Value> {
     const WAITING: &str = "canonical ingress has not taken custody";
     let mut queue = live.custody.open(&mut scope.store, tag)?;
     let event = Session::verify_relay_event(queue.first()?, &marmot_worker_runtime::RelayFilter::new())
         .ok_or_else(corrupt)?;
-    let (session, mut directories) = open_with_images(&mut scope, group, ImageSelection::ReplayAnchors(live), Vec::new())?;
+    let selector_scope = json!({"group":tag,"target":tag,"event":event.position.1,"revision":scope.row.revision});
+    let opened = open_with_images(&mut scope, group, ImageSelection::ReplayAnchors(live), Vec::new());
+    let (session, mut directories) = match opened {
+        Err(error) if recovery_refused(&error) => return Ok(json!({"state":"custody_blocked","skip":tag})),
+        opened => opened?,
+    };
     let reader = directories.reader()?;
+    resume_custody_selectors(&reader, command, &selector_scope)?;
     let attempt = reader.run(&session, async {
         let ingress = session.ingest_verified_relay_event_in_group(group, event).await.map_err(|error| error.to_string())?;
-        if ingress.needs_relay_retry {
+        if ingress.needs_relay_retry || reader.pending_selectors()?.is_some() {
             return Err(WAITING.into());
         }
         queue.remove_first();
         directories.live.as_mut().ok_or_else(corrupt)?.custody_edit = Some(queue);
         scope.commit_protocol_change(Some(&session), None, None, Some(ProtocolWrite::Update(directories)))
     }).await;
+    if let Some(pending) = custody_selector_pending(&reader, selector_scope)? {
+        return Ok(pending);
+    }
     match attempt {
         Ok(trace) => Ok(json!({"state":"advanced","custody":1,
             "reads":trace.record_reads,"writes":trace.records_written,
@@ -275,6 +310,21 @@ async fn recover_custody(
         }
         Err(error) => Err(error),
     }
+}
+
+fn resume_custody_selectors(reader: &super::super::live_messages::Reader, command: &Command, identity: &Value) -> Result<()> {
+    let hint = command.message.as_ref().and_then(|input| input.get("selector"));
+    let token = hint.filter(|hint| ["group", "target", "event", "revision"].iter().all(|key| hint[*key] == identity[*key]))
+        .and_then(|hint| hint["proof"].as_str());
+    reader.resume_selectors(token)
+}
+
+fn custody_selector_pending(reader: &super::super::live_messages::Reader, mut identity: Value) -> Result<Option<Value>> {
+    Ok(reader.pending_selectors()?.map(|proof| {
+        identity["proof"] = proof["selectorContinuation"].clone();
+        json!({"state":"selector_pending","selector":identity,"reads":proof["selectorTrace"]["recordReads"],
+            "readBytes":proof["selectorTrace"]["payloadRead"]})
+    }))
 }
 
 fn recovery_exclusions(command: &Command) -> Result<BTreeSet<String>> {
@@ -371,7 +421,10 @@ pub(in crate::durable) async fn ingest_sync(
             if !deferred.is_empty() {
                 let live = directories.live.as_mut().ok_or_else(corrupt)?;
                 let mut queue = live.root.custody.open(&mut scope.store, &tag)?;
-                let (accepted, refused) = queue.accept(candidates(&pages, plan, filter, Some(&deferred))?)?;
+                let revision = u64::try_from(scope.row.revision).map_err(|_| corrupt())?;
+                let events = unprocessed_group_events(&live.root, &mut scope.store, revision, &tag,
+                    candidates(&pages, plan, filter, Some(&deferred))?)?;
+                let (accepted, refused) = queue.accept(events)?;
                 result["custodyAccepted"] = json!(accepted);
                 result["custodyRefused"] = json!(refused);
                 if accepted != 0 {

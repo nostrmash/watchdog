@@ -356,6 +356,17 @@ new_sqlite_classes = ["MarmotSender"]
     assert_eq!(prior_events.len(), 1);
     assert!(matches!(serde_json::from_value::<cgka_traits::GroupEvent>(prior_events[0].clone()).unwrap(),
         cgka_traits::GroupEvent::GroupJoined {group_id, ..} if group_id == second_group_id));
+    let mut canonically_owned = Vec::new();
+    if scenario == Scenario::Repeated {
+        // The relay can re-serve a full earlier prefix while the cursor is held.
+        for index in 0..16 {
+            let text = format!("already owned before held window {index}");
+            let input = orders.send_chat(&group_id, &text).await.unwrap();
+            assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+                "message":{"action":"ingest","transport":input}}))["chats"], json!([text]));
+            canonically_owned.push(input);
+        }
+    }
     let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"inspect"}}));
     let output = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"output_page"}}));
     let update = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
@@ -466,6 +477,9 @@ new_sqlite_classes = ["MarmotSender"]
     let cursors_before = inspect()["syncCursors"].clone();
     let transport_id = marmot_worker_runtime::Session::message_id_hex(&late);
     let old_epoch_id = marmot_worker_runtime::Session::message_id_hex(&old_epoch_input);
+    for input in canonically_owned {
+        publish_value(&worker_dir, &relay.url, &scratch.0, &marmot_worker_runtime::Session::transport_json(&input).unwrap());
+    }
     publish_value(&worker_dir, &relay.url, &scratch.0,
         &marmot_worker_runtime::Session::transport_json(&old_epoch_input).unwrap());
     let status_for_late = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
@@ -486,17 +500,29 @@ new_sqlite_classes = ["MarmotSender"]
     if scenario == Scenario::Repeated {
         // The two observed relay inputs already occupy this conversation's
         // queue. Accept a finite continuing workload without evicting either.
+        let mut last_revision = held_view["revision"].clone();
+        let mut refused_ids = Vec::new();
         for index in 0..20 {
-            let input = orders.send_chat(&group_id, &format!("continuing ingress {index}")).await.unwrap();
+            let suffix = if index == 0 { "x".repeat(55_000) } else { String::new() };
+            let input = orders.send_chat(&group_id, &format!("continuing ingress {index} {suffix}")).await.unwrap();
+            if index == 0 {
+                assert!(input.payload.len() > 64 * 1024);
+            }
             let request = json!({"op":"ingest","message":input});
             if index < 14 {
                 assert_eq!(post(request)["custody"], "retained");
                 additional_custody.push(marmot_worker_runtime::Session::message_id_hex(&input));
+                last_revision = status_for_late()["revision"].clone();
             } else {
                 let (status, response) = post_status(request);
                 assert_eq!(status, 400, "{response}");
-                assert_eq!(serde_json::from_str::<Value>(&response).unwrap()["failure"]["code"], "storage_capacity_exhausted");
+                assert_eq!(status_for_late()["revision"], last_revision, "refusal changed custody authority");
+                refused_ids.push(marmot_worker_runtime::Session::message_id_hex(&input));
             }
+        }
+        for id in refused_ids {
+            assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+                "message":{"action":"inspect","transportId":id}}))["processedTransport"], false);
         }
     }
     let stream_cursor = |value: &Value| value.as_array().unwrap().iter()

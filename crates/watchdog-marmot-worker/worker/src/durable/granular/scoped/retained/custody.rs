@@ -5,7 +5,6 @@ use super::*;
 
 pub(super) const FAMILY: &str = "retained_live_custody";
 const MAX_EVENTS: usize = 16;
-const MAX_EVENT_BYTES: usize = 64 * 1024;
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(transparent)]
@@ -86,7 +85,7 @@ impl Queue {
                 continue;
             }
             let size = serde_json::to_vec(&event).map_err(|_| corrupt())?.len();
-            if refused > 0 || size > MAX_EVENT_BYTES || self.events.len() == MAX_EVENTS || bytes + size + 1 > RECORD_LIMIT {
+            if refused > 0 || self.events.len() == MAX_EVENTS || bytes + size + 1 > RECORD_LIMIT {
                 // Keep the accepted prefix and leave the relay window open
                 // for every new input beyond the first refusal.
                 refused += 1;
