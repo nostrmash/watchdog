@@ -60,8 +60,8 @@ pub(in crate::durable) async fn recover(
     let mut scope = open_scope(sql, key, project, row)?;
     let live = live::Root::open(&mut scope)?;
     let excluded = recovery_exclusions(command)?;
-    let binding = sync_metadata(&mut scope, command)?.binding;
-    if binding.project_id != project {
+    let metadata = sync_metadata(&mut scope, command)?;
+    if metadata.binding.project_id != project {
         return Err("project identity mismatch".into());
     }
     let parked = live.replay.values().filter(|pass| pass.parked).count();
@@ -77,7 +77,10 @@ pub(in crate::durable) async fn recover(
         return recover_custody(scope, live, &group, &tag).await;
     }
     if matches!(action, Action::Supersession | Action::Drain) {
-        let change = if action == Action::Drain { LiveChange::Drain(live, group) }
+        let change = if action == Action::Drain {
+            live.messages.validate(metadata.groups.into_iter(), u64::try_from(row.revision).map_err(|_| corrupt())?)?;
+            LiveChange::Drain(live, group)
+        }
             else { LiveChange::Supersession(live, group) };
         return match scope.commit_protocol_change(None, None, None,
             Some(ProtocolWrite::Live(LiveWrite(change)))) {
