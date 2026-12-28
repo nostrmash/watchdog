@@ -323,6 +323,10 @@ new_sqlite_classes = ["MarmotSender"]
                 }}))["phase"], "relay_accepted");
                 if same_conversation {
                     orders.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
+                    orders.settle(&group_id).await.unwrap();
+                    let committed = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+                        "message":{"action":"inspect"}}));
+                    assert_eq!(committed["epoch"], orders.epoch(&group_id).unwrap());
                 }
                 stop_child(&mut worker.0);
                 let fault = format!("DROP_RECOVERY_RESPONSE = \"0\"\nREFUSE_OUTPUT_GROUP = \"{blocked_group}\"");
