@@ -739,20 +739,20 @@ impl Session {
     }
 
     pub async fn ingest_verified_relay_event_in_group(
-        &self, group: &GroupId, event: VerifiedRelayEvent,
+        &self, group: &GroupId, event: VerifiedRelayEvent, _convergence_parked: bool,
     ) -> Result<RelayIngress, SessionError> {
         let VerifiedRelayEvent { position, message } = event;
         let mut ingress = match message {
             Some(message) if matches!(message.envelope, cgka_traits::TransportEnvelope::GroupMessage { .. }) => {
                 #[cfg(mdk_selected_queries)]
-                if self.storage.message_ledger_bound().map_err(map_storage)? {
+                if _convergence_parked && self.storage.message_ledger_bound().map_err(map_storage)? {
                     if let Some(owner) = self.storage.processed_transport_owner(&message.id).map_err(map_storage)? {
                         if &owner != group {
                             return Err(SessionError::Storage("processed transport belongs to another group".into()));
                         }
-                        // Native ingest returns this exact duplicate without
-                        // applying input. Hydrating for it can re-arm parked
-                        // convergence on each identical relay page.
+                        // The transport can be owned before its MLS work is
+                        // settled. Avoid repeating a wake only where the
+                        // authoritative pass has already parked.
                         return Ok(RelayIngress {
                             position: Some(position),
                             outcome: Some(IngestOutcome::Ignored {
@@ -783,7 +783,7 @@ impl Session {
             return Err(SessionError::Engine("owned transport is outside the group scope".into()));
         }
         self.storage.scope_owned_ingress(message.id.clone(), group.clone(), ordinal).map_err(map_storage)?;
-        self.ingest_verified_relay_event_in_group(group, event).await
+        self.ingest_verified_relay_event_in_group(group, event, false).await
     }
 
     #[cfg(mdk_selected_queries)]

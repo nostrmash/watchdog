@@ -1679,7 +1679,7 @@ async fn apply_sync_page(
     plan: &SyncPlan,
     filter: &marmot_worker_runtime::RelayFilter,
     fail_after_ingress: bool,
-    group: Option<&cgka_traits::GroupId>,
+    group: Option<(&cgka_traits::GroupId, bool)>,
     mut deferred: Option<&mut std::collections::BTreeSet<String>>,
 ) -> std::result::Result<Value, String> {
     let VerifiedSyncPage {verified, mut hold, until} = verify_sync_page(relay_pages, filter);
@@ -1689,7 +1689,7 @@ async fn apply_sync_page(
     while let Some(event) = remaining.next() {
         let id = deferred.as_ref().map(|_| event.position.1.clone());
         let ingress = match group {
-            Some(group) => session.ingest_verified_relay_event_in_group(group, event).await,
+            Some((group, convergence_parked)) => session.ingest_verified_relay_event_in_group(group, event, convergence_parked).await,
             None => session.ingest_verified_relay_event(event).await,
         }.map_err(|error| error.to_string())?;
         if fail_after_ingress && !ingress.chats.is_empty() {
@@ -1705,7 +1705,7 @@ async fn apply_sync_page(
         }
         chats.extend(ingress.chats);
         #[cfg(mdk_selected_queries)]
-        if let Some(group) = group {
+        if let Some((group, _)) = group {
             // An epoch change can release older, already-owned input. Do
             // not let the next relay event overtake that replay in the
             // same transaction. The untouched suffix retains its window.

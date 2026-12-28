@@ -565,6 +565,7 @@ pub(in crate::durable) async fn ingest_sync(
         {
             return capture_page(scope, live, &tag, plan, &pages, filter);
         }
+        let convergence_parked = live.replay.get(&tag).is_some_and(|pass| pass.parked);
         let images = if anchors { ImageSelection::ReplayAnchors(live) } else { ImageSelection::Committed(live) };
         let (session, mut directories) = open_with_images(&mut scope, &group, images, Vec::new())?;
         let reader = directories.reader()?;
@@ -573,7 +574,7 @@ pub(in crate::durable) async fn ingest_sync(
                 return Ok(json!({"stream":plan.stream,"failed":true,"hold":"stale_page","ingested":0}));
             }
             let mut deferred = BTreeSet::new();
-            let mut result = apply_sync_page(&session, &pages, plan, filter, fail_after_ingress, Some(&group),
+            let mut result = apply_sync_page(&session, &pages, plan, filter, fail_after_ingress, Some((&group, convergence_parked)),
                 plan.scoped_route.as_ref().map(|_| &mut deferred)).await?;
             if !deferred.is_empty() {
                 let live = directories.live.as_mut().ok_or_else(corrupt)?;
