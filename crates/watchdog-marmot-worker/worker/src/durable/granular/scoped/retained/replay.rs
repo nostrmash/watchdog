@@ -37,6 +37,12 @@ impl Pass {
             && self.revisit_after.is_none_or(|after| after <= self.through)
     }
 
+    pub(super) fn resume_after_convergence(&mut self, last: u64) {
+        self.after = self.revisit_after.take().unwrap_or(self.after);
+        self.through = self.through.max(last);
+        self.parked = self.after == self.through;
+    }
+
     #[cfg(mdk_selected_queries)]
     pub(super) fn advance(
         self,
@@ -81,6 +87,7 @@ pub(super) fn update(
     wakes: &[GroupId],
     convergence: &[GroupId],
     removed: &[GroupId],
+    settled_convergence: Option<&GroupId>,
 ) -> bool {
     let mut changed = false;
     for (ordinal, row, prior) in edits.iter().filter_map(|edit| {
@@ -113,6 +120,11 @@ pub(super) fn update(
                 pass.revision = revision;
                 changed = true;
             }
+        }
+        if settled_convergence == Some(&row.group_id) {
+            pass.resume_after_convergence(last);
+            pass.revision = revision;
+            changed = true;
         }
     }
     for group in wakes.iter().filter(|group| !removed.contains(group)) {

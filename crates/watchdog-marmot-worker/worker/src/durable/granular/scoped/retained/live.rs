@@ -37,6 +37,7 @@ pub(super) struct View {
     before: BTreeMap<String, Records>,
     pub(super) outputs: output::View,
     pub(super) replay_dirty: bool,
+    pub(super) settled_convergence: Option<GroupId>,
     #[cfg(mdk_selected_queries)]
     pub(super) repair_dirty: bool,
     #[cfg(mdk_selected_queries)]
@@ -329,6 +330,7 @@ impl View {
             before,
             outputs,
             replay_dirty: false,
+            settled_convergence: None,
             #[cfg(mdk_selected_queries)]
             repair_dirty: false,
             #[cfg(mdk_selected_queries)]
@@ -448,7 +450,7 @@ impl Edit {
                 let ingress_changed = view.root.messages.commit_ingress(store, revision, &ingress)?;
                 let replay_changed = (cfg!(mdk_selected_queries) && replay::update(
                     &mut view.root.replay, &view.root.messages, revision, &messages,
-                    &replay_wakes, &convergence_wakes, &removed_groups,
+                    &replay_wakes, &convergence_wakes, &removed_groups, view.settled_convergence.as_ref(),
                 )) || view.replay_dirty;
                 #[cfg(mdk_selected_queries)]
                 let replay_changed = {

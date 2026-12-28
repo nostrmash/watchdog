@@ -616,15 +616,19 @@ async fn advance_replay(
         if step == ConvergenceStep::Continue {
             return Ok(true);
         }
+        if step == ConvergenceStep::Settled {
+            live.settled_convergence = Some(group.clone());
+        }
         if live.root.messages.has_buffered_replay(group) {
             let pass = live.root.replay.get_mut(&tag).ok_or_else(corrupt)?;
-            let last = live.root.messages.group_last(group);
             pass.converge = false;
-            pass.through = pass.through.max(last);
-            // Buffered input already examined under this context does not
-            // become runnable merely because convergence was attempted.
-            // A canonical epoch wake resets the cursor in replay::update.
-            pass.parked = step == ConvergenceStep::WaitingForInput || pass.after == pass.through;
+            if step == ConvergenceStep::Settled {
+                // Keep work beyond the examined boundary, including newly
+                // eligible earlier rows. A canonical epoch wake can reset it.
+                pass.resume_after_convergence(live.root.messages.group_last(group));
+            } else {
+                pass.parked = true;
+            }
         } else {
             live.root.replay.remove(&tag);
         }
