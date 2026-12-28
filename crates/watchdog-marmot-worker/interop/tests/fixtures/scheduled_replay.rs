@@ -960,6 +960,22 @@ DROP_TERMINAL_RESPONSE = "1""#;
             let before_second_cutoff = welcomes.pop().unwrap();
             let stale_epoch = second.epoch(&second_group_id).unwrap();
             tokio::time::sleep(Duration::from_millis(1100)).await;
+            let mut settled = false;
+            for _ in 0..5 {
+                let state = post(inspect_request(&second_group));
+                let output = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                    "message":{"action":"output_page"}}));
+                if state["lifecycle"]["refusedRepair"].is_null() && state["lifecycle"]["custody"] == false
+                    && (state["replay"].is_null() || state["replay"]["parked"] == true)
+                    && output["events"] == json!([])
+                {
+                    settled = true;
+                    break;
+                }
+                due();
+                tick();
+            }
+            assert!(settled, "second forget still has recovery ownership: {}", post(inspect_request(&second_group)));
             assert_eq!(post(forget())["forgotten"], true);
             assert_eq!(post(json!({"op":"ingest","message":before_second_cutoff}))["custody"], "retained");
             for _ in 0..5 {
