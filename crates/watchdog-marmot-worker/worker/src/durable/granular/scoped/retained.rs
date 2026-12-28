@@ -229,7 +229,7 @@ pub(in crate::durable) async fn retained_rehearsal(
     } else {
         replay_images.unwrap_or(ImageSelection::None)
     };
-    let (session, directories) = open_view(&mut scope, &group, images, journal)?;
+    let (session, directories) = open_with_images(&mut scope, &group, images, journal)?;
     let reader = directories.reader()?;
     reader.resume_selectors(continuation)?;
     let result = reader.run(&session, async {
@@ -490,7 +490,7 @@ fn parse_group_hex(text: &str) -> Result<cgka_traits::GroupId> {
     Ok(cgka_traits::GroupId::new(bytes))
 }
 
-pub(super) enum ImageSelection<'a> {
+enum ImageSelection<'a> {
     None,
     Exact(&'a str, RetainedImageKind),
     #[cfg(mdk_selected_queries)]
@@ -500,6 +500,13 @@ pub(super) enum ImageSelection<'a> {
 }
 
 pub(super) fn open_view(
+    scope: &mut ScopedAccount<'_>,
+    group: &cgka_traits::GroupId,
+) -> Result<(Session, ImageDirectories)> {
+    open_with_images(scope, group, ImageSelection::None, Vec::new())
+}
+
+fn open_with_images(
     scope: &mut ScopedAccount<'_>,
     group: &cgka_traits::GroupId,
     images: ImageSelection<'_>,
