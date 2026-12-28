@@ -465,8 +465,24 @@ new_sqlite_classes = ["MarmotSender"]
                 assert_eq!(status, 400);
                 assert!(error.contains("group epoch is unsettled"), "{error}");
                 assert_eq!(inspect()["epoch"], 5);
-                assert_eq!(prepare()["messageEventId"], old["messageEventId"]);
-                println!("phase3_replacement_publication_fence {}", json!({"unsettledPreparationFenced":true,"exactRetry":true}));
+                assert_eq!(prepare()["message"], old["message"]);
+                let settled = post(json!({"op":"phase2a_receipt","operationId":old_operation,"message":{
+                    "role":"message","outcome":"relay_accepted","eventId":old["messageEventId"],
+                    "attemptId":old_operation,"relay":relay.url
+                }}));
+                assert_eq!(settled["phase"], "relay_accepted", "{settled}");
+                due();
+                tick();
+                assert_eq!(inspect()["epoch"], 6);
+                assert_eq!(post_status(consent(&offer["localStateToken"], None)).0, 400);
+                let current = offers().as_array().and_then(|values| values.first()).cloned()
+                    .expect("settled publication permits current consent");
+                assert_eq!(current["welcomeId"], offer["welcomeId"]);
+                assert_ne!(current["localStateToken"], offer["localStateToken"]);
+                let installed = post(consent(&current["localStateToken"], None));
+                assert_eq!(installed["installedEpoch"], 3, "{installed}");
+                println!("phase3_replacement_publication_fence {}", json!({"unsettledPreparationFenced":true,
+                    "exactRetry":true,"settledBeforeReplacement":true,"staleConsentRejected":true}));
                 stop_child(&mut worker.0);
                 return;
             }
