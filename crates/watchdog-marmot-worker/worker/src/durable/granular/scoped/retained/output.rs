@@ -47,6 +47,17 @@ pub(super) fn check_import(groups: &HashSet<GroupId>, events: &[GroupEvent]) -> 
 }
 
 impl Root {
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn contains_group(&self, group: &GroupId, revision: u64) -> Result<bool> {
+        let Some(pointer) = self.groups.get(&owner(group)) else {
+            return Ok(false);
+        };
+        if pointer.revision > revision {
+            return Err(corrupt());
+        }
+        Ok(true)
+    }
+
     pub(super) fn open(
         &self,
         store: &mut Store<'_>,

@@ -187,12 +187,35 @@ pub(in crate::durable) async fn retained_rehearsal(
         "restore_checkpoint" => Some(RetainedImageKind::Checkpoint),
         _ => None,
     };
+    #[cfg(mdk_selected_queries)]
+    let replay_images = if action == "replay_page" {
+        let live = live::Root::open(&mut scope)?;
+        let revision = u64::try_from(row.revision).map_err(|_| corrupt())?;
+        let Some(pass) = live.replay.get(&hex::encode(group.as_slice())).copied() else {
+            return Ok(json!({"complete":true,"trace":scope.store.trace}));
+        };
+        if !pass.valid(live.messages.group_last(&group), revision) {
+            return Err(corrupt());
+        }
+        if live.has_pending_output(&group, revision)? {
+            return Ok(json!({"outputPending":true,"replay":pass,"trace":scope.store.trace}));
+        }
+        if input.get("replayRevision").and_then(Value::as_u64) != Some(pass.revision) {
+            return Err("buffered replay pass changed".into());
+        }
+        if pass.parked {
+            return Ok(json!({"parked":true,"replay":pass,"trace":scope.store.trace}));
+        }
+        Some(ImageSelection::ReplayAnchors(live))
+    } else {
+        None
+    };
+    #[cfg(not(mdk_selected_queries))]
+    let replay_images = None;
     let images = if let Some(kind) = restore_kind {
         ImageSelection::Exact(image.ok_or("image name required")?, kind)
-    } else if action == "replay_page" {
-        ImageSelection::ReplayAnchors
     } else {
-        ImageSelection::None
+        replay_images.unwrap_or(ImageSelection::None)
     };
     let (session, directories) = open_view(&mut scope, &group, images, journal)?;
     let reader = directories.reader()?;
@@ -231,18 +254,7 @@ pub(in crate::durable) async fn retained_rehearsal(
             let mut directories = directories;
             let live = directories.live.as_mut().ok_or_else(corrupt)?;
             let tag = hex::encode(group.as_slice());
-            let Some(pass) = live.root.replay.get(&tag).copied() else {
-                return Ok(json!({"complete":true}));
-            };
-            if session.pending_output_page(&group).map_err(|error| error.to_string())?.0.first().is_some() {
-                return Ok(json!({"outputPending":true,"replay":pass}));
-            }
-            if input.get("replayRevision").and_then(Value::as_u64) != Some(pass.revision) {
-                return Err("buffered replay pass changed".into());
-            }
-            if pass.parked {
-                return Ok(json!({"parked":true,"replay":pass}));
-            }
+            let pass = live.root.replay.get(&tag).copied().ok_or_else(corrupt)?;
             let progress = session.advance_buffered_replay(&group, cgka_traits::storage::BufferedReplayWindow {
                 after: pass.after, through: pass.through, rows: 8, bytes: 256 * 1024,
             }).await.map_err(|error| error.to_string())?;
@@ -469,7 +481,8 @@ fn parse_group_hex(text: &str) -> Result<cgka_traits::GroupId> {
 pub(super) enum ImageSelection<'a> {
     None,
     Exact(&'a str, RetainedImageKind),
-    ReplayAnchors,
+    #[cfg(mdk_selected_queries)]
+    ReplayAnchors(live::Root),
 }
 
 pub(super) fn open_view(
@@ -533,20 +546,14 @@ pub(super) fn open_view(
     let mut bodies = Vec::new();
     if let Some(directory) = loaded.get(group) {
         for member in &directory.entries {
-            let needed = match images {
+            let needed = match &images {
                 ImageSelection::None => false,
                 ImageSelection::Exact(name, kind) => {
-                    member.entry.id.kind == kind && member.entry.id.name == name
+                    member.entry.id.kind == *kind && member.entry.id.name == *name
                 }
-                ImageSelection::ReplayAnchors => {
-                    #[cfg(mdk_selected_queries)]
-                    {
-                        member.entry.id.kind == RetainedImageKind::Snapshot
-                            && marmot_worker_runtime::retained_anchor_epoch_from_snapshot_name(&member.entry.id.name).is_some()
-                    }
-                    #[cfg(not(mdk_selected_queries))]
-                    { false }
-                }
+                #[cfg(mdk_selected_queries)]
+                ImageSelection::ReplayAnchors(_) => member.entry.id.kind == RetainedImageKind::Snapshot
+                    && marmot_worker_runtime::retained_anchor_epoch_from_snapshot_name(&member.entry.id.name).is_some(),
             };
             if needed {
                 let key = body_key(&scope.store.cipher, &member.entry.id)?;
@@ -569,7 +576,12 @@ pub(super) fn open_view(
             opened.insert(group);
         }
     }
-    let live = live::View::open(scope, &known, group, &opened)?;
+    let live_root = match images {
+        #[cfg(mdk_selected_queries)]
+        ImageSelection::ReplayAnchors(root) => root,
+        _ => live::Root::open(scope)?,
+    };
+    let live = live::View::open(scope, live_root, &known, group, &opened)?;
     live.root.messages.validate(groups.values().cloned())?;
     let live_records = marmot_worker_runtime::LiveProtocolView {
         last_arrival: live.root.messages.last(),

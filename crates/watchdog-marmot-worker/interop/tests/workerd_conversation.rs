@@ -6580,6 +6580,8 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
         let mut batches = 0;
         let mut maximum_output = 0;
         let mut maximum_read_bytes = 0;
+        let mut largest_anchor_reads = 0;
+        let mut largest_batch_ms = 0;
         while let Some(revision) = post(inspect())["replay"]["revision"].as_u64() {
             assert!(batches < rows + 8, "buffered replay did not complete");
             let command = json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
@@ -6595,7 +6597,12 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
                 assert_eq!(post(inspect())["replay"], before["replay"]);
                 assert_eq!(output()["events"], json!([]));
             }
+            let started = Instant::now();
             let applied = post(command.clone());
+            largest_batch_ms = largest_batch_ms.max(started.elapsed().as_millis());
+            largest_anchor_reads = largest_anchor_reads.max(
+                applied["trace"]["readsByFamily"]["retained_body_rehearsal"].as_u64().unwrap_or(0),
+            );
             assert!(applied["committedRevision"].is_u64(), "{applied}");
             maximum_read_bytes = maximum_read_bytes.max(applied["trace"]["payloadRead"].as_u64().unwrap());
             batches += 1;
@@ -6603,7 +6610,11 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
                 stop_child(&mut server);
                 server = start_phase2a(&worker_dir, &persist.0, false);
                 guard.0 = server.id();
-                assert_eq!(post(command.clone())["outputPending"], true);
+                let pending = post(command.clone());
+                assert_eq!(pending["outputPending"], true);
+                for family in ["retained_live_output", "retained_body_rehearsal", "retained_live_openmls"] {
+                    assert!(pending["trace"]["readsByFamily"][family].is_null(), "{pending}");
+                }
                 let other_event = other_peer.send_chat("unrelated-during-replay", &other, "unrelated group remains live").await.unwrap();
                 let other_result = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
                     "message":{"action":"ingest","transport":other_event}}));
@@ -6636,7 +6647,8 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
         assert_eq!(peer.ingest(serde_json::from_value(continuation["message"].clone()).unwrap()).await.unwrap(),
             ["after all canonical replay batches"]);
         println!("phase3_live_canonical_replay {}", json!({"rows":rows,"signedBytes":signed_bytes,"batches":batches,
-            "largestOutputPage":maximum_output,"maximumReadBytes":maximum_read_bytes}));
+            "largestOutputPage":maximum_output,"maximumReadBytes":maximum_read_bytes,
+            "largestAnchorReads":largest_anchor_reads,"largestBatchMs":largest_batch_ms}));
         stop_child(&mut server);
         stop_child(&mut relay.child);
         return;

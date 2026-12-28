@@ -110,19 +110,31 @@ pub(super) fn check_import(
     Ok(())
 }
 
-impl View {
-    pub(super) fn open(
-        scope: &mut ScopedAccount<'_>,
-        known: &HashSet<GroupId>,
-        selected: &GroupId,
-        opened: &HashSet<GroupId>,
-    ) -> Result<Self> {
+impl Root {
+    pub(super) fn open(scope: &mut ScopedAccount<'_>) -> Result<Self> {
         let revision = u64::try_from(scope.row.revision).map_err(|_| corrupt())?;
         let pointer = scope.head.live_protocol.as_ref().ok_or_else(corrupt)?;
         if pointer.revision > revision {
             return Err(corrupt());
         }
-        let root: Root = scope.store.read(LIVE, ACCOUNT, pointer, RECORD_LIMIT)?;
+        scope.store.read(LIVE, ACCOUNT, pointer, RECORD_LIMIT)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn has_pending_output(&self, group: &GroupId, revision: u64) -> Result<bool> {
+        self.outputs.contains_group(group, revision)
+    }
+}
+
+impl View {
+    pub(super) fn open(
+        scope: &mut ScopedAccount<'_>,
+        root: Root,
+        known: &HashSet<GroupId>,
+        selected: &GroupId,
+        opened: &HashSet<GroupId>,
+    ) -> Result<Self> {
+        let revision = u64::try_from(scope.row.revision).map_err(|_| corrupt())?;
         let mut allowed: HashSet<_> = known.iter().map(|group| owner(Some(group))).collect();
         allowed.insert(ACCOUNT.into());
         if !root.openmls_scopes.keys().all(|tag| allowed.contains(tag)) || !opened.is_subset(known)
