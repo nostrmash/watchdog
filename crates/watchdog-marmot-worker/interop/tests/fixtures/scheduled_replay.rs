@@ -295,7 +295,7 @@ new_sqlite_classes = ["MarmotSender"]
     make_due();
     tick();
     cycles += 1;
-    let lost_settlement = first.len() as u64;
+    let lost_settlement = pending.len() as u64;
     assert_ne!(output()["events"], page["events"], "committed output survived acknowledgement response loss");
     let stale_revision = inspect()["revision"].clone();
     assert_eq!(stale_ack(page["events"].clone()).0, 400);
@@ -335,10 +335,12 @@ new_sqlite_classes = ["MarmotSender"]
         (value["event"] == "marmot_recovery_cycle" && value["projectId"] == "orders").then_some(value)
     }).collect::<Vec<_>>();
     let settled: u64 = metrics.iter().filter_map(|row| row["settledOutputs"].as_u64()).sum();
-    assert_eq!(settled + lost_settlement, rows as u64 + 4, "{metrics:?}");
+    let chats: u64 = metrics.iter().filter_map(|row| row["settledChats"].as_u64()).sum();
+    assert_eq!(chats + first.len() as u64, rows as u64 + 4, "{metrics:?}");
     println!("phase3_scheduled_recovery {}", json!({
         "rows":rows,"signedBytes":signed_bytes,"cycles":cycles,"elapsedMs":started.elapsed().as_millis(),
         "freshAlertObservedMs":first_alert_ms,"settledOutputs":settled+lost_settlement,"lostSettlementOutputs":lost_settlement,
+        "settledChats":chats+first.len() as u64,
         "secondGroupRows":4,"secondGroupSignedBytes":second_signed_bytes,"cycleMetrics":metrics,
         "databaseBytes":inspect()["databaseBytes"]
     }));

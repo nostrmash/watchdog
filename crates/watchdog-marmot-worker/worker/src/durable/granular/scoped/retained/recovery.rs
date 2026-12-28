@@ -32,11 +32,11 @@ pub(in crate::durable) async fn recover(
         .and_then(|hint| hint["proof"].as_str());
     reader.resume_selectors(token)?;
     let action = reader.run(&session, async {
-        let settled = if output {
+        let (settled, chats) = if output {
             session.settle_pending_output(&group).map_err(|error| error.to_string())?
         } else {
             advance_replay(&session, &group, &mut directories, row.revision).await?;
-            0
+            (0, 0)
         };
         if reader.pending_selectors()?.is_some() {
             return Err("buffered recovery awaits selector proof".into());
@@ -44,7 +44,7 @@ pub(in crate::durable) async fn recover(
         let trace = scope.commit_protocol_change(
             Some(&session), None, None, Some(ProtocolWrite::Update(directories)),
         )?;
-        Ok::<_, String>((settled, trace))
+        Ok::<_, String>((settled, chats, trace))
     }).await;
     if let Some(proof) = reader.pending_selectors()? {
         return Ok(json!({
@@ -55,8 +55,8 @@ pub(in crate::durable) async fn recover(
         }));
     }
     match action {
-        Ok((settled, trace)) => Ok(json!({
-            "state":"advanced", "batches":usize::from(!output), "settled":settled,
+        Ok((settled, chats, trace)) => Ok(json!({
+            "state":"advanced", "batches":usize::from(!output), "settled":settled, "chats":chats,
             "reads":trace.record_reads,"writes":trace.records_written,
             "readBytes":trace.payload_read,"writtenBytes":trace.payload_written,
             "outputPages":usize::from(output),

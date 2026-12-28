@@ -169,7 +169,7 @@ eager replay unless its provider explicitly takes durable ownership.
 | Group convergence and post-Welcome replay | Branch discovery, witness/floor calculations, and replay can depend on ordered history across multiple protocol contexts. | The eager convergence and post-Welcome callers still require bounded canonical integration. |
 | Replacement and refused-raw repair | Atomic installation changes the visible copy. Supersession, descending refused-raw repair, release, and exact recovery preserve the original installation fence. | The isolated provider exercises logical supersession. The actual live replacement, consent and D1 continuation are separate gates. |
 | SelfRemove, group removal, and image operations | The current membership or restored image must be atomically visible. Complete terminal removal and image capture/restore can require an ordered historical set. | Large terminal transitions, capture and full restore still need bounded lifecycle execution. |
-| Pending output | Group-local order and exact canonical values govern acknowledgement, including same-ID upgrades. | Projection has bounded pages. The backing queue remains one bounded physical record. |
+| Pending output | Group-local order and exact canonical values govern acknowledgement, including same-ID upgrades. | The scheduler projects and acknowledges the exact current prefix in one DO commit. The backing queue remains one bounded physical record per group. |
 | Deferred quota initialization | Exact encoded lengths by identity and lifecycle are needed by the pinned accounting and sweep. | Startup uses authoritative metadata without reading deferred payload bodies. A sufficiently large deferred metadata set still needs bounded initialization or a qualified aggregate. |
 
 A pass freezes its arrival high-water mark. Unrelated-group writes leave the
@@ -178,8 +178,7 @@ eligible raw record behind the cursor schedules a revisit. A new canonical
 epoch or an explicit publish wake can restart the group scan because the
 changed context can make earlier rows applicable. Completion under sustained
 same-group context changes remains unqualified. A parked pass requires an
-applicable canonical wake. The local rehearsal owns the page call, so there is
-still no D1-owned activation or recovery contract.
+applicable canonical wake.
 
 The named `canonical_receipt_drains_large_buffered_backlog` regression uses the
 optimized selected-runtime bundle, signed SQLCipher peer events, and the actual
@@ -199,3 +198,26 @@ each. Hosted qualification and narrower anchor access remain open.
 
 The local baseline reproductions, signed replay results and family allocation
 profiles are recorded in the [batching and density checkpoint](../probes/marmot-phase3/evidence/canonical-batching.md).
+
+### D1-owned recovery in the inactive runtime
+
+The normal monitoring lifecycle claims its existing D1 `marmot-sync` lease per
+project. The guarded MWIL sync path discovers runnable passes and pending output
+from the authenticated live root. The scheduler calls one DO action at a time
+for up to 48 actions, stopping before the shared 18-second cycle deadline to
+leave time for relay synchronization. Completion updates to D1 sync health are
+fenced by the same unexpired lease. D1 stores no replay cursor, output receipt,
+or batch history. A later lease rediscovers the actual state after response loss
+or process restart.
+
+| Action | Authority and ordering | Work and limits |
+| --- | --- | --- |
+| Discover and schedule | DO root selects the oldest eligible action by committed revision. Pending output precedes further replay in that group. Parked groups wait for a canonical wake. | Discovery reads account metadata and the bounded live root. It opens zero output bodies. A temporary group refusal puts the group aside for the current lease. |
+| Advance canonical replay | The existing MDK reducer and `ScopedAccount` commit the input effects, checkpoint, and exact new outputs together. | Each request advances one bounded page under the existing replay envelope. An incomplete authenticated selector proof can be passed back within the lease and is valid only on its identified group and revision. |
+| Settle canonical output | The DO refreshes output authority, projects membership and push-token observations, and consumes the exact current output prefix in one transaction. Conversation text returned by manual diagnostics has no additional D1 or external consumer. | One group body, at most 32 projected events per action and the existing 512 KiB body envelope. Further replay waits until the group queue is empty. A failed projection leaves the prefix pending. |
+| Resume relay ingestion | The saved route and cursor are checked before processing. A replay fence or a wake within the page holds the position of unowned inputs. A selected group can use its retained anchors for ordinary eligible delayed input. | A saved window allows rediscovery from a relay that still serves the event. An observed unowned input has no durable byte copy in this path. Account-wide Welcome ingress and exact recovery of inputs a relay no longer serves remain open. |
+
+The normal Watchdog scheduler uses its ordinary build. The isolated test uses
+the archived selected Marmot Worker bundle described above. MWIL remains
+guarded by the selected build and test-only loopback setting. The ordinary
+MWG5 runtime does not advertise this replay work.

@@ -786,16 +786,16 @@ impl Session {
     /// The scheduled consumer applies the authoritative value and removes it
     /// in the same account transaction. The caller commits both effects.
     #[cfg(mdk_selected_queries)]
-    pub fn settle_pending_output(&self, group: &GroupId) -> Result<usize, SessionError> {
+    pub fn settle_pending_output(&self, group: &GroupId) -> Result<(usize, usize), SessionError> {
         let (page, _) = self.pending_output_page(group)?;
         if page.is_empty() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         self.refresh_pending_output(group, page.len())?;
         let (page, _) = self.pending_output_page(group)?;
         let count = page.len();
-        self.project_pending_output(group, page)?;
-        Ok(count)
+        let projected = self.project_pending_output(group, page)?;
+        Ok((count, projected.chats.len()))
     }
 
     fn refresh_pending_output(&self, group: &GroupId, count: usize) -> Result<(), SessionError> {
@@ -804,7 +804,7 @@ impl Session {
         Ok(())
     }
 
-    fn project_pending_output(&self, group: &GroupId, events: Vec<GroupEvent>) -> Result<(), SessionError> {
+    fn project_pending_output(&self, group: &GroupId, events: Vec<GroupEvent>) -> Result<GroupProjection, SessionError> {
         // Old output still belongs to the consumer, but it no longer proves
         // that its sender's leaf participates in the current group copy.
         let active = match self.storage.get_group(group) {
@@ -812,8 +812,7 @@ impl Session {
             Ok(_) | Err(cgka_traits::StorageError::NotFound) => Vec::new(),
             Err(error) => return Err(map_storage(error)),
         };
-        self.project_group_events(events, Some((group, &active)))?;
-        Ok(())
+        self.project_group_events(events, Some((group, &active)))
     }
 
     fn record_unqueued_group_events(

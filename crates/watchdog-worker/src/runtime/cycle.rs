@@ -219,6 +219,7 @@ pub(super) async fn drive_marmot_lifecycle(
             let mut skipped = std::collections::BTreeSet::new();
             let mut batches = 0;
             let mut settled = 0;
+            let mut chats = 0;
             let mut reads = 0;
             let mut writes = 0;
             let mut read_bytes = 0;
@@ -254,6 +255,7 @@ pub(super) async fn drive_marmot_lifecycle(
                         let count = |key| recovery[key].as_u64().unwrap_or(0);
                         batches += count("batches");
                         settled += count("settled");
+                        chats += count("chats");
                         reads += count("reads");
                         writes += count("writes");
                         read_bytes += count("readBytes");
@@ -286,7 +288,7 @@ pub(super) async fn drive_marmot_lifecycle(
             }
             console_log!("{}", serde_json::json!({
                 "event":"marmot_recovery_cycle","projectId":project.id,"state":state,
-                "steps":steps,"batches":batches,"settledOutputs":settled,
+                "steps":steps,"batches":batches,"settledOutputs":settled,"settledChats":chats,
                 "reads":reads,"writes":writes,"readBytes":read_bytes,"writtenBytes":written_bytes,
                 "outputPages":output_pages,"outputReadBytes":output_read_bytes,"outputWrittenBytes":output_written_bytes,
                 "blockedGroups":skipped.len(),"elapsedMs":now_ms().saturating_sub(recovery_started),
