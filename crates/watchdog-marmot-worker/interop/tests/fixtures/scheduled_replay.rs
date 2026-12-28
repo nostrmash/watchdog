@@ -31,8 +31,14 @@ async fn repeated_output_commit_failures_preserve_order_and_independent_progress
     scheduled_fixture(Scenario::Repeated).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn replacement_consent_reopens_the_installed_epoch_on_the_scheduler_route() {
+    scheduled_fixture(Scenario::Replacement).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Repeated }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repeated }
 
 async fn scheduled_fixture(scenario: Scenario) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
@@ -242,14 +248,14 @@ new_sqlite_classes = ["MarmotSender"]
     let second_group = hex::encode(second_group_id.as_slice());
     assert_ne!(second_group, group);
     let welcome = welcomes.remove(0);
-    if scenario != Scenario::Welcome {
+    if !matches!(scenario, Scenario::Welcome | Scenario::Replacement) {
         assert_eq!(post(json!({"op":"join_welcome","welcome":welcome}))["joined"], true);
     }
     let source = post(json!({"op":"phase3_retained_rehearsal","message":{"action":"preflight"}}));
     assert_eq!(post(json!({"op":"phase3_retained_rehearsal","message":{
         "action":"import","sourceRevision":source["sourceRevision"],"sourceGeneration":source["sourceGeneration"]
     }}))["imported"], true);
-    if scenario == Scenario::Welcome {
+    if matches!(scenario, Scenario::Welcome | Scenario::Replacement) {
         let update = post(json!({"op":"self_update","groupIdHex":group,"operationId":"welcome-overlapping-update"}));
         let buffered = orders.send_chat(&group_id, "primary history during account ingress").await.unwrap();
         assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
@@ -300,6 +306,90 @@ new_sqlite_classes = ["MarmotSender"]
             cursor["stream"].as_str().is_some_and(|stream| stream.starts_with(&format!("joined:{second_group}:445:")))
                 && cursor["caughtUp"] == true
         }), "{after_sync}");
+        if scenario == Scenario::Replacement {
+            use cgka_traits::{MemberId, SendIntent};
+
+            let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+            let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                "message":{"action":"inspect"}}));
+            let offers = || post(json!({"op":"pending_rejoins","groupIdHex":second_group}))["offers"].clone();
+            let publish = |transport: &TransportMessage| publish_value(&worker_dir, &relay.url, &scratch.0,
+                &marmot_worker_runtime::Session::transport_json(transport).unwrap());
+
+            second.qualification_evolve_membership(SendIntent::RemoveMembers {
+                group_id: second_group_id.clone(),
+                members: vec![MemberId::new(hex::decode(account_identity).unwrap())],
+            }).await.unwrap();
+            let package_event = post(json!({"op":"key_package"}));
+            let package = marmot_worker_runtime::Session::key_package_from_relay_event(
+                &package_event["event"], account_identity,
+            ).unwrap();
+            let (_, mut welcomes) = second.qualification_evolve_membership(SendIntent::Invite {
+                group_id: second_group_id.clone(), key_packages: vec![package], initial_admins: Vec::new(),
+            }).await.unwrap();
+            let replacement = welcomes.pop().unwrap();
+            assert_eq!(second.epoch(&second_group_id).unwrap(), 3);
+
+            // The alternate copy advances locally without publishing to the
+            // owner's branch. Its retained updates are genuine signed commits.
+            for index in 1..=4 {
+                let operation = format!("replacement-local-branch-{index}");
+                let update = post(json!({"op":"self_update","groupIdHex":second_group,"operationId":operation}));
+                let receipt = post(json!({"op":"phase2a_receipt","operationId":operation,"message":{
+                    "role":"message","outcome":"relay_accepted","eventId":update["messageEventId"],
+                    "attemptId":operation,"relay":relay.url
+                }}));
+                assert_eq!(receipt["phase"], "relay_accepted", "{receipt}");
+                due();
+                tick();
+            }
+            assert_eq!(inspect()["epoch"], 5);
+            publish(&replacement);
+            due();
+            tick();
+            let offer = offers()[0].clone();
+            assert_eq!(offer["welcomeId"], marmot_worker_runtime::Session::message_id_hex(&replacement));
+            assert_eq!(offer["offeredEpoch"], 3);
+            let held = inspect();
+            assert_eq!(held["epoch"], 5);
+            let consent = |token: &Value, fault: Option<&str>| {
+                let mut request = json!({"op":"confirm_rejoin","groupIdHex":second_group,
+                    "message":{"welcomeId":offer["welcomeId"],"localStateToken":token}});
+                if let Some(fault) = fault { request["fault"] = json!(fault); }
+                request
+            };
+            assert_eq!(post_status(consent(&json!("00".repeat(32)), None)).0, 400);
+            assert_eq!(post_status(consent(&offer["localStateToken"], Some("before_head"))).0, 400);
+            assert_eq!(inspect()["revision"], held["revision"]);
+            assert_eq!(offers()[0], offer);
+            let reply = post(consent(&offer["localStateToken"], None));
+            assert_eq!(reply["installedEpoch"], 3, "{reply}");
+            assert_eq!(inspect()["epoch"], 3);
+            assert_eq!(offers(), json!([]));
+
+            stop_child(&mut worker.0);
+            worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+            let (advance, _) = second.qualification_evolve_membership(SendIntent::SelfUpdate {
+                group_id: second_group_id.clone(),
+            }).await.unwrap();
+            publish(&advance);
+            for _ in 0..3 {
+                due();
+                tick();
+                if inspect()["epoch"] == 4 { break; }
+            }
+            assert_eq!(inspect()["epoch"], 4);
+            let current = second.send_chat("joined-route-after-replacement", &second_group_id,
+                "signed after the installed copy advanced again").await.unwrap();
+            publish(&current);
+            due();
+            tick();
+            let state = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                "message":{"action":"inspect","transportId":marmot_worker_runtime::Session::message_id_hex(&current)}}));
+            assert_eq!(state["processedTransport"], true, "{state}");
+            println!("phase3_live_replacement_consent {}", json!({"before":5,"installed":3,"after":4,
+                "staleConsentRejected":true,"rollback":true,"schedulerFollowUp":true}));
+        }
         println!("phase3_mwil_inbox_welcome {}", json!({"relayAvailableAtProcessing":false,"epoch":joined["epoch"],
             "imageCount":joined["snapshots"].as_array().unwrap().len(),"custodyTrace":inbox["custodyTrace"],"duplicateAccepted":0}));
         stop_child(&mut worker.0);

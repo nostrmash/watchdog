@@ -1129,6 +1129,18 @@ impl Session {
         Ok(PreparedChat { message: msg, skipped_notification_outputs: projection.skipped_notification_outputs })
     }
 
+    #[cfg(all(mdk_selected_queries, not(target_arch = "wasm32")))]
+    pub async fn qualification_evolve_membership(
+        &self, intent: SendIntent,
+    ) -> Result<(TransportMessage, Vec<TransportMessage>), SessionError> {
+        let mut engine = self.engine()?;
+        let SendResult::GroupEvolution { msg, welcomes, pending, .. } = engine.send(intent).await.map_err(map_engine)? else {
+            return Err(SessionError::Engine("qualification expected a prepared evolution".into()));
+        };
+        engine.confirm_published(pending).await.map_err(map_engine)?;
+        Ok((msg, welcomes))
+    }
+
     pub async fn self_update(
         &self,
         operation_id: &str,
