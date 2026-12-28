@@ -78,7 +78,7 @@ fn load(db: &mut Store<'_>, kind: IndexKind, prefix: &str, point: Option<&Pointe
     if revision != point.revision || Sha256::digest(&sealed)[..] != point.digest {
         return Err("message identity index proof conflicts with authority".into());
     }
-    let node: Node = db.decode(&path, revision, &sealed, NODE_BYTES, None)?;
+    let node: Node = db.decode_bounded(&path, revision, &sealed, NODE_BYTES, None)?;
     match &node {
         Node::Bucket(entries) => {
             if entries.is_empty() || entries.len() > BUCKET_ENTRIES {

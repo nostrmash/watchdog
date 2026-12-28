@@ -109,7 +109,7 @@ impl Store<'_> {
         Ok(Some(record))
     }
 
-    fn decode<T: DeserializeOwned>(
+    fn decode_bounded<T: DeserializeOwned>(
         &self, name: &str, revision: i64, bytes: &[u8], limit: usize, expected_len: Option<usize>,
     ) -> Result<T> {
         let (family, key) = name.split_once('/').ok_or_else(corrupt)?;
@@ -259,7 +259,7 @@ impl MessageRoot {
                     if !pointer.matches(u64::try_from(revision).map_err(|_| corrupt())?, &bytes) {
                         return Err(corrupt());
                     }
-                    db.decode(&name, revision, &bytes, LIMIT, None)?
+                    db.decode_bounded(&name, revision, &bytes, LIMIT, None)?
                 } else {
                     BTreeMap::new()
                 };

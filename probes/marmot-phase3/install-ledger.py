@@ -314,6 +314,21 @@ replace(vertical, "mod message_ledger;", "mod message_ledger;\nmod message_ident
 with vertical.open("a") as source:
     source.write("""
 impl Store<'_> {
+    // The archived fixture keeps its original uncompressed envelope while
+    // exercising the same ledger and exact identity code as the live view.
+    fn compact(_name: &str) -> bool {
+        false
+    }
+
+    fn decode_bounded<T: serde::de::DeserializeOwned>(
+        &self, name: &str, revision: i64, sealed: &[u8], limit: usize, expected: Option<usize>,
+    ) -> Fallible<T> {
+        if expected.is_some_and(|len| len.checked_add(30) != Some(sealed.len())) {
+            return Err("message ledger byte commitment changed".into());
+        }
+        self.cipher()?.open(self.scope(name, revision)?, sealed, limit).map_err(display)
+    }
+
     fn remove_ledger_row(&mut self, name: &str) -> Fallible<()> {
         self.sql.exec("DELETE FROM probe_record WHERE name=?", vec![name.into()]).map_err(display)?;
         self.io.entry(family(name).into()).or_default().rows_deleted += 1;
