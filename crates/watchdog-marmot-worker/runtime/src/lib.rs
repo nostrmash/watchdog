@@ -498,7 +498,7 @@ impl Session {
     pub async fn create_scoped_conversation(
         &self, group: &GroupId, operation_id: &str, name: &str, members: Vec<KeyPackage>, relays: Vec<String>,
     ) -> Result<(GroupId, Vec<TransportMessage>), SessionError> {
-        self.storage.require_live_group(group).map_err(map_storage)?;
+        self.storage.require_provisional_live_group(group).map_err(map_storage)?;
         self.create_conversation_in_scope(operation_id, name, members, relays, None, Some(group)).await
     }
 

@@ -745,6 +745,20 @@ impl MemoryMdkStorage {
         Ok(())
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub fn require_provisional_live_group(&self, group: &GroupId) -> StorageResult<()> {
+        let bag = self.lock()?;
+        let admitted = bag.state.retained.as_ref().is_some_and(|view| {
+            view.output_group.as_ref() == Some(group)
+                && view.scopes.contains(group)
+                && view.live_groups.as_ref().is_some_and(|groups| groups.contains(group))
+        });
+        if !admitted || bag.state.message_overlay.is_none() || bag.state.groups.contains_key(group) {
+            return Err(StorageError::Backend("creation requires a provisional group scope".into()));
+        }
+        Ok(())
+    }
+
     pub fn require_live_output_group(&self, group: &GroupId) -> StorageResult<()> {
         if self.lock()?.state.retained.as_ref().and_then(|overlay| overlay.output_group.as_ref())
             .is_some_and(|selected| selected != group)
