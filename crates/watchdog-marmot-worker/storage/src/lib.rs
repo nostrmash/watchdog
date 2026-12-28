@@ -983,6 +983,26 @@ impl MemoryMdkStorage {
                 return Err(StorageError::Backend("epoch floor change lacks native installation consent".into()));
             }
             state.floors.insert(group_id.clone(), group.epoch.0);
+            let tag = hex::encode(group_id.as_slice());
+            // Cursor ownership changes with the accepted installation, even
+            // when the relay subscription keeps the same routing address.
+            let binding = &state.binding;
+            state.sync_cursors.retain(|cursor| {
+                for prefix in ["group-445", "group-gossip"] {
+                    if binding.group_id_hex.as_ref() == Some(&tag)
+                        && (cursor.stream == prefix || binding.nostr_group_hex.as_ref()
+                            .is_some_and(|route| cursor.stream == format!("{prefix}:{route}")))
+                    {
+                        return false;
+                    }
+                    if binding.migrations.values().any(|migration| migration.target_group == tag
+                        && cursor.stream == format!("{prefix}:{}", migration.target_route))
+                    {
+                        return false;
+                    }
+                }
+                true
+            });
             Ok(())
         })
     }
@@ -1168,6 +1188,10 @@ impl GroupStorage for MemoryMdkStorage {
         source_epoch: EpochId,
     ) -> StorageResult<()> {
         self.mutate(|state| {
+            if state.retained.is_some() && state.groups.get(group_id).is_some_and(|group| group.epoch == source_epoch) {
+                state.current_routes.retain(|owner, route| owner == group_id || route != transport_group_id);
+                state.current_routes.insert(group_id.clone(), transport_group_id.to_vec());
+            }
             state.routes.insert(
                 transport_group_id.to_vec(),
                 TransportGroupRoute {
@@ -1187,6 +1211,7 @@ impl GroupStorage for MemoryMdkStorage {
     fn delete_transport_group_route(&self, transport_group_id: &[u8]) -> StorageResult<()> {
         self.mutate(|state| {
             state.routes.remove(transport_group_id);
+            state.current_routes.retain(|_, route| route != transport_group_id);
             Ok(())
         })
     }
@@ -1200,6 +1225,9 @@ impl GroupStorage for MemoryMdkStorage {
             state.routes.retain(|_, route| {
                 &route.group_id != group_id || route.source_epoch >= cutoff
             });
+            if state.current_routes.get(group_id).is_some_and(|route| !state.routes.contains_key(route)) {
+                state.current_routes.remove(group_id);
+            }
             Ok(())
         })
     }
@@ -1207,6 +1235,7 @@ impl GroupStorage for MemoryMdkStorage {
     fn delete_transport_group_routes_for_group(&self, group_id: &GroupId) -> StorageResult<()> {
         self.mutate(|state| {
             state.routes.retain(|_, route| &route.group_id != group_id);
+            state.current_routes.remove(group_id);
             Ok(())
         })
     }

@@ -45,6 +45,7 @@ pub(crate) struct State {
     pub admissions: HashMap<GroupId, InvitationAdmission>,
     pub forgotten: HashMap<GroupId, Forgotten>,
     pub routes: HashMap<Vec<u8>, TransportGroupRoute>,
+    pub current_routes: HashMap<GroupId, Vec<u8>>,
     pub rosters: HashMap<GroupId, CommittedRoster>,
     pub messages: Vec<MessageRecord>,
     pub(super) message_overlay: Option<super::message_overlay::MessageOverlay>,
@@ -167,6 +168,7 @@ impl State {
             admissions: HashMap::new(),
             forgotten: HashMap::new(),
             routes: HashMap::new(),
+            current_routes: HashMap::new(),
             rosters: HashMap::new(),
             messages: Vec::new(),
             message_overlay: None,
@@ -303,6 +305,7 @@ impl State {
         self.deferred.remove(id);
         self.group_maintenance.remove(id);
         self.routes.retain(|_, route| &route.group_id != id);
+        self.current_routes.remove(id);
         self.messages.retain(|record| &record.group_id != id);
         self.queued.retain(|record| &record.group_id != id);
         self.own_commits.retain(|record| &record.group_id != id);
@@ -570,6 +573,7 @@ impl State {
                     transport_group_id: route.transport_group_id.clone(),
                     group_id: route.group_id.clone(),
                     source_epoch: route.source_epoch,
+                    current: self.current_routes.get(&route.group_id) == Some(&route.transport_group_id),
                 })
                 .collect(),
             rosters: self
@@ -709,6 +713,9 @@ impl State {
             );
         }
         for route in saved.routes {
+            if route.current && state.current_routes.insert(route.group_id.clone(), route.transport_group_id.clone()).is_some() {
+                return Err(PersistError::Corrupt);
+            }
             state.routes.insert(
                 route.transport_group_id.clone(),
                 TransportGroupRoute {
@@ -1565,6 +1572,8 @@ pub(crate) struct SavedRoute {
     pub transport_group_id: Vec<u8>,
     pub group_id: GroupId,
     pub source_epoch: EpochId,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub current: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

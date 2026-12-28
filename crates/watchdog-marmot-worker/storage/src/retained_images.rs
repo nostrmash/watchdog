@@ -134,13 +134,18 @@ impl<'a> VerifiedRetainedImageBase<'a> {
             }
             let welcome = state.admissions.iter().find(|admission| admission.group_id == group.id)?
                 .via_welcome.as_ref()?;
-            let mut matching = state.routes.iter().filter(|route| {
-                route.group_id == group.id && route.source_epoch == group.epoch
-            });
-            let route = matching.next()?;
-            if matching.next().is_some() {
-                return None;
-            }
+            let matching = state.routes.iter().filter(|route| route.group_id == group.id);
+            let route = if let Some(route) = matching.clone().find(|route| route.current && route.source_epoch == group.epoch) {
+                route
+            } else {
+                // Predecessor fixtures do not have a current-route annotation.
+                let mut same_epoch = matching.filter(|route| route.source_epoch == group.epoch);
+                let route = same_epoch.next()?;
+                if same_epoch.next().is_some() {
+                    return None;
+                }
+                route
+            };
             Some((&group.id, welcome, route.transport_group_id.as_slice()))
         })
     }

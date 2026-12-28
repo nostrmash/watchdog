@@ -145,7 +145,8 @@ pub(in crate::durable) async fn rejoin(
     if confirming && (live.messages.cutovers().any(|(_, group)| group == tag)
         || live.repairs.contains_key(&tag)
         || live.replay.get(&tag).is_some_and(|pass| !pass.parked)
-        || live.has_pending_output(&group, u64::try_from(row.revision).map_err(|_| corrupt())?)?)
+        || live.has_pending_output(&group, u64::try_from(row.revision).map_err(|_| corrupt())?)?
+        || scope.has_unsettled_group_publication(&tag)?)
     {
         return Err("group epoch is unsettled".into());
     }
@@ -257,6 +258,7 @@ async fn recover_inbox(
                 || live.repairs.contains_key(&tag)
                 || live.replay.get(&tag).is_some_and(|pass| !pass.parked)
                 || live.has_pending_output(group, u64::try_from(row.revision).map_err(|_| corrupt())?)?
+                || scope.has_unsettled_group_publication(&tag)?
             {
                 return Ok(json!({"state":"custody_blocked","skip":ACCOUNT}));
             }
@@ -472,13 +474,15 @@ pub(in crate::durable) async fn ingest_sync(
     loop {
         let mut scope = open_scope(sql, key, project, row)?;
         let state = scope.store.retained_sync_state(row, &scope.head)?;
-        if plan.joined.as_ref().is_some_and(|route| !state.joined.contains(route))
+        let installation = state.joined.iter().find(|route| route.group == tag && Some(&route.route) == plan.scoped_route.as_ref());
+        if plan.joined.as_ref() != installation
             || !sync_window_matches(&state.binding, &state.cursors, &row.account_hex, plan)
         {
             return Ok(json!({"stream":plan.stream,"failed":true,"hold":"stale_page","ingested":0}));
         }
         let live = live::Root::open(&mut scope)?;
-        if live.custody.contains(&tag) || live.replay.get(&tag).is_some_and(|pass| !pass.parked)
+        if live.custody.contains(&tag) || live.repairs.contains_key(&tag)
+            || live.replay.get(&tag).is_some_and(|pass| !pass.parked)
             || live.has_pending_output(&group, u64::try_from(row.revision).map_err(|_| corrupt())?)?
         {
             return capture_page(scope, live, &tag, plan, &pages, filter);

@@ -345,9 +345,8 @@ new_sqlite_classes = ["MarmotSender"]
             }
             assert_eq!(inspect()["epoch"], 5);
             publish(&replacement);
-            // Gift wrapping can put the signed delivery behind the inbox
-            // cursor. Exercise consent after ordinary direct custody, then
-            // leave owned processing to the D1 scheduler.
+            // Exercise consent after a durable direct handoff. The ordinary
+            // D1 scheduler owns work after that handoff.
             assert_eq!(post(json!({"op":"ingest","message":replacement}))["custody"], "retained");
             due();
             tick();
@@ -367,6 +366,19 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(post_status(consent(&offer["localStateToken"], Some("before_head"))).0, 400);
             assert_eq!(inspect()["revision"], held["revision"]);
             assert_eq!(offers()[0], offer);
+            let old_operation = "replacement-unsettled-chat";
+            let prepare = || post(json!({"op":"send","operationId":old_operation,"groupIdHex":second_group,
+                "text":"admitted before native consent"}));
+            let old = prepare();
+            let mut uppercase = consent(&offer["localStateToken"], None);
+            uppercase["groupIdHex"] = json!(second_group.to_uppercase());
+            assert_eq!(post_status(uppercase).0, 400);
+            assert_eq!(inspect()["epoch"], 5);
+            assert_eq!(prepare()["messageEventId"], old["messageEventId"]);
+            assert_eq!(post(json!({"op":"phase2a_receipt","operationId":old_operation,"message":{
+                "role":"message","outcome":"relay_accepted","eventId":old["messageEventId"],
+                "attemptId":old_operation,"relay":relay.url
+            }}))["phase"], "relay_accepted");
             let reply = post(consent(&offer["localStateToken"], None));
             assert_eq!(reply["installedEpoch"], 3, "{reply}");
             assert_eq!(inspect()["epoch"], 3);
@@ -393,7 +405,7 @@ new_sqlite_classes = ["MarmotSender"]
                 "message":{"action":"inspect","transportId":marmot_worker_runtime::Session::message_id_hex(&current)}}));
             assert_eq!(state["processedTransport"], true, "{state}");
             println!("phase3_live_replacement_consent {}", json!({"before":5,"installed":3,"after":4,
-                "staleConsentRejected":true,"rollback":true,"schedulerFollowUp":true}));
+                "staleConsentRejected":true,"rollback":true,"schedulerFollowUp":true,"unsettledPreparationFenced":true}));
         }
         println!("phase3_mwil_inbox_welcome {}", json!({"relayAvailableAtProcessing":false,"epoch":joined["epoch"],
             "imageCount":joined["snapshots"].as_array().unwrap().len(),"custodyTrace":inbox["custodyTrace"],"duplicateAccepted":0}));

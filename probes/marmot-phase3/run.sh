@@ -236,6 +236,7 @@ if [ "$mode" = workerd-selected ]; then
   if [ "${WATCHDOG_PHASE3_ORDINARY_MWIL:-0}" = 1 ]; then
     qualify_workerd scheduled_replay::ordinary_mwil_alert_publishes_chat_and_push_through_d1
     qualify_workerd scheduled_replay::account_inbox_welcome_survives_relay_loss_and_restart
+    qualify_workerd scheduled_replay::replacement_consent_reopens_the_installed_epoch_on_the_scheduler_route
     MARMOT_INTEROP_REPLAY_ROWS=65 qualify_workerd scheduled_replay::repeated_output_commit_failures_preserve_order_and_independent_progress
   fi
 fi

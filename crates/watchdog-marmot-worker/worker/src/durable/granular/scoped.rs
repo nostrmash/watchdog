@@ -351,24 +351,28 @@ impl commands::MigrationEvidence for ScopedMigration<'_, '_> {
     }
 
     fn source_pending(&mut self, _session: &Session, source: &str) -> Result<bool> {
+        self.scope.has_unsettled_group_publication(source)
+    }
+}
+
+impl<'a> ScopedAccount<'a> {
+    pub(super) fn has_unsettled_group_publication(&mut self, group: &str) -> Result<bool> {
         // The authenticated directory limits the scan to 128 metadata
         // entries. Open preparations one at a time only for unresolved rows.
         for index in 0..PAGES {
-            let page = self.scope.store.page(&self.scope.head, index)?;
+            let page = self.store.page(&self.head, index)?;
             for entry in page.into_iter().flatten().filter(|entry| entry.unresolved_since.is_some()) {
-                let material: Map<String, Value> = self.scope.store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+                let material: Map<String, Value> = self.store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
                 preparation_schema(&material)?;
-                let group: GroupId = serde_json::from_value(material["group_id"].clone()).map_err(|_| corrupt())?;
-                if hex::encode(group.as_slice()) == source {
+                let owner: GroupId = serde_json::from_value(material["group_id"].clone()).map_err(|_| corrupt())?;
+                if hex::encode(owner.as_slice()) == group {
                     return Ok(true);
                 }
             }
         }
         Ok(false)
     }
-}
 
-impl<'a> ScopedAccount<'a> {
     pub(in crate::durable) fn open_operational(
         sql: &'a AccountSql, key: [u8; 32], project: &'a str, row: &'a Row, allow_loopback: bool,
     ) -> Result<Option<Self>> {

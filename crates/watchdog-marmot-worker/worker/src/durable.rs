@@ -1501,10 +1501,11 @@ fn plan_sync(
             } else {
                 format!("{prefix}:{route}")
             };
-            add_stream(stream, json!({"kinds": kinds, "#h": [route], "limit": SYNC_PAGE_LIMIT}), scoped_group.clone(), scoped.then(|| route.clone()), None);
+            let installation = joined.iter().find(|joined| group.is_some_and(|group| group == &joined.group) && route == &joined.route).cloned();
+            add_stream(stream, json!({"kinds": kinds, "#h": [route], "limit": SYNC_PAGE_LIMIT}), scoped_group.clone(), scoped.then(|| route.clone()), installation);
         }
     }
-    for route in joined.iter().filter(|joined| routes.iter().all(|(route, _)| route.as_str() != joined.route.as_str())) {
+    for route in joined.iter().filter(|joined| routes.iter().all(|(route, group)| route.as_str() != joined.route.as_str() || group.is_none_or(|group| group != &joined.group))) {
         for (prefix, kinds) in [("445", &[445][..]), ("gossip", &[447, 448, 449][..])] {
             let stream = format!("joined:{}:{prefix}:{}-{}", route.group, route.welcome, route.route);
             add_stream(stream, json!({"kinds":kinds,"#h":[route.route],"limit":SYNC_PAGE_LIMIT}),
