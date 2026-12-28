@@ -2629,7 +2629,7 @@ pub(super) fn qualify_corruption(
             rejected = if test == "orphan" {
                 absent(&mut store).err().as_deref() == Some(INTEGRITY)
             } else {
-                project(sql, key, project_id, &row, operation).err().as_deref() == Some(INTEGRITY)
+                project(sql, key, project_id, &row, operation, false).err().as_deref() == Some(INTEGRITY)
             };
             Err("rollback integrity qualification".into())
         });
@@ -2649,7 +2649,7 @@ pub(super) fn qualify_corruption(
             vec![(GENERATION as i64).into(), ACCOUNT.into()],
         ).map_err(|error| error.to_string())?;
         let command: Command = serde_json::from_value(json!({"op":"readiness"})).map_err(|_| corrupt())?;
-        let projected = readiness(sql, key, project_id, &row, &command)?.ok_or_else(corrupt)?;
+        let projected = readiness(sql, key, project_id, &row, &command, false)?.ok_or_else(corrupt)?;
         scoped_integrity = projected["storageIntegrity"] == "authenticated_projection"
             && store.bytes("protocol", ACCOUNT, &head.protocol, PROTOCOL_LIMIT).err().as_deref() == Some(INTEGRITY);
         Err("rollback protocol integrity qualification".into())

@@ -3,6 +3,16 @@ use super::*;
 #[tokio::test]
 #[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
 async fn scheduled_replay_resumes_and_settles_without_page_commands() {
+    scheduled_fixture(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn ordinary_mwil_alert_publishes_chat_and_push_through_d1() {
+    scheduled_fixture(true).await;
+}
+
+async fn scheduled_fixture(ordinary: bool) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
     let worker_dir = root.join("crates/watchdog-marmot-worker/worker");
     let wrangler = worker_dir.join("node_modules/.bin/wrangler");
@@ -179,6 +189,53 @@ new_sqlite_classes = ["MarmotSender"]
     assert_eq!(post(json!({"op":"phase3_retained_rehearsal","message":{
         "action":"import","sourceRevision":source["sourceRevision"],"sourceGeneration":source["sourceGeneration"]
     }}))["imported"], true);
+    if ordinary {
+        let server = Keys::generate();
+        let server_hex = server.public_key().to_hex();
+        let token = b"isolated-mwil-device";
+        let encrypted = push::encrypt_token(Platform::Fcm, token, &server_hex).unwrap();
+        let mut wake = token_record(&group, &orders.public_key_hex(), orders.own_leaf(&group_id).unwrap(),
+            &server_hex, &relay.url, token, &encrypted);
+        wake.owner_sig = push::sign_owner_proof(orders.keys(), &wake, false).unwrap();
+        publish_gossip(&worker_dir, &relay.url, &scratch.0, &orders, &group_id, 447,
+            &json!({"v":"marmot-push-v1","tokens":[gossip_entry(&wake)]}).to_string()).await;
+        // Run normal sync and let its owned Welcome output settle before send.
+        query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+        tick();
+        let before = post(json!({"op":"readiness"}));
+        assert_eq!(before["storageFormat"], "granular_live_v5_inactive");
+        let alert = worker_json(&format!("{endpoint}/v1/diagnostics/test-alert"), Some(&json!({
+            "projectId":"orders","transport":"marmot","dispatch":"scheduled"
+        })));
+        assert_eq!(alert["queueStatus"], "queued", "{alert}");
+        let id = alert["alertId"].as_str().unwrap();
+        let sql = format!("SELECT payload_text,message_state,push_state,message_event_id,transport_disposition,message_updated_at-created_at AS ms FROM alert_outbox WHERE id='{id}'");
+        let mut row = Value::Null;
+        for _ in 0..4 {
+            query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+            query(&format!("UPDATE alert_outbox SET next_attempt_at = 0 WHERE id='{id}'"));
+            tick();
+            row = query(&sql)[0].clone();
+            if row["transport_disposition"] == "settled" { break; }
+        }
+        assert_eq!(row["message_state"], "relay_accepted", "{row}");
+        assert_eq!(row["push_state"], "relay_accepted", "{row}");
+        assert_eq!(row["transport_disposition"], "settled", "{row}");
+        let events = query_relay(&worker_dir, &relay.url, &json!({"kinds":[445],"ids":[row["message_event_id"]]}));
+        assert_eq!(events.len(), 1);
+        assert_eq!(orders.ingest(retrieved_transport(events[0].clone())).await.unwrap(), [row["payload_text"].as_str().unwrap()]);
+        let pushes = query_relay(&worker_dir, &relay.url, &json!({"kinds":[1059],"#p":[server_hex]}));
+        assert_eq!(pushes.len(), 1);
+        let event: nostr::prelude::Event = serde_json::from_value(pushes[0].clone()).unwrap();
+        event.verify().unwrap();
+        let trigger = UnwrappedGift::from_gift_wrap(&server, &event).unwrap();
+        assert_eq!(trigger.rumor.kind, Kind::Custom(446));
+        let body = base64::engine::general_purpose::STANDARD.decode(&trigger.rumor.content).unwrap();
+        assert!(body.windows(encrypted.len()).any(|bytes| bytes == encrypted));
+        println!("phase3_mwil_scheduled_alert {}", json!({"relayLatencyMs":row["ms"],"chat":true,"push":true,"settled":true}));
+        stop_child(&mut worker.0);
+        return;
+    }
     let second_output = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
         "message":{"action":"output_page"}}));
     let prior_output = second_output();

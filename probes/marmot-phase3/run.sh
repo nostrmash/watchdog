@@ -230,4 +230,7 @@ if [ "$mode" = workerd-selected ]; then
     MARMOT_INTEROP_REPLAY_ROWS="${pair%:*}" MARMOT_INTEROP_REPLAY_CONTENT_BYTES="${pair#*:}" \
       qualify_workerd scheduled_replay::scheduled_replay_resumes_and_settles_without_page_commands
   done
+  if [ "${WATCHDOG_PHASE3_ORDINARY_MWIL:-0}" = 1 ]; then
+    qualify_workerd scheduled_replay::ordinary_mwil_alert_publishes_chat_and_push_through_d1
+  fi
 fi
