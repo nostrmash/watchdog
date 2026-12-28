@@ -40,6 +40,8 @@ pub enum MessageReadResult {
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SupersessionDraft {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<GroupId>,
     pub welcome: MessageId,
     pub before_epoch: u64,
     pub discard_fork: bool,
@@ -112,8 +114,15 @@ pub(super) struct MessageOverlay {
     released: Vec<MessageRecord>,
     #[cfg(archive_ledger)]
     has_cutover: bool,
-    #[cfg(archive_ledger)]
+    #[cfg(any(archive_ledger, mdk_selected_queries))]
     cutover: Option<SupersessionDraft>,
+}
+
+#[cfg(mdk_selected_queries)]
+impl MessageOverlay {
+    pub(super) fn live_cutover(&self) -> Option<&SupersessionDraft> {
+        self.cutover.as_ref()
+    }
 }
 
 impl MemoryMdkStorage {
@@ -147,7 +156,7 @@ impl MemoryMdkStorage {
                 released: Vec::new(),
                 #[cfg(archive_ledger)]
                 has_cutover: false,
-                #[cfg(archive_ledger)]
+                #[cfg(any(archive_ledger, mdk_selected_queries))]
                 cutover: None,
             });
             Ok(())
@@ -186,6 +195,32 @@ impl MemoryMdkStorage {
             overlay.last = (next & !(width - 1)) - 1;
             Ok(())
         })
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(crate) fn stage_live_supersession(
+        &self, group: &GroupId, welcome: &MessageId, before_epoch: u64, discard_fork: bool,
+    ) -> StorageResult<bool> {
+        self.mutate(|state| {
+            let Some(overlay) = state.message_overlay.as_mut() else { return Ok(false) };
+            if !overlay.groups.contains_key(group.as_slice())
+                || overlay.cutover.is_some()
+                || !overlay.changes.is_empty()
+                || state.message_read_depth > 0
+            {
+                return Err(StorageError::Backend("replacement requires an unchanged selected message view".into()));
+            }
+            overlay.points.clear();
+            overlay.cutover = Some(SupersessionDraft {
+                group: Some(group.clone()), welcome: welcome.clone(), before_epoch, discard_fork,
+            });
+            Ok(true)
+        })
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub fn live_supersession(&self) -> StorageResult<Option<SupersessionDraft>> {
+        Ok(self.lock()?.state.message_overlay.as_ref().and_then(|overlay| overlay.cutover.clone()))
     }
 
     pub fn buffered_replay_wakes(&self) -> StorageResult<Vec<GroupId>> {
@@ -271,7 +306,9 @@ impl MemoryMdkStorage {
         });
         #[cfg(archive_ledger)]
         let draft = self.probe_supersession_draft()?;
-        #[cfg(not(archive_ledger))]
+        #[cfg(mdk_selected_queries)]
+        let draft = self.live_supersession()?;
+        #[cfg(not(any(archive_ledger, mdk_selected_queries)))]
         let draft = None;
         let result = match reader {
             Some(reader) => reader(query, draft),

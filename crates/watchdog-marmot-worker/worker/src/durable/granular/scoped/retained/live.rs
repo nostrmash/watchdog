@@ -48,6 +48,8 @@ pub(super) enum Edit {
         processed_wipes: HashSet<GroupId>,
         replay_wakes: Vec<GroupId>,
         removed_groups: Vec<GroupId>,
+        #[cfg(mdk_selected_queries)]
+        cutover: Option<marmot_worker_runtime::SupersessionDraft>,
     },
 }
 
@@ -143,7 +145,10 @@ impl Root {
             !self.replay.get(*group).is_some_and(|pass| !pass.parked)
                 && !self.outputs.groups().any(|(pending, _)| pending == *group)
         }).map(|(revision, group)| (revision, group, Action::Custody));
-        outputs.chain(replay).chain(custody).filter(|(_, group, _)| !excluded.contains(*group))
+        let cutovers = self.messages.cutovers()
+            .filter(|(_, group)| !self.outputs.groups().any(|(pending, _)| pending == *group))
+            .map(|(revision, group)| (revision.saturating_add(1), group, Action::Supersession));
+        outputs.chain(cutovers).chain(replay).chain(custody).filter(|(_, group, _)| !excluded.contains(*group))
             .min_by_key(|(revision, group, _)| (*revision, *group)).map(|(_, group, action)| (group, action))
     }
 
@@ -275,12 +280,21 @@ impl Edit {
                 processed_wipes,
                 replay_wakes,
                 removed_groups,
+                #[cfg(mdk_selected_queries)]
+                cutover,
             } => {
                 view.reader.collect(&mut store.trace);
                 if messages.len() > 128 {
                     return Err("granular message delta exceeds its transaction envelope".into());
                 }
                 let changed = !messages.is_empty() || view.root.messages.last() != last;
+                #[cfg(mdk_selected_queries)]
+                let changed = if let Some(cutover) = cutover {
+                    view.root.messages.begin_cutover(view.reader.revision(), cutover)?;
+                    true
+                } else {
+                    changed
+                };
                 if changed {
                     view.root.messages.commit(
                         store,

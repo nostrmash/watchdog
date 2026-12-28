@@ -7,7 +7,7 @@ use super::*;
 mod live_messages;
 mod retained;
 #[cfg(mdk_selected_queries)]
-pub(in crate::durable) use retained::{ingest_direct, ingest_sync, recover, retained_sync_metadata};
+pub(in crate::durable) use retained::{ingest_direct, ingest_sync, recover, rejoin, retained_sync_metadata};
 pub(in crate::durable) use retained::retained_rehearsal;
 use marmot_worker_runtime::{
     apply_message_receipt, apply_network_attempt, apply_trigger_receipt, set_push_outcome,
@@ -1022,8 +1022,8 @@ impl<'a> ScopedAccount<'a> {
         #[cfg(mdk_selected_queries)]
         let accepting_custody = retained.as_ref().is_some_and(retained::ProtocolWrite::admits_custody);
         #[cfg(mdk_selected_queries)]
-        let (custody, retained) = match retained {
-            Some(retained::ProtocolWrite::Custody(write)) if protocol.is_none() => (Some(write), None),
+        let (live_write, retained) = match retained {
+            Some(retained::ProtocolWrite::Live(write)) if protocol.is_none() => (Some(write), None),
             retained => (None, retained),
         };
         #[cfg(not(mdk_selected_queries))]
@@ -1145,8 +1145,8 @@ impl<'a> ScopedAccount<'a> {
                 None => {}
             }
             #[cfg(mdk_selected_queries)]
-            if let Some(custody) = custody {
-                self.head.live_protocol = Some(custody.persist(&mut self.store, next)?);
+            if let Some(write) = live_write {
+                self.head.live_protocol = Some(write.persist(&mut self.store, next)?);
             }
             let floors = if let Some((sealed, readiness, floors, image_changes)) = update {
                 let family = if let Some(images) = image_changes {

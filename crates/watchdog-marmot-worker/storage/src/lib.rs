@@ -960,6 +960,25 @@ impl MemoryMdkStorage {
         })
     }
 
+    /// Install the floor for the exact copy just accepted by native consent.
+    /// Other epoch updates still require the existing monotonic floor.
+    #[cfg(mdk_selected_queries)]
+    pub fn note_confirmed_rejoin(&self, group_id: &GroupId, welcome: &MessageId) -> StorageResult<()> {
+        self.mutate(|state| {
+            let group = state.groups.get(group_id).ok_or(StorageError::NotFound)?;
+            let admission = state.admissions.get(group_id).ok_or(StorageError::NotFound)?;
+            let cutover = state.message_overlay.as_ref().and_then(|overlay| overlay.live_cutover());
+            if group.removed || group.unrecoverable || group.epoch != group.local_copy_install_epoch
+                || admission.via_welcome.as_ref() != Some(welcome)
+                || !cutover.is_some_and(|draft| draft.discard_fork && draft.group.as_ref() == Some(group_id) && &draft.welcome == welcome)
+            {
+                return Err(StorageError::Backend("epoch floor change lacks native installation consent".into()));
+            }
+            state.floors.insert(group_id.clone(), group.epoch.0);
+            Ok(())
+        })
+    }
+
     pub fn epoch_floor(&self, group_id: &GroupId) -> StorageResult<u64> {
         Ok(self
             .lock()?
@@ -1212,6 +1231,13 @@ impl CommittedRosterStorage for MemoryMdkStorage {
 }
 
 impl MessageStorage for MemoryMdkStorage {
+    #[cfg(mdk_selected_queries)]
+    fn stage_replacement_supersession(
+        &self, group: &GroupId, welcome: &MessageId, before_epoch: u64, discard_fork: bool,
+    ) -> StorageResult<bool> {
+        self.stage_live_supersession(group, welcome, before_epoch, discard_fork)
+    }
+
     #[cfg(mdk_selected_queries)]
     fn stage_buffered_replay_wake(&self, group: &GroupId) -> StorageResult<bool> {
         self.stage_live_buffered_replay(group)

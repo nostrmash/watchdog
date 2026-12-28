@@ -52,6 +52,7 @@ impl MemoryMdkStorage {
             // Every previously cached point belongs to the old effective view.
             overlay.points.clear();
             overlay.cutover = Some(SupersessionDraft {
+                group: None,
                 welcome: welcome.clone(),
                 before_epoch,
                 discard_fork,

@@ -17,7 +17,7 @@ pub use mdk_do_storage::{
 };
 pub use mdk_do_storage::{AccountBinding, SyncCursor};
 #[cfg(mdk_selected_queries)]
-pub use cgka_engine::openmls_projection::retained_anchor_epoch_from_snapshot_name;
+pub use cgka_engine::openmls_projection::{retained_anchor_epoch_from_snapshot_name, replacement_superseded_source_epoch};
 pub use watchdog_core::marmot_failure;
 pub mod inbox;
 pub mod publication;
@@ -737,6 +737,38 @@ impl Session {
         let mut outcome = self.ingest_with_engine(engine, message, true).await?;
         outcome.position = Some(position);
         Ok(outcome)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub fn pending_rejoins(&self, group: &GroupId) -> Result<Vec<serde_json::Value>, SessionError> {
+        self.engine_for(group)?.pending_group_rejoins_for(Some(group)).map_err(map_engine)
+            .map(|offers| offers.into_iter().filter_map(|offer| {
+                let rejoin = offer.rejoin?;
+                Some(serde_json::json!({
+                    "welcomeId":hex::encode(offer.message_id.as_slice()),
+                    "groupIdHex":hex::encode(offer.group_id.as_slice()),
+                    "offeredEpoch":rejoin.epoch.0,
+                    "localStateToken":hex::encode(rejoin.local_state_token),
+                }))
+            }).collect())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub async fn confirm_rejoin(
+        &self, group: &GroupId, welcome: &cgka_traits::MessageId, token: &[u8],
+    ) -> Result<(), SessionError> {
+        let mut engine = self.engine_for(group)?;
+        let prior = engine.drain_events();
+        let confirmed = engine.confirm_group_rejoin(welcome, token).await.map_err(map_engine)?;
+        if &confirmed != group {
+            return Err(SessionError::Engine("consent installed another group".into()));
+        }
+        let events = engine.drain_events();
+        drop(engine);
+        self.storage.note_confirmed_rejoin(group, welcome).map_err(map_storage)?;
+        self.record_unqueued_group_events(prior.into_iter().chain(events))?;
+        self.note_epochs()?;
+        Ok(())
     }
 
     pub async fn ingest(&self, message: TransportMessage) -> Result<Vec<String>, SessionError> {

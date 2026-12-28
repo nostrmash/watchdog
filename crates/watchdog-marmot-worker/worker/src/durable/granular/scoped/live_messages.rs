@@ -235,6 +235,34 @@ impl MessageRoot {
         Ok(())
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn cutovers(&self) -> impl Iterator<Item = (u64, &str)> {
+        self.groups.iter().filter_map(|(group, ledger)| Some((ledger.cutover_revision()?, group.as_str())))
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn begin_cutover(&mut self, revision: i64, draft: marmot_worker_runtime::SupersessionDraft) -> Result<()> {
+        let group = draft.group.as_ref().ok_or_else(corrupt)?;
+        if let Some(ledger) = self.groups.get_mut(&hex::encode(group.as_slice())) {
+            ledger.begin_cutover(revision, draft)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn materialize_cutover(
+        &mut self, store: &mut super::super::Store<'_>, revision: u64, group: &GroupId,
+    ) -> Result<()> {
+        let ledger = self.groups.get_mut(&hex::encode(group.as_slice())).ok_or_else(corrupt)?;
+        let mut adapter = Store {
+            inner: store.scoped_records(), revision, remaining: Some(READ_BYTES), cache: None,
+            selected_group: None,
+        };
+        ledger.materialize_cutover(&mut adapter, group, i64::try_from(revision).map_err(|_| corrupt())?)?;
+        store.trace.merge_records(adapter.inner.trace);
+        Ok(())
+    }
+
     pub(super) fn group_counts(&self) -> BTreeMap<String, usize> {
         self.groups
             .iter()
@@ -647,6 +675,8 @@ struct ReadScope {
     remaining: usize,
     cache: ReadCache,
     selected_group: String,
+    #[cfg(mdk_selected_queries)]
+    group: GroupId,
     progress: SelectorProgress,
 }
 
@@ -668,6 +698,8 @@ impl Reader {
             remaining: READ_BYTES,
             cache: ReadCache::default(),
             selected_group,
+            #[cfg(mdk_selected_queries)]
+            group: group.clone(),
             progress: SelectorProgress::default(),
         }))))
     }
@@ -685,15 +717,10 @@ impl Reader {
         marmot_worker_runtime::with_message_reader(
             session.storage(),
             move |query, draft| {
-                if draft.is_some() {
-                    return Err(StorageError::Backend(
-                        "live replacement cutover is not enabled".into(),
-                    ));
-                }
                 reader
                     .try_borrow_mut()
                     .map_err(|_| StorageError::Backend("recursive live message read".into()))?
-                    .read(query)
+                    .read(query, draft)
                     .map_err(StorageError::Backend)
             },
             operation,
@@ -719,6 +746,11 @@ impl Reader {
         Ok(pending)
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn revision(&self) -> i64 {
+        self.0.borrow().revision
+    }
+
     pub(super) fn selected_group(&self) -> String {
         self.0.borrow().selected_group.clone()
     }
@@ -729,7 +761,24 @@ impl Reader {
 }
 
 impl ReadScope {
-    fn read(&mut self, query: MessageRead) -> Result<MessageReadResult> {
+    fn read(&mut self, query: MessageRead, draft: Option<marmot_worker_runtime::SupersessionDraft>) -> Result<MessageReadResult> {
+        #[cfg(mdk_selected_queries)]
+        let view = if let Some(draft) = draft {
+            if draft.group.as_ref() != Some(&self.group) {
+                return Err("replacement draft outside the selected message scope".into());
+            }
+            let mut view = self.root.clone();
+            view.begin_cutover(self.revision, draft)?;
+            Some(view)
+        } else {
+            None
+        };
+        #[cfg(not(mdk_selected_queries))]
+        let view: Option<MessageRoot> = if draft.is_some() {
+            return Err("live replacement cutover is not enabled".into());
+        } else {
+            None
+        };
         if self.sql.exec("SELECT 1 FROM marmot_account WHERE id=? AND revision=? AND writer=? AND account_hex=?",
             vec![ACCOUNT.into(), self.revision.into(), self.writer.as_str().into(), self.account.as_str().into()],
         ).map_err(display)?.raw().next().transpose().map_err(display)?.is_none() {
@@ -748,7 +797,7 @@ impl ReadScope {
             cache: Some(&mut self.cache),
             selected_group: Some(&self.selected_group),
         };
-        let rows = self.root.read(&mut adapter, &mut self.progress, query);
+        let rows = view.as_ref().unwrap_or(&self.root).read(&mut adapter, &mut self.progress, query);
         self.remaining = adapter.remaining.expect("bound message read allowance");
         self.trace.merge_records(adapter.inner.trace);
         rows

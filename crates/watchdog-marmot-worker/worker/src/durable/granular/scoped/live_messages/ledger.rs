@@ -6,7 +6,7 @@ use cgka_traits::message::{MessageRecord, MessageState, StoredMessagePayload};
 use cgka_traits::storage::{BufferedReplayWindow, RefusedRepairWindow};
 use cgka_traits::{GroupId, MessageId};
 use marmot_worker_runtime::{MessageContent, MessageQuery, message_content};
-#[cfg(archive_ledger)]
+#[cfg(any(archive_ledger, mdk_selected_queries))]
 use marmot_worker_runtime::replacement_superseded_source_epoch;
 use marmot_worker_runtime::SupersessionDraft;
 
@@ -110,9 +110,9 @@ impl Cutover {
         if !self.includes(ordinal, revision) {
             return None;
         }
-        #[cfg(archive_ledger)]
+        #[cfg(any(archive_ledger, mdk_selected_queries))]
         { replacement_superseded_source_epoch(row, self.intent.before_epoch) }
-        #[cfg(not(archive_ledger))]
+        #[cfg(not(any(archive_ledger, mdk_selected_queries)))]
         { let _ = row; None }
     }
 
@@ -469,7 +469,9 @@ impl Ledger {
 
     #[cfg(not(archive_ledger))]
     pub(super) fn validate_live(&self, last: u64) -> Fallible<()> {
-        if self.cutover.is_some() || self.audit.is_some() || self.last > last || self.root_depth >= DEPTH {
+        if (!cfg!(mdk_selected_queries) && (self.cutover.is_some() || self.audit.is_some()))
+            || self.last > last || self.root_depth >= DEPTH
+        {
             return Err("unsupported live message ledger state".into());
         }
         Ok(())
@@ -491,12 +493,17 @@ impl Ledger {
         Ok(())
     }
 
-    #[cfg(archive_ledger)]
+#[cfg(any(archive_ledger, mdk_selected_queries))]
     pub(super) fn cutover_pending(&self) -> bool {
         self.cutover.is_some()
     }
 
-    #[cfg(archive_ledger)]
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn cutover_revision(&self) -> Option<u64> {
+        self.cutover.as_ref().and_then(|cutover| u64::try_from(cutover.source_revision).ok())
+    }
+
+    #[cfg(any(archive_ledger, mdk_selected_queries))]
     pub(super) fn begin_cutover(
         &mut self,
         source_revision: i64,
@@ -573,7 +580,7 @@ impl Ledger {
 
     /// Logical state is already committed. This only rewrites the selected
     /// pre-cutover versions and advances an authenticated examination cursor.
-    #[cfg(archive_ledger)]
+    #[cfg(any(archive_ledger, mdk_selected_queries))]
     pub(super) fn materialize_cutover(
         &mut self,
         db: &mut Store<'_>,

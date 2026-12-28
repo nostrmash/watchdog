@@ -797,6 +797,14 @@ async fn execute(
         }
         return Err("recovery format is inactive".into());
     }
+    #[cfg(mdk_selected_queries)]
+    if matches!(command.op.as_str(), "pending_rejoins" | "confirm_rejoin") {
+        let row = load(sql)?.ok_or("account is not initialized")?;
+        if !granular::retained_runtime(&row, allow_loopback) {
+            return Err("rejoin format is inactive".into());
+        }
+        return Ok(response_gate(granular::rejoin(sql, storage_key, project, &row, &command).await?));
+    }
     if command.op == "sync" {
         return sync_plan(sql, storage_key, allow_loopback, project, &command)
             .map_err(GateFailure::at(Stage::OpenAccount));

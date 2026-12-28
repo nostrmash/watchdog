@@ -13,7 +13,7 @@ mod qualification;
 #[cfg(mdk_selected_queries)]
 mod recovery;
 #[cfg(mdk_selected_queries)]
-pub(in crate::durable) use recovery::{ingest_direct, ingest_sync, recover, retained_sync_metadata};
+pub(in crate::durable) use recovery::{ingest_direct, ingest_sync, recover, rejoin, retained_sync_metadata};
 use marmot_worker_runtime::{
     RetainedImageAuthority, RetainedImageBase, RetainedImageDirectory, RetainedImageEdit,
     RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
@@ -54,17 +54,28 @@ pub(super) enum ProtocolWrite {
     Import { source: Pointer, sealed: Vec<u8> },
     Update(ImageDirectories),
     #[cfg(mdk_selected_queries)]
-    Custody(CustodyWrite),
+    Live(LiveWrite),
 }
 
 #[cfg(mdk_selected_queries)]
-pub(super) struct CustodyWrite(live::Root, custody::Queue);
+pub(super) enum LiveWrite {
+    Custody(live::Root, custody::Queue),
+    Supersession(live::Root, cgka_traits::GroupId),
+}
 
 #[cfg(mdk_selected_queries)]
-impl CustodyWrite {
-    pub(super) fn persist(mut self, store: &mut Store<'_>, revision: u64) -> Result<Pointer> {
-        self.0.custody.commit(store, revision, self.1)?;
-        self.0.persist(store, revision)
+impl LiveWrite {
+    pub(super) fn persist(self, store: &mut Store<'_>, revision: u64) -> Result<Pointer> {
+        match self {
+            Self::Custody(mut root, queue) => {
+                root.custody.commit(store, revision, queue)?;
+                root.persist(store, revision)
+            }
+            Self::Supersession(mut root, group) => {
+                root.messages.materialize_cutover(store, revision, &group)?;
+                root.persist(store, revision)
+            }
+        }
     }
 }
 
@@ -745,10 +756,10 @@ impl ProtocolWrite {
     #[cfg(mdk_selected_queries)]
     pub(super) fn admits_custody(&self) -> bool {
         match self {
-            Self::Custody(_) => true,
+            Self::Live(LiveWrite::Custody(..)) => true,
             Self::Update(directories) => directories.live.as_ref().and_then(|view| view.custody_edit.as_ref())
                 .is_some_and(|queue| queue.admitting),
-            Self::Import { .. } => false,
+            Self::Import { .. } | Self::Live(LiveWrite::Supersession(..)) => false,
         }
     }
 
@@ -762,7 +773,7 @@ impl ProtocolWrite {
     ) -> Result<(Vec<u8>, PreparedImageWrite)> {
         let (base, writes) = match self {
             #[cfg(mdk_selected_queries)]
-            Self::Custody(_) => return Err(corrupt()),
+            Self::Live(_) => return Err(corrupt()),
             Self::Import { source, sealed } => {
                 let (mut base, records) = session
                     .retained_image_import(binding)
@@ -852,6 +863,24 @@ impl ProtocolWrite {
                 if commit.live_processed.iter().any(|(_, group)| !live.contains(group)) {
                     return Err(corrupt());
                 }
+                #[cfg(mdk_selected_queries)]
+                let cutover = session.storage().live_supersession().map_err(|error| error.to_string())?;
+                #[cfg(mdk_selected_queries)]
+                if let Some(draft) = cutover.as_ref() {
+                    use cgka_traits::storage::GroupStorage;
+                    let group = draft.group.as_ref().ok_or_else(corrupt)?;
+                    let storage = session.storage();
+                    let installed = storage.get_group(group).map_err(|error| error.to_string())?;
+                    let admission = storage.invitation_admission(group).map_err(|error| error.to_string())?
+                        .ok_or_else(corrupt)?;
+                    if !live.contains(group) || installed.removed || installed.unrecoverable
+                        || installed.epoch != installed.local_copy_install_epoch
+                        || admission.via_welcome.as_ref() != Some(&draft.welcome)
+                        || (!draft.discard_fork && draft.before_epoch != installed.local_copy_install_epoch.0)
+                    {
+                        return Err("supersession is not bound to the installed Welcome".into());
+                    }
+                }
                 let live = live::Edit::Update {
                     view: directories.live.take().ok_or_else(corrupt)?,
                     last,
@@ -863,6 +892,8 @@ impl ProtocolWrite {
                     processed_wipes: commit.processed_wipes,
                     replay_wakes: session.storage().buffered_replay_wakes().map_err(|error| error.to_string())?,
                     removed_groups: removed.clone(),
+                    #[cfg(mdk_selected_queries)]
+                    cutover,
                 };
                 (
                     commit.base,
@@ -875,6 +906,8 @@ impl ProtocolWrite {
                     },
                 )
             }
+            #[cfg(mdk_selected_queries)]
+            Self::Live(_) => return Err("live-only change cannot prepare protocol state".into()),
         };
         check_envelope(writes.directories.loaded.len(), writes.edits.len())?;
         let bytes = base

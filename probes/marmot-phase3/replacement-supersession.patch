@@ -29,10 +29,7 @@ diff --git a/crates/cgka-engine/src/openmls_projection.rs b/crates/cgka-engine/s
 index 24e62f8..d017000 100644
 --- a/crates/cgka-engine/src/openmls_projection.rs
 +++ b/crates/cgka-engine/src/openmls_projection.rs
-@@ -772,33 +772,27 @@ pub(crate) fn retire_commits_superseded_by_replacement_welcome<S: StorageProvide
-             through: EpochId(replacement_epoch.saturating_sub(1)),
-         },
-     )? {
+@@ -775,30 +775,24 @@ pub(crate) fn retire_commits_superseded_by_replacement_welcome<S: StorageProvide
 -        if record.state != MessageState::Sent && !unresolved_commit_state(record.state) {
 -            continue;
 -        }

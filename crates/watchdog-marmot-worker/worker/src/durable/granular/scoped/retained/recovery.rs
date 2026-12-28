@@ -5,7 +5,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Action { Output, Replay, Custody }
+pub(super) enum Action { Output, Replay, Custody, Supersession }
 
 pub(in crate::durable) async fn recover(
     sql: &AccountSql,
@@ -32,6 +32,12 @@ pub(in crate::durable) async fn recover(
     let tag = tag.to_owned();
     if action == Action::Custody {
         return recover_custody(scope, live, &group, &tag, command).await;
+    }
+    if action == Action::Supersession {
+        let trace = scope.commit_protocol_change(None, None, None,
+            Some(ProtocolWrite::Live(LiveWrite::Supersession(live, group))))?;
+        return Ok(json!({"state":"advanced","reads":trace.record_reads,"writes":trace.records_written,
+            "readBytes":trace.payload_read,"writtenBytes":trace.payload_written}));
     }
     let output = action == Action::Output;
     let images = if output { ImageSelection::Committed(live) } else { ImageSelection::ReplayAnchors(live) };
@@ -96,6 +102,42 @@ pub(in crate::durable) async fn recover(
         })),
         Err(error) => Err(error),
     }
+}
+
+pub(in crate::durable) async fn rejoin(
+    sql: &AccountSql, key: [u8; 32], project: &str, row: &Row, command: &Command,
+) -> Result<Value> {
+    let mut scope = open_scope(sql, key, project, row)?;
+    sync_metadata(&mut scope, command)?;
+    let tag = command.group_id_hex.as_ref().or(command.group_id_hex_camel.as_ref())
+        .ok_or("groupIdHex is required")?;
+    let group = parse_group_hex(tag)?;
+    let live = live::Root::open(&mut scope)?;
+    let confirming = command.op == "confirm_rejoin";
+    if confirming && (live.messages.cutovers().any(|(_, group)| group == tag)
+        || live.replay.get(tag).is_some_and(|pass| !pass.parked)
+        || live.has_pending_output(&group, u64::try_from(row.revision).map_err(|_| corrupt())?)?)
+    {
+        return Err("group epoch is unsettled".into());
+    }
+    let images = if confirming { ImageSelection::WelcomeTarget(live) } else { ImageSelection::Committed(live) };
+    let (session, directories) = open_with_images(&mut scope, &group, images, Vec::new())?;
+    let reader = directories.reader()?;
+    reader.run(&session, async {
+        if !confirming {
+            let offers = session.pending_rejoins(&group).map_err(|error| error.to_string())?;
+            return Ok(json!({"offers":offers}));
+        }
+        let input = command.message.as_ref().ok_or("rejoin consent is required")?;
+        let decode = |field: &str| input[field].as_str().filter(|value| value.len() == 64)
+            .and_then(|value| hex::decode(value).ok()).ok_or("invalid rejoin consent");
+        let welcome = cgka_traits::MessageId::new(decode("welcomeId")?);
+        let token = decode("localStateToken")?;
+        session.confirm_rejoin(&group, &welcome, &token).await.map_err(|error| error.to_string())?;
+        let epoch = session.epoch(&group).map_err(|error| error.to_string())?;
+        scope.commit_protocol_change(Some(&session), None, command.fault.as_deref(), Some(ProtocolWrite::Update(directories)))?;
+        Ok(json!({"groupIdHex":tag,"installedEpoch":epoch,"confirmed":true}))
+    }).await
 }
 
 fn candidates(
@@ -182,7 +224,8 @@ async fn recover_inbox(
         let group = target.as_ref().unwrap_or(&empty);
         let images = if target.is_some() {
             let tag = hex::encode(group.as_slice());
-            if live.replay.get(&tag).is_some_and(|pass| !pass.parked)
+            if live.messages.cutovers().any(|(_, group)| group == tag)
+                || live.replay.get(&tag).is_some_and(|pass| !pass.parked)
                 || live.has_pending_output(group, u64::try_from(row.revision).map_err(|_| corrupt())?)?
             {
                 return Ok(json!({"state":"custody_blocked","skip":ACCOUNT}));
@@ -241,7 +284,7 @@ fn capture_page(
     let mut trace = Value::Null;
     let mut pending = live.custody.contains(tag);
     if accepted != 0 {
-        match scope.commit_protocol_change(None, None, None, Some(ProtocolWrite::Custody(CustodyWrite(live, queue)))) {
+        match scope.commit_protocol_change(None, None, None, Some(ProtocolWrite::Live(LiveWrite::Custody(live, queue)))) {
             Ok(committed) => {
                 trace = json!(committed);
                 pending = true;
@@ -482,7 +525,7 @@ pub(in crate::durable) fn ingest_direct(
     let (accepted, refused) = queue.accept([event])?;
     if refused != 0 { return Err(ELECTIVE_CAPACITY.into()); }
     if accepted != 0 {
-        scope.commit_protocol_change(None, None, command.fault.as_deref(), Some(ProtocolWrite::Custody(CustodyWrite(live, queue))))?;
+        scope.commit_protocol_change(None, None, command.fault.as_deref(), Some(ProtocolWrite::Live(LiveWrite::Custody(live, queue))))?;
     }
     Ok(json!({"chats":[],"custody":"retained"}))
 }
