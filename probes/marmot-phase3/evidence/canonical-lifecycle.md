@@ -134,6 +134,7 @@ Release-build integration and hosted resource qualification remain open.
 export WATCHDOG_PHASE3_MDK_SOURCE=/path/to/pinned/mdk
 export WATCHDOG_PHASE3_SCHEDULER_CASES='1024:0'
 export MARMOT_INTEROP_TERMINAL_ROWS=256
+export MARMOT_INTEROP_REJOIN_AFTER_FORGET=1
 export WATCHDOG_PHASE3_WORKERD_TEST='scheduled_replay::terminal_forget_commits_without_history_and_recovers_cleanup_after_restart scheduled_replay::recovery_proof_survives_lost_response_and_unrelated_commit'
 sh probes/marmot-phase3/run.sh workerd-selected
 ```
@@ -216,3 +217,86 @@ the old locators were still draining. The Welcome survived restart without a
 relay copy. The scheduler installed epoch 3 after cleanup and ordinary
 synchronization accepted fresh signed traffic for that group. The optimized
 test completed in 18.00 s. The named CI regression enables this case.
+
+## Independent checkpoint review
+
+The reviewer inspected `eb034391882ab5b8328aaf62a8386e7c5d7d7b7a`
+and independently ran these optimized tests with fresh local D1 and Durable
+Object state. The artifacts were checked against their manifests. The distinct
+terminal reviewer also reran both the same-group reinstall and the retained
+image, chat and receipt regression that previously stopped at the publication
+fence.
+
+| Named regression | Local test time | Independent finding |
+| --- | ---: | --- |
+| `removed_copy_releases_previously_accepted_inputs_to_autonomous_custody` | 34.99 s | The 66 signed inputs reached autonomous recovery. The original ordinal survived the release handoff. An exact accepted old-route duplicate had a canonical owner and left the revision unchanged. The deferred old input was still raw at transfer. |
+| `recovery_proof_survives_lost_response_and_unrelated_commit` | 12.61 s | One exact signed output settled. An unrelated commit and selected append preserved the authenticated prefix. Editing an examined row forced a fresh proof. |
+| `terminal_forget_commits_without_history_and_recovers_cleanup_after_restart` | 24.36 s and 18.04 s | A 256-message ledger detached atomically. Cleanup resumed after losing its response. A retained same-ID Welcome installed epoch 3 and ordinary peer ingress continued. |
+| `scoped_retained_images_and_prepared_chat_share_authority_commit` | 29.25 s | The previous fixture now settles its publication obligation before forgetting. Full-image ordinal restore, scoped retained state and exact publication checks passed. |
+
+The independent Marmot WASM SHA-256 was
+`d392ca1a1b4cd01a9de64864d8fb2e718fb04e1a69cf743f478918640bbfd47c`.
+The monitoring WASM was
+`fa93b17004ec763d6a19d014bb5f3154e2999a18636bfa971677f4cf30124e45`.
+
+**Consolidated verdict: Phase 3A not approved.** The reviewer approved the
+reproduced custody, proof and single reinstall behavior. Remaining blockers
+include the native removed-copy ring, large matching and collateral lifecycle
+transactions, staged multi-record images, blocked-inbox fairness and native
+redelivery, broader terminal parity and active deferred accounting across
+replacement, rewind and restore. The same-epoch replay wake was reviewed at
+the settlement seam. Other same-epoch eligibility paths still need direct
+qualification.
+
+## Native redelivery after reinstall
+
+An extension of the terminal regression minted a genuine Welcome before a
+second forget. The fixture reproduced a parked convergence pass repeatedly
+reopened by ordinary relay synchronization. The second forget correctly
+refused to discard unsettled recovery. The signed input and relay remained
+available throughout the case.
+
+At `b1d3584a9100fb0c3d0d266fc013964ab933d3d5`, bypassing engine startup for
+all exact processed transport IDs let the twice-forget fixture complete.
+Independent optimized reproduction passed in 23.07 s. That revision failed
+the existing installation custody regression locally and independently.
+The genuine peer commit stayed at epoch 3 instead of advancing the installed
+copy to epoch 4. The transport marker can prove exact wrapper ownership while
+the carried MLS content still needs convergence. The reviewer withheld
+checkpoint approval at that revision.
+
+`53512904bdad04b673600085b08a34f19d4829b4` limits the shortcut to ordinary
+verified synchronization of a group whose authenticated pass already parked.
+It requires the exact processed transport owner to match the selected group.
+With no parked pass, or when recovering an accepted custody entry, the
+native ingress path still owns startup and convergence. There is no new
+persistent marker or lease. The optimized local tests passed the existing
+3 → 4 peer transition and serialized installation recovery in 40.26 s,
+twice-forget in 23.98 s and repeated output failures in 14.53 s.
+
+The 256-input terminal fixture detached with 43 record reads, five writes and
+zero selected or unrelated message payload reads. Two local scheduler cycles
+completed the first cleanup in 1,772 ms. Allocated SQLite bytes changed from
+757,760 to 229,376 at that checkpoint. The scheduler then installed epoch 3
+and received a new signed message. The second forget rejected a Welcome
+dated between the two forgets. A newer Welcome with the same KeyPackage
+installed epoch 7, proving the refusal did not consume the package.
+
+Independent optimized reruns at the same revision passed in 24.35 s for
+twice-forget and 27.27 s for custody, including the 3 → 4 peer transition
+that failed with the earlier shortcut. The terminal reproduction measured
+1,768 ms over two cleanup cycles and 765,952 to 221,184 allocated SQLite
+bytes. The reviewer approved these two focused inactive paths. The selected
+Marmot WASM SHA-256 was
+`938b15ccba18862d6dd998b5b3536167ec1b4969e100d4ed62a2c9e959e0247a`.
+
+The 1,024-primary plus four independent signed inputs also passed on this
+revision. Eight accelerated scheduler cycles completed in 11,588 ms with
+1,029 exact settled outputs in order. The first independent alert was
+observed at 1,125 ms and its relay latency was 613 ms. Maximum reported
+cycle work was 48 actions, 24 batches, 6,418 record reads, 3,069 writes and
+996 ms. The counters exclude work on lost replies. SQLite allocated
+4,968,448 bytes, including the archived source. The repeated-output-failure
+case settled 70 exact outputs across four accelerated cycles in 6,569 ms.
+These are local observations using accelerated lease eligibility. The
+[previous normal-cadence run](exact-ingress.md) remains the cadence evidence.
