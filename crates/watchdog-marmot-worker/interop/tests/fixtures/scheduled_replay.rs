@@ -49,8 +49,14 @@ async fn ordinary_mwil_establishment_reuses_the_committed_welcome_after_restart(
     scheduled_fixture(Scenario::Outbound).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn replacement_refuses_a_group_with_an_unsettled_publication() {
+    scheduled_fixture(Scenario::PublicationFence).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, Outbound, Repeated }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, PublicationFence, Outbound, Repeated }
 
 async fn scheduled_fixture(scenario: Scenario) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
@@ -294,13 +300,13 @@ new_sqlite_classes = ["MarmotSender"]
         assert_eq!(post(json!({"op":"ingest","message":welcome}))["custody"], "retained");
         query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
         tick();
-    } else if !matches!(scenario, Scenario::Welcome | Scenario::Replacement | Scenario::Repair) {
+    } else if !matches!(scenario, Scenario::Welcome | Scenario::Replacement | Scenario::Repair | Scenario::PublicationFence) {
         assert_eq!(post(json!({"op":"join_welcome","welcome":welcome}))["joined"], true);
     }
     if scenario != Scenario::Outbound {
         import_orders();
     }
-    if matches!(scenario, Scenario::Welcome | Scenario::Replacement | Scenario::Repair) {
+    if matches!(scenario, Scenario::Welcome | Scenario::Replacement | Scenario::Repair | Scenario::PublicationFence) {
         let update = post(json!({"op":"self_update","groupIdHex":group,"operationId":"welcome-overlapping-update"}));
         let buffered = orders.send_chat(&group_id, "primary history during account ingress").await.unwrap();
         assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
@@ -351,7 +357,7 @@ new_sqlite_classes = ["MarmotSender"]
             cursor["stream"].as_str().is_some_and(|stream| stream.starts_with(&format!("joined:{second_group}:445:")))
                 && cursor["caught_up"] == true
         }), "{after_sync}");
-        if matches!(scenario, Scenario::Replacement | Scenario::Repair) {
+        if matches!(scenario, Scenario::Replacement | Scenario::Repair | Scenario::PublicationFence) {
             use cgka_traits::{MemberId, SendIntent};
 
             let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
@@ -411,19 +417,21 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(post_status(consent(&offer["localStateToken"], Some("before_head"))).0, 400);
             assert_eq!(inspect()["revision"], held["revision"]);
             assert_eq!(offers()[0], offer);
-            let old_operation = "replacement-unsettled-update";
-            let prepare = || post(json!({"op":"self_update","operationId":old_operation,"groupIdHex":second_group}));
-            let old = prepare();
-            let mut uppercase = consent(&offer["localStateToken"], None);
-            uppercase["groupIdHex"] = json!(second_group.to_uppercase());
-            assert_eq!(post_status(uppercase).0, 400);
-            assert_eq!(inspect()["epoch"], 5);
-            assert_eq!(prepare()["messageEventId"], old["messageEventId"]);
-            assert_eq!(post(json!({"op":"phase2a_receipt","operationId":old_operation,"message":{
-                "role":"message","outcome":"rejected","eventId":old["messageEventId"],
-                "attemptId":old_operation,"relay":relay.url
-            }}))["phase"], "rejected");
-            assert_eq!(inspect()["epoch"], 5);
+            if scenario == Scenario::PublicationFence {
+                let old_operation = "replacement-unsettled-update";
+                let prepare = || post(json!({"op":"self_update","operationId":old_operation,"groupIdHex":second_group}));
+                let old = prepare();
+                let mut uppercase = consent(&offer["localStateToken"], None);
+                uppercase["groupIdHex"] = json!(second_group.to_uppercase());
+                let (status, error) = post_status(uppercase);
+                assert_eq!(status, 400);
+                assert!(error.contains("group epoch is unsettled"), "{error}");
+                assert_eq!(inspect()["epoch"], 5);
+                assert_eq!(prepare()["messageEventId"], old["messageEventId"]);
+                println!("phase3_replacement_publication_fence {}", json!({"unsettledPreparationFenced":true,"exactRetry":true}));
+                stop_child(&mut worker.0);
+                return;
+            }
             let reply = post(consent(&offer["localStateToken"], None));
             assert_eq!(reply["installedEpoch"], 3, "{reply}");
             assert_eq!(inspect()["epoch"], 3);
@@ -450,7 +458,7 @@ new_sqlite_classes = ["MarmotSender"]
                 "message":{"action":"inspect","transportId":marmot_worker_runtime::Session::message_id_hex(&current)}}));
             assert_eq!(current_state["processedTransport"], true, "{current_state}");
             println!("phase3_live_replacement_consent {}", json!({"before":5,"installed":3,"after":4,
-                "staleConsentRejected":true,"rollback":true,"schedulerFollowUp":true,"unsettledPreparationFenced":true}));
+                "staleConsentRejected":true,"rollback":true,"schedulerFollowUp":true}));
 
             if scenario == Scenario::Repair {
                 let (removal, _) = second.qualification_evolve_membership(SendIntent::RemoveMembers {
