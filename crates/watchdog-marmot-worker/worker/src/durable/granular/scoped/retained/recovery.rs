@@ -27,6 +27,10 @@ pub(in crate::durable) async fn recover(
     let images = if output { ImageSelection::Committed(live) } else { ImageSelection::ReplayAnchors(live) };
     let (session, mut directories) = open_with_images(&mut scope, &group, images, Vec::new())?;
     let reader = directories.reader()?;
+    let hint = command.message.as_ref().and_then(|input| input.get("selector"));
+    let token = hint.filter(|hint| hint["group"] == tag && hint["revision"].as_i64() == Some(row.revision))
+        .and_then(|hint| hint["proof"].as_str());
+    reader.resume_selectors(token)?;
     let action = reader.run(&session, async {
         let settled = if output {
             session.settle_pending_output(&group).map_err(|error| error.to_string())?
@@ -34,11 +38,22 @@ pub(in crate::durable) async fn recover(
             advance_replay(&session, &group, &mut directories, row.revision).await?;
             0
         };
+        if reader.pending_selectors()?.is_some() {
+            return Err("buffered recovery awaits selector proof".into());
+        }
         let trace = scope.commit_protocol_change(
             Some(&session), None, None, Some(ProtocolWrite::Update(directories)),
         )?;
         Ok::<_, String>((settled, trace))
     }).await;
+    if let Some(proof) = reader.pending_selectors()? {
+        return Ok(json!({
+            "state":"selector_pending",
+            "selector":{"group":tag,"revision":row.revision,"proof":proof["selectorContinuation"]},
+            "reads":proof["selectorTrace"]["recordReads"],
+            "readBytes":proof["selectorTrace"]["payloadRead"]
+        }));
+    }
     match action {
         Ok((settled, trace)) => Ok(json!({
             "state":"advanced", "batches":usize::from(!output), "settled":settled,
@@ -76,6 +91,9 @@ fn recovery_refused(error: &str) -> bool {
     matches!(error, ELECTIVE_CAPACITY | KEY_PACKAGE_SLOT_CAPACITY)
         || error.contains("exceeds its envelope")
         || error.contains("exceeds its transaction envelope")
+        || error.contains("complete MDK selector exceeds its operation envelope")
+        || error.contains("selector retry exceeds its query envelope")
+        || error.contains("message operation exceeded its sealed proof allowance")
 }
 
 pub(super) fn open_scope<'a>(
