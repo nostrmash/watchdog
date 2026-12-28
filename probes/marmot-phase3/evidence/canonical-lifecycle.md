@@ -80,3 +80,60 @@ Overall Phase 3A remained **NOT APPROVED**. The build hashes and exact local
 observations are in the JSONL evidence. The test did not establish old-route
 custody after rotation, preserve original ordinals through canonical
 redelivery, or show overlapping successful replacements.
+
+## Autonomous lifecycle continuation
+
+The [closure register](../../../docs/marmot-phase3-canonical-closure.md) lists
+the remaining approval blockers. Consolidated Phase 3A is **NOT APPROVED**.
+
+- At `64d5ad21d38c8c7160dc95fa2d5a4da79fd27b50`, a second genuine Welcome came
+  in while an earlier installation had 60 refused-input reopenings remaining.
+  The scheduler recovered 66 inputs from durable ownership, reopened the
+  second Welcome after a cold restart, and exposed its native consent offer.
+  Consent installed epoch 9 and ordinary relay synchronization received
+  signed traffic on the rotated route. Independent reproduction took 21.56 s.
+  This fixture exercised modeled legacy dispositions on genuine signed
+  envelopes. The native removed-copy ring at capacity remains unqualified.
+- At `7294fe48b33de414357c0c1ae38821fdec090690`, the terminal fixture processed
+  256 signed chats. The logical forget read 43 records, wrote five, and opened
+  zero selected or unrelated message bodies. The scheduler lost a reply after
+  a committed cleanup step and then continued after restart. The two measured
+  cycles after that interruption took 1,627 ms, including foreground relay
+  synchronization. Local allocated SQLite bytes went from 786,432 to 217,088.
+  A separate set of three synthetic deferred rows held 774 exact payload bytes.
+  The test verified rollback after a pre-head fault and exact retirement. The
+  counted summary lookup opened no deferred metadata body.
+- At the same revision, a deliberately sparse selector advanced from
+  294,913 at 229 nodes to 397,313 at 92 nodes after a lost response, cold
+  restart, unrelated committed ingress and a later selected-group append.
+  The proof workload used synthetic selector rows. The resumed canonical
+  replay settled one real signed peer output exactly once.
+- Independent reproduction at `7294fe4` passed the 256-input terminal and
+  selector tests in 19.27 s and 11.24 s. The terminal run measured 2,298 ms
+  across two cycles after interruption, with 761,856 to 212,992 allocated
+  bytes and continued independent peer delivery. The reviewer approved local
+  forget, deferred projection and sparse recovery for the qualified source
+  changes. An actual in-flight relay page racing with forget remains
+  source-reviewed only. Consolidated review withheld Phase 3A approval.
+- The 1,024-primary-input workload plus four independent-group inputs completed
+  in eight accelerated scheduler cycles in 17,507 ms at `7294fe4`. It verified
+  1,029 exact settled outputs and 1,028 chat outputs. The independent alert was
+  observed at 1,628 ms and had a 915 ms relay latency in the local fixture.
+  Maximum measured cycle work was 48 actions, 6,415 record reads,
+  3,078 writes and 1,601 ms. Those counters omit lost replies.
+- Scoped reuse independently passed at `6cad955` in 30.19 s. A cold restart
+  preserved the exact signed Welcome. Rebinding preserved the original group
+  and produced no additional Welcome publication. Ordinary scheduled chat and
+  local push-event settlement continued.
+
+The normal monitoring Worker uses the repository lock. The inactive Marmot
+Worker and test host apply the selected MDK patches in [the runner](../run.sh).
+Release-build integration and hosted resource qualification remain open.
+
+```sh
+export WATCHDOG_PHASE3_MDK_SOURCE=/path/to/pinned/mdk
+export WATCHDOG_PHASE3_SCHEDULER_CASES='1024:0'
+export MARMOT_INTEROP_TERMINAL_ROWS=256
+export WATCHDOG_PHASE3_WORKERD_TEST='scheduled_replay::terminal_forget_commits_without_history_and_recovers_cleanup_after_restart scheduled_replay::recovery_proof_survives_lost_response_and_unrelated_commit'
+sh probes/marmot-phase3/run.sh workerd-selected
+```

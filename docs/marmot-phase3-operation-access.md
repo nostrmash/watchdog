@@ -213,7 +213,7 @@ or process restart.
 | Action | Authority and ordering | Work and limits |
 | --- | --- | --- |
 | Discover and schedule | DO root selects the oldest eligible action by committed revision. Pending output precedes further replay in that group. Parked groups wait for a canonical wake. | Discovery reads account metadata and the bounded live root. It opens zero output bodies. A temporary group refusal puts the group aside for the current lease. |
-| Advance canonical replay | The existing MDK reducer and `ScopedAccount` commit the input effects, checkpoint, and exact new outputs together. | Each request advances one bounded page under the existing replay envelope. An incomplete authenticated selector proof can be passed back within the lease and is valid only on its identified group and revision. |
+| Advance canonical replay | The existing MDK reducer and `ScopedAccount` commit the input effects, checkpoint, and exact new outputs together. | Each request advances one bounded page under the existing replay envelope. Incomplete scheduler proofs are sealed per owner in the existing authority and survive a D1 lease or restart. Reuse requires the exact work identity, predicate and authenticated prefix. Public receipt and consent retry still carry their separately scoped proofs. |
 | Settle canonical output | The DO refreshes output authority, projects membership and push-token observations, and consumes the exact current output prefix in one transaction. Conversation text returned by manual diagnostics has no additional D1 or external consumer. | One group body, at most 32 projected events per action and the existing 512 KiB body envelope. Further replay waits until the group queue is empty. A failed projection leaves the prefix pending. |
 | Resume relay ingestion | The saved route and cursor are checked before processing. A replay fence or a wake within the page holds the position of unowned inputs. A selected group can use its retained anchors for ordinary eligible delayed input. | A saved window allows rediscovery from a relay that still serves the event. An observed unowned input has no durable byte copy in this path. Account-wide Welcome ingress and exact recovery of inputs a relay no longer serves remain open. |
 
@@ -240,3 +240,12 @@ The [canonical lifecycle evidence](../probes/marmot-phase3/evidence/canonical-li
 updates the replacement, consent, joined-route and convergence entries above
 for the inactive selected build. The [canonical closure register](marmot-phase3-canonical-closure.md)
 records the remaining atomic and boundedness gates.
+
+
+## Terminal detach and recovery proof
+
+| Operation | Atomic state | Bounded follow-up |
+| --- | --- | --- |
+| Local forget | Group metadata, typed OpenMLS scopes, image ownership, current live message root and processed-transport ownership change together. Accepted custody, runnable replay, repair, output or unsettled group publication must resolve before forget. | One existing D1 recovery action removes up to eight old message or transport records, or eight audit entries. Transport scanning examines at most 96 authenticated nodes in a step and can traverse unrelated index entries over the entire cleanup. The same group ID cannot open for installation until the old locators are drained. |
+| Recovery query proof | One sealed checkpoint per owner within the existing group and inbox envelope. The proof commit advances account authority without committing tentative MLS, ledger or output changes. | Reopen the current root and verify the exact work, query and inspected prefix. An unchanged prefix survives unrelated writes and later appends. A changed or shortened prefix requires a new scan. A successful canonical operation removes its proof in the same commit. This does not raise the complete-result envelope. |
+| Deferred quota initialization | Body pointer, exact row count and encoded payload length aggregate advance with the source message mutations. Nested savepoints include pending deltas. | Newly counted read-only groups use only authenticated summary metadata. Native admission for the active group can still read its existing exact metadata body and build the per-ID retirement map. This remains a separate active-group bound. |
