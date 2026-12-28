@@ -343,8 +343,14 @@ pub(in crate::durable) async fn retained_rehearsal(
             };
             #[cfg(not(mdk_selected_queries))]
             let lifecycle = Value::Null;
+            #[cfg(mdk_selected_queries)]
+            let terminal_cleanup = directories.live.as_ref()
+                .is_some_and(|view| view.root.messages.detached_work().next().is_some());
+            #[cfg(not(mdk_selected_queries))]
+            let terminal_cleanup = false;
             Ok(json!({
             "lifecycle":lifecycle,
+            "terminalCleanup":terminal_cleanup,
             "revision":row.revision,
             "syncCursors":session.storage().sync_cursors().map_err(|error| error.to_string())?,
             "processedTransport":processed,
@@ -926,7 +932,7 @@ impl ProtocolWrite {
                     .collect();
                 #[cfg(mdk_selected_queries)]
                 if session.storage().detached_message_groups().map_err(|error| error.to_string())?
-                    .iter().filter(|group| directories.loaded.contains_key(*group)).cloned().collect::<std::collections::BTreeSet<_>>()
+                    .iter().filter(|group| directories.loaded.contains_key(*group)).cloned().collect::<std::collections::HashSet<_>>()
                     != removed.iter().cloned().collect()
                 {
                     return Err("terminal message roots do not match removed group directories".into());

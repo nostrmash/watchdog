@@ -113,7 +113,7 @@ pub(super) struct MessageOverlay {
     points: BTreeMap<Vec<u8>, Option<OrderedMessage>>,
     pub(super) changes: BTreeMap<Vec<u8>, MessageMutation>,
     #[cfg(mdk_selected_queries)]
-    detached: BTreeSet<GroupId>,
+    detached: std::collections::HashSet<GroupId>,
     #[cfg(mdk_selected_queries)]
     replay_wakes: BTreeSet<Vec<u8>>,
     #[cfg(mdk_selected_queries)]
@@ -412,7 +412,7 @@ impl MemoryMdkStorage {
     }
 
     #[cfg(mdk_selected_queries)]
-    pub fn detached_message_groups(&self) -> StorageResult<BTreeSet<GroupId>> {
+    pub fn detached_message_groups(&self) -> StorageResult<std::collections::HashSet<GroupId>> {
         Ok(self.lock()?.state.message_overlay.as_ref().map(|view| view.detached.clone()).unwrap_or_default())
     }
 
