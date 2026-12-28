@@ -93,7 +93,8 @@ impl GateFailure {
             "recipient identity mismatch" | "recipient is not a current group member"
                 | "group contains a member outside the authorized set" =>
                     (Code::RecipientAuthorizationFailed, false, Admission::NotAttempted),
-            "groupIdHex is required" | "engine: unknown group" | "group id is missing" =>
+            "groupIdHex is required" | "engine: unknown group" | "group id is missing"
+                | "scoped conversation establishment is unavailable" =>
                 (Code::ConversationUnavailable, false, Admission::NotAttempted),
             "storage: storage document is corrupt" | "epoch floor metadata is corrupt"
                 | "account row is malformed" | "account snapshot is missing from existing history" | "granular account integrity check failed" =>
@@ -720,7 +721,7 @@ async fn execute(
             }
             marmot_worker_runtime::clock::unix_ms()
         };
-        return Ok(response_gate(granular::settle_due(sql, storage_key, project, &row, &command, now, command.fault.as_deref())?));
+        return Ok(response_gate(granular::settle_due(sql, storage_key, project, &row, &command, now, command.fault.as_deref(), allow_loopback)?));
     }
     if command.op == "phase2a_retirement_commit" {
         if !allow_loopback || project != "phase2b-history-scale" {
@@ -1130,6 +1131,12 @@ fn establish_plan(
         return Err("fault injection is test-only".into());
     }
     let row = load(sql)?.ok_or("account is not initialized")?;
+    #[cfg(mdk_selected_queries)]
+    if allow_loopback && granular::is_retained_rehearsal(&row) {
+        // Existing scoped sync works on installed conversations. The
+        // establish path still needs an account-wide canonical view.
+        return Err("scoped conversation establishment is unavailable".into());
+    }
     let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
     let session = match scoped.as_mut() {
         Some(scope) => scope.protocol()?,

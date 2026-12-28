@@ -332,12 +332,14 @@ pub(in crate::durable) fn settle_due(
     command: &Command,
     now: u64,
     fault: Option<&str>,
+    allow_loopback: bool,
 ) -> Result<Value> {
-    if !row.sealed.starts_with(OUTCOMES_MAGIC) {
+    let retained = cfg!(mdk_selected_queries) && allow_loopback && is_retained_rehearsal(row);
+    if !row.sealed.starts_with(OUTCOMES_MAGIC) && !retained {
         return Ok(json!({"ok":true,"settled":0}));
     }
     let mut store = Store::new(sql, &key, project, row)?;
-    let mut head = store.head(row)?;
+    let mut head = if retained { store.retained_rehearsal_head(row)? } else { store.head(row)? };
     let Readiness { body, .. } = store.read("readiness", ACCOUNT, &head.readiness, RECORD_LIMIT)?;
     if command
         .sender_pubkey
