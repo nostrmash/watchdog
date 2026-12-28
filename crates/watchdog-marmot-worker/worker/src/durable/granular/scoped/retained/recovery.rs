@@ -5,7 +5,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Action { Output, Replay, Custody, Supersession, Repair }
+pub(super) enum Action { Output, Replay, Custody, Supersession, Repair, Drain }
 
 pub(in crate::durable) async fn recover(
     sql: &AccountSql,
@@ -33,10 +33,12 @@ pub(in crate::durable) async fn recover(
     if action == Action::Custody {
         return recover_custody(scope, live, &group, &tag, command).await;
     }
-    if action == Action::Supersession {
+    if matches!(action, Action::Supersession | Action::Drain) {
+        let change = if action == Action::Drain { LiveChange::Drain(live, group) }
+            else { LiveChange::Supersession(live, group) };
         return match scope.commit_protocol_change(None, None, None,
-            Some(ProtocolWrite::Live(LiveWrite(LiveChange::Supersession(live, group))))) {
-            Ok(trace) => Ok(json!({"state":"advanced","reads":trace.record_reads,"writes":trace.records_written,
+            Some(ProtocolWrite::Live(LiveWrite(change)))) {
+            Ok(trace) => Ok(json!({"state":"advanced","terminalDrain":action == Action::Drain,"reads":trace.record_reads,"writes":trace.records_written,
                 "readBytes":trace.payload_read,"writtenBytes":trace.payload_written})),
             Err(error) if recovery_refused(&error) => Ok(json!({"state":"resource_refused","skip":tag})),
             Err(error) => Err(error),
@@ -273,7 +275,8 @@ async fn recover_inbox(
         let group = target.as_ref().unwrap_or(&empty);
         let images = if target.is_some() {
             let tag = hex::encode(group.as_slice());
-            if live.messages.cutovers().any(|(_, group)| group == tag)
+            if live.messages.is_detached(group)
+                || live.messages.cutovers().any(|(_, group)| group == tag)
                 || live.repairs.contains_key(&tag)
                 || live.replay.get(&tag).is_some_and(|pass| !pass.parked)
                 || live.has_pending_output(group, u64::try_from(row.revision).map_err(|_| corrupt())?)?
@@ -439,7 +442,7 @@ fn recovery_exclusions(command: &Command) -> Result<BTreeSet<String>> {
 fn recovery_refused(error: &str) -> bool {
     matches!(error, ELECTIVE_CAPACITY | KEY_PACKAGE_SLOT_CAPACITY | "storage capacity exhausted"
         | "storage: storage capacity exhausted" | "granular protocol capacity exhausted"
-        | "retained image rehearsal envelope exceeded")
+        | "retained image rehearsal envelope exceeded" | "group cleanup owns this installation")
         || error.contains("exceeds its envelope")
         || error.contains("exceeds its transaction envelope")
         || error.contains("complete MDK selector exceeds its operation envelope")

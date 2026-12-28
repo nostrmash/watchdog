@@ -773,6 +773,54 @@ impl Ledger {
     }
 
     #[cfg(mdk_selected_queries)]
+    pub(super) fn detach(&mut self) {
+        // Cleanup deletes the old representation. It does not materialize
+        // pending canonical dispositions after the group ceased to be live.
+        self.cutover = None;
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn terminal_page(&self, db: &mut Store<'_>, group: &GroupId) -> Fallible<Vec<(u64, MessageRecord)>> {
+        let owner = scope(db, group)?;
+        let query = MessageQuery {group: group.clone(), states: Vec::new(), after_epoch: cgka_traits::EpochId(0),
+            through_epoch: None, content: None};
+        let mut walk = Query::new(&owner, group, QueryBounds {
+            first: 1, last: self.last, rows: 8, bytes: LIMIT + SEAL_OVERHEAD, refused_floor: None,
+            refused_source_revision: None, message_query: Some(&query), excluded: None,
+        }, None, false);
+        walk.page_proof_nodes = Some(64);
+        if let Some(head) = &self.head {
+            walk.visit(db, head, 0, self.root_depth)?;
+            if walk.result.records.is_empty() {
+                return Err("terminal message page did not advance".into());
+            }
+        }
+        Ok(walk.result.records)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn drain_terminal_audit(&mut self, db: &mut Store<'_>, group: &GroupId) -> Fallible<bool> {
+        let owner = scope(db, group)?;
+        for _ in 0..8 {
+            let Some(tip) = self.audit.as_ref() else { return Ok(true) };
+            let name = audit_path(&owner, tip.sequence);
+            let (revision, bytes) = db.raw(&name)?.ok_or("missing detached audit entry")?;
+            if revision != tip.point.revision || Sha256::digest(&bytes)[..] != tip.point.digest {
+                return Err("detached audit entry conflicts with the authority".into());
+            }
+            let row: AuditEntry = db.decode_bounded(&name, revision, &bytes, LIMIT, None)?;
+            if tip.sequence == 0 || row.intent.group.as_ref() != Some(group)
+                || row.previous.as_ref().map_or(0, |row| row.sequence) != tip.sequence - 1
+            {
+                return Err("invalid detached audit chain".into());
+            }
+            db.remove_ledger_row(&name)?;
+            self.audit = row.previous;
+        }
+        Ok(self.audit.is_none())
+    }
+
+    #[cfg(mdk_selected_queries)]
     pub(super) fn buffered_page(
         &self,
         db: &mut Store<'_>,

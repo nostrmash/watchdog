@@ -113,6 +113,8 @@ pub(super) struct MessageOverlay {
     points: BTreeMap<Vec<u8>, Option<OrderedMessage>>,
     pub(super) changes: BTreeMap<Vec<u8>, MessageMutation>,
     #[cfg(mdk_selected_queries)]
+    detached: BTreeSet<GroupId>,
+    #[cfg(mdk_selected_queries)]
     replay_wakes: BTreeSet<Vec<u8>>,
     #[cfg(mdk_selected_queries)]
     convergence_wakes: BTreeSet<Vec<u8>>,
@@ -170,6 +172,8 @@ impl MemoryMdkStorage {
                 last,
                 points: BTreeMap::new(),
                 changes: BTreeMap::new(),
+                #[cfg(mdk_selected_queries)]
+                detached: BTreeSet::new(),
                 #[cfg(mdk_selected_queries)]
                 replay_wakes: BTreeSet::new(),
                 #[cfg(mdk_selected_queries)]
@@ -392,6 +396,35 @@ impl MemoryMdkStorage {
         }
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn detach_scoped_messages(&self, group: &GroupId) -> StorageResult<()> {
+        self.mutate(|state| {
+            let overlay = state.message_overlay.as_mut().ok_or(StorageError::NotFound)?;
+            if !overlay.groups.contains_key(group.as_slice()) || state.message_read_depth != 0 {
+                return Err(StorageError::Backend("terminal transition outside the selected message scope".into()));
+            }
+            overlay.detached.insert(group.clone());
+            overlay.changes.retain(|_, change| {
+                change.current.as_ref().or(change.previous.as_ref()).is_none_or(|(_, row)| &row.group_id != group)
+            });
+            Ok(())
+        })
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub fn detached_message_groups(&self) -> StorageResult<BTreeSet<GroupId>> {
+        Ok(self.lock()?.state.message_overlay.as_ref().map(|view| view.detached.clone()).unwrap_or_default())
+    }
+
+    fn scoped_group_detached(&self, _group: &GroupId) -> StorageResult<bool> {
+        #[cfg(mdk_selected_queries)]
+        {
+            return Ok(self.lock()?.state.message_overlay.as_ref().is_some_and(|view| view.detached.contains(_group)));
+        }
+        #[cfg(not(mdk_selected_queries))]
+        Ok(false)
+    }
+
     pub(super) fn remove_scoped_message(&self, id: &MessageId) -> StorageResult<()> {
         self.with_transaction(|store| {
             store.scoped_message_write(id, None)?;
@@ -503,6 +536,9 @@ impl MemoryMdkStorage {
         &self,
         group: &GroupId,
     ) -> StorageResult<Vec<DeferredMessageMetadata>> {
+        if self.scoped_group_detached(group)? {
+            return Ok(Vec::new());
+        }
         let MessageReadResult::Deferred(base) =
             self.read_message_scope(MessageRead::Deferred(group.clone()))?
         else {
@@ -559,6 +595,10 @@ impl MemoryMdkStorage {
                 return Ok(change.current.clone());
             }
             if let Some(point) = overlay.points.get(id.as_slice()) {
+                #[cfg(mdk_selected_queries)]
+                if point.as_ref().is_some_and(|(_, row)| overlay.detached.contains(&row.group_id)) {
+                    return Ok(None);
+                }
                 return Ok(point.clone());
             }
         }
@@ -567,6 +607,11 @@ impl MemoryMdkStorage {
             return self.refuse_message_operation("message proof returned the wrong identity");
         }
         let point = rows.pop();
+        if let Some((_, row)) = &point {
+            if self.scoped_group_detached(&row.group_id)? {
+                return Ok(None);
+            }
+        }
         #[cfg(archive_ledger)]
         self.shared.probe_trace.call(if point.is_some() {
             "authenticated_point_present"
@@ -593,6 +638,11 @@ impl MemoryMdkStorage {
     ) -> StorageResult<()> {
         if self.lock()?.state.message_read_depth > 0 {
             return self.refuse_message_operation("message mutation inside a read-only snapshot");
+        }
+        if let Some(row) = replacement {
+            if self.scoped_group_detached(&row.group_id)? {
+                return self.refuse_message_operation("terminal group cannot acquire message state");
+            }
         }
         let current = self.scoped_message_point(id)?;
         let mut bag = self.lock()?;
@@ -681,6 +731,9 @@ impl MemoryMdkStorage {
         &self,
         query: MessageQuery,
     ) -> StorageResult<Vec<MessageRecord>> {
+        if self.scoped_group_detached(&query.group)? {
+            return Ok(Vec::new());
+        }
         if !self
             .lock()?
             .state
@@ -727,6 +780,9 @@ impl MemoryMdkStorage {
     }
 
     pub(super) fn scoped_message_exists(&self, query: MessageQuery) -> StorageResult<bool> {
+        if self.scoped_group_detached(&query.group)? {
+            return Ok(false);
+        }
         let excluded = {
             let bag = self.lock()?;
             let overlay = bag

@@ -86,6 +86,7 @@ pub(super) struct LiveWrite(LiveChange);
 enum LiveChange {
     Custody(live::Root, custody::Queue),
     Supersession(live::Root, cgka_traits::GroupId),
+    Drain(live::Root, cgka_traits::GroupId),
 }
 
 #[cfg(mdk_selected_queries)]
@@ -98,6 +99,10 @@ impl LiveWrite {
             }
             LiveChange::Supersession(mut root, group) => {
                 root.messages.materialize_cutover(store, revision, &group)?;
+                root.persist(store, revision)
+            }
+            LiveChange::Drain(mut root, group) => {
+                root.messages.drain_group(store, revision, &group)?;
                 root.persist(store, revision)
             }
         }
@@ -385,6 +390,10 @@ pub(in crate::durable) async fn retained_rehearsal(
             Ok(json!({"acknowledged": acknowledged, "trace": trace}))
         }
         "forget_local" => {
+            #[cfg(mdk_selected_queries)]
+            if scope.has_unsettled_group_publication(&hex::encode(group.as_slice()))? {
+                return Err("terminal transition has an unsettled publication".into());
+            }
             let forgotten = session
                 .forget_retained_rehearsal_group(&group)
                 .map_err(|error| error.to_string())?;
@@ -826,7 +835,7 @@ impl ProtocolWrite {
             Self::Live(LiveWrite(LiveChange::Custody(..))) => true,
             Self::Update(directories) => directories.live.as_ref().and_then(|view| view.custody_edit.as_ref())
                 .is_some_and(|queue| queue.admitting),
-            Self::Import { .. } | Self::Live(LiveWrite(LiveChange::Supersession(..))) => false,
+            Self::Import { .. } | Self::Live(LiveWrite(LiveChange::Supersession(..) | LiveChange::Drain(..))) => false,
         }
     }
 
@@ -915,6 +924,13 @@ impl ProtocolWrite {
                     .filter(|group| !live.contains(*group))
                     .cloned()
                     .collect();
+                #[cfg(mdk_selected_queries)]
+                if session.storage().detached_message_groups().map_err(|error| error.to_string())?
+                    .iter().filter(|group| directories.loaded.contains_key(*group)).cloned().collect::<std::collections::BTreeSet<_>>()
+                    != removed.iter().cloned().collect()
+                {
+                    return Err("terminal message roots do not match removed group directories".into());
+                }
                 let mut edits = Vec::new();
                 for edit in commit.edits {
                     match edit {

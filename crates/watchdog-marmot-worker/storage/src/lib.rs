@@ -1146,6 +1146,9 @@ impl GroupStorage for MemoryMdkStorage {
     fn forget_group_local(&self, id: &GroupId, at: cgka_traits::Timestamp) -> StorageResult<bool> {
         if self.message_ledger_bound()? {
             return self.with_transaction(|store| {
+                if store.is_group_forgotten(id)? {
+                    return Ok(false);
+                }
                 store.clear_scoped_group_messages(id)?;
                 store.forget_group_state(id, at)
             });
@@ -1749,10 +1752,15 @@ impl MemoryMdkStorage {
 
 impl MemoryMdkStorage {
     fn clear_scoped_group_messages(&self, group: &GroupId) -> StorageResult<()> {
-        for row in self.list_messages(group, EpochId(0))? {
-            self.scoped_message_write(&row.id, None)?;
+        #[cfg(mdk_selected_queries)]
+        return self.detach_scoped_messages(group);
+        #[cfg(not(mdk_selected_queries))]
+        {
+            for row in self.list_messages(group, EpochId(0))? {
+                self.scoped_message_write(&row.id, None)?;
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     fn delete_group_state(&self, id: &GroupId) -> StorageResult<()> {
@@ -1778,7 +1786,7 @@ impl MemoryMdkStorage {
             .state
             .forgotten
             .get(id)
-            .map(|row| row.at)
+            .map(|row| row.at.max(at))
             .unwrap_or(at);
         bag.release_group_images(id)?;
         bag.state.wipe_group(&self.shared.mls, id)?;

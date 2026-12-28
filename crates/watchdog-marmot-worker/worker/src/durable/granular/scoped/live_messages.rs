@@ -176,12 +176,24 @@ impl From<&MessageRecord> for DeferredRow {
     }
 }
 
+#[cfg(mdk_selected_queries)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DetachedGroup {
+    revision: u64,
+    ledger: Ledger,
+    transport_after: Option<String>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MessageRoot {
     last: u64,
     identities: IdIndex,
     groups: BTreeMap<String, Ledger>,
+    #[cfg(mdk_selected_queries)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    detached: BTreeMap<String, DetachedGroup>,
     deferred: BTreeMap<String, super::super::Pointer>,
     processed: ProcessedTransport,
     ingress: IngressMarkers,
@@ -191,7 +203,7 @@ impl MessageRoot {
     #[cfg(mdk_selected_queries)]
     pub(super) fn owns_inbox_transport(&self, store: &mut super::super::Store<'_>, revision: u64, id: &MessageId) -> Result<bool> {
         let mut adapter = Store {inner:store.scoped_records(), revision, remaining:None, cache:None, selected_group:None};
-        let known = self.identities.find(&mut adapter, id)?.is_some() || self.ingress.find(&mut adapter, id)?.is_some();
+        let known = self.identities.find(&mut adapter, id)?.is_some_and(|at| !self.is_detached(&at.group)) || self.ingress.find(&mut adapter, id)?.is_some();
         store.trace.merge_records(adapter.inner.trace);
         Ok(known)
     }
@@ -232,6 +244,81 @@ impl MessageRoot {
         for (group, ledger) in &self.groups {
             ledger.validate_live(self.last, revision, group)?;
         }
+        #[cfg(mdk_selected_queries)]
+        {
+            if self.detached.len() > 8 {
+                return Err(corrupt());
+            }
+            for (group, detached) in &self.detached {
+                if tags.contains(group) || detached.revision == 0 || detached.revision > revision {
+                    return Err(corrupt());
+                }
+                detached.ledger.validate_live(self.last, revision, group)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_detached(&self, _group: &GroupId) -> bool {
+        #[cfg(mdk_selected_queries)]
+        return self.detached.contains_key(&hex::encode(_group.as_slice()));
+        #[cfg(not(mdk_selected_queries))]
+        false
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn detached_work(&self) -> impl Iterator<Item = (u64, &str)> {
+        self.detached.iter().map(|(group, work)| (work.revision, group.as_str()))
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn detach_group(&mut self, store: &mut super::super::Store<'_>, revision: u64, group: &GroupId) -> Result<()> {
+        let tag = hex::encode(group.as_slice());
+        let mut ledger = self.groups.remove(&tag).unwrap_or_default();
+        ledger.detach();
+        let transport_after = self.processed.owners.contains_key(&tag).then(String::new);
+        if self.detached.len() >= 8 || self.detached.insert(tag.clone(), DetachedGroup {
+            revision, ledger, transport_after,
+        }).is_some() {
+            return Err("terminal cleanup exceeds its envelope".into());
+        }
+        if self.deferred.remove(&tag).is_some() {
+            let key = store.cipher.operation_key(&format!("live-deferred/{tag}")).map_err(|_| corrupt())?;
+            store.sql.exec(
+                "DELETE FROM marmot_granular WHERE generation = ? AND family = ? AND name = ?",
+                vec![(GENERATION as i64).into(), DEFERRED.into(), key.into()],
+            ).map_err(display)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn drain_group(&mut self, store: &mut super::super::Store<'_>, revision: u64, group: &GroupId) -> Result<()> {
+        let tag = hex::encode(group.as_slice());
+        let work = self.detached.get_mut(&tag).ok_or_else(corrupt)?;
+        let mut adapter = Store {inner:store.scoped_records(), revision, remaining:Some(READ_BYTES), cache:None,
+            selected_group:Some(&tag)};
+        let next = i64::try_from(revision).map_err(|_| corrupt())?;
+        let complete = if work.ledger.len() != 0 {
+            for (ordinal, row) in work.ledger.terminal_page(&mut adapter, group)? {
+                let expected = location(ordinal, &row);
+                if self.identities.find(&mut adapter, &row.id)?.as_ref() == Some(&expected) {
+                    self.identities.edit(&mut adapter, next, &row.id, Some(&expected), None)?;
+                }
+                work.ledger.edit(&mut adapter, next, group, ordinal, Some(&row.id), None)?;
+            }
+            false
+        } else if let Some(after) = work.transport_after.take() {
+            work.transport_after = self.processed.index.drain_transport_owner(&mut adapter, next, group, after)?;
+            false
+        } else {
+            work.ledger.drain_terminal_audit(&mut adapter, group)?
+        };
+        work.revision = revision;
+        if complete {
+            self.detached.remove(&tag);
+        }
+        store.trace.merge_records(adapter.inner.trace);
         Ok(())
     }
 
@@ -335,6 +422,9 @@ impl MessageRoot {
                 let Some(at) = self.identities.find(db, &id)? else {
                     return Ok(MessageReadResult::Records(Vec::new()));
                 };
+                if self.is_detached(&at.group) {
+                    return Ok(MessageReadResult::Records(Vec::new()));
+                }
                 let ledger = self
                     .groups
                     .get(&hex::encode(at.group.as_slice()))
@@ -480,6 +570,12 @@ impl MessageRoot {
                 }
             }
             let old = from.map(|(ordinal, row)| location(*ordinal, row));
+            #[cfg(mdk_selected_queries)]
+            let old = if old.is_none() && !self.detached.is_empty() {
+                self.identities.find(&mut adapter, &row.id)?.filter(|at| self.is_detached(&at.group))
+            } else {
+                old
+            };
             let new = to.map(|(ordinal, row)| location(*ordinal, row));
             if old != new {
                 self.identities

@@ -175,7 +175,9 @@ impl Root {
             .filter(|(group, pass)| pass.reopening() || !self.custody.contains(group))
             .filter(|(group, _)| !self.outputs.groups().any(|(pending, _)| pending == *group))
             .map(|(group, pass)| (pass.revision(), group.as_str(), Action::Repair));
-        outputs.chain(cutovers).chain(repairs).chain(replay).chain(custody).filter(|(_, group, _)| !excluded.contains(*group))
+        let drains = self.messages.detached_work()
+            .map(|(revision, group)| (revision, group, Action::Drain));
+        outputs.chain(cutovers).chain(repairs).chain(replay).chain(custody).chain(drains).filter(|(_, group, _)| !excluded.contains(*group))
             .min_by_key(|(revision, group, _)| (*revision, *group)).map(|(_, group, action)| (group, action))
     }
 
@@ -233,6 +235,9 @@ impl View {
         allow_new: bool,
     ) -> Result<Self> {
         let revision = u64::try_from(scope.row.revision).map_err(|_| corrupt())?;
+        if allow_new && root.messages.is_detached(selected) {
+            return Err("group cleanup owns this installation".into());
+        }
         let mut allowed: HashSet<_> = known.iter().map(|group| owner(Some(group))).collect();
         allowed.insert(ACCOUNT.into());
         if !root.openmls_scopes.keys().all(|tag| allowed.contains(tag))
@@ -379,6 +384,17 @@ impl Edit {
                 if processed.len() > 128 || ingress.len() > 128 {
                     return Err("transport evidence delta exceeds its transaction envelope".into());
                 }
+                #[cfg(mdk_selected_queries)]
+                for group in &removed_groups {
+                    let tag = owner(Some(group));
+                    if view.root.repairs.contains_key(&tag) || view.root.custody.contains(&tag)
+                        || view.root.replay.get(&tag).is_some_and(|pass| !pass.parked)
+                        || view.root.has_pending_output(group, u64::try_from(view.reader.revision()).map_err(|_| corrupt())?)?
+                    {
+                        return Err("terminal transition has unresolved recovery ownership".into());
+                    }
+                    view.root.messages.detach_group(store, revision, group)?;
+                }
                 let processed_changed = view.root.messages.commit_processed(
                     store, revision, &processed, &processed_wipes,
                 )?;
@@ -396,9 +412,6 @@ impl Edit {
                             return Err("prior refused repair still owns this installation".into());
                         }
                         changed = true;
-                    }
-                    if removed_groups.iter().any(|group| view.root.repairs.contains_key(&hex::encode(group.as_slice()))) {
-                        return Err("terminal transition has unresolved refused repair ownership".into());
                     }
                     view.root.retain_releases(store, revision, releases, &mut view.custody_edit)? || changed
                 };
@@ -418,7 +431,7 @@ impl Edit {
                     view.before,
                     openmls,
                     false,
-                    changed || output_changed || processed_changed || ingress_changed || replay_changed,
+                    changed || output_changed || processed_changed || ingress_changed || replay_changed || !removed_groups.is_empty(),
                 )
             }
         };

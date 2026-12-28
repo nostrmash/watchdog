@@ -170,6 +170,25 @@ impl IdIndex {
         Ok(())
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn drain_transport_owner(
+        &mut self, db: &mut Store<'_>, revision: i64, group: &GroupId, after: String,
+    ) -> Fallible<Option<String>> {
+        if !after.is_empty() && (after.len() != TOKEN_DIGITS
+            || !after.bytes().all(|digit| digit.is_ascii_hexdigit() && !digit.is_ascii_uppercase()))
+        {
+            return Err("invalid detached transport cursor".into());
+        }
+        let mut scan = TransportOwnerScan {db, group, after, nodes: 0, matches: Vec::new(), more: false};
+        if let Some(root) = &self.0 {
+            scan.visit("", root)?;
+        }
+        for entry in scan.matches {
+            self.edit_in(scan.db, IndexKind::ProcessedTransport, revision, &entry.id, Some(&entry.at), None)?;
+        }
+        Ok(scan.more.then_some(scan.after))
+    }
+
     pub(super) fn edit(
         &mut self,
         db: &mut Store<'_>,
@@ -201,6 +220,53 @@ impl IdIndex {
             target,
         }
         .at(0, self.0.as_ref())?;
+        Ok(())
+    }
+}
+
+#[cfg(mdk_selected_queries)]
+struct TransportOwnerScan<'a, 'b> {
+    db: &'a mut Store<'b>,
+    group: &'a GroupId,
+    after: String,
+    nodes: usize,
+    matches: Vec<Entry>,
+    more: bool,
+}
+
+#[cfg(mdk_selected_queries)]
+impl TransportOwnerScan<'_, '_> {
+    fn visit(&mut self, prefix: &str, point: &Pointer) -> Fallible<()> {
+        if self.more || self.after.get(..prefix.len()).is_some_and(|prior| prefix < prior) {
+            return Ok(());
+        }
+        if self.nodes == 96 || self.matches.len() == 8 {
+            self.more = true;
+            return Ok(());
+        }
+        self.nodes += 1;
+        match load(self.db, IndexKind::ProcessedTransport, prefix, Some(point))? {
+            Some(Node::Branch(children)) => {
+                for (digit, child) in children {
+                    self.visit(&format!("{prefix}{}", char::from(digit)), &child)?;
+                    if self.more { break; }
+                }
+            }
+            Some(Node::Bucket(entries)) => {
+                for (token, entry) in entries {
+                    if token <= self.after { continue; }
+                    if self.matches.len() == 8 {
+                        self.more = true;
+                        break;
+                    }
+                    self.after = token;
+                    if &entry.at.group == self.group {
+                        self.matches.push(entry);
+                    }
+                }
+            }
+            None => return Err("missing detached transport ownership proof".into()),
+        }
         Ok(())
     }
 }
