@@ -25,8 +25,14 @@ async fn account_inbox_welcome_survives_relay_loss_and_restart() {
     scheduled_fixture(Scenario::Welcome).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn repeated_output_commit_failures_preserve_order_and_independent_progress() {
+    scheduled_fixture(Scenario::Repeated).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome }
+enum Scenario { Replay, Ordinary, Welcome, Repeated }
 
 async fn scheduled_fixture(scenario: Scenario) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
@@ -280,35 +286,66 @@ new_sqlite_classes = ["MarmotSender"]
         tick();
         let before = post(json!({"op":"readiness"}));
         assert_eq!(before["storageFormat"], "granular_live_v5_inactive");
-        let alert = worker_json(&format!("{endpoint}/v1/diagnostics/test-alert"), Some(&json!({
-            "projectId":"orders","transport":"marmot","dispatch":"scheduled"
-        })));
-        assert_eq!(alert["queueStatus"], "queued", "{alert}");
-        let id = alert["alertId"].as_str().unwrap();
-        let sql = format!("SELECT payload_text,message_state,push_state,message_event_id,transport_disposition,message_updated_at-created_at AS ms FROM alert_outbox WHERE id='{id}'");
-        let mut row = Value::Null;
-        for _ in 0..4 {
-            query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
-            query(&format!("UPDATE alert_outbox SET next_attempt_at = 0 WHERE id='{id}'"));
-            tick();
-            row = query(&sql)[0].clone();
-            if row["transport_disposition"] == "settled" { break; }
+        let mut observed_pushes = std::collections::BTreeSet::new();
+        for during_recovery in [false, true] {
+            if during_recovery {
+                let update = post(json!({"op":"self_update","groupIdHex":second_group,"operationId":"foreground-independent-update"}));
+                for index in 0..4 {
+                    let input = second.send_chat(&format!("during-foreground-{index}"), &second_group_id, "independent replay").await.unwrap();
+                    assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                        "message":{"action":"ingest","transport":input,"deferProjection":true,"verifyReplayInput":true}}))["retainedRaw"], true);
+                }
+                assert_eq!(post(json!({"op":"phase2a_receipt","operationId":"foreground-independent-update","message":{
+                    "role":"message","outcome":"relay_accepted","eventId":update["messageEventId"],
+                    "attemptId":"foreground-independent-update","relay":relay.url
+                }}))["phase"], "relay_accepted");
+                stop_child(&mut worker.0);
+                let fault = format!("DROP_RECOVERY_RESPONSE = \"0\"\nREFUSE_OUTPUT_GROUP = \"{second_group}\"");
+                fs::write(&config, config_text.replace("DROP_RECOVERY_RESPONSE = \"1\"", &fault)).unwrap();
+                worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+            }
+            let alert = worker_json(&format!("{endpoint}/v1/diagnostics/test-alert"), Some(&json!({
+                "projectId":"orders","transport":"marmot","dispatch":"scheduled"
+            })));
+            assert_eq!(alert["queueStatus"], "queued", "{alert}");
+            let id = alert["alertId"].as_str().unwrap();
+            let sql = format!("SELECT payload_text,message_state,push_state,message_event_id,transport_disposition,message_updated_at-created_at AS ms FROM alert_outbox WHERE id='{id}'");
+            let mut row = Value::Null;
+            for _ in 0..4 {
+                query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+                query(&format!("UPDATE alert_outbox SET next_attempt_at = 0 WHERE id='{id}'"));
+                tick();
+                row = query(&sql)[0].clone();
+                if row["transport_disposition"] == "settled" { break; }
+            }
+            assert_eq!(row["message_state"], "relay_accepted", "{row}");
+            assert_eq!(row["push_state"], "relay_accepted", "{row}");
+            assert_eq!(row["transport_disposition"], "settled", "{row}");
+            let events = query_relay(&worker_dir, &relay.url, &json!({"kinds":[445],"ids":[row["message_event_id"]]}));
+            assert_eq!(events.len(), 1);
+            assert_eq!(orders.ingest(retrieved_transport(events[0].clone())).await.unwrap(), [row["payload_text"].as_str().unwrap()]);
+            let pushes = query_relay(&worker_dir, &relay.url, &json!({"kinds":[1059],"#p":[server_hex]}));
+            let fresh = pushes.into_iter().filter(|event| observed_pushes.insert(event["id"].as_str().unwrap().to_owned())).collect::<Vec<_>>();
+            assert_eq!(fresh.len(), 1);
+            let event: nostr::prelude::Event = serde_json::from_value(fresh[0].clone()).unwrap();
+            event.verify().unwrap();
+            let trigger = UnwrappedGift::from_gift_wrap(&server, &event).unwrap();
+            assert_eq!(trigger.rumor.kind, Kind::Custom(446));
+            let body = base64::engine::general_purpose::STANDARD.decode(&trigger.rumor.content).unwrap();
+            assert!(body.windows(encrypted.len()).any(|bytes| bytes == encrypted));
+            println!("phase3_mwil_scheduled_alert {}", json!({"relayLatencyMs":row["ms"],"chat":true,"push":true,"settled":true,"duringIndependentRecovery":during_recovery}));
+            if during_recovery {
+                let output = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                    "message":{"action":"output_page"}}));
+                assert_eq!(output()["events"].as_array().unwrap().len(), 4, "foreground alert did not settle while the independent queue was blocked");
+                for _ in 0..3 {
+                    query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+                    tick();
+                    if output()["events"] == json!([]) { break; }
+                }
+                assert_eq!(output()["events"], json!([]));
+            }
         }
-        assert_eq!(row["message_state"], "relay_accepted", "{row}");
-        assert_eq!(row["push_state"], "relay_accepted", "{row}");
-        assert_eq!(row["transport_disposition"], "settled", "{row}");
-        let events = query_relay(&worker_dir, &relay.url, &json!({"kinds":[445],"ids":[row["message_event_id"]]}));
-        assert_eq!(events.len(), 1);
-        assert_eq!(orders.ingest(retrieved_transport(events[0].clone())).await.unwrap(), [row["payload_text"].as_str().unwrap()]);
-        let pushes = query_relay(&worker_dir, &relay.url, &json!({"kinds":[1059],"#p":[server_hex]}));
-        assert_eq!(pushes.len(), 1);
-        let event: nostr::prelude::Event = serde_json::from_value(pushes[0].clone()).unwrap();
-        event.verify().unwrap();
-        let trigger = UnwrappedGift::from_gift_wrap(&server, &event).unwrap();
-        assert_eq!(trigger.rumor.kind, Kind::Custom(446));
-        let body = base64::engine::general_purpose::STANDARD.decode(&trigger.rumor.content).unwrap();
-        assert!(body.windows(encrypted.len()).any(|bytes| bytes == encrypted));
-        println!("phase3_mwil_scheduled_alert {}", json!({"relayLatencyMs":row["ms"],"chat":true,"push":true,"settled":true}));
         stop_child(&mut worker.0);
         return;
     }
@@ -439,6 +476,29 @@ new_sqlite_classes = ["MarmotSender"]
         && (relay_loss == "baseline" || page["custodyAccepted"] == 2) && page["ingested"] == 0), "{held}");
     let held_view = status_for_late();
     assert_eq!(held_view["processedTransport"], false);
+    let mut additional_custody = Vec::new();
+    if relay_loss != "baseline" {
+        assert_eq!(post(json!({"op":"ingest","message":late}))["custody"], "retained");
+        assert_eq!(status_for_late()["revision"], held_view["revision"]);
+        println!("phase3_exact_ingress_custody {}", held["pages"].as_array().unwrap().iter()
+            .find(|page| page["stream"] == "group-445").unwrap());
+    }
+    if scenario == Scenario::Repeated {
+        // The two observed relay inputs already occupy this conversation's
+        // queue. Accept a finite continuing workload without evicting either.
+        for index in 0..20 {
+            let input = orders.send_chat(&group_id, &format!("continuing ingress {index}")).await.unwrap();
+            let request = json!({"op":"ingest","message":input});
+            if index < 14 {
+                assert_eq!(post(request)["custody"], "retained");
+                additional_custody.push(marmot_worker_runtime::Session::message_id_hex(&input));
+            } else {
+                let (status, response) = post_status(request);
+                assert_eq!(status, 400, "{response}");
+                assert_eq!(serde_json::from_str::<Value>(&response).unwrap()["failure"]["code"], "storage_capacity_exhausted");
+            }
+        }
+    }
     let stream_cursor = |value: &Value| value.as_array().unwrap().iter()
         .find(|cursor| cursor["stream"] == "group-445").cloned().unwrap_or(Value::Null);
     assert_eq!(stream_cursor(&held_view["syncCursors"]), stream_cursor(&cursors_before));
@@ -450,7 +510,7 @@ new_sqlite_classes = ["MarmotSender"]
     // output from the scheduler request whose response never arrived.
     let first_log = fs::read_to_string(scratch.0.join("watchdog-wrangler.log")).unwrap();
     stop_child(&mut worker.0);
-    let repeat_failures = std::env::var("MARMOT_INTEROP_REPEATED_OUTPUT_FAILURE").as_deref() == Ok("1");
+    let repeat_failures = scenario == Scenario::Repeated || std::env::var("MARMOT_INTEROP_REPEATED_OUTPUT_FAILURE").as_deref() == Ok("1");
     let after_restart = if repeat_failures {
         format!("DROP_RECOVERY_RESPONSE = \"0\"\nREFUSE_OUTPUT_GROUP = \"{group}\"")
     } else { "DROP_RECOVERY_RESPONSE = \"2\"".to_owned() };
@@ -501,6 +561,11 @@ new_sqlite_classes = ["MarmotSender"]
         return;
     }
     assert_eq!(status_for_late()["processedTransport"], true);
+    assert_eq!(post(json!({"op":"ingest","message":late}))["custody"], "canonical");
+    for id in additional_custody {
+        assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":"inspect","transportId":id}}))["processedTransport"], true);
+    }
     assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
         "message":{"action":"inspect","transportId":old_epoch_id}}))["processedTransport"], true);
     let duplicate = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,

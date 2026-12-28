@@ -13,7 +13,7 @@ mod qualification;
 #[cfg(mdk_selected_queries)]
 mod recovery;
 #[cfg(mdk_selected_queries)]
-pub(in crate::durable) use recovery::{ingest_sync, recover, retained_sync_metadata};
+pub(in crate::durable) use recovery::{ingest_direct, ingest_sync, recover, retained_sync_metadata};
 use marmot_worker_runtime::{
     RetainedImageAuthority, RetainedImageBase, RetainedImageDirectory, RetainedImageEdit,
     RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,

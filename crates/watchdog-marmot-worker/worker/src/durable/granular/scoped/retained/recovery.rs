@@ -392,3 +392,44 @@ pub(in crate::durable) async fn ingest_sync(
         anchors = true;
     }
 }
+
+/// A direct submission transfers the same signed envelope into the same
+/// queue as relay sync. It never advances a relay discovery cursor.
+pub(in crate::durable) fn ingest_direct(
+    sql: &AccountSql, key: [u8; 32], project: &str, row: &Row, command: &Command,
+) -> Result<Value> {
+    let message = decode_message(command.message.clone())?;
+    let event = Session::transport_json(&message).map_err(|error| error.to_string())?;
+    let verified = Session::verify_relay_event(event.clone(), &marmot_worker_runtime::RelayFilter::new())
+        .ok_or("invalid signed transport event")?;
+    if verified.position.1 != Session::message_id_hex(&message) {
+        return Err("transport identity does not match signed event".into());
+    }
+    let mut scope = open_scope(sql, key, project, row)?;
+    let (binding, _) = sync_metadata(&mut scope, command)?;
+    let live = live::Root::open(&mut scope)?;
+    let revision = u64::try_from(row.revision).map_err(|_| corrupt())?;
+    let owner = if verified.is_account_transport_for(&hex::decode(&row.account_hex).map_err(|_| corrupt())?) {
+        if live.messages.owns_inbox_transport(&mut scope.store, revision, &message.id)? {
+            return Ok(json!({"chats":[],"custody":"canonical"}));
+        }
+        ACCOUNT.to_owned()
+    } else {
+        let routes = binding.nostr_group_hex.zip(binding.group_id_hex).into_iter().chain(binding.migrations.into_values()
+            .filter(|migration| migration.pending()).map(|migration| (migration.target_route,migration.target_group)));
+        let group = routes.filter_map(|(route, group)| hex::decode(route).ok().filter(|route| verified.is_group_transport_for(route)).map(|_| group))
+            .next().ok_or("transport is outside the configured conversation")?;
+        if let Some(owner) = live.messages.processed_transport_owner(&mut scope.store, revision, &message.id)? {
+            if hex::encode(owner.as_slice()) != group { return Err(corrupt()); }
+            return Ok(json!({"chats":[],"custody":"canonical"}));
+        }
+        group
+    };
+    let mut queue = live.custody.open(&mut scope.store, &owner)?;
+    let (accepted, refused) = queue.accept([event])?;
+    if refused != 0 { return Err(ELECTIVE_CAPACITY.into()); }
+    if accepted != 0 {
+        scope.commit_protocol_change(None, None, command.fault.as_deref(), Some(ProtocolWrite::Custody(CustodyWrite(live, queue))))?;
+    }
+    Ok(json!({"chats":[],"custody":"retained"}))
+}

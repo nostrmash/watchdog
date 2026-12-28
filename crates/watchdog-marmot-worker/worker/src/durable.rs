@@ -857,6 +857,12 @@ async fn execute(
     }
     let incoming = command.op == "ingest" && !command.publish
         && command.operation_id.is_none() && command.operation_id_camel.is_none();
+    #[cfg(mdk_selected_queries)]
+    if incoming && imports_existing {
+        if let Some(row) = loaded.as_ref().filter(|row| granular::retained_runtime(row, allow_loopback)) {
+            return Ok(response_gate(granular::ingest_direct(sql, storage_key, project, row, &command)?));
+        }
+    }
     let protocol_only = matches!(command.op.as_str(), "join_welcome" | "init" | "onboard") && !command.publish;
     if (incoming || (protocol_only && loaded.as_ref().is_some_and(granular::is_outcomes)))
         && imports_existing {

@@ -7,7 +7,7 @@ use super::*;
 mod live_messages;
 mod retained;
 #[cfg(mdk_selected_queries)]
-pub(in crate::durable) use retained::{ingest_sync, recover, retained_sync_metadata};
+pub(in crate::durable) use retained::{ingest_direct, ingest_sync, recover, retained_sync_metadata};
 pub(in crate::durable) use retained::retained_rehearsal;
 use marmot_worker_runtime::{
     apply_message_receipt, apply_network_attempt, apply_trigger_receipt, set_push_outcome,

@@ -196,6 +196,14 @@ impl MessageRoot {
         Ok(known)
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn processed_transport_owner(&self, store: &mut super::super::Store<'_>, revision: u64, id: &MessageId) -> Result<Option<GroupId>> {
+        let mut adapter = Store {inner:store.scoped_records(), revision, remaining:None, cache:None, selected_group:None};
+        let owner = self.processed.find(&mut adapter, id)?;
+        store.trace.merge_records(adapter.inner.trace);
+        Ok(owner)
+    }
+
     pub(super) fn has_buffered_replay(&self, group: &GroupId) -> bool {
         self.groups.get(&hex::encode(group.as_slice())).is_some_and(Ledger::has_buffered_replay)
     }
