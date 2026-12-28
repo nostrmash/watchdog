@@ -451,25 +451,7 @@ impl MessageRoot {
                 self.verify(db, &rows)?;
                 Ok(MessageReadResult::Records(rows))
             }
-            MessageRead::Point(id) => {
-                let Some(at) = self.identities.find(db, &id)? else {
-                    return Ok(MessageReadResult::Records(Vec::new()));
-                };
-                if self.is_detached(&at.group) {
-                    return Ok(MessageReadResult::Records(Vec::new()));
-                }
-                let ledger = self
-                    .groups
-                    .get(&hex::encode(at.group.as_slice()))
-                    .ok_or_else(corrupt)?;
-                let row = ledger
-                    .point(db, &at.group, at.ordinal)?
-                    .ok_or_else(corrupt)?;
-                if row.id != id {
-                    return Err(corrupt());
-                }
-                Ok(MessageReadResult::Records(vec![(at.ordinal, row)]))
-            }
+            MessageRead::Point(id) => Ok(MessageReadResult::Records(self.point(db, &id)?.into_iter().collect())),
             MessageRead::Select(query) => {
                 let Some(ledger) = self.groups.get(&hex::encode(query.group.as_slice())) else {
                     return Ok(MessageReadResult::Records(Vec::new()));
@@ -487,6 +469,34 @@ impl MessageRoot {
                 Ok(MessageReadResult::Records(records))
             }
         }
+    }
+
+    fn point(&self, db: &mut Store<'_>, id: &MessageId) -> Result<Option<marmot_worker_runtime::OrderedMessage>> {
+        let Some(at) = self.identities.find(db, id)? else { return Ok(None) };
+        if self.is_detached(&at.group) {
+            return Ok(None);
+        }
+        let ledger = self.groups.get(&hex::encode(at.group.as_slice())).ok_or_else(corrupt)?;
+        let row = ledger.point(db, &at.group, at.ordinal)?.ok_or_else(corrupt)?;
+        if &row.id != id {
+            return Err(corrupt());
+        }
+        Ok(Some((at.ordinal, row)))
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn raw_transport_owner(&self, store: &mut super::super::Store<'_>, revision: u64,
+        message: &cgka_traits::TransportMessage,
+    ) -> Result<Option<GroupId>> {
+        use cgka_traits::message::StoredMessagePayload;
+        let mut adapter = Store {inner:store.scoped_records(), revision, remaining:Some(READ_BYTES), cache:None, selected_group:None};
+        let owned = self.point(&mut adapter, &message.id)?.and_then(|(_, row)| {
+            StoredMessagePayload::decode(&row.payload).ok()
+                .is_some_and(|payload| payload.as_raw_transport() == Some(message))
+                .then_some(row.group_id)
+        });
+        store.trace.merge_records(adapter.inner.trace);
+        Ok(owned)
     }
 
     fn verify(

@@ -652,6 +652,8 @@ new_sqlite_classes = ["MarmotSender"]
                         "message":{"action":"fixture_message_arrival","id":old_route_id,"transport":old_route_input}}));
                     assert_eq!(retained["exactTransport"], true, "{retained}");
                 }
+                assert_eq!(post(json!({"op":"ingest","message":old_route_input}))["custody"], "canonical");
+                assert_eq!(inspect()["revision"], recovered["revision"]);
                 let follow_up = second.send_chat("serialized-welcome-follow-up", &second_group_id,
                     "new route after serialized installation").await.unwrap();
                 publish(&follow_up);

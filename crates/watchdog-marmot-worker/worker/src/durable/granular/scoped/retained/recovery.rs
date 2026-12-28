@@ -635,11 +635,23 @@ pub(in crate::durable) fn ingest_direct(
                 return None;
             }
             Some(group)
-        }).ok_or("transport is outside the configured conversation")?;
+        });
         if let Some(owner) = live.messages.processed_transport_owner(&mut scope.store, revision, &message.id)? {
-            if hex::encode(owner.as_slice()) != group { return Err(corrupt()); }
+            if !state.groups.contains(&owner) || group.as_ref().is_some_and(|group| hex::encode(owner.as_slice()) != *group) {
+                return Err(corrupt());
+            }
             return Ok(json!({"chats":[],"custody":"canonical"}));
         }
+        let Some(group) = group else {
+            // A relocated route no longer admits fresh work. The exact
+            // signed envelope may already have a durable native raw owner.
+            if live.messages.raw_transport_owner(&mut scope.store, revision, &message)?
+                .is_some_and(|owner| state.groups.contains(&owner))
+            {
+                return Ok(json!({"chats":[],"custody":"canonical"}));
+            }
+            return Err("transport is outside the configured conversation".into());
+        };
         group
     };
     let mut queue = live.custody.open(&mut scope.store, &owner)?;
