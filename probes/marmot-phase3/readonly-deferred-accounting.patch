@@ -1,0 +1,40 @@
+--- a/crates/traits/src/storage.rs
++++ b/crates/traits/src/storage.rs
+@@ -527,6 +527,13 @@
+             }
+         }
+         Ok(())
++    }
++
++    /// Exact deferred quota for a group the current engine can only read.
++    /// A provider may omit the per-message accounting map only where this
++    /// engine cannot persist or retire that group's deferred records.
++    fn readonly_deferred_message_usage(&self, _group_id: &GroupId) -> StorageResult<Option<(usize, usize)>> {
++        Ok(None)
+     }
+ 
+     /// Deferred rows in the same stable order as `list_messages_in_states`,
+--- a/crates/cgka-engine/src/message_processor/mod.rs
++++ b/crates/cgka-engine/src/message_processor/mod.rs
+@@ -3821,11 +3821,16 @@
+         let mut peak_group_rows = 0_usize;
+         let mut peak_group_bytes = 0_usize;
+         for group_id in self.storage.list_groups()? {
+-            let records = self.storage.list_deferred_message_metadata(&group_id)?;
+-            let rows = records.len();
+-            let bytes = records.iter().fold(0_usize, |sum, record| {
+-                sum.saturating_add(record.payload_len)
+-            });
++            let (rows, bytes, records) =
++                if let Some((rows, bytes)) = self.storage.readonly_deferred_message_usage(&group_id)? {
++                    (rows, bytes, Vec::new())
++                } else {
++                    let records = self.storage.list_deferred_message_metadata(&group_id)?;
++                    let bytes = records.iter().fold(0_usize, |sum, record| {
++                        sum.saturating_add(record.payload_len)
++                    });
++                    (records.len(), bytes, records)
++                };
+             // Per-group state is reconstructed for every group; only the
+             // account total is scoped to sweepable ones.
+             let sweep_is_blocked = self.deferred_peel_sweep_is_blocked(&group_id);

@@ -104,6 +104,8 @@ struct Shared {
 pub struct MemoryMdkStorage {
     shared: Arc<Shared>,
     startup_outputs: Option<StartupOutputs>,
+    #[cfg(mdk_selected_queries)]
+    startup_group: Option<GroupId>,
 }
 
 /// The canonical engine is opened either without prior output, or with
@@ -225,6 +227,8 @@ impl MemoryMdkStorage {
                 message_read_failed: Default::default(),
             }),
             startup_outputs: None,
+            #[cfg(mdk_selected_queries)]
+            startup_group: None,
         }
     }
 
@@ -233,6 +237,13 @@ impl MemoryMdkStorage {
         storage.startup_outputs = Some(output_group.map_or(StartupOutputs::Skip, |(group, count)| {
             StartupOutputs::Group(group.clone(), count.min(STARTUP_OUTPUT_PAGE))
         }));
+        storage
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub fn scoped_group_startup(&self, group: &GroupId) -> Self {
+        let mut storage = self.scoped_startup(None);
+        storage.startup_group = Some(group.clone());
         storage
     }
 
@@ -1481,6 +1492,16 @@ impl MessageStorage for MemoryMdkStorage {
             .filter(|row| query.matches(row))
             .cloned()
             .collect())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn readonly_deferred_message_usage(&self, group: &GroupId) -> StorageResult<Option<(usize, usize)>> {
+        if self.startup_group.as_ref().is_some_and(|selected| selected != group)
+            && self.message_ledger_bound()?
+        {
+            return self.scoped_deferred_usage(group).map(Some);
+        }
+        Ok(None)
     }
 
     fn list_deferred_message_metadata(

@@ -295,7 +295,7 @@ new_sqlite_classes = ["MarmotSender"]
         let rebound = post(json!({"op":"establish","operationId":"reuse-installed-conversation"}));
         assert_eq!(rebound["groupIdHex"], group, "{rebound}");
         assert_eq!(rebound["messagePhase"], "relay_accepted", "{rebound}");
-        assert_eq!(rebound["welcomes"], json!([]), "{rebound}");
+        assert!(rebound["welcomes"].is_null(), "{rebound}");
         assert_eq!(query_relay(&worker_dir, &relay.url, &json!({"kinds":[1059],"#p":[orders.public_key_hex()]})).len(), 1);
         println!("phase3_mwil_new_outbound {}", json!({"restartedBeforePublish":true,
             "exactWelcome":true,"nativeJoin":true,"reusedInstalledConversation":true}));

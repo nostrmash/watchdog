@@ -19,6 +19,8 @@ pub enum MessageRead {
     Select(MessageQuery),
     Deferred(GroupId),
     #[cfg(mdk_selected_queries)]
+    DeferredUsage(GroupId),
+    #[cfg(mdk_selected_queries)]
     Replay(GroupId, cgka_traits::storage::BufferedReplayWindow),
     #[cfg(mdk_selected_queries)]
     RefusedRepair(GroupId, cgka_traits::storage::RefusedRepairWindow),
@@ -37,6 +39,8 @@ pub enum MessageReadResult {
     #[cfg(mdk_selected_queries)]
     RefusedRepair(cgka_traits::storage::RefusedRepairPage),
     Deferred(Vec<(u64, DeferredMessageMetadata)>),
+    #[cfg(mdk_selected_queries)]
+    DeferredUsage(usize, usize),
     ProcessedTransport(Option<GroupId>),
     Ingress { last: u64, ordinal: Option<u64> },
 }
@@ -532,6 +536,33 @@ impl MemoryMdkStorage {
         Ok(owner.filter(|group| !overlay.processed_wipes.contains(group)))
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn scoped_deferred_usage(&self, group: &GroupId) -> StorageResult<(usize, usize)> {
+        if self.scoped_group_detached(group)? {
+            return Ok((0, 0));
+        }
+        let MessageReadResult::DeferredUsage(mut rows, mut bytes) =
+            self.read_message_scope(MessageRead::DeferredUsage(group.clone()))?
+        else {
+            return self.refuse_message_operation("unexpected authenticated deferred usage");
+        };
+        let bag = self.lock()?;
+        let view = bag.state.message_overlay.as_ref().ok_or(StorageError::NotFound)?;
+        let deferred = |row: &MessageRecord| &row.group_id == group && row.state == MessageState::PeelDeferred;
+        let invalid = || StorageError::Backend("deferred accounting conflicts with its authenticated source".into());
+        for change in view.changes.values() {
+            if let Some((_, row)) = change.previous.as_ref().filter(|(_, row)| deferred(row)) {
+                rows = rows.checked_sub(1).ok_or_else(invalid)?;
+                bytes = bytes.checked_sub(row.payload.len()).ok_or_else(invalid)?;
+            }
+            if let Some((_, row)) = change.current.as_ref().filter(|(_, row)| deferred(row)) {
+                rows = rows.checked_add(1).ok_or_else(invalid)?;
+                bytes = bytes.checked_add(row.payload.len()).ok_or_else(invalid)?;
+            }
+        }
+        Ok((rows, bytes))
+    }
+
     pub(super) fn scoped_deferred_metadata(
         &self,
         group: &GroupId,
@@ -645,6 +676,14 @@ impl MemoryMdkStorage {
             }
         }
         let current = self.scoped_message_point(id)?;
+        #[cfg(mdk_selected_queries)]
+        if let Some(selected) = &self.startup_group {
+            if current.as_ref().map(|(_, row)| row).into_iter().chain(replacement)
+                .any(|row| row.state == MessageState::PeelDeferred && &row.group_id != selected)
+            {
+                return self.refuse_message_operation("deferred mutation outside the active group");
+            }
+        }
         let mut bag = self.lock()?;
         let overlay = bag
             .state

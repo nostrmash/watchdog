@@ -2143,7 +2143,11 @@ impl Session {
             return self.engine();
         }
         self.storage.require_live_group(group).map_err(map_storage)?;
-        let mut engine = self.build_engine(self.storage.scoped_startup(None))?;
+        #[cfg(mdk_selected_queries)]
+        let storage = self.storage.scoped_group_startup(group);
+        #[cfg(not(mdk_selected_queries))]
+        let storage = self.storage.scoped_startup(None);
+        let mut engine = self.build_engine(storage)?;
         engine.hydrate_stable_groups_from_storage()
             .map_err(|error| SessionError::protocol("seed_groups", error))?;
         // Forget can address a stored group whose native state was already

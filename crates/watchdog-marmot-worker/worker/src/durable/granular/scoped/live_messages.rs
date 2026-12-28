@@ -176,6 +176,34 @@ impl From<&MessageRecord> for DeferredRow {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum DeferredPointer {
+    Counted { body: super::super::Pointer, rows: usize, payload_bytes: usize },
+    Previous(super::super::Pointer),
+}
+
+impl DeferredPointer {
+    fn body(&self) -> &super::super::Pointer {
+        match self {
+            Self::Counted {body, ..} | Self::Previous(body) => body,
+        }
+    }
+
+    fn verify(&self, rows: &BTreeMap<u64, DeferredRow>) -> Result<()> {
+        if let Self::Counted {rows: count, payload_bytes, ..} = self {
+            if rows.len() != *count || deferred_payload_bytes(rows)? != *payload_bytes {
+                return Err(corrupt());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn deferred_payload_bytes(rows: &BTreeMap<u64, DeferredRow>) -> Result<usize> {
+    rows.values().try_fold(0usize, |total, row| total.checked_add(row.payload_len).ok_or_else(corrupt))
+}
+
 #[cfg(mdk_selected_queries)]
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -194,7 +222,7 @@ pub(super) struct MessageRoot {
     #[cfg(mdk_selected_queries)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     detached: BTreeMap<String, DetachedGroup>,
-    deferred: BTreeMap<String, super::super::Pointer>,
+    deferred: BTreeMap<String, DeferredPointer>,
     processed: ProcessedTransport,
     ingress: IngressMarkers,
 }
@@ -382,25 +410,21 @@ impl MessageRoot {
             MessageRead::Ingress(id) => self.ingress.find(db, &id).map(|ordinal| {
                 MessageReadResult::Ingress { last: self.ingress.last, ordinal }
             }),
-            MessageRead::Deferred(group) => {
+            #[cfg(mdk_selected_queries)]
+            MessageRead::DeferredUsage(group) => {
                 let tag = hex::encode(group.as_slice());
-                let rows: BTreeMap<u64, DeferredRow> = if let Some(pointer) =
-                    self.deferred.get(&tag)
-                {
-                    let key = db
-                        .inner
-                        .cipher
-                        .operation_key(&format!("live-deferred/{tag}"))
-                        .map_err(|_| corrupt())?;
-                    let name = format!("{DEFERRED}/{key}");
-                    let (revision, bytes) = db.raw(&name)?.ok_or_else(corrupt)?;
-                    if !pointer.matches(u64::try_from(revision).map_err(|_| corrupt())?, &bytes) {
-                        return Err(corrupt());
+                match self.deferred.get(&tag) {
+                    None => Ok(MessageReadResult::DeferredUsage(0, 0)),
+                    Some(DeferredPointer::Counted {rows, payload_bytes, ..}) =>
+                        Ok(MessageReadResult::DeferredUsage(*rows, *payload_bytes)),
+                    Some(DeferredPointer::Previous(_)) => {
+                        let rows = self.read_deferred(db, &tag)?;
+                        Ok(MessageReadResult::DeferredUsage(rows.len(), deferred_payload_bytes(&rows)?))
                     }
-                    db.decode_bounded(&name, revision, &bytes, LIMIT, None)?
-                } else {
-                    BTreeMap::new()
-                };
+                }
+            }
+            MessageRead::Deferred(group) => {
+                let rows = self.read_deferred(db, &hex::encode(group.as_slice()))?;
                 Ok(MessageReadResult::Deferred(
                     rows.into_iter()
                         .map(|(ordinal, row)| {
@@ -469,23 +493,17 @@ impl MessageRoot {
         Ok(())
     }
 
-    fn deferred_rows(
-        &self,
-        store: &mut super::super::Store<'_>,
-        revision: u64,
-        tag: &str,
-    ) -> Result<BTreeMap<u64, DeferredRow>> {
-        let Some(pointer) = self.deferred.get(tag) else {
-            return Ok(BTreeMap::new());
-        };
-        if pointer.revision > revision {
+    fn read_deferred(&self, db: &mut Store<'_>, tag: &str) -> Result<BTreeMap<u64, DeferredRow>> {
+        let Some(pointer) = self.deferred.get(tag) else { return Ok(BTreeMap::new()) };
+        let key = db.inner.cipher.operation_key(&format!("live-deferred/{tag}")).map_err(|_| corrupt())?;
+        let name = format!("{DEFERRED}/{key}");
+        let (revision, bytes) = db.raw(&name)?.ok_or_else(corrupt)?;
+        if !pointer.body().matches(u64::try_from(revision).map_err(|_| corrupt())?, &bytes) {
             return Err(corrupt());
         }
-        let key = store
-            .cipher
-            .operation_key(&format!("live-deferred/{tag}"))
-            .map_err(|_| corrupt())?;
-        store.read(DEFERRED, &key, pointer, LIMIT)
+        let rows = db.decode_bounded(&name, revision, &bytes, LIMIT, None)?;
+        pointer.verify(&rows)?;
+        Ok(rows)
     }
 
     pub(super) fn commit(
@@ -526,7 +544,7 @@ impl MessageRoot {
                 let rows = match deferred.entry(tag.clone()) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(self.deferred_rows(&mut adapter.inner, revision, &tag)?)
+                        entry.insert(self.read_deferred(&mut adapter, &tag)?)
                     }
                 };
                 if let Some((ordinal, old)) = old_deferred {
@@ -595,7 +613,12 @@ impl MessageRoot {
                 let pointer = adapter
                     .inner
                     .write(DEFERRED, &key, revision, &rows, LIMIT)?;
-                self.deferred.insert(tag, pointer);
+                let projection = if cfg!(mdk_selected_queries) {
+                    DeferredPointer::Counted {body: pointer, rows: rows.len(), payload_bytes: deferred_payload_bytes(&rows)?}
+                } else {
+                    DeferredPointer::Previous(pointer)
+                };
+                self.deferred.insert(tag, projection);
             }
         }
         self.groups.retain(|_, ledger| ledger.len() != 0);
