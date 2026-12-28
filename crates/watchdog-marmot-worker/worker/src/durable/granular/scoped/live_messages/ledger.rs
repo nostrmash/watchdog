@@ -780,22 +780,39 @@ impl Ledger {
     }
 
     #[cfg(mdk_selected_queries)]
-    pub(super) fn terminal_page(&self, db: &mut Store<'_>, group: &GroupId) -> Fallible<Vec<(u64, MessageRecord)>> {
+    fn all_messages(&self, db: &mut Store<'_>, group: &GroupId, rows: usize, nodes: usize) -> Fallible<Selection> {
         let owner = scope(db, group)?;
         let query = MessageQuery {group: group.clone(), states: Vec::new(), after_epoch: cgka_traits::EpochId(0),
             through_epoch: None, content: None};
         let mut walk = Query::new(&owner, group, QueryBounds {
-            first: 1, last: self.last, rows: 8, bytes: LIMIT + SEAL_OVERHEAD, refused_floor: None,
+            first: 1, last: self.last, rows, bytes: LIMIT + SEAL_OVERHEAD, refused_floor: None,
             refused_source_revision: None, message_query: Some(&query), excluded: None,
-        }, None, false);
-        walk.page_proof_nodes = Some(64);
+        }, self.cutover.as_ref(), false);
+        walk.page_proof_nodes = Some(nodes);
         if let Some(head) = &self.head {
             walk.visit(db, head, 0, self.root_depth)?;
-            if walk.result.records.is_empty() {
-                return Err("terminal message page did not advance".into());
-            }
         }
-        Ok(walk.result.records)
+        Ok(walk.result)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn terminal_page(&self, db: &mut Store<'_>, group: &GroupId) -> Fallible<Vec<(u64, MessageRecord)>> {
+        let page = self.all_messages(db, group, 8, 64)?;
+        if self.head.is_some() && page.records.is_empty() {
+            return Err("terminal message page did not advance".into());
+        }
+        Ok(page.records)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn image_messages(&self, db: &mut Store<'_>, group: &GroupId) -> Fallible<Vec<(u64, MessageRecord)>> {
+        // A complete single-record image is limited by its existing byte
+        // envelope. Ordinary selector result limits do not describe an image.
+        let result = self.all_messages(db, group, usize::MAX, 256)?;
+        if result.more || result.records.len() != self.len() {
+            return Err("full image requires bounded staging".into());
+        }
+        Ok(result.records)
     }
 
     #[cfg(mdk_selected_queries)]

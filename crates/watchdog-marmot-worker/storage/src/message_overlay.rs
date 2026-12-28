@@ -21,6 +21,8 @@ pub enum MessageRead {
     #[cfg(mdk_selected_queries)]
     DeferredUsage(GroupId),
     #[cfg(mdk_selected_queries)]
+    FullImage(GroupId),
+    #[cfg(mdk_selected_queries)]
     Replay(GroupId, cgka_traits::storage::BufferedReplayWindow),
     #[cfg(mdk_selected_queries)]
     RefusedRepair(GroupId, cgka_traits::storage::RefusedRepairWindow),
@@ -786,10 +788,18 @@ impl MemoryMdkStorage {
         &self,
         query: MessageQuery,
     ) -> StorageResult<Vec<MessageRecord>> {
-        Ok(self.scoped_ordered_messages(query)?.into_iter().map(|(_, row)| row).collect())
+        let read = MessageRead::Select(query.clone());
+        Ok(self.scoped_ordered_messages(query, read)?.into_iter().map(|(_, row)| row).collect())
     }
 
-    pub(super) fn scoped_ordered_messages(&self, query: MessageQuery) -> StorageResult<Vec<OrderedMessage>> {
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn scoped_image_messages(&self, group: &GroupId) -> StorageResult<Vec<OrderedMessage>> {
+        self.scoped_ordered_messages(MessageQuery {
+            group: group.clone(), states: Vec::new(), after_epoch: cgka_traits::EpochId(0), through_epoch: None, content: None,
+        }, MessageRead::FullImage(group.clone()))
+    }
+
+    fn scoped_ordered_messages(&self, query: MessageQuery, read: MessageRead) -> StorageResult<Vec<OrderedMessage>> {
         if self.scoped_group_detached(&query.group)? {
             return Ok(Vec::new());
         }
@@ -804,7 +814,7 @@ impl MemoryMdkStorage {
         {
             return self.refuse_message_operation("message selector outside the bound group");
         }
-        let selected = self.read_message_records(MessageRead::Select(query.clone()))?;
+        let selected = self.read_message_records(read)?;
         let mut rows = BTreeMap::new();
         let mut bag = self.lock()?;
         let overlay = bag
@@ -845,9 +855,7 @@ impl MemoryMdkStorage {
         if rows.len() != positions.len() || rows.iter().any(|row| &row.group_id != group) {
             return self.refuse_message_operation("retained image has invalid message ownership");
         }
-        let current = self.scoped_ordered_messages(MessageQuery {
-            group:group.clone(), states: Vec::new(), after_epoch:cgka_traits::EpochId(0), through_epoch:None, content:None,
-        })?;
+        let current = self.scoped_image_messages(group)?;
         let restored = rows.iter().map(|row| &row.id).collect::<std::collections::HashSet<_>>();
         let current_positions = current.iter().map(|(position, row)| (*position, &row.id)).collect::<BTreeMap<_, _>>();
         for (&position, row) in positions.iter().zip(rows) {

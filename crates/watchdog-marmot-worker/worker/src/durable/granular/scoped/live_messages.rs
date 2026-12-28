@@ -442,6 +442,15 @@ impl MessageRoot {
                         .collect(),
                 ))
             }
+            #[cfg(mdk_selected_queries)]
+            MessageRead::FullImage(group) => {
+                let Some(ledger) = self.groups.get(&hex::encode(group.as_slice())) else {
+                    return Ok(MessageReadResult::Records(Vec::new()));
+                };
+                let rows = ledger.image_messages(db, &group)?;
+                self.verify(db, &rows)?;
+                Ok(MessageReadResult::Records(rows))
+            }
             MessageRead::Point(id) => {
                 let Some(at) = self.identities.find(db, &id)? else {
                     return Ok(MessageReadResult::Records(Vec::new()));

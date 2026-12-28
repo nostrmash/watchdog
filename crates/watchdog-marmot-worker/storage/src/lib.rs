@@ -1722,9 +1722,7 @@ impl MemoryMdkStorage {
     ) -> StorageResult<()> {
         #[cfg(mdk_selected_queries)]
         let selected = if full_messages && self.message_ledger_bound()? {
-            Some(self.scoped_ordered_messages(MessageQuery {
-                group: group_id.clone(), states: Vec::new(), after_epoch: EpochId(0), through_epoch: None, content: None,
-            })?)
+            Some(self.scoped_image_messages(group_id)?)
         } else {
             None
         };
