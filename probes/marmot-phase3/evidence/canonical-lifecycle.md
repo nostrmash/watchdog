@@ -68,3 +68,15 @@ all 66 verified signed envelopes without relay availability. Only the legacy
 membership transitions were genuine. The test measured 749,568 bytes of local
 SQLite allocation, including the archived source. The run did not exercise an
 interruption while the repair cursor was still open.
+
+At `3f58b2f23da4474c44315cc772b9b16c8c1c1af1`, the independently reproduced
+repair case lost the first committed repair reply. The authenticated progress
+showed 60 reopens remaining after four. Workerd then restarted without relay
+copies and processed all 66 signed inputs. SQLite allocation was 745,472 B in
+the local run and 749,568 B in the reproduction. The reviewer also reproduced
+the ordinary first outbound Welcome retry, native peer join and all three
+scheduled chat and push settlement cases. Both focused scopes were approved.
+Overall Phase 3A remained **NOT APPROVED**. The build hashes and exact local
+observations are in the JSONL evidence. The test did not establish old-route
+custody after rotation, preserve original ordinals through canonical
+redelivery, or show overlapping successful replacements.
