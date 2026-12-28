@@ -1,7 +1,7 @@
 //! Typed OpenMLS directories under the retained authority's account root.
 use super::{super::live_messages, *};
 use cgka_traits::{GroupEvent, GroupId, MessageId};
-use marmot_worker_runtime::{LiveOpenMlsRecord, LiveProtocolRecords, MessageMutation};
+use marmot_worker_runtime::{MAX_INGRESS_MARKERS, LiveOpenMlsRecord, LiveProtocolRecords, MessageMutation};
 use std::collections::{BTreeSet, HashSet};
 
 pub(super) const LIVE: &str = "retained_live";
@@ -36,6 +36,7 @@ pub(super) enum Edit {
         openmls: Vec<LiveOpenMlsRecord>,
         outputs: Vec<GroupEvent>,
         processed: Vec<(MessageId, GroupId)>,
+        ingress: Vec<MessageId>,
         processed_wipes: HashSet<GroupId>,
     },
 }
@@ -73,8 +74,18 @@ pub(super) fn check_import(
             return Err(corrupt());
         }
     }
+    if records.processed.len() > MAX_IMPORT_MESSAGES
+        || serde_json::to_vec(&records.processed).map_err(|_| corrupt())?.len() > 512 * 1024
+    {
+        return Err("processed transport import requires bounded staging".into());
+    }
     let mut transport_ids = HashSet::new();
     if records.processed.iter().any(|(id, group)| !groups.contains(group) || !transport_ids.insert(id)) {
+        return Err(corrupt());
+    }
+    if records.ingress.len() > MAX_INGRESS_MARKERS
+        || records.ingress.iter().collect::<HashSet<_>>().len() != records.ingress.len()
+    {
         return Err(corrupt());
     }
     let mut keys = HashSet::new();
@@ -184,6 +195,7 @@ impl Edit {
                 let mut root = Root::default();
                 root.messages.import(store, revision, records.messages)?;
                 root.messages.commit_processed(store, revision, &records.processed, &HashSet::new())?;
+                root.messages.commit_ingress(store, revision, &records.ingress)?;
                 root.outputs.import(store, revision, records.outputs)?;
                 (root, BTreeMap::new(), records.openmls, true, true)
             }
@@ -194,6 +206,7 @@ impl Edit {
                 openmls,
                 outputs,
                 processed,
+                ingress,
                 processed_wipes,
             } => {
                 view.reader.collect(&mut store.trace);
@@ -210,9 +223,13 @@ impl Edit {
                         Some(&view.reader.selected_group()),
                     )?;
                 }
+                if processed.len() > 128 || ingress.len() > 128 {
+                    return Err("transport evidence delta exceeds its transaction envelope".into());
+                }
                 let processed_changed = view.root.messages.commit_processed(
                     store, revision, &processed, &processed_wipes,
                 )?;
+                let ingress_changed = view.root.messages.commit_ingress(store, revision, &ingress)?;
                 let output_changed =
                     view.root
                         .outputs
@@ -222,7 +239,7 @@ impl Edit {
                     view.before,
                     openmls,
                     false,
-                    changed || output_changed || processed_changed,
+                    changed || output_changed || processed_changed || ingress_changed,
                 )
             }
         };

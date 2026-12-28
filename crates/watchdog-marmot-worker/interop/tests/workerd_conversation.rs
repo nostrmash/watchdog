@@ -6350,7 +6350,7 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     let welcome: TransportMessage = serde_json::from_value(created["welcomes"][0].clone()).unwrap();
     let welcome_event_id = marmot_worker_runtime::Session::message_id_hex(&welcome);
     assert_eq!(peer.join_welcome(welcome).await.unwrap(), group_from_hex(group));
-    let history_rows = std::env::var("MARMOT_INTEROP_LIVE_HISTORY").ok().map(|value| {
+    let history_rows = std::env::var("MARMOT_INTEROP_LIVE_HISTORY").ok().filter(|value| !value.is_empty()).map(|value| {
         if value == "1" { 65 } else { value.parse::<usize>().unwrap() }
     });
     let selected_history_rows = std::env::var("MARMOT_INTEROP_SELECTED_HISTORY")
@@ -6735,7 +6735,7 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
         ["peer exchange after checkpoint restore"]);
     assert!(!post(inspect())["snapshots"].as_array().unwrap().iter().any(|name| name == guard_name));
 
-    for reader_env in ["MARMOT_HISTORY_READER_WORKER", "MARMOT_MWIR_READER_WORKER", "MARMOT_MWIL_V1_READER_WORKER"] {
+    for reader_env in ["MARMOT_HISTORY_READER_WORKER", "MARMOT_MWIR_READER_WORKER", "MARMOT_MWIL_V1_READER_WORKER", "MARMOT_MWIL_V2_READER_WORKER"] {
         let Some(reader) = std::env::var_os(reader_env).map(PathBuf::from) else { continue };
         assert_ne!(reader.canonicalize().unwrap(), worker_dir.canonicalize().unwrap());
         let before_rollback = post(inspect());

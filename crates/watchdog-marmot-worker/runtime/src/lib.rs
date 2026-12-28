@@ -22,7 +22,7 @@ pub mod publication;
 pub mod push;
 
 pub use mdk_do_storage::{
-    CapacityReading, HistoryManifest, MAX_DOCUMENT_BYTES, PreparedPublication, RecordCipher, RecordCommitment, RecordScope, SealBinding, split_sealed, verify_split_protocol,
+    CapacityReading, HistoryManifest, MAX_DOCUMENT_BYTES, MAX_INGRESS_MARKERS, PreparedPublication, RecordCipher, RecordCommitment, RecordScope, SealBinding, split_sealed, verify_split_protocol,
     verify_tombstone, stamp_tombstone, publication_tombstone, is_terminal_push_target, ConversationMigration, OperationTombstone, PublicationChanges, PublicationRecord, ServerRelays, StoredWake,
     KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY,
 };

@@ -2,6 +2,7 @@
 
 mod identities;
 mod ledger;
+mod selector_progress;
 
 use super::*;
 use cgka_traits::message::{
@@ -10,9 +11,10 @@ use cgka_traits::message::{
 use cgka_traits::{EpochId, GroupId, MessageId, storage::StorageError};
 use identities::{IdIndex, IndexKind, Location};
 use ledger::Ledger;
-use marmot_worker_runtime::{MessageMutation, MessageRead, MessageReadResult};
+use selector_progress::SelectorProgress;
+use marmot_worker_runtime::{MAX_INGRESS_MARKERS, MessageMutation, MessageRead, MessageReadResult};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::rc::Rc;
 
@@ -167,6 +169,7 @@ pub(super) struct MessageRoot {
     groups: BTreeMap<String, Ledger>,
     deferred: BTreeMap<String, super::super::Pointer>,
     processed: ProcessedTransport,
+    ingress: IngressMarkers,
 }
 
 impl MessageRoot {
@@ -200,10 +203,13 @@ impl MessageRoot {
             .collect()
     }
 
-    fn read(&self, db: &mut Store<'_>, query: MessageRead) -> Result<MessageReadResult> {
+    fn read(&self, db: &mut Store<'_>, progress: &mut SelectorProgress, query: MessageRead) -> Result<MessageReadResult> {
         match query {
             MessageRead::ProcessedTransport(id) => self.processed.find(db, &id)
                 .map(MessageReadResult::ProcessedTransport),
+            MessageRead::Ingress(id) => self.ingress.find(db, &id).map(|ordinal| {
+                MessageReadResult::Ingress { last: self.ingress.last, ordinal }
+            }),
             MessageRead::Deferred(group) => {
                 let tag = hex::encode(group.as_slice());
                 let rows: BTreeMap<u64, DeferredRow> = if let Some(pointer) =
@@ -260,7 +266,7 @@ impl MessageRoot {
                 let Some(ledger) = self.groups.get(&hex::encode(query.group.as_slice())) else {
                     return Ok(MessageReadResult::Records(Vec::new()));
                 };
-                let records = ledger.complete_selection(db, &query)?;
+                let records = progress.select(db, ledger, &query, None)?;
                 self.verify(db, &records)?;
                 Ok(MessageReadResult::Records(records))
             }
@@ -268,7 +274,7 @@ impl MessageRoot {
                 let Some(ledger) = self.groups.get(&hex::encode(query.group.as_slice())) else {
                     return Ok(MessageReadResult::Records(Vec::new()));
                 };
-                let records = ledger.witness(db, &query, &excluded)?;
+                let records = progress.select(db, ledger, &query, Some(&excluded))?;
                 self.verify(db, &records)?;
                 Ok(MessageReadResult::Records(records))
             }
@@ -417,6 +423,24 @@ impl MessageRoot {
         Ok(())
     }
 
+    pub(super) fn commit_ingress(
+        &mut self,
+        store: &mut super::super::Store<'_>,
+        revision: u64,
+        ids: &[MessageId],
+    ) -> Result<bool> {
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        let mut adapter = Store {
+            inner: store.scoped_records(), revision, remaining: None,
+            cache: None, selected_group: None,
+        };
+        let changed = self.ingress.append(&mut adapter, revision, ids)?;
+        store.trace.merge_records(adapter.inner.trace);
+        Ok(changed)
+    }
+
     pub(super) fn commit_processed(
         &mut self,
         store: &mut super::super::Store<'_>,
@@ -496,6 +520,62 @@ impl ProcessedTransport {
     }
 }
 
+const INGRESS_QUEUE: &str = "retained_live_ingress_queue";
+
+/// The exact lookup does not open the legacy bounded FIFO. The queue is
+/// needed only when recording a new marker and retains the pinned eviction
+/// order. The empty group identifies an account-level marker.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IngressMarkers {
+    index: IdIndex,
+    last: u64,
+    queue: Option<super::super::Pointer>,
+}
+
+impl IngressMarkers {
+    fn find(&self, db: &mut Store<'_>, id: &MessageId) -> Result<Option<u64>> {
+        let Some(at) = self.index.find_in(db, IndexKind::Ingress, id)? else { return Ok(None) };
+        let floor = self.last.saturating_sub(MAX_INGRESS_MARKERS as u64);
+        if at.ordinal <= floor || at.ordinal > self.last || !at.group.as_slice().is_empty() {
+            return Err(corrupt());
+        }
+        Ok(Some(at.ordinal))
+    }
+
+    fn append(&mut self, db: &mut Store<'_>, revision: u64, ids: &[MessageId]) -> Result<bool> {
+        let mut queue: VecDeque<String> = match &self.queue {
+            Some(pointer) if pointer.revision <= revision => db.inner.read(INGRESS_QUEUE, ACCOUNT, pointer, LIMIT)?,
+            None if self.last == 0 => VecDeque::new(),
+            _ => return Err(corrupt()),
+        };
+        if queue.len() as u64 != self.last.min(MAX_INGRESS_MARKERS as u64) {
+            return Err(corrupt());
+        }
+        let original = self.last;
+        let next = i64::try_from(revision).map_err(|_| corrupt())?;
+        let location = |ordinal| Location { group: GroupId::new(Vec::new()), ordinal };
+        for id in ids {
+            if self.find(db, id)?.is_some() {
+                continue;
+            }
+            self.last = self.last.checked_add(1).ok_or_else(corrupt)?;
+            if queue.len() == MAX_INGRESS_MARKERS {
+                let evicted = queue.pop_front().ok_or_else(corrupt)?;
+                let evicted = MessageId::new(hex::decode(evicted).map_err(|_| corrupt())?);
+                let expected = location(self.last - MAX_INGRESS_MARKERS as u64);
+                self.index.edit_in(db, IndexKind::Ingress, next, &evicted, Some(&expected), None)?;
+            }
+            self.index.edit_in(db, IndexKind::Ingress, next, id, None, Some(location(self.last)))?;
+            queue.push_back(hex::encode(id.as_slice()));
+        }
+        if self.last != original {
+            self.queue = Some(db.inner.write(INGRESS_QUEUE, ACCOUNT, revision, &queue, LIMIT)?);
+        }
+        Ok(self.last != original)
+    }
+}
+
 fn location(ordinal: u64, row: &MessageRecord) -> Location {
     Location {
         group: row.group_id.clone(),
@@ -517,6 +597,7 @@ struct ReadScope {
     remaining: usize,
     cache: ReadCache,
     selected_group: String,
+    progress: SelectorProgress,
 }
 
 impl Reader {
@@ -537,6 +618,7 @@ impl Reader {
             remaining: READ_BYTES,
             cache: ReadCache::default(),
             selected_group,
+            progress: SelectorProgress::default(),
         }))))
     }
 
@@ -564,6 +646,23 @@ impl Reader {
         )
         .await
         .map_err(display)?
+    }
+
+    pub(super) fn resume_selectors(&self, token: Option<&str>) -> Result<()> {
+        if let Some(token) = token {
+            let mut reader = self.0.borrow_mut();
+            reader.progress = SelectorProgress::open(&reader.cipher, GENERATION, token)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn pending_selectors(&self) -> Result<Option<Value>> {
+        let reader = self.0.borrow();
+        let mut pending = reader.progress.pending(&reader.cipher, GENERATION)?;
+        if let Some(progress) = &mut pending {
+            progress["trace"] = serde_json::to_value(&reader.trace).map_err(display)?;
+        }
+        Ok(pending)
     }
 
     pub(super) fn selected_group(&self) -> String {
@@ -595,7 +694,7 @@ impl ReadScope {
             cache: Some(&mut self.cache),
             selected_group: Some(&self.selected_group),
         };
-        let rows = self.root.read(&mut adapter, query);
+        let rows = self.root.read(&mut adapter, &mut self.progress, query);
         self.remaining = adapter.remaining.expect("bound message read allowance");
         self.trace.merge_records(adapter.inner.trace);
         rows

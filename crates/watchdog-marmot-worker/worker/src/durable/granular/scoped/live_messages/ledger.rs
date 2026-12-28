@@ -19,12 +19,19 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(archive_ledger)]
-type Selection = cgka_traits::storage::BufferedReplayPage;
+pub(super) type Selection = cgka_traits::storage::BufferedReplayPage;
 
 #[cfg(not(archive_ledger))]
-struct Selection {
-    records: Vec<(u64, MessageRecord)>,
-    more: bool,
+pub(super) struct Selection {
+    pub(super) records: Vec<(u64, MessageRecord)>,
+    pub(super) more: bool,
+}
+
+pub(super) struct SelectorPage {
+    pub(super) through: u64,
+    pub(super) selection: Selection,
+    pub(super) nodes: usize,
+    pub(super) matched_bytes: usize,
 }
 
 const WIDTH: u8 = 16;
@@ -834,6 +841,51 @@ impl Ledger {
         Ok(!page.records.is_empty())
     }
 
+    /// One prefix of an ascending typed query. The caller must bind `after`
+    /// to the same committed ledger and predicate before continuing.
+    pub(super) fn typed_page(
+        &self,
+        db: &mut Store<'_>,
+        query: &MessageQuery,
+        after: u64,
+        excluded: Option<&BTreeSet<u64>>,
+    ) -> Fallible<SelectorPage> {
+        if after > self.last {
+            return Err("selector checkpoint exceeds its arrival ceiling".into());
+        }
+        let owner = scope(db, &query.group)?;
+        let mut walk = Query::new(&owner, &query.group, QueryBounds {
+            first: after.saturating_add(1),
+            last: self.last,
+            rows: if excluded.is_some() { 1 } else { 64 },
+            bytes: 512 * 1024 + SEAL_OVERHEAD,
+            refused_floor: None,
+            refused_source_revision: None,
+            message_query: Some(query),
+            excluded,
+        }, self.cutover.as_ref(), false);
+        walk.pause_at_proof_limit = true;
+        if let Some(head) = &self.head {
+            if self.root_depth >= DEPTH {
+                return Err("invalid ordered selector authority depth".into());
+            }
+            if after < self.last {
+                walk.visit(db, head, 0, self.root_depth)?;
+            }
+        }
+        let through = if walk.result.more { walk.examined_through } else { self.last };
+        if walk.result.more && through <= after {
+            return Err("selector page did not advance".into());
+        }
+        Ok(SelectorPage {
+            through,
+            selection: walk.result,
+            nodes: walk.proof_nodes,
+            matched_bytes: walk.matched_bytes,
+        })
+    }
+
+    #[cfg(archive_ledger)]
     pub(super) fn complete_selection(
         &self,
         db: &mut Store<'_>,
@@ -859,6 +911,7 @@ impl Ledger {
         Ok(page.records)
     }
 
+    #[cfg(archive_ledger)]
     pub(super) fn witness(
         &self,
         db: &mut Store<'_>,
@@ -942,6 +995,7 @@ impl Ledger {
         Ok(serde_json::json!({"revision":revision,"refused":cases}))
     }
 
+    #[cfg(archive_ledger)]
     fn select(
         &self,
         db: &mut Store<'_>,
@@ -1070,9 +1124,11 @@ struct Query<'a> {
     bounds: QueryBounds<'a>,
     cutover: Option<&'a Cutover>,
     materialize: bool,
+    pause_at_proof_limit: bool,
     remaining: usize,
     proof_nodes: usize,
     payload_reads: usize,
+    matched_bytes: usize,
     examined_through: u64,
     result: Selection,
 }
@@ -1091,9 +1147,11 @@ impl<'a> Query<'a> {
             bounds,
             cutover,
             materialize,
+            pause_at_proof_limit: false,
             remaining: bounds.bytes,
             proof_nodes: 0,
             payload_reads: 0,
+            matched_bytes: 0,
             examined_through: bounds.first.saturating_sub(1),
             result: Selection {
                 records: Vec::new(),
@@ -1198,11 +1256,12 @@ impl<'a> Query<'a> {
             {
                 return Ok(());
             }
+            self.matched_bytes += link.bytes;
             self.result.records.push((base, row));
             return Ok(());
         }
         if self.proof_nodes == if self.materialize { 64 } else { 256 } {
-            if self.materialize {
+            if self.materialize || self.pause_at_proof_limit {
                 self.result.more = true;
                 return Ok(());
             }

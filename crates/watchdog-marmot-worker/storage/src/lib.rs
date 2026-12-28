@@ -17,6 +17,7 @@ pub use message_overlay::{MessageMutation, MessageRead, MessageReadResult, Order
 pub use message_query::{MessageContent, MessageQuery, message_content};
 mod retained_images;
 mod state;
+pub use state::MAX_INGRESS_MARKERS;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1430,6 +1431,9 @@ impl MessageStorage for MemoryMdkStorage {
     }
 
     fn put_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<()> {
+        if self.has_ingress_dedup_marker(id)? {
+            return Ok(());
+        }
         self.mutate(|state| {
             if state.ingress.iter().any(|existing| existing == id) {
                 return Ok(());
@@ -1443,7 +1447,7 @@ impl MessageStorage for MemoryMdkStorage {
     }
 
     fn has_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<bool> {
-        Ok(self.lock()?.state.ingress.iter().any(|existing| existing == id))
+        self.has_recorded_ingress(id)
     }
 
     fn put_processed_transport_id(

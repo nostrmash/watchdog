@@ -3,6 +3,7 @@ use super::{
     display,
     message_identities::{IdIndex, Location},
     message_ledger::Ledger,
+    selector_progress::SelectorProgress,
     AccountSql, Authority, Fallible, MlsIndex, Pointer, Session, Store,
 };
 use cgka_traits::ingest::IngestOutcome;
@@ -582,7 +583,7 @@ impl MessageReader {
             };
             match query {
                 MessageRead::Deferred(_) => unreachable!("archive metadata is projected from the qualified ledger"),
-                MessageRead::ProcessedTransport(_) => return Err("archive does not bind live transport evidence".into()),
+                MessageRead::ProcessedTransport(_) | MessageRead::Ingress(_) => return Err("archive does not bind live transport evidence".into()),
                 MessageRead::Point(id) => {
                     let Some(at) = self.identities.find(&mut db, &id)? else {
                         return Ok(Vec::new());
@@ -1039,7 +1040,44 @@ pub(super) async fn run(
             .collect::<Fallible<std::collections::BTreeMap<_, _>>>()?;
         return Ok(json!({"revision":revision,"plainBytes":plain,"byField":sizes,"trace":db.io}));
     }
-    if matches!(action, "supersession_scale_seed" | "supersession_sparse_seed" | "supersession_single_state_seed") {
+    if action == "supersession_collision_matches" {
+        let ids: [String; 2] = serde_json::from_str(input.ok_or("missing synthetic selector IDs")?)
+            .map_err(display)?;
+        db.sql.transaction(|| {
+            for id in ids {
+                let id = MessageId::new(hex::decode(id).map_err(display)?);
+                let at = control.account.identities.find(db, &id)?.ok_or("missing synthetic selector row")?;
+                let mut row = control.ledger.point(db, &group, at.ordinal)?.ok_or("missing synthetic selector row")?;
+                row.epoch = EpochId(49);
+                row.state = MessageState::EpochInvalidated;
+                control.ledger.edit(db, next, &group, at.ordinal, Some(&id), Some(&row))?;
+            }
+            write_control(db, root, next, &control)?;
+            db.activate(revision, root)
+        })?;
+        return Ok(json!({"revision":next}));
+    }
+    if action == "supersession_selector_retry" {
+        let (epoch, token): (u64, Option<String>) =
+            serde_json::from_str(input.ok_or("missing selector request")?).map_err(display)?;
+        let cipher = db.cipher()?;
+        let mut progress = token.as_deref().map(|token| SelectorProgress::open(&cipher, db.generation, token))
+            .transpose()?.unwrap_or_default();
+        let query = MessageQuery {
+            group: group.clone(), states: vec![MessageState::EpochInvalidated],
+            after_epoch: EpochId(epoch), through_epoch: Some(EpochId(epoch)), content: None,
+        };
+        let selected = progress.select(db, &control.ledger, &query, None);
+        if let Some(mut page) = progress.pending(&cipher, db.generation)? {
+            page["trace"] = serde_json::to_value(&db.io).map_err(display)?;
+            return Ok(page);
+        }
+        let selected = selected?;
+        verify_selected(&control.account.identities, db, &group, &selected)?;
+        let ids = selected.into_iter().map(|(_, row)| hex::encode(row.id.as_slice())).collect::<Vec<_>>();
+        return Ok(json!({"selectorPending":false,"range":ids,"trace":db.io}));
+    }
+    if matches!(action, "supersession_scale_seed" | "supersession_sparse_seed" | "supersession_single_state_seed" | "supersession_collision_seed") {
         let (start, count): (u32, u32) =
             serde_json::from_str(input.ok_or("missing isolated scale limits")?).map_err(display)?;
         if count == 0 || count > 64 || start.checked_add(count).map_or(true, |end| end > 3970) {
@@ -1067,12 +1105,14 @@ pub(super) async fn run(
                 let mut synthetic = [100u8; 32];
                 synthetic[..4].copy_from_slice(&number.to_be_bytes());
                 row.id = MessageId::new(synthetic);
-                row.epoch = if action != "supersession_scale_seed" {
+                row.epoch = if action == "supersession_collision_seed" {
+                    EpochId(48 + 65 * u64::from(number % 2))
+                } else if action != "supersession_scale_seed" {
                     EpochId(48 + 2 * u64::from(number % 2))
                 } else {
                     EpochId(50 + u64::from(number))
                 };
-                row.state = if number % 2 == 0 || action == "supersession_single_state_seed" {
+                row.state = if number % 2 == 0 || matches!(action, "supersession_single_state_seed" | "supersession_collision_seed") {
                     MessageState::Created
                 } else {
                     MessageState::Retryable

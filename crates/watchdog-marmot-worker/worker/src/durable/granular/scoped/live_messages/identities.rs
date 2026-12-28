@@ -38,6 +38,7 @@ enum Node {
 pub(super) enum IndexKind {
     Message,
     ProcessedTransport,
+    Ingress,
 }
 
 impl IndexKind {
@@ -45,6 +46,7 @@ impl IndexKind {
         let family = match self {
             Self::Message => "mdk-message-id",
             Self::ProcessedTransport => "retained_live_processed_transport",
+            Self::Ingress => "retained_live_ingress_ids",
         };
         format!("{family}/{prefix}")
     }
@@ -53,6 +55,7 @@ impl IndexKind {
         let domain = match self {
             Self::Message => "mdk-native-id",
             Self::ProcessedTransport => "mdk-processed-transport-id",
+            Self::Ingress => "mdk-ingress-id",
         };
         db.cipher()?
             .operation_key(&format!("{domain}\0{}", hex::encode(id.as_slice())))

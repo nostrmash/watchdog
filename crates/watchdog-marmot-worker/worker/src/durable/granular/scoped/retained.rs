@@ -123,6 +123,9 @@ pub(in crate::durable) async fn retained_rehearsal(
         .operation_id
         .as_deref()
         .or(command.operation_id_camel.as_deref());
+    let continuation = input.get("selectorContinuation")
+        .map(|value| value.as_str().ok_or("invalid selector continuation"))
+        .transpose()?;
     if action == "ack" {
         let event = input
             .get("eventId")
@@ -150,13 +153,14 @@ pub(in crate::durable) async fn retained_rehearsal(
             },
             false,
             command.fault.as_deref(),
-            Some(&group),
+            Some((&group, continuation)),
         )
         .await?;
-        let Some((AttemptMutationResult::Receipt(phase), trace)) = result else {
-            return Err(corrupt());
+        return match result {
+            Some((AttemptMutationResult::Receipt(phase), trace)) => Ok(json!({"phase":phase,"trace":trace})),
+            Some((AttemptMutationResult::PendingSelector(progress), _)) => Ok(progress),
+            _ => Err(corrupt()),
         };
-        return Ok(json!({"phase":phase,"trace":trace}));
     }
     let (active, retired) = if let Some(operation) = operation {
         find_operation(
@@ -189,7 +193,8 @@ pub(in crate::durable) async fn retained_rehearsal(
         .transpose()?;
     let (session, directories) = open_view(&mut scope, &group, restore.as_ref(), journal)?;
     let reader = directories.reader()?;
-    reader.run(&session, async {
+    reader.resume_selectors(continuation)?;
+    let result = reader.run(&session, async {
     match action {
         "inspect" => Ok(json!({
             "revision":row.revision,
@@ -331,7 +336,11 @@ pub(in crate::durable) async fn retained_rehearsal(
         }
         _ => Err("unsupported retained image rehearsal action".into()),
     }
-    }).await
+    }).await;
+    if let Some(progress) = reader.pending_selectors()? {
+        return Ok(progress);
+    }
+    result
 }
 
 fn preflight(scope: &mut ScopedAccount<'_>) -> Result<Value> {
@@ -649,6 +658,7 @@ impl ProtocolWrite {
                     openmls: commit.live_openmls.ok_or_else(corrupt)?,
                     outputs: commit.live_outputs,
                     processed: commit.live_processed,
+                    ingress: commit.live_ingress,
                     processed_wipes: commit.processed_wipes,
                 };
                 (

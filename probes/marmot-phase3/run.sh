@@ -148,7 +148,7 @@ case "$mode" in
     python3 "$fixtures/install-buffered.py"
     git -C ../.phase3-mdk apply "$fixtures/replacement-supersession.patch"
     python3 "$fixtures/install-ledger.py"
-    qualified_test="canonical_mdk_buffered_replay_restarts_through_authenticated_pages typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer replacement_welcome_commits_a_bounded_refused_repair_wake sparse_supersession_exact_epoch_completes_without_matching_rows sparse_single_state_hole_completes_exact_epoch_proof authoritative_replay_completes_previously_admitted_large_record authoritative_two_group_replay_isolates_pending_pages authoritative_replay_leaves_native_output_in_its_own_group authoritative_consent_cutover_replaces_newer_copy_and_accepts_fresh_commit authoritative_exact_raw_recovery_transfers_to_replay_atomically authoritative_ordinary_watchdog_sync_wins_exact_recovery_race authoritative_prior_repair_progresses_after_a_second_real_removal"
+    qualified_test="canonical_mdk_buffered_replay_restarts_through_authenticated_pages typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer replacement_welcome_commits_a_bounded_refused_repair_wake sparse_supersession_exact_epoch_completes_without_matching_rows sparse_single_state_hole_completes_exact_epoch_proof sparse_residue_collision_resumes_after_restart_and_rejects_source_changes authoritative_replay_completes_previously_admitted_large_record authoritative_two_group_replay_isolates_pending_pages authoritative_replay_leaves_native_output_in_its_own_group authoritative_consent_cutover_replaces_newer_copy_and_accepts_fresh_commit authoritative_exact_raw_recovery_transfers_to_replay_atomically authoritative_ordinary_watchdog_sync_wins_exact_recovery_race authoritative_prior_repair_progresses_after_a_second_real_removal"
     ;;
 
   *) printf 'usage: %s [native|native-query-experiment|native-upstream|native-upstream-patched|workerd|workerd-buffered|workerd-selected]\n' "$0" >&2; exit 2 ;;
@@ -160,7 +160,8 @@ else
 fi
 node -e 'const p=require("./crates/watchdog-marmot-worker/worker/package-lock.json"); for (const n of ["wrangler", "workerd"]) console.log(`${n}=${p.packages[`node_modules/${n}`].version}`)'
 sh "$workspace/worker/build-release.sh"
-for test_name in $qualified_test; do
+qualify_workerd() {
+  test_name=$1
   if ! cargo test --manifest-path "$workspace/Cargo.toml" --locked --release \
     -p marmot-worker-interop --test workerd_conversation \
     "$test_name" \
@@ -170,4 +171,17 @@ for test_name in $qualified_test; do
   fi
   cat "$scratch/workerd.log"
   grep -q '^test result: ok\. 1 passed;' "$scratch/workerd.log"
-done
+}
+if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_HISTORY_CASES:-}" ]; then
+  for pair in $WATCHDOG_PHASE3_HISTORY_CASES; do
+    selected=${pair%:*}
+    unrelated=${pair#*:}
+    if [ "$unrelated" = 0 ]; then unrelated=; fi
+    MARMOT_INTEROP_SELECTED_HISTORY="$selected" MARMOT_INTEROP_LIVE_HISTORY="$unrelated" \
+      qualify_workerd "$qualified_test"
+  done
+else
+  for test_name in ${WATCHDOG_PHASE3_WORKERD_TEST:-$qualified_test}; do
+    qualify_workerd "$test_name"
+  done
+fi

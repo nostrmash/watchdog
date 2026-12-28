@@ -19,6 +19,7 @@ pub enum MessageRead {
     Select(MessageQuery),
     Deferred(GroupId),
     ProcessedTransport(MessageId),
+    Ingress(MessageId),
     Exists {
         query: MessageQuery,
         excluded: BTreeSet<u64>,
@@ -29,6 +30,7 @@ pub enum MessageReadResult {
     Records(Vec<OrderedMessage>),
     Deferred(Vec<(u64, DeferredMessageMetadata)>),
     ProcessedTransport(Option<GroupId>),
+    Ingress { last: u64, ordinal: Option<u64> },
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -226,6 +228,27 @@ impl MemoryMdkStorage {
         result
     }
 
+    #[cfg(not(archive_ledger))]
+    pub(super) fn has_recorded_ingress(&self, id: &MessageId) -> StorageResult<bool> {
+        let pending = {
+            let bag = self.lock()?;
+            if bag.state.ingress.iter().any(|existing| existing == id) {
+                return Ok(true);
+            }
+            if !bag.state.retained.as_ref().is_some_and(|view| view.has_live_transport()) {
+                return Ok(false);
+            }
+            bag.state.ingress.len() as u64
+        };
+        let MessageReadResult::Ingress { last, ordinal } = self.read_message_scope(MessageRead::Ingress(id.clone()))?
+        else {
+            return self.refuse_message_operation("unexpected authenticated ingress result");
+        };
+        let floor = last.saturating_add(pending).saturating_sub(super::MAX_INGRESS_MARKERS as u64);
+        Ok(ordinal.is_some_and(|ordinal| ordinal > floor))
+    }
+
+    #[cfg(not(archive_ledger))]
     pub(super) fn processed_transport_owner(&self, id: &MessageId) -> StorageResult<Option<GroupId>> {
         {
             let bag = self.lock()?;

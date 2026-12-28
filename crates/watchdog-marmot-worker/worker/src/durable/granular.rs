@@ -247,6 +247,7 @@ pub(super) struct Trace {
     reads_by_family: BTreeMap<String, usize>,
     read_bytes_by_family: BTreeMap<String, usize>,
     writes_by_family: BTreeMap<String, usize>,
+    write_bytes_by_family: BTreeMap<String, usize>,
     unrelated_attempt_reads: usize,
     selected_message_reads: usize,
     unrelated_message_reads: usize,
@@ -278,6 +279,9 @@ impl Trace {
         }
         for (key, count) in other.writes_by_family {
             *self.writes_by_family.entry(key).or_default() += count;
+        }
+        for (key, bytes) in other.write_bytes_by_family {
+            *self.write_bytes_by_family.entry(key).or_default() += bytes;
         }
     }
 
@@ -513,6 +517,7 @@ impl<'a> Store<'a> {
         self.trace.payload_written += bytes.len();
         self.trace.records_written += 1;
         *self.trace.writes_by_family.entry(family.into()).or_default() += 1;
+        *self.trace.write_bytes_by_family.entry(family.into()).or_default() += bytes.len();
         self.trace.prepared_writes += usize::from(family == "prepared");
         self.trace.protocol_writes += usize::from(matches!(family, "protocol" | "retained_metadata"));
         self.sql.exec(
@@ -766,6 +771,7 @@ impl<'a> Store<'a> {
         self.trace.payload_written += bytes.len();
         self.trace.records_written += 1;
         *self.trace.writes_by_family.entry("head".into()).or_default() += 1;
+        *self.trace.write_bytes_by_family.entry("head".into()).or_default() += bytes.len();
         let rows = self
             .sql
             .exec(
@@ -1895,6 +1901,7 @@ pub(super) fn qualify_push_index(
 }
 
 pub(super) enum AttemptMutationResult {
+    PendingSelector(Value),
     Start(bool),
     Receipt(String),
 }

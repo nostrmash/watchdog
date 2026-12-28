@@ -261,6 +261,10 @@ def install_shared_index(name, output):
 
 install_shared_index("identities.rs", "message_identities.rs")
 install_shared_index("ledger.rs", "message_ledger.rs")
+install_shared_index("selector_progress.rs", "selector_progress.rs")
+progress = directory / "selector_progress.rs"
+replace(progress, "use super::{Fallible as Result, Ledger, Store};",
+        "use super::{Fallible as Result, Store, message_ledger::Ledger};")
 vertical = directory.with_suffix(".rs")
 
 shutil.copyfile(fixtures / "sync-probe.rs", directory / "sync_probe.rs")
@@ -306,7 +310,7 @@ replace(vertical, """                let blob = sql_blob(&row[1])?;
                 let blob = sql_blob(&row[1])?;
                 if let Some(remaining) = self.read_budget.as_mut() { *remaining -= blob.len(); }
                 let count = self.io.entry""")
-replace(vertical, "mod message_ledger;", "mod message_ledger;\nmod message_identities;")
+replace(vertical, "mod message_ledger;", "mod message_ledger;\nmod message_identities;\nmod selector_progress;")
 with vertical.open("a") as source:
     source.write("""
 impl Store<'_> {

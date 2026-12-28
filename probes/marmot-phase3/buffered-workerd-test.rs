@@ -292,16 +292,29 @@ async fn authoritative_prior_repair_progresses_after_a_second_real_removal() {
 #[tokio::test]
 #[ignore = "requires isolated replacement-Welcome qualification"]
 async fn sparse_supersession_exact_epoch_completes_without_matching_rows() {
-    phase3_replacement_fixture(false, Some(false)).await;
+    phase3_replacement_fixture(false, Some(SparseFixture::Mixed)).await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated replacement-Welcome qualification"]
 async fn sparse_single_state_hole_completes_exact_epoch_proof() {
-    phase3_replacement_fixture(false, Some(true)).await;
+    phase3_replacement_fixture(false, Some(SparseFixture::SameState)).await;
 }
 
-async fn phase3_replacement_fixture(repeat_replacement: bool, sparse_selection: Option<bool>) {
+#[tokio::test]
+#[ignore = "requires isolated replacement-Welcome qualification"]
+async fn sparse_residue_collision_resumes_after_restart_and_rejects_source_changes() {
+    phase3_replacement_fixture(false, Some(SparseFixture::Collision)).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SparseFixture {
+    Mixed,
+    SameState,
+    Collision,
+}
+
+async fn phase3_replacement_fixture(repeat_replacement: bool, sparse_selection: Option<SparseFixture>) {
     use cgka_traits::message::MessageState;
     use cgka_traits::storage::{GroupStorage, MessageStorage};
     use cgka_traits::{EpochId, MemberId, SendIntent};
@@ -483,8 +496,9 @@ async fn phase3_replacement_fixture(repeat_replacement: bool, sparse_selection: 
         for start in (65..dense).step_by(64) {
             let count = (dense - start).min(64);
             let op = match sparse_selection {
-                Some(true) => "probe_dynamic_supersession_single_state_seed",
-                Some(false) => "probe_dynamic_supersession_sparse_seed",
+                Some(SparseFixture::SameState) => "probe_dynamic_supersession_single_state_seed",
+                Some(SparseFixture::Mixed) => "probe_dynamic_supersession_sparse_seed",
+                Some(SparseFixture::Collision) => "probe_dynamic_supersession_collision_seed",
                 None => "probe_dynamic_supersession_scale_seed",
             };
             let seeded = post(json!({"op":op,"text":json!([start,count]).to_string()}));
@@ -517,7 +531,60 @@ async fn phase3_replacement_fixture(repeat_replacement: bool, sparse_selection: 
     assert_eq!(aborted["rolledBack"], true, "{aborted}");
     assert_eq!(aborted["revision"], revision + 1);
     assert_eq!(installed["supersessionPending"], true);
-    if let Some(single_state) = sparse_selection {
+    if sparse_selection == Some(SparseFixture::Collision) {
+        let selector = |token: Option<&Value>| json!({
+            "op":"probe_dynamic_supersession_selector_retry", "text":json!([49,token]).to_string()
+        });
+        let (status, error) = post_raw(standalone_port(), SENDER, &serde_json::to_vec(&json!({
+            "op":"probe_dynamic_supersession_witness","text":"49"
+        })).unwrap(), true);
+        assert_eq!(status, 200);
+        assert!(error.contains("message query exceeded its authenticated route envelope"), "{error}");
+        for include_matches in [false, true] {
+            let before = post(json!({"op":"probe_dynamic_supersession_status"}));
+            let first = post(selector(None));
+            assert_eq!(first["selectorPending"], true, "{first}");
+            let mut last = first["examinedThrough"].as_u64().unwrap();
+            assert!(last > 0);
+            let mut token = first["selectorContinuation"].clone();
+            stop_child(&mut server);
+            server = start_workerd(&worker_dir, &persist.0);
+            guard.0 = server.id();
+            let mut finished = false;
+            for step in 0..8 {
+                let result = post(selector(Some(&token)));
+                println!("phase3_collision_page matches={include_matches} step={step} {}", json!({
+                    "examinedThrough":result["examinedThrough"], "selectorNodes":result["selectorNodes"], "trace":result["trace"]
+                }));
+                if result["selectorPending"] == false {
+                    let expected = if include_matches {json!([synthetic_ids[0], synthetic_ids[1998]])} else {json!([])};
+                    assert_eq!(result["range"], expected, "{result}");
+                    finished = true;
+                    break;
+                }
+                assert!(result["range"].is_null(), "{result}");
+                assert!(result["selectorNodes"].as_u64().unwrap() <= 256, "{result}");
+                let next = result["examinedThrough"].as_u64().unwrap();
+                assert!(next > last, "{result}");
+                last = next;
+                token = result["selectorContinuation"].clone();
+            }
+            assert!(finished);
+            assert_eq!(post(json!({"op":"probe_dynamic_supersession_status"})), before);
+            if !include_matches {
+                let changed = post(json!({"op":"probe_dynamic_supersession_collision_matches",
+                    "text":json!([synthetic_ids[0], synthetic_ids[1998]]).to_string()}));
+                assert!(changed["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap());
+                let (_, stale) = post_raw(standalone_port(), SENDER, &serde_json::to_vec(&selector(Some(&token))).unwrap(), true);
+                assert!(stale.contains("selector source changed"), "{stale}");
+            }
+        }
+        drop(guard);
+        let _ = server.wait();
+        return;
+    }
+    if let Some(shape) = sparse_selection {
+        let single_state = shape == SparseFixture::SameState;
         let before = post(json!({"op":"probe_dynamic_supersession_status"}));
         let query = json!({"op":"probe_dynamic_supersession_witness","text":"49"});
         let result = post(query);

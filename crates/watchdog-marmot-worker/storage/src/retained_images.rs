@@ -152,6 +152,7 @@ pub struct LiveProtocolRecords {
     pub openmls: Vec<LiveOpenMlsRecord>,
     pub outputs: Vec<cgka_traits::engine::GroupEvent>,
     pub processed: Vec<(cgka_traits::MessageId, GroupId)>,
+    pub ingress: Vec<cgka_traits::MessageId>,
 }
 
 fn take_processed(state: &mut crate::state::SavedState) -> Vec<(cgka_traits::MessageId, GroupId)> {
@@ -185,6 +186,7 @@ impl RetainedImageBase {
             messages: std::mem::take(&mut state.messages),
             outputs: std::mem::take(&mut state.pending_events),
             processed: take_processed(state),
+            ingress: std::mem::take(&mut state.ingress),
             openmls: std::mem::take(&mut state.mls).into_iter().map(|row| LiveOpenMlsRecord {
                 key_hex: row.key_hex,
                 value_hex: row.value_hex,
@@ -353,6 +355,7 @@ pub struct RetainedImageCommit {
     pub live_openmls: Option<Vec<LiveOpenMlsRecord>>,
     pub live_outputs: Vec<cgka_traits::engine::GroupEvent>,
     pub live_processed: Vec<(cgka_traits::MessageId, GroupId)>,
+    pub live_ingress: Vec<cgka_traits::MessageId>,
     pub processed_wipes: HashSet<GroupId>,
     pub edits: Vec<RetainedImageEdit>,
 }
@@ -591,7 +594,8 @@ impl MemoryMdkStorage {
             return Err(PersistError::Corrupt);
         }
         if live.is_some() && (!document.state.messages.is_empty() || !document.state.mls.is_empty()
-            || !document.state.pending_events.is_empty() || !document.state.processed.is_empty()) {
+            || !document.state.pending_events.is_empty() || !document.state.processed.is_empty()
+            || !document.state.ingress.is_empty()) {
             return Err(PersistError::Corrupt);
         }
         document.set_publications(journal);
@@ -741,6 +745,7 @@ impl MemoryMdkStorage {
             live_openmls,
             live_outputs,
             live_processed: if bound { take_processed(&mut state) } else { Vec::new() },
+            live_ingress: if bound { std::mem::take(&mut state.ingress) } else { Vec::new() },
             processed_wipes: overlay.processed_wipes.clone(),
             base: RetainedImageBase {
                 binding: overlay.binding,

@@ -1415,8 +1415,10 @@ async fn mutate_open_attempt(
     action: AttemptMutation<'_>,
     push: bool,
     fault: Option<&str>,
-    expected_group: Option<&GroupId>,
+    retained_scope: Option<(&GroupId, Option<&str>)>,
 ) -> Result<Option<(AttemptMutationResult, Trace)>> {
+    let expected_group = retained_scope.map(|(group, _)| group);
+    let selector_continuation = retained_scope.and_then(|(_, token)| token);
     let row = account.row;
     let project = account.project;
     let key = account.key;
@@ -1742,7 +1744,7 @@ async fn mutate_open_attempt(
         was_unresolved,
         allow_trigger_change: false,
     };
-    account.commit_attempt(edit, result, confirm, fault).await
+    account.commit_attempt(edit, result, confirm, fault, selector_continuation).await
 }
 
 impl ScopedAccount<'_> {
@@ -1847,7 +1849,7 @@ impl ScopedAccount<'_> {
             was_unresolved,
             allow_trigger_change: false,
         };
-        self.commit_attempt(edit, result, confirm, fault).await
+        self.commit_attempt(edit, result, confirm, fault, None).await
     }
 
     async fn commit_attempt(
@@ -1856,6 +1858,7 @@ impl ScopedAccount<'_> {
         result: AttemptMutationResult,
         confirm: bool,
         fault: Option<&str>,
+        selector_continuation: Option<&str>,
     ) -> Result<Option<(AttemptMutationResult, Trace)>> {
         if !self.head.indexed_outcomes && self.head.active > TARGET && self.head.retirable > usize::from(edit.was_retirable) {
             return Ok(None);
@@ -1867,7 +1870,8 @@ impl ScopedAccount<'_> {
         if (confirm || needs_readiness) && self.head.retained_images.is_some() {
             let (session, directories) = retained::open_view(&mut self, &edit.current.group_id, None, Vec::new())?;
             let reader = directories.reader()?;
-            return reader.run(&session, async {
+            reader.resume_selectors(selector_continuation)?;
+            let committed = reader.run(&session, async {
                 if confirm {
                     session.confirm_prepared(&mut edit.current).await.map_err(|error| error.to_string())?;
                 }
@@ -1877,6 +1881,10 @@ impl ScopedAccount<'_> {
                 )?;
                 Ok(Some((result, trace)))
             }).await;
+            if let Some(progress) = reader.pending_selectors()? {
+                return Ok(Some((AttemptMutationResult::PendingSelector(progress), Trace::default())));
+            }
+            return committed;
         }
         let protocol = if confirm || needs_readiness { Some(self.protocol()?) } else { None };
         if confirm {
