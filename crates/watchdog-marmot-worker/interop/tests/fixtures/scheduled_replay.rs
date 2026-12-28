@@ -86,6 +86,9 @@ export class MarmotSender {{
         return new Response(null, {{status:503}});
       }}
     }}
+    if (body?.op === "ingest" && body?.fixtureDropCustodyResponse && response.ok) {{
+      return new Response(null, {{status:503}});
+    }}
     if (body?.operationId === "scheduler-replay-update" && body?.message?.action === "ack" && response.ok) {{
       return new Response(null, {{status:503}});
     }}
@@ -548,7 +551,17 @@ new_sqlite_classes = ["MarmotSender"]
             }
             let request = json!({"op":"ingest","message":input});
             if index < 14 {
-                assert_eq!(post(request)["custody"], "retained");
+                if index == 0 {
+                    let mut interrupted = request.clone();
+                    interrupted["fixtureDropCustodyResponse"] = json!(true);
+                    assert_eq!(post_status(interrupted).0, 503);
+                    let committed_revision = status_for_late()["revision"].clone();
+                    assert_ne!(committed_revision, last_revision);
+                    assert_eq!(post(request)["custody"], "retained");
+                    assert_eq!(status_for_late()["revision"], committed_revision, "lost custody reply admitted a duplicate");
+                } else {
+                    assert_eq!(post(request)["custody"], "retained");
+                }
                 additional_custody.push(marmot_worker_runtime::Session::message_id_hex(&input));
                 last_revision = status_for_late()["revision"].clone();
             } else {
