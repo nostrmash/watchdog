@@ -97,6 +97,7 @@ export class MarmotSender {{
     this.dropRecoveryResponse = env.DROP_RECOVERY_RESPONSE === "1";
     this.dropSettlementResponse = env.DROP_RECOVERY_RESPONSE === "2";
     this.dropRepairResponse = env.DROP_REPAIR_RESPONSE === "1";
+    this.dropReleaseResponse = env.DROP_REPAIR_RESPONSE === "1";
     this.selectorEpoch = Number(env.FIXTURE_SELECTOR_EPOCH || 0);
     this.dropTerminalResponse = env.DROP_TERMINAL_RESPONSE === "1";
     this.refuseOutputGroup = env.REFUSE_OUTPUT_GROUP;
@@ -150,6 +151,7 @@ export class MarmotSender {{
       }}
       const fault = this.dropRecoveryResponse && result.recovery?.batches === 1 ? "replay"
         : this.dropSettlementResponse && result.recovery?.settled > 0 ? "output"
+        : this.dropReleaseResponse && result.recovery?.releasedInput === true ? "release"
         : this.dropRepairResponse && result.recovery?.repair === true ? "repair"
         : this.dropTerminalResponse && result.recovery?.terminalDrain === true ? "terminal" : null;
       if (fault) {{
@@ -527,9 +529,12 @@ new_sqlite_classes = ["MarmotSender"]
                         "message":{"action":"ingest","transport":input,"verifyReplayInput":true,"fixtureLegacyRefusal":true}}));
                     assert_eq!(retained["retainedRaw"], true);
                 }
-                for id in &expected[..2] {
+                let arrival = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                    "message":{"action":"fixture_message_arrival","id":id}}));
+                let oldest = expected[..2].iter().map(|id| {
                     assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[id]})).is_empty());
-                }
+                    (id, arrival(id)["ordinal"].as_u64().unwrap())
+                }).collect::<Vec<_>>();
                 assert_eq!(post(json!({"op":"ingest","message":replacement}))["custody"], "retained");
                 due();
                 tick();
@@ -571,10 +576,20 @@ new_sqlite_classes = ["MarmotSender"]
                 assert_eq!(offers(), json!([]));
                 stop_child(&mut worker.0);
                 worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+                let mut ordinal_handoff = false;
                 for _ in 0..10 {
                     due();
                     tick();
                     let progress = inspect();
+                    if progress["lifecycle"]["custody"] == true && !ordinal_handoff {
+                        for (id, original) in &oldest {
+                            let owned = arrival(id);
+                            if owned["custodyOrdinal"].as_u64() == Some(*original) {
+                                assert!(owned["ordinal"].is_null(), "{owned}");
+                                ordinal_handoff = true;
+                            }
+                        }
+                    }
                     if progress["lifecycle"]["refusedRepair"].is_null() && progress["replay"].is_null()
                         && progress["lifecycle"]["custody"] == false
                     {
@@ -582,6 +597,7 @@ new_sqlite_classes = ["MarmotSender"]
                     }
                 }
                 let finished = inspect();
+                assert!(ordinal_handoff, "the release must transfer its exact original arrival ordinal");
                 assert!(finished["lifecycle"]["refusedRepair"].is_null(), "{finished}");
                 assert!(finished["replay"].is_null(), "{finished}");
                 assert_eq!(finished["lifecycle"]["custody"], false, "{finished}");
@@ -625,7 +641,7 @@ new_sqlite_classes = ["MarmotSender"]
                 println!("phase3_serial_installations {}", json!({"firstEpoch":started["epoch"],"nextEpoch":later_epoch,
                     "welcomeAvailableFromRelay":false,"repairRemainingWhenQueued":remaining,"oldRouteCustodyRecovered":true,"newRouteIngress":true}));
                 println!("phase3_refused_repair {}", json!({"signedInputs":ROWS,"legacyDispositions":ROWS,
-                    "recoveredWithoutRelay":ROWS,"initialRepair":started["lifecycle"]["refusedRepair"],
+                    "recoveredWithoutRelay":ROWS,"exactOrdinalHandoff":ordinal_handoff,"initialRepair":started["lifecycle"]["refusedRepair"],
                     "databaseBytes":finished["databaseBytes"]}));
             }
         }

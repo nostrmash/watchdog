@@ -390,9 +390,15 @@ pub(in crate::durable) async fn retained_rehearsal(
         #[cfg(mdk_selected_queries)]
         "fixture_message_arrival" => {
             let id = input.get("id").and_then(Value::as_str).ok_or("message ID required")?;
-            let id = cgka_traits::MessageId::new(hex::decode(id).map_err(|_| "invalid message ID")?);
-            let ordinal = session.storage().live_message_arrival(&id, &group).map_err(|error| error.to_string())?;
-            Ok(json!({"ordinal": ordinal}))
+            let bytes = hex::decode(id).map_err(|_| "invalid message ID")?;
+            if bytes.len() != 32 {
+                return Err("invalid message ID".into());
+            }
+            let ordinal = session.storage().live_message_arrival(&cgka_traits::MessageId::new(bytes), &group)
+                .map_err(|error| error.to_string())?;
+            let root = &directories.live.as_ref().ok_or_else(corrupt)?.root;
+            let queue = root.custody.open(&mut scope.store, &hex::encode(group.as_slice()))?;
+            Ok(json!({"ordinal": ordinal,"custodyOrdinal":queue.original_arrival(id)}))
         }
         "verify_source" => {
             let pointer = &directories.root.legacy_protocol;

@@ -114,6 +114,7 @@ pub(in crate::durable) async fn recover(
         }
         return match result {
             Ok(trace) => Ok(json!({"state":"advanced","repair":true,"reads":trace.record_reads,"writes":trace.records_written,
+                "releasedInput":trace.writes_by_family.contains_key(custody::FAMILY),
                 "readBytes":trace.payload_read,"writtenBytes":trace.payload_written})),
             Err(error) if recovery_refused(&error) => Ok(json!({"state":"resource_refused","skip":tag})),
             Err(error) => Err(error),
