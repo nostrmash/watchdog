@@ -6860,7 +6860,7 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
             }).expect("a signed peer output");
             let ack = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
                 "message":{"action":"ack_output","events":[output]}}));
-            assert_eq!(ack["acknowledged"], 1, "{ack}");
+            assert_eq!(ack["acknowledged"], true, "{ack}");
             id
         };
         let arrival = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
