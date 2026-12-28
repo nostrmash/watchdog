@@ -1479,7 +1479,7 @@ fn sync_plan(
         if runnable && command.message.as_ref().is_none_or(|value| value["relayOnly"] != true) {
             return Ok(response_gate(json!({"projectId":project,"recoveryRequired":true})));
         }
-        return plan_sync(state.binding, state.cursors, row.account_hex, allow_loopback, command, true, &state.joined);
+        return plan_sync(state.binding, state.cursors, row.account_hex, allow_loopback, command, Some(&state.groups), &state.joined);
     }
     let session = match granular::ScopedAccount::open(sql, storage_key, project, &row)? {
         Some(mut scope) => scope.protocol()?,
@@ -1488,7 +1488,7 @@ fn sync_plan(
     verify_configured_identity(&session, command)?;
     let binding = session.binding().map_err(|error| error.to_string())?;
     let cursors = session.storage().sync_cursors().map_err(|error| error.to_string())?;
-    plan_sync(binding, cursors, session.public_key_hex(), allow_loopback, command, false, &[])
+    plan_sync(binding, cursors, session.public_key_hex(), allow_loopback, command, None, &[])
 }
 
 fn plan_sync(
@@ -1497,7 +1497,7 @@ fn plan_sync(
     recipient: String,
     allow_loopback: bool,
     command: &Command,
-    scoped: bool,
+    scoped_groups: Option<&[GroupId]>,
     joined: &[JoinedRoute],
 ) -> std::result::Result<Gate, String> {
     let relays = if allow_loopback && !command.relays.is_empty() {
@@ -1524,8 +1524,12 @@ fn plan_sync(
     routes.extend(binding.migrations.values().filter(|saved| saved.pending())
         .map(|saved| (&saved.target_route, Some(&saved.target_group))));
     for &(route, group) in &routes {
-        let scoped_group = if scoped {
-            Some(group.cloned().ok_or("scoped sync group is unavailable")?)
+        let scoped_group = if let Some(known) = scoped_groups {
+            let group = group.ok_or("scoped sync group is unavailable")?;
+            if !known.iter().any(|id| hex::encode(id.as_slice()) == *group) {
+                continue;
+            }
+            Some(group.clone())
         } else {
             None
         };
@@ -1537,7 +1541,7 @@ fn plan_sync(
                 format!("{prefix}:{route}")
             };
             let installation = joined.iter().find(|joined| group.is_some_and(|group| group == &joined.group)).cloned();
-            add_stream(stream, json!({"kinds": kinds, "#h": [route], "limit": SYNC_PAGE_LIMIT}), scoped_group.clone(), scoped.then(|| route.clone()), installation);
+            add_stream(stream, json!({"kinds": kinds, "#h": [route], "limit": SYNC_PAGE_LIMIT}), scoped_group.clone(), scoped_groups.map(|_| route.clone()), installation);
         }
     }
     for route in joined.iter().filter(|joined| routes.iter().all(|(route, group)| route.as_str() != joined.route.as_str() || group.is_none_or(|group| group != &joined.group))) {
