@@ -177,3 +177,34 @@ same source. The granular allocation includes its retained MWG5 source.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | MWG5 | 12 | 7 | 159,402 | 128,671 | 229,376 | 152 |
 | Inactive granular | 41 | 20 | 93,260 | 36,093 | 610,304 | 126 |
+
+## Installation-bound custody and replay progress
+
+At `69051f2`, a signed input accepted under the older route survived rotation
+and moved into a matching native raw row. The subsequent scheduler run
+repeated 48 recovery actions per lease and left new-route traffic in custody.
+It had been recreating the replay from ordinal zero after unchanged native
+convergence. `09d0796` preserves the examined boundary and parks an unchanged
+exhausted window. The same fixture then recovered ordinary new-route traffic.
+The old input was still canonically deferred at the handoff. Its exact bytes
+were available from the ledger while its relay copy was absent.
+
+At `09d0796049211d31ce55e1e21db0c089c2dbde70`, the reviewer independently
+reproduced that recovery in 24.14 s, including the original arrival ordinal at
+the durable release handoff. The reviewer also reran changed-prefix recovery
+in 10.32 s. The selector resumed its prior 229-node step in 92 nodes after an
+append and restart. A subsequent change inside the examined prefix required a
+fresh 234-node step. Replay completed with one signed output. The same
+revision independently passed the full-image test in 23.97 s, including
+refusal of a full capture using the native apply snapshot prefix.
+
+The exact pending self-update was recoverable under the original operation.
+After its relay receipt settled and advanced the copy to epoch 6, the earlier
+consent token failed. Fresh consent installed the offered epoch 3. This case
+does not exercise the equivalent ordinary-chat fence.
+
+The intended release-build integration can use the runner's pinned patch
+order and lock verification as a build input to the existing release Worker
+build. The format gate remains disabled. The present evidence uses the
+optimized isolated build. Its monitoring Worker uses
+the ordinary repository lock and the current scheduler source.
