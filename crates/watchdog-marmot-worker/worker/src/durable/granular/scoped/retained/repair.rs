@@ -55,6 +55,11 @@ impl Pass {
             rows: if self.reopening() { self.remaining.min(4) } else { 1 },
             bytes: RECORD_LIMIT, reopen_remaining: self.remaining,
         }).map_err(|error| error.to_string())?;
+        if progress.reopen_remaining < self.remaining {
+            // A re-opened row is runnable because the new installation has
+            // already committed. Ordinary raw ingestion defaults to parked.
+            session.storage().stage_buffered_replay_wake(group).map_err(|error| error.to_string())?;
+        }
         let Some(before) = progress.before else { return Ok(None) };
         self.before = before;
         self.remaining = progress.reopen_remaining;
