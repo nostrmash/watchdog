@@ -173,7 +173,7 @@ impl MemoryMdkStorage {
                 points: BTreeMap::new(),
                 changes: BTreeMap::new(),
                 #[cfg(mdk_selected_queries)]
-                detached: BTreeSet::new(),
+                detached: Default::default(),
                 #[cfg(mdk_selected_queries)]
                 replay_wakes: BTreeSet::new(),
                 #[cfg(mdk_selected_queries)]
