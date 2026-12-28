@@ -233,3 +233,10 @@ MWG5 runtime does not advertise this replay work.
 | Ordinary MWIL readiness, alert preparation, relay acknowledgement and reconciliation | Existing operation, exact prepared bytes and transport outcome. Uses the same D1 queue and scoped publication/receipt transactions as the existing pipeline. | Qualified in the optimized selected build only. |
 
 See the [ingress qualification record](../probes/marmot-phase3/evidence/exact-ingress.md).
+
+## Installation lifecycle increment
+
+The [canonical lifecycle evidence](../probes/marmot-phase3/evidence/canonical-lifecycle.md)
+updates the replacement, consent, joined-route and convergence entries above
+for the inactive selected build. The [canonical closure register](marmot-phase3-canonical-closure.md)
+records the remaining atomic and boundedness gates.

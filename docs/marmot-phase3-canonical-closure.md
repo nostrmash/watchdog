@@ -21,3 +21,28 @@ and [exact ingress](../probes/marmot-phase3/evidence/exact-ingress.md).
 | Deferred quota initialization | Exact encoded payload lengths, membership state and canonical dispositions. | Avoid full startup enumeration. Qualify against pinned accounting through release, replacement, rewind, failed transaction, restore and removal. | Authenticated per-row metadata is integrated. Startup still enumerates it. |
 | Selector continuation | Exact group, predicate, inspected source prefix, current installation and applicable revisions. | Resume progress without treating changed-prefix data as complete. Qualify lease loss, restart, unrelated revisions and relevant earlier eligibility. | Authenticated sparse traversal and single-lease continuation are qualified. Cross-lease progress remains open. |
 | Intended build and final review | One selected provider under the existing Durable Object and ScopedAccount boundary. D1 owns execution leases. | Prove reproducible pin and operator selection for the intended build. Independently exercise integrated difficult lifecycle cases and record the Phase 3A decision. | Selected local build and prior inactive checkpoint approved. Consolidated Phase 3A approval remains open. |
+
+## Integrated increment status
+
+See [the lifecycle evidence with reviewed and measured revisions](../probes/marmot-phase3/evidence/canonical-lifecycle.md).
+The following applies only to the inactive selected runtime.
+
+| Gate | State | Evidence or exact remaining requirement |
+| --- | --- | --- |
+| Explicit replacement consent and follow-up | PASS | Native reference and optimized Workerd/D1 both exercised 5 → 3 → 4, stale consent refusal, pre-head rollback and genuine post-restart peer input. |
+| Unsettled preparation fence | PASS | The exact pending self-update is still reusable. A request using uppercase spelling of the same group cannot install the replacement. Chat publication ambiguity and same-route stale-page fault injection remain open. |
+| Ordinary initial Welcome and joined-route ingress | PASS | Genuine signed follow-up arrived through ordinary D1 relay synchronization. The original signed Welcome was recovered after the relay stopped serving it. Multi-route rotation overlap and inbox head-of-line failure remain open. |
+| Logical supersession and succession | BLOCKED | Replacement commits the effective boundary and schedules materialization. A second installation is still deferred while applicable prior cutover, repair, replay or output owns work. Exercise overlapping genuine installations with per-installation durable ownership. |
+| Refused repair and exact released input | BLOCKED | A genuine second installation recovered 66 signed inputs without relay access after modeling their legacy dispositions. The fixed wake moves reopened rows out of a parked pass. Original ordinal preservation on same-ID release and redelivery, route changes and successful overlapping repair remain open. |
+| Outbound establishment | PASS | Ordinary first-group creation committed a signed Welcome. A cold restart before publication recovered the exact Welcome, the pin-native peer joined, and a scheduled alert and its push event reached local settlement. Unbound accounts with existing conversations still require scoped reuse. |
+| Large proposal, staged Welcome and evolution | BLOCKED | `mark_consumed_proposal_records_processed` authenticates proposals on the pre-merge group before matching exact refs. Filter to exact dependencies or stage a validated mutation set that remains bound to that source. The existing complete-result row and byte ceilings can still refuse a legitimate transition. |
+| Terminal transition and full wipe | BLOCKED | `clear_scoped_group_messages` still needs the complete selected group result before canonical deletion. A visible terminal boundary must preserve applicable publications, accepted ingress and output while cleanup progresses. |
+| Full image | BLOCKED | `restore_named` explicitly refuses a full live image with messages because the image payload does not carry original arrival ordinals. Full capture cannot pin the existing in-place record keys simply by saving a ledger root. Both paths need a validated stable image scope and an atomic activation step. Small state-only images remain covered by earlier tests. |
+| Deferred quota | BLOCKED | The selected path uses exact authenticated row lengths. `ensure_peel_deferred_usage_initialized` still enumerates every applicable group's metadata. A count and byte aggregate alone does not provide the native idempotent retirement accounting by exact ID. |
+| Selector and convergence interruption | BLOCKED | An exact selector proof can resume within the current D1 lease. Repeated lease loss, unrelated revision churn and the native transport-redelivery yield still require meaningful integrated progress. |
+| Overall Phase 3A | BLOCKED | The independent reviewer withheld approval. The difficult lifecycle cases and intended release-build integration need qualification before the Phase 3B handoff. |
+
+Once canonical closure is approved, Phase 3B still needs reproducible release
+artifacts, hosted envelope and reserve qualification, resumable MWG5 migration,
+older-reader refusal, distinct-build rollback against current committed state,
+and independent implementation approval.
