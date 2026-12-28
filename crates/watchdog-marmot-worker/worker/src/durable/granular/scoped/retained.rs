@@ -207,7 +207,9 @@ pub(in crate::durable) async fn retained_rehearsal(
             return Ok(json!({"parked":true,"replay":pass,"trace":scope.store.trace}));
         }
         Some(ImageSelection::ReplayAnchors(live))
-    } else if action == "ingest" || (matches!(action, "chat" | "self_update") && journal.is_empty()) {
+    } else if action == "ingest"
+        || (matches!(action, "chat" | "self_update") && journal.is_empty() && retired.is_none())
+    {
         let live = live::Root::open(&mut scope)?;
         if let Some(pass) = live.replay.get(&hex::encode(group.as_slice())) {
             let revision = u64::try_from(row.revision).map_err(|_| corrupt())?;
