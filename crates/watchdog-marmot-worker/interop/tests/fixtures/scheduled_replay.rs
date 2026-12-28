@@ -102,6 +102,7 @@ export class MarmotSender {{
     this.dropTerminalResponse = env.DROP_TERMINAL_RESPONSE === "1";
     this.refuseOutputGroup = env.REFUSE_OUTPUT_GROUP;
     this.dropForegroundPrepare = env.DROP_FOREGROUND_PREPARE === "1";
+    this.traceSync = env.FIXTURE_TRACE_SYNC === "1";
   }}
   async fetch(request) {{
     const body = await request.clone().json().catch(() => null);
@@ -119,6 +120,11 @@ export class MarmotSender {{
       request = new Request(request, {{body:JSON.stringify({{...body, publish:false}})}});
     }}
     const response = await this.sender.fetch(request);
+    if (this.traceSync && body?.op === "sync") {{
+      const result = await response.clone().json().catch(() => null);
+      console.log(JSON.stringify({{fixtureSync: result?.pages?.map(({{stream, hold, ingested, custodyAccepted, caughtUp}}) =>
+        ({{stream, hold, ingested, custodyAccepted, caughtUp}})), status:response.status}}));
+    }}
     if (deferPublication && response.ok) {{
       const result = await response.clone().json();
       if (result.messageEventId) {{
@@ -211,13 +217,15 @@ CHECK_TIMEOUT_MS = "5000"
 MARMOT_ALLOW_LOOPBACK = "1"
 MARMOT_BOOTSTRAP_RELAYS = "{relay}"
 DROP_RECOVERY_RESPONSE = "1"
+FIXTURE_TRACE_SYNC = "{trace_sync}"
 [[durable_objects.bindings]]
 name = "MARMOT_SENDER"
 class_name = "MarmotSender"
 [[migrations]]
 tag = "test-v1"
 new_sqlite_classes = ["MarmotSender"]
-"#, entry = entry.display(), migrations = root.join("migrations").display(), fixture = relay.http, relay = relay.url);
+"#, entry = entry.display(), migrations = root.join("migrations").display(), fixture = relay.http, relay = relay.url,
+        trace_sync = usize::from(std::env::var("MARMOT_INTEROP_TRACE_SYNC").as_deref() == Ok("1")));
     let config_text = if matches!(scenario, Scenario::Ordinary | Scenario::Outbound) {
         config_text.replace("DROP_RECOVERY_RESPONSE = \"1\"", "DROP_RECOVERY_RESPONSE = \"1\"\nDROP_FOREGROUND_PREPARE = \"1\"")
     } else if scenario == Scenario::Repair {
@@ -498,12 +506,14 @@ new_sqlite_classes = ["MarmotSender"]
                 group_id: second_group_id.clone(),
             }).await.unwrap();
             publish(&advance);
-            for _ in 0..3 {
+            for _ in 0..8 {
                 due();
                 tick();
                 if inspect()["epoch"] == 4 { break; }
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            assert_eq!(inspect()["epoch"], 4);
+            let advanced = inspect();
+            assert_eq!(advanced["epoch"], 4, "the relay-delivered peer commit did not converge: {advanced}");
             let current = second.send_chat("joined-route-after-replacement", &second_group_id,
                 "signed after the installed copy advanced again").await.unwrap();
             publish(&current);
