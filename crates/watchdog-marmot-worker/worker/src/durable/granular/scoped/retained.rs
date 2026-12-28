@@ -31,7 +31,6 @@ const IMAGE_BYTES: usize = 512 * 1024;
 const MAX_GROUPS: usize = 8;
 const MAX_IMAGE_EDITS: usize = 16;
 
-#[cfg(mdk_selected_queries)]
 impl Store<'_> {
     pub(in crate::durable) fn retained_sync_state(
         &mut self, row: &Row, head: &Head,
@@ -188,7 +187,8 @@ pub(in crate::durable) async fn retained_rehearsal(
             },
             false,
             command.fault.as_deref(),
-            Some((&group, continuation)),
+            Some(&group),
+            continuation,
         )
         .await?;
         return match result {
@@ -559,6 +559,26 @@ pub(super) fn open_view(
     group: &cgka_traits::GroupId,
 ) -> Result<(Session, ImageDirectories)> {
     open_with_images(scope, group, ImageSelection::None, Vec::new())
+}
+
+pub(super) fn open_publication_view(
+    scope: &mut ScopedAccount<'_>, group: &cgka_traits::GroupId, journal: Vec<PreparedPublication>,
+    _fresh_admission: bool,
+) -> Result<(Session, ImageDirectories)> {
+    #[cfg(mdk_selected_queries)]
+    {
+        let live = live::Root::open(scope)?;
+        let tag = hex::encode(group.as_slice());
+        let revision = u64::try_from(scope.row.revision).map_err(|_| corrupt())?;
+        if _fresh_admission && (live.replay.get(&tag).is_some_and(|pass| !pass.parked)
+            || live.has_pending_output(group, revision)? || live.custody.contains(&tag))
+        {
+            return Err("group epoch is unsettled".into());
+        }
+        return open_with_images(scope, group, ImageSelection::Committed(live), journal);
+    }
+    #[cfg(not(mdk_selected_queries))]
+    open_with_images(scope, group, ImageSelection::None, journal)
 }
 
 fn open_with_images(

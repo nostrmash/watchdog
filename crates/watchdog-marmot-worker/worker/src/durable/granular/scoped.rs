@@ -44,9 +44,19 @@ struct ReceiptEdit {
 pub(in crate::durable) struct ScopedPush<'a> {
     account: ScopedAccount<'a>,
     edit: ReceiptEdit,
+    reader: Option<live_messages::Reader>,
 }
 
 impl ScopedPush<'_> {
+    pub(in crate::durable) async fn select_tokens(&self, session: &Session) -> Result<Vec<marmot_worker_runtime::StoredWake>> {
+        let select = || session.select_push_tokens(&self.edit.current.group_id).map_err(|error| error.to_string());
+        if let Some(reader) = &self.reader {
+            reader.run(session, async { select() }).await
+        } else {
+            select()
+        }
+    }
+
     pub(in crate::durable) fn settled(&self) -> bool {
         self.edit.settled()
     }
@@ -359,6 +369,17 @@ impl commands::MigrationEvidence for ScopedMigration<'_, '_> {
 }
 
 impl<'a> ScopedAccount<'a> {
+    pub(in crate::durable) fn open_operational(
+        sql: &'a AccountSql, key: [u8; 32], project: &'a str, row: &'a Row, allow_loopback: bool,
+    ) -> Result<Option<Self>> {
+        if !retained_runtime(row, allow_loopback) {
+            return Self::open(sql, key, project, row);
+        }
+        let mut store = Store::new(sql, &key, project, row)?;
+        let head = store.retained_rehearsal_head(row)?;
+        Ok(Some(Self {store, row, key, project, head, read_only_publication:None}))
+    }
+
     pub(in crate::durable) fn open(
         sql: &'a AccountSql,
         key: [u8; 32],
@@ -413,13 +434,43 @@ impl<'a> ScopedAccount<'a> {
             history.push((*operation, retired));
         }
         let empty = existing.is_empty();
+        if self.head.retained_images.is_some() {
+            let group = if key_package {
+                GroupId::new(Vec::new())
+            } else if command.op == "deliver" {
+                match existing.first().map(|row| row.group_id.clone())
+                    .or_else(|| history.first().and_then(|(_, fact)| fact.as_ref()).map(|fact| fact.group_id.clone()))
+                {
+                    Some(group) => group,
+                    None => {
+                        let (binding, _) = self.store.retained_sync_state(self.row, &self.head)?;
+                        decode_group(binding.group_id_hex)?
+                    }
+                }
+            } else {
+                decode_group(command.group_id_hex.clone().or(command.group_id_hex_camel.clone()))?
+            };
+            let fresh = !key_package && empty && history.iter().all(|(_, fact)| fact.is_none());
+            let (session, directories) = retained::open_publication_view(&mut self, &group, existing, fresh)
+                .map_err(GateFailure::at(Stage::Admit))?;
+            let reader = directories.reader()?;
+            return reader.enter(&session, self.finish_preparation(&session, command, allow_loopback, ids, history, empty,
+                Some(retained::ProtocolWrite::Update(directories)))).await?;
+        }
         let session = self.store.open_protocol(self.row, &self.head, &self.key, self.project, existing)
             .map_err(GateFailure::at(Stage::OpenAccount))?;
-        verify_configured_identity(&session, command).map_err(GateFailure::at(Stage::AuthorizeConversation))?;
+        self.finish_preparation(&session, command, allow_loopback, ids, history, empty, None).await
+    }
+
+    async fn finish_preparation(
+        self, session: &Session, command: &Command, allow_loopback: bool, ids: Vec<&str>,
+        history: Vec<(&str, Option<OperationTombstone>)>, empty: bool, retained: Option<retained::ProtocolWrite>,
+    ) -> std::result::Result<Gate, GateFailure> {
+        verify_configured_identity(session, command).map_err(GateFailure::at(Stage::AuthorizeConversation))?;
         for (operation, retired) in history {
             session.storage().consult_history(operation, retired).map_err(|error| error.to_string())?;
         }
-        let response = dispatch(&session, self.project, allow_loopback, command).await?;
+        let response = dispatch(session, self.project, allow_loopback, command).await?;
         if command.fault.as_deref() == Some("before_store") {
             return Err("crash_injected:before_store".into());
         }
@@ -437,13 +488,13 @@ impl<'a> ScopedAccount<'a> {
             if !journal.is_empty() {
                 return Err(corrupt().into());
             }
-            trace = Some(self.commit(Some(&session), Some(PublicationChange::Admit(publication)), command.fault.as_deref())
+            trace = Some(self.commit_protocol_change(Some(session), Some(PublicationChange::Admit(publication)), command.fault.as_deref(), retained)
                 .map_err(GateFailure::at(Stage::PersistAdmission))?);
         }
         if command.fault.as_deref() == Some("after_store") {
             return Ok(Gate { response: json!({"ok":false}), publish: None, pull: None, hide: true, follow_push: false });
         }
-        let mut gate = publication_gate(&session, command, response, allow_loopback)?;
+        let mut gate = publication_gate(session, command, response, allow_loopback)?;
         if allow_loopback {
             if let Some(trace) = trace {
                 gate.response["trace"] = json!(trace);
@@ -734,6 +785,31 @@ impl<'a> ScopedAccount<'a> {
         Ok(recovery_response_view(requested_operation, group, relays, view, Some((id, phase, &messages))))
     }
 
+    pub(in crate::durable) async fn recover_bound_welcome(mut self, command: &Command) -> Result<Value> {
+        let (binding, _) = self.store.retained_sync_state(self.row, &self.head)?;
+        let tag = binding.group_id_hex.ok_or("scoped conversation establishment is unavailable")?;
+        let group = decode_group(Some(tag.clone()))?;
+        let relays = if binding.welcome_relays.is_empty() { binding.relays } else { binding.welcome_relays };
+        let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).unwrap_or("establish");
+        let (session, directories) = retained::open_view(&mut self, &group)?;
+        directories.reader()?.run(&session, async {
+            verify_configured_identity(&session, command)?;
+            command.conversation.validate()?;
+            self.recover_welcome(&session, operation, &tag, &relays)
+        }).await
+    }
+
+    pub(in crate::durable) async fn update_retained_inboxes(
+        mut self, servers: &[String], events: Vec<Value>, allow_loopback: bool,
+    ) -> Result<()> {
+        let (session, directories) = retained::open_view(&mut self, &GroupId::new(Vec::new()))?;
+        directories.reader()?.run(&session, async {
+            apply_inboxes(&session, servers, events, allow_loopback)?;
+            self.commit_protocol_change(Some(&session), None, None, Some(retained::ProtocolWrite::Update(directories)))?;
+            Ok(())
+        }).await
+    }
+
     pub(in crate::durable) fn prepare_push(
         mut self,
         operation: &str,
@@ -769,13 +845,13 @@ impl<'a> ScopedAccount<'a> {
         if current.alert_id != operation || settled == was_unresolved {
             return Err(corrupt());
         }
-        let session = self.store.open_protocol(
-            self.row,
-            &self.head,
-            &self.key,
-            self.project,
-            vec![current.clone()],
-        )?;
+        let (session, reader) = if self.head.retained_images.is_some() {
+            let (session, directories) = retained::open_publication_view(&mut self, &current.group_id,
+                vec![current.clone()], false)?;
+            (session, Some(directories.reader()?))
+        } else {
+            (self.store.open_protocol(self.row, &self.head, &self.key, self.project, vec![current.clone()])?, None)
+        };
         let edit = ReceiptEdit {
             slot,
             page,
@@ -792,6 +868,7 @@ impl<'a> ScopedAccount<'a> {
             ScopedPush {
                 account: self,
                 edit,
+                reader,
             },
         )))
     }
@@ -1416,11 +1493,18 @@ pub(in crate::durable) async fn mutate_attempt(
     action: AttemptMutation<'_>,
     push: bool,
     fault: Option<&str>,
+    allow_loopback: bool,
 ) -> Result<Option<(AttemptMutationResult, Trace)>> {
-    let Some(account) = ScopedAccount::open(sql, key, project, row)? else {
-        return Ok(None);
-    };
-    mutate_open_attempt(account, operation, attempt, action, push, fault, None).await
+    let mut selector = None;
+    for _ in 0..8 {
+        let Some(account) = ScopedAccount::open_operational(sql, key, project, row, allow_loopback)? else {
+            return Ok(None);
+        };
+        let result = mutate_open_attempt(account, operation, attempt, action, push, fault, None, selector.as_deref()).await?;
+        let Some((AttemptMutationResult::PendingSelector(progress), _)) = &result else { return Ok(result); };
+        selector = Some(progress["selectorContinuation"].as_str().ok_or_else(corrupt)?.to_owned());
+    }
+    Err("publication receipt awaits selector continuation".into())
 }
 
 async fn mutate_open_attempt(
@@ -1430,10 +1514,9 @@ async fn mutate_open_attempt(
     action: AttemptMutation<'_>,
     push: bool,
     fault: Option<&str>,
-    retained_scope: Option<(&GroupId, Option<&str>)>,
+    expected_group: Option<&GroupId>,
+    selector_continuation: Option<&str>,
 ) -> Result<Option<(AttemptMutationResult, Trace)>> {
-    let expected_group = retained_scope.map(|(group, _)| group);
-    let selector_continuation = retained_scope.and_then(|(_, token)| token);
     let row = account.row;
     let project = account.project;
     let key = account.key;
@@ -1604,14 +1687,17 @@ async fn mutate_open_attempt(
     let (mut result, change, confirm) = match action {
         AttemptMutation::Start => {
             let role = if push {
-                let protocol = account.protocol()?;
-                validate_push_attempt_with_evidence(
-                    &protocol,
-                    operation,
-                    &current,
-                    attempt.event,
-                    push_accepted,
-                )?;
+                if !push_accepted {
+                    if account.head.retained_images.is_some() {
+                        let (session, directories) = retained::open_view(&mut account, &current.group_id)?;
+                        directories.reader()?.run(&session, async {
+                            validate_push_attempt_with_evidence(&session, operation, &current, attempt.event, false)
+                        }).await?;
+                    } else {
+                        let protocol = account.protocol()?;
+                        validate_push_attempt_with_evidence(&protocol, operation, &current, attempt.event, false)?;
+                    }
+                }
                 "push"
             } else {
                 if !marmot_worker_runtime::event_matches_publication(&current, attempt.event) {

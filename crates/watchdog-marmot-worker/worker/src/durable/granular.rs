@@ -51,6 +51,9 @@ const HISTORY_LIMIT: usize = 32 * 1024;
 pub(super) fn is_retained_rehearsal(row: &Row) -> bool {
     row.sealed.starts_with(LIVE_REHEARSAL_MAGIC)
 }
+pub(super) fn retained_runtime(row: &Row, allow_loopback: bool) -> bool {
+    cfg!(mdk_selected_queries) && allow_loopback && row.sealed.starts_with(LIVE_REHEARSAL_MAGIC)
+}
 const RECORD_LIMIT: usize = 512 * 1024;
 const PROTOCOL_LIMIT: usize = 1_900_000;
 pub(super) const INTEGRITY: &str = "granular account integrity check failed";
@@ -1606,14 +1609,15 @@ pub(super) fn reconcile_operation(
     command: &Command,
     allow_loopback: bool,
 ) -> std::result::Result<Option<Gate>, GateFailure> {
-    if !format(row).map_err(GateFailure::at(Stage::VerifyHistory))? { return Ok(None); }
+    let retained = retained_runtime(row, allow_loopback);
+    if !retained && !format(row).map_err(GateFailure::at(Stage::VerifyHistory))? { return Ok(None); }
     if command.sender_pubkey.as_ref().is_some_and(|sender| sender != &row.account_hex) {
         return Err("sender identity mismatch".into());
     }
     let id = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
     let history_error = GateFailure::at(Stage::VerifyHistory);
     let mut store = Store::new(sql, &key, project, row).map_err(history_error)?;
-    let head = store.head(row).map_err(history_error)?;
+    let head = if retained { store.retained_rehearsal_head(row) } else { store.head(row) }.map_err(history_error)?;
     let (active, retired) = find_operation(&mut store, row, &head, project, &key, id).map_err(history_error)?;
     if let Some((slot, page)) = active {
         if head.indexed_outcomes && command.op == "inspect_operation" {
@@ -1647,6 +1651,9 @@ pub(super) fn reconcile_operation(
         })).map_err(|_| history_error(corrupt()))?;
         let mut response = commands::reconciliation_outcome(id, evidence);
         let publish = publish_job(|| {
+            if retained {
+                return store.retained_sync_state(row, &head).map(|(binding, _)| binding.relays);
+            }
             let session = store.open_protocol(row, &head, &key, project, Vec::new())?;
             session.binding().map_err(|error| error.to_string()).map(|binding| binding.relays)
         }, command, &response, allow_loopback).map_err(GateFailure::at(Stage::PublishMessage))?;
@@ -1681,12 +1688,14 @@ pub(super) fn project(
     project: &str,
     account: &Row,
     operation: &str,
+    allow_loopback: bool,
 ) -> Result<Option<(Value, Trace)>> {
-    if !format(account)? {
+    let retained = retained_runtime(account, allow_loopback);
+    if !retained && !format(account)? {
         return Ok(None);
     }
     let mut store = Store::new(sql, &key, project, account)?;
-    let head = store.head(account)?;
+    let head = if retained { store.retained_rehearsal_head(account)? } else { store.head(account)? };
     let (selected, retired) = find_operation(&mut store, account, &head, project, &key, operation)?;
     if let Some((slot, page)) = selected {
         let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
@@ -1878,6 +1887,7 @@ pub(super) enum Mutation<T> {
     Receipt(T),
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum AttemptMutation<'a> {
     Start,
     Receipt { outcome: &'a str, reason: &'a str },
@@ -2700,14 +2710,17 @@ pub(super) fn readiness(
     project_id: &str,
     row: &Row,
     command: &Command,
+    allow_loopback: bool,
 ) -> Result<Option<Value>> {
-    if !format(row)? {
+    let retained = retained_runtime(row, allow_loopback);
+    if !retained && !format(row)? {
         return Ok(None);
     }
     let mut store = Store::new(sql, &key, project_id, row)?;
-    let head = store.head(row)?;
-    let protocol = sql.exec("SELECT revision,length(sealed) FROM marmot_granular WHERE generation=? AND family='protocol' AND name=?",
-        vec![(GENERATION as i64).into(), ACCOUNT.into()]).map_err(|error| error.to_string())?
+    let head = if retained { store.retained_rehearsal_head(row)? } else { store.head(row)? };
+    let family = if retained { "retained_metadata" } else { "protocol" };
+    let protocol = sql.exec("SELECT revision,length(sealed) FROM marmot_granular WHERE generation=? AND family=? AND name=?",
+        vec![(GENERATION as i64).into(), family.into(), ACCOUNT.into()]).map_err(|error| error.to_string())?
         .raw().next().transpose().map_err(|error| error.to_string())?.ok_or_else(corrupt)?;
     if sql_i64(&protocol[0])? != head.protocol.revision as i64
         || sql_i64(&protocol[1])? != head.protocol.sealed_bytes as i64
@@ -2892,7 +2905,9 @@ pub(super) fn readiness(
     }
     let warnings = json!(warnings);
     capacity.insert("warnings".into(), warnings);
-    body["storageFormat"] = json!(if head.indexed_outcomes {
+    body["storageFormat"] = json!(if retained {
+        "granular_live_v5_inactive"
+    } else if head.indexed_outcomes {
         "granular_publications_v5_outcomes"
     } else if head.indexed_attempts {
         "granular_publications_v4_indexed_attempts"

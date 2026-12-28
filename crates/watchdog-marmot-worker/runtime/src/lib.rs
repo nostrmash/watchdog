@@ -448,7 +448,11 @@ impl Session {
     }
 
     pub async fn fresh_key_package(&self) -> Result<KeyPackage, SessionError> {
-        let mut engine = self.engine()?;
+        let mut engine = if self.storage.message_ledger_bound().map_err(map_storage)? {
+            self.build_engine(self.storage.scoped_startup(None))?
+        } else {
+            self.engine()?
+        };
         let package = engine.fresh_key_package().await.map_err(map_engine)?;
         self.note_epochs()?;
         Ok(package)

@@ -483,7 +483,7 @@ async fn apply_projection(
         let operation_view = operation_id.clone();
         let projected = state
             .block_concurrency_while(async move {
-                Ok(project_stored(&sql_view, storage_key, &project_view, &operation_view))
+                Ok(project_stored(&sql_view, storage_key, &project_view, &operation_view, allow_loopback))
             })
             .await?;
         match projected {
@@ -513,9 +513,10 @@ fn project_stored(
     storage_key: [u8; 32],
     project: &str,
     operation_id: &str,
+    allow_loopback: bool,
 ) -> std::result::Result<Value, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
-    if let Some((view, _)) = granular::project(sql, storage_key, project, &row, operation_id)? { return Ok(view); }
+    if let Some((view, _)) = granular::project(sql, storage_key, project, &row, operation_id, allow_loopback)? { return Ok(view); }
     let session = open_committed(sql, storage_key, project, &row)?;
     consult_operation(sql, &session, project, &storage_key, operation_id)?;
     session
@@ -622,7 +623,7 @@ async fn execute(
         let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
         if command.op == "phase2a_live_projection" {
             let row = load(sql)?.ok_or("account is not initialized")?;
-            let (projection, trace) = granular::project(sql, storage_key, project, &row, operation)?
+            let (projection, trace) = granular::project(sql, storage_key, project, &row, operation, allow_loopback)?
                 .ok_or("granular projection is required")?;
             return Ok(response_gate(json!({"projection":projection, "trace":trace})));
         }
@@ -700,7 +701,7 @@ async fn execute(
         let (granular::AttemptMutationResult::Start(started), trace) = granular::mutate_attempt(
             sql, storage_key, project, &row, operation,
             AttemptIdentity { event, id: attempt, destination: "ws://127.0.0.1:8556" },
-            granular::AttemptMutation::Start, payload["role"] == "push", command.fault.as_deref(),
+            granular::AttemptMutation::Start, payload["role"] == "push", command.fault.as_deref(), allow_loopback,
         ).await?.ok_or("bounded attempt path is unavailable")? else { return Err("unexpected attempt result".into()); };
         return Ok(response_gate(json!({"started":started,"trace":trace})));
     }
@@ -772,7 +773,7 @@ async fn execute(
         let value = |key| receipt.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
         let result = relay::RelayPublication { event_id: value("eventId"), attempt_id: value("attemptId"),
             outcome: value("outcome"), relay: value("relay"), reason: value("reason"), retryable: true, started_ms: 0, finished_ms: 0 };
-        let (phase, trace) = acknowledge_inner(sql, storage_key, project, operation, &value("role"), result, command.fault.as_deref()).await?;
+        let (phase, trace) = acknowledge_inner(sql, storage_key, project, operation, &value("role"), result, command.fault.as_deref(), allow_loopback).await?;
         return Ok(response_gate(json!({"phase": phase, "trace": trace})));
     }
     if command.op == "status" {
@@ -801,7 +802,7 @@ async fn execute(
             .map_err(GateFailure::at(Stage::OpenAccount));
     }
     if matches!(command.op.as_str(), "establish" | "migrate_prepare") {
-        return establish_plan(sql, storage_key, allow_loopback, project, &command)
+        return establish_plan(sql, storage_key, allow_loopback, project, &command).await
             .map_err(GateFailure::at(Stage::AuthorizeConversation));
     }
     if command.op == "cas_self_test" {
@@ -848,7 +849,7 @@ async fn execute(
         || loaded.as_ref().is_some_and(granular::is_outcomes);
     if command.op == "readiness" && imports_existing {
         if let Some(row) = &loaded {
-            if let Some(body) = granular::readiness(sql, storage_key, project, row, &command)
+            if let Some(body) = granular::readiness(sql, storage_key, project, row, &command, allow_loopback)
                 .map_err(GateFailure::at(Stage::OpenAccount))? {
                 return Ok(response_gate(body));
             }
@@ -892,7 +893,7 @@ async fn execute(
         && imports_existing
     {
         if let Some(row) = &loaded {
-            if let Some(scope) = granular::ScopedAccount::open(sql, storage_key, project, row)
+            if let Some(scope) = granular::ScopedAccount::open_operational(sql, storage_key, project, row, allow_loopback)
                 .map_err(GateFailure::at(Stage::OpenAccount))? {
                 if scope.supports_scoped_publications() {
                     return scope.prepare_publication(&command, allow_loopback).await;
@@ -1120,7 +1121,7 @@ fn verify_configured_identity(session: &Session, command: &Command) -> std::resu
     Ok(())
 }
 
-fn establish_plan(
+async fn establish_plan(
     sql: &AccountSql,
     storage_key: [u8; 32],
     allow_loopback: bool,
@@ -1131,11 +1132,13 @@ fn establish_plan(
         return Err("fault injection is test-only".into());
     }
     let row = load(sql)?.ok_or("account is not initialized")?;
-    #[cfg(mdk_selected_queries)]
-    if allow_loopback && granular::is_retained_rehearsal(&row) {
-        // Existing scoped sync works on installed conversations. The
-        // establish path still needs an account-wide canonical view.
-        return Err("scoped conversation establishment is unavailable".into());
+    if granular::retained_runtime(&row, allow_loopback) {
+        if command.op != "establish" {
+            return Err("scoped conversation establishment is unavailable".into());
+        }
+        let scope = granular::ScopedAccount::open_operational(sql, storage_key, project, &row, allow_loopback)?
+            .ok_or("scoped conversation establishment is unavailable")?;
+        return Ok(response_gate(scope.recover_bound_welcome(command).await?));
     }
     let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
     let session = match scoped.as_mut() {
@@ -1827,6 +1830,7 @@ async fn publish_and_record(
                 &attempt_begin,
                 &event_begin,
                 &destination_begin,
+                allow_loopback,
             )
             .await)
         })
@@ -1865,6 +1869,7 @@ async fn publish_and_record(
                 &operation_ack,
                 &kind_ack,
                 publication,
+                allow_loopback,
             )
             .await)
         })
@@ -1881,11 +1886,12 @@ async fn begin_attempt(
     attempt_id: &str,
     event_id: &str,
     destination: &str,
+    allow_loopback: bool,
 ) -> std::result::Result<bool, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
     if let Some((granular::AttemptMutationResult::Start(started), _)) = granular::mutate_attempt(
         sql, storage_key, project, &row, operation_id, AttemptIdentity { event: event_id, id: attempt_id, destination },
-        granular::AttemptMutation::Start, kind == "push", None,
+        granular::AttemptMutation::Start, kind == "push", None, allow_loopback,
     ).await? { return Ok(started); }
     if kind != "push" {
         if let Some((started, _)) = granular::mutate(sql, storage_key, project, &row, operation_id, |record| {
@@ -1966,13 +1972,14 @@ async fn acknowledge(
     operation_id: &str,
     kind: &str,
     publication: relay::RelayPublication,
+    allow_loopback: bool,
 ) -> std::result::Result<String, String> {
-    acknowledge_inner(sql, storage_key, project, operation_id, kind, publication, None).await.map(|(phase, _)| phase)
+    acknowledge_inner(sql, storage_key, project, operation_id, kind, publication, None, allow_loopback).await.map(|(phase, _)| phase)
 }
 
 async fn acknowledge_inner(
     sql: &AccountSql, storage_key: [u8; 32], project: &str, operation_id: &str,
-    kind: &str, publication: relay::RelayPublication, fault: Option<&str>,
+    kind: &str, publication: relay::RelayPublication, fault: Option<&str>, allow_loopback: bool,
 ) -> std::result::Result<(String, Option<granular::Trace>), String> {
     use granular::Mutation;
     use marmot_worker_runtime::{apply_message_receipt, apply_trigger_receipt};
@@ -1987,7 +1994,7 @@ async fn acknowledge_inner(
     if let Some((granular::AttemptMutationResult::Receipt(phase), trace)) = granular::mutate_attempt(
         sql, storage_key, project, &row, operation_id,
         AttemptIdentity { event: &publication.event_id, id: &publication.attempt_id, destination: &publication.relay },
-        granular::AttemptMutation::Receipt { outcome, reason }, kind == "push", fault,
+        granular::AttemptMutation::Receipt { outcome, reason }, kind == "push", fault, allow_loopback,
     ).await? { return Ok((phase, Some(trace))); }
     if kind != "push" && outcome == "relay_accepted" && fault.is_none() {
         if let Some((phase, trace)) = granular::settle_indexed_message(
@@ -2285,7 +2292,7 @@ async fn prepare_push(
     rediscovery: bool,
 ) -> std::result::Result<PushWork, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
-    let scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?
+    let scoped = granular::ScopedAccount::open_operational(sql, storage_key, project, &row, allow_loopback)?
         .map(|scope| scope.prepare_push(operation_id)).transpose()?.flatten();
     let (session, mut scoped) = if let Some((session, scope)) = scoped {
         (session, Some(scope))
@@ -2330,9 +2337,11 @@ async fn prepare_push(
         .storage()
         .server_relays()
         .map_err(|error| error.to_string())?;
-    let tokens = session
-        .select_push_tokens(&stored.group_id)
-        .map_err(|error| error.to_string())?;
+    let tokens = if let Some(scope) = &scoped {
+        scope.select_tokens(&session).await?
+    } else {
+        session.select_push_tokens(&stored.group_id).map_err(|error| error.to_string())?
+    };
     if let Some(bytes) = stored.push_trigger.as_deref() {
         if let Ok(envelope) = serde_json::from_slice::<Value>(bytes) {
             if envelope.get(0).and_then(|item| item.get("event")).is_some() {
@@ -2929,11 +2938,26 @@ async fn admit_inboxes(
     allow_loopback: bool,
 ) -> std::result::Result<(), String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
+    if granular::retained_runtime(&row, allow_loopback) {
+        let scope = granular::ScopedAccount::open_operational(sql, storage_key, project, &row, allow_loopback)?
+            .ok_or("scoped inbox update is unavailable")?;
+        return scope.update_retained_inboxes(servers, events, allow_loopback).await;
+    }
     let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
     let session = match scoped.as_mut() {
         Some(scope) => scope.protocol()?,
         None => open_committed(sql, storage_key, project, &row)?,
     };
+    apply_inboxes(&session, servers, events, allow_loopback)?;
+    if let Some(scope) = scoped {
+        scope.commit_protocol(&session)?;
+    } else {
+        persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+    }
+    Ok(())
+}
+
+fn apply_inboxes(session: &Session, servers: &[String], events: Vec<Value>, allow_loopback: bool) -> std::result::Result<(), String> {
     let now = js_sys::Date::now() as u64;
     let mut directories = session.storage().server_relays().map_err(|error| error.to_string())?;
     for server in servers {
@@ -2957,11 +2981,6 @@ async fn admit_inboxes(
         .storage()
         .put_server_relays(directories)
         .map_err(|error| error.to_string())?;
-    if let Some(scope) = scoped {
-        scope.commit_protocol(&session)?;
-    } else {
-        persist_session(sql, storage_key, project, &session, row.revision as u64)?;
-    }
     Ok(())
 }
 

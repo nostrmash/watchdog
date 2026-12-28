@@ -661,6 +661,10 @@ impl Reader {
         session: &Session,
         operation: impl Future<Output = Result<T>>,
     ) -> Result<T> {
+        self.enter(session, operation).await?
+    }
+
+    pub(super) async fn enter<T>(&self, session: &Session, operation: impl Future<Output = T>) -> Result<T> {
         let reader = self.0.clone();
         marmot_worker_runtime::with_message_reader(
             session.storage(),
@@ -679,7 +683,7 @@ impl Reader {
             operation,
         )
         .await
-        .map_err(display)?
+        .map_err(display)
     }
 
     pub(super) fn resume_selectors(&self, token: Option<&str>) -> Result<()> {
