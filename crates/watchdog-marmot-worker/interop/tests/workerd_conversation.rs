@@ -6672,9 +6672,14 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
     }
 
     let before_names = before["snapshots"].clone();
-    let readiness = post(json!({"op":"readiness"}));
-    assert_eq!(readiness["storageFormat"], "granular_live_v5_inactive");
-    assert_eq!(readiness["storageCapacity"]["committedRevision"], before["revision"]);
+    let readiness = json!({"op":"readiness"});
+    if cfg!(mdk_selected_queries) {
+        let readiness = post(readiness);
+        assert_eq!(readiness["storageFormat"], "granular_live_v5_inactive");
+        assert_eq!(readiness["storageCapacity"]["committedRevision"], before["revision"]);
+    } else {
+        assert_eq!(post_status(readiness).0, 400);
+    }
     for command in [
         json!({"op":"status"}),
         json!({"op":"phase2a_history","text":"stage"}),
