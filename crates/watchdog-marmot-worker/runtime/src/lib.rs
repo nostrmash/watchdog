@@ -744,6 +744,25 @@ impl Session {
         let VerifiedRelayEvent { position, message } = event;
         let mut ingress = match message {
             Some(message) if matches!(message.envelope, cgka_traits::TransportEnvelope::GroupMessage { .. }) => {
+                #[cfg(mdk_selected_queries)]
+                if self.storage.message_ledger_bound().map_err(map_storage)? {
+                    if let Some(owner) = self.storage.processed_transport_owner(&message.id).map_err(map_storage)? {
+                        if &owner != group {
+                            return Err(SessionError::Storage("processed transport belongs to another group".into()));
+                        }
+                        // Native ingest returns this exact duplicate without
+                        // applying input. Hydrating for it can re-arm parked
+                        // convergence on each identical relay page.
+                        return Ok(RelayIngress {
+                            position: Some(position),
+                            outcome: Some(IngestOutcome::Ignored {
+                                category: cgka_traits::ingest::InputRejectionCategory::Duplicate,
+                            }),
+                            chats: Vec::new(),
+                            needs_relay_retry: false,
+                        });
+                    }
+                }
                 self.ingest_in_group(group, message, false).await?
             }
             // The selected scope cannot own a Welcome or another account

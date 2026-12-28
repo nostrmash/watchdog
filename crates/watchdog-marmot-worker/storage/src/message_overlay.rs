@@ -520,7 +520,7 @@ impl MemoryMdkStorage {
     }
 
     #[cfg(not(archive_ledger))]
-    pub(super) fn processed_transport_owner(&self, id: &MessageId) -> StorageResult<Option<GroupId>> {
+    pub fn processed_transport_owner(&self, id: &MessageId) -> StorageResult<Option<GroupId>> {
         {
             let bag = self.lock()?;
             if let Some(owner) = bag.state.processed.get(id) {
