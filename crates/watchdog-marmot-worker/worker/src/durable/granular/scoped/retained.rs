@@ -618,8 +618,13 @@ async fn advance_replay(
         }
         if live.root.messages.has_buffered_replay(group) {
             let pass = live.root.replay.get_mut(&tag).ok_or_else(corrupt)?;
+            let last = live.root.messages.group_last(group);
             pass.converge = false;
-            pass.parked = step == ConvergenceStep::WaitingForInput;
+            pass.through = pass.through.max(last);
+            // Buffered input already examined under this context does not
+            // become runnable merely because convergence was attempted.
+            // A canonical epoch wake resets the cursor in replay::update.
+            pass.parked = step == ConvergenceStep::WaitingForInput || pass.after == pass.through;
         } else {
             live.root.replay.remove(&tag);
         }
@@ -632,6 +637,10 @@ async fn advance_replay(
     let next = u64::try_from(revision).map_err(|_| corrupt())?.checked_add(1).ok_or_else(corrupt)?;
     if let Some(value) = pass.advance(progress, live.root.messages.group_last(group), next) {
         live.root.replay.insert(tag, value);
+    } else if session.storage().convergence_wakes().map_err(|error| error.to_string())?.contains(group) {
+        // Keep the examined boundary when handing off to native convergence.
+        // Otherwise replay::update would recreate the pass from ordinal zero.
+        live.root.replay.insert(tag, replay::Pass::new(pass.through, pass.through, next));
     } else {
         live.root.replay.remove(&tag);
     }
