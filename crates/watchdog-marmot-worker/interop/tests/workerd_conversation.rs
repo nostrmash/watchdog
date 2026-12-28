@@ -7002,8 +7002,8 @@ else:
                     "op":"phase3_retained_rehearsal","groupIdHex":group,
                     "message":{"action":"fixture_selector_history","start":start,"count":count,"transport":incoming}
                 });
-                for start in (0_u64..260).step_by(32) {
-                    post(seed(start, (260 - start).min(32)));
+                for start in (0_u64..192).step_by(32) {
+                    post(seed(start, 32));
                 }
                 let mut preparation = json!({
                     "op":"phase3_retained_rehearsal","groupIdHex":group,

@@ -166,12 +166,16 @@ impl MemoryMdkStorage {
     }
 
     #[cfg(mdk_selected_queries)]
-    pub fn reserve_fixture_arrivals(&self, count: u64) -> StorageResult<()> {
+    pub fn align_fixture_arrivals(&self, width: u64) -> StorageResult<()> {
         self.mutate(|state| {
             let overlay = state.message_overlay.as_mut()
                 .ok_or_else(|| StorageError::Backend("fixture needs a bound ledger".into()))?;
-            overlay.last = overlay.last.checked_add(count)
+            if !width.is_power_of_two() {
+                return Err(StorageError::Backend("invalid fixture selector width".into()));
+            }
+            let next = overlay.last.checked_add(width)
                 .ok_or_else(|| StorageError::Capacity("fixture arrival order exhausted".into()))?;
+            overlay.last = (next & !(width - 1)) - 1;
             Ok(())
         })
     }
