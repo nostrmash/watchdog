@@ -298,11 +298,11 @@ pub(in crate::durable) async fn retained_rehearsal(
         "ack_output" => {
             let events = serde_json::from_value(input.get("events").cloned().ok_or("output page required")?)
                 .map_err(|error| error.to_string())?;
-            session.acknowledge_output_page(&group, events).map_err(|error| error.to_string())?;
+            let acknowledged = session.acknowledge_output_page(&group, events).map_err(|error| error.to_string())?;
             let trace = scope.commit_protocol_change(
                 Some(&session), None, command.fault.as_deref(), Some(ProtocolWrite::Update(directories)),
             )?;
-            Ok(json!({"acknowledged": true, "trace": trace}))
+            Ok(json!({"acknowledged": acknowledged, "trace": trace}))
         }
         "forget_local" => {
             let forgotten = session

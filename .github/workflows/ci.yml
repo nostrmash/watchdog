@@ -843,6 +843,8 @@ jobs:
             CARGO_TARGET_DIR="$marmot_workspace/target" \
             MARMOT_INTEROP_LIVE_HISTORY=1 \
             WATCHDOG_PHASE3_REPLAY_CASES="65:0 32:15000" \
+            WATCHDOG_PHASE3_SCHEDULER_CASES="65:0 32:15000" \
+            WATCHDOG_PHASE3_MONITOR_BUNDLE="$PWD/crates/watchdog-worker/build" \
             MARMOT_INTEROP_SELECTOR_COLLISION=1 MARMOT_INTEROP_INGRESS_FIFO=1 \
             sh probes/marmot-phase3/run.sh workerd-selected
 

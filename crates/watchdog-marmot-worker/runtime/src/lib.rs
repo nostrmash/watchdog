@@ -768,13 +768,19 @@ impl Session {
     }
 
     /// Settle only the exact page already delivered to the consumer.
-    pub fn acknowledge_output_page(&self, group: &GroupId, projected: Vec<GroupEvent>) -> Result<(), SessionError> {
+    pub fn acknowledge_output_page(&self, group: &GroupId, projected: Vec<GroupEvent>) -> Result<bool, SessionError> {
         let (current, _) = self.pending_output_page(group)?;
         if projected.is_empty() || !current.starts_with(&projected) {
             return Err(SessionError::Storage("pending output page changed".into()));
         }
         self.refresh_pending_output(group, projected.len())?;
-        self.project_pending_output(group, projected)
+        if !self.pending_output_page(group)?.0.starts_with(&projected) {
+            // The upgraded value remains pending. In particular, do not
+            // apply side effects from the earlier projection.
+            return Ok(false);
+        }
+        self.project_pending_output(group, projected)?;
+        Ok(true)
     }
 
     /// The scheduled consumer applies the authoritative value and removes it

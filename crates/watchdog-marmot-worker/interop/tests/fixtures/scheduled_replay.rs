@@ -195,6 +195,7 @@ new_sqlite_classes = ["MarmotSender"]
         assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"ingest","transport":incoming,"deferProjection":true,"verifyReplayInput":true}}))["retainedRaw"], true);
     }
+    let old_epoch_input = orders.send_chat(&group_id, "arrived after its source epoch closed").await.unwrap();
     let before = inspect();
     assert_eq!(post_status(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"scheduler-replay-update",
         "message":{"action":"ack","eventId":update["messageEventId"],"attemptId":"replay-confirm","relay":relay.url}})).0, 503);
@@ -265,6 +266,9 @@ new_sqlite_classes = ["MarmotSender"]
     publish_value(&worker_dir, &relay.url, &scratch.0, &marmot_worker_runtime::Session::transport_json(&late).unwrap());
     let cursors_before = inspect()["syncCursors"].clone();
     let transport_id = marmot_worker_runtime::Session::message_id_hex(&late);
+    let old_epoch_id = marmot_worker_runtime::Session::message_id_hex(&old_epoch_input);
+    publish_value(&worker_dir, &relay.url, &scratch.0,
+        &marmot_worker_runtime::Session::transport_json(&old_epoch_input).unwrap());
     let status_for_late = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
         "message":{"action":"inspect","transportId":transport_id}}));
     let held = post(json!({"op":"sync","message":{"relayOnly":true}}));
@@ -312,6 +316,8 @@ new_sqlite_classes = ["MarmotSender"]
     }
     assert_eq!(output()["events"], json!([]));
     assert_eq!(status_for_late()["processedTransport"], true);
+    assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+        "message":{"action":"inspect","transportId":old_epoch_id}}))["processedTransport"], true);
     let duplicate = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
         "message":{"action":"ingest","transport":late}}));
     assert_eq!(duplicate["chats"], json!([]), "the ordinary relay cursor did not retry the deferred event");
