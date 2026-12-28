@@ -1,0 +1,26 @@
+--- a/crates/traits/src/storage.rs
++++ b/crates/traits/src/storage.rs
+@@ -133,5 +133,13 @@
+ /// CRUD for group metadata (no Nostr types; see `group.rs` invariants).
+ pub trait GroupStorage {
++    /// Prepare a selectively loaded provider to access the target of an inbound
++    /// Welcome. The target is a routing hint until the native join verifies
++    /// GroupInfo. A refusal aborts the same transaction that opened the KeyPackage.
++    /// Eager stores already have access to all supported groups.
++    fn require_welcome_target(&self, _id: &GroupId) -> StorageResult<()> {
++        Ok(())
++    }
++
+     /// Admission identity for the installed local copy, never the latest epoch.
+     fn invitation_admission(
+         &self,
+--- a/crates/cgka-engine/src/group_lifecycle.rs
++++ b/crates/cgka-engine/src/group_lifecycle.rs
+@@ -1674,6 +1674,7 @@ impl<S: StorageProvider + Send + Sync + 'static> Engine<S> {
+                     .as_slice()
+                     .to_vec(),
+             );
++            storage.require_welcome_target(&group_id)?;
+             // Validating the joined state (5b) reads the GroupInfo's own app
+             // data, which OpenMLS drops when it stages the Welcome. Staging
+             // verifies the GroupInfo signature, so a rejected forgery never

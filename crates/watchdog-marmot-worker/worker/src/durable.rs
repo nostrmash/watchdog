@@ -1478,10 +1478,7 @@ fn plan_sync(
             add_stream(stream, json!({"kinds": kinds, "#h": [route], "limit": SYNC_PAGE_LIMIT}), scoped_group.clone(), scoped.then(|| route.clone()));
         }
     }
-    if !scoped || binding.group_id_hex.is_some() {
-        let inbox_group = if scoped { binding.group_id_hex.clone() } else { None };
-        add_stream("inbox-1059".into(), json!({"kinds": [1059], "#p": [recipient], "limit": SYNC_PAGE_LIMIT}), inbox_group, None);
-    }
+    add_stream("inbox-1059".into(), json!({"kinds": [1059], "#p": [recipient], "limit": SYNC_PAGE_LIMIT}), None, None);
     Ok(Gate {
         response: json!({
             "syncCursors": stored_cursors.iter().map(|cursor| json!({
@@ -1566,16 +1563,16 @@ fn sync_window_matches(
         && binding.migrations == plan.owner.migrations
 }
 
-async fn apply_sync_page(
-    session: &Session,
+struct VerifiedSyncPage {
+    verified: BTreeMap<(u64, String), marmot_worker_runtime::VerifiedRelayEvent>,
+    hold: Option<&'static str>,
+    until: Option<u64>,
+}
+
+fn verify_sync_page(
     relay_pages: &[std::result::Result<Vec<Value>, String>],
-    plan: &SyncPlan,
     filter: &marmot_worker_runtime::RelayFilter,
-    fail_after_ingress: bool,
-    group: Option<&cgka_traits::GroupId>,
-    mut deferred: Option<&mut std::collections::BTreeSet<String>>,
-) -> std::result::Result<Value, String> {
-    let stream = &plan.stream;
+) -> VerifiedSyncPage {
     let mut verified = BTreeMap::new();
     let mut hold = None;
     let mut until = None;
@@ -1600,6 +1597,19 @@ async fn apply_sync_page(
             }
         }
     }
+    VerifiedSyncPage {verified, hold, until}
+}
+
+async fn apply_sync_page(
+    session: &Session,
+    relay_pages: &[std::result::Result<Vec<Value>, String>],
+    plan: &SyncPlan,
+    filter: &marmot_worker_runtime::RelayFilter,
+    fail_after_ingress: bool,
+    group: Option<&cgka_traits::GroupId>,
+    mut deferred: Option<&mut std::collections::BTreeSet<String>>,
+) -> std::result::Result<Value, String> {
+    let VerifiedSyncPage {verified, mut hold, until} = verify_sync_page(relay_pages, filter);
     let newest = verified.last_key_value().map(|((stamp, _), _)| *stamp);
     let mut chats = Vec::new();
     let mut remaining = verified.into_values().peekable();
@@ -1638,6 +1648,14 @@ async fn apply_sync_page(
         }
     }
 
+    commit_sync_window(session, plan, hold, until, newest, chats)
+}
+
+fn commit_sync_window(
+    session: &Session, plan: &SyncPlan, mut hold: Option<&'static str>,
+    until: Option<u64>, newest: Option<u64>, chats: Vec<String>,
+) -> std::result::Result<Value, String> {
+    let stream = &plan.stream;
     use marmot_worker_runtime::SyncPage;
     let page = match (hold, until, newest) {
         (Some(_), _, _) => SyncPage::Hold,

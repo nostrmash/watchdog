@@ -107,6 +107,13 @@ impl VerifiedRelayEvent {
                 if transport_group_id == route
         ))
     }
+
+    pub fn is_account_transport_for(&self, account: &[u8]) -> bool {
+        self.message.as_ref().is_some_and(|message| matches!(
+            &message.envelope,
+            cgka_traits::TransportEnvelope::Welcome { recipient } if recipient.as_slice() == account
+        ))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -714,6 +721,22 @@ impl Session {
         };
         ingress.position = Some(position);
         Ok(ingress)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub async fn ingest_scoped_account_event(&self, event: VerifiedRelayEvent) -> Result<RelayIngress, SessionError> {
+        let VerifiedRelayEvent { position, message } = event;
+        let message = message.ok_or_else(|| SessionError::Engine("account envelope is missing".into()))?;
+        if !matches!(&message.envelope, cgka_traits::TransportEnvelope::Welcome { recipient }
+            if recipient.as_slice() == self.keys.public_key().to_bytes())
+        {
+            return Err(SessionError::Engine("account envelope has another recipient".into()));
+        }
+        let mut engine = self.build_engine(self.storage.scoped_startup(None))?;
+        engine.hydrate_stable_groups_from_storage().map_err(|error| SessionError::protocol("seed_groups", error))?;
+        let mut outcome = self.ingest_with_engine(engine, message, true).await?;
+        outcome.position = Some(position);
+        Ok(outcome)
     }
 
     pub async fn ingest(&self, message: TransportMessage) -> Result<Vec<String>, SessionError> {

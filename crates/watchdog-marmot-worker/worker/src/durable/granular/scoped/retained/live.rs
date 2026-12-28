@@ -160,11 +160,13 @@ impl View {
         known: &HashSet<GroupId>,
         selected: &GroupId,
         opened: &HashSet<GroupId>,
+        allow_new: bool,
     ) -> Result<Self> {
         let revision = u64::try_from(scope.row.revision).map_err(|_| corrupt())?;
         let mut allowed: HashSet<_> = known.iter().map(|group| owner(Some(group))).collect();
         allowed.insert(ACCOUNT.into());
-        if !root.openmls_scopes.keys().all(|tag| allowed.contains(tag)) || !opened.is_subset(known)
+        if !root.openmls_scopes.keys().all(|tag| allowed.contains(tag))
+            || opened.iter().any(|group| !known.contains(group) && !(allow_new && group == selected))
         {
             return Err(corrupt());
         }

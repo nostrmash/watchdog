@@ -188,6 +188,14 @@ pub(super) struct MessageRoot {
 }
 
 impl MessageRoot {
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn owns_inbox_transport(&self, store: &mut super::super::Store<'_>, revision: u64, id: &MessageId) -> Result<bool> {
+        let mut adapter = Store {inner:store.scoped_records(), revision, remaining:None, cache:None, selected_group:None};
+        let known = self.identities.find(&mut adapter, id)?.is_some() || self.ingress.find(&mut adapter, id)?.is_some();
+        store.trace.merge_records(adapter.inner.trace);
+        Ok(known)
+    }
+
     pub(super) fn has_buffered_replay(&self, group: &GroupId) -> bool {
         self.groups.get(&hex::encode(group.as_slice())).is_some_and(Ledger::has_buffered_replay)
     }

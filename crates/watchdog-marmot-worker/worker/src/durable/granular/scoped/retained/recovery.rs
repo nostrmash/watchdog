@@ -25,6 +25,9 @@ pub(in crate::durable) async fn recover(
     let Some((tag, action)) = live.recovery_work(&excluded) else {
         return Ok(json!({"state":if parked == 0 {"idle"} else {"parked"}}));
     };
+    if tag == ACCOUNT && action == Action::Custody {
+        return recover_inbox(sql, key, project, row, scope, live).await;
+    }
     let group = parse_group_hex(tag)?;
     let tag = tag.to_owned();
     if action == Action::Custody {
@@ -85,20 +88,123 @@ fn candidates(
     filter: &marmot_worker_runtime::RelayFilter, suffix: Option<&BTreeSet<String>>,
 ) -> Result<impl Iterator<Item = Value>> {
     let route = plan.scoped_route.as_deref().map(hex::decode).transpose().map_err(|_| corrupt())?;
+    let account = hex::decode(&plan.account).map_err(|_| corrupt())?;
     let mut verified = BTreeMap::new();
-    if let Some(route) = &route {
+    if route.is_some() || plan.stream == "inbox-1059" {
         for event in pages.iter().filter_map(|page| page.as_ref().ok()).flatten() {
             if suffix.is_some_and(|ids| !event["id"].as_str().is_some_and(|id| ids.contains(id))) {
                 continue;
             }
             if let Some(input) = Session::verify_relay_event(event.clone(), filter) {
-                if input.is_group_transport_for(route) {
+                if route.as_ref().map_or_else(|| input.is_account_transport_for(&account), |route| input.is_group_transport_for(route)) {
                     verified.entry(input.position).or_insert_with(|| event.clone());
                 }
             }
         }
     }
     Ok(verified.into_values())
+}
+
+async fn capture_inbox(
+    mut scope: ScopedAccount<'_>, live: live::Root, plan: &SyncPlan,
+    pages: &[std::result::Result<Vec<Value>, String>], filter: &marmot_worker_runtime::RelayFilter,
+) -> Result<Value> {
+    let (binding, cursors) = scope.store.retained_sync_state(scope.row, &scope.head)?;
+    if !sync_window_matches(&binding, &cursors, &scope.row.account_hex, plan) {
+        return Ok(json!({"stream":plan.stream,"failed":true,"hold":"stale_page","ingested":0}));
+    }
+    let window = verify_sync_page(pages, filter);
+    let newest = window.verified.last_key_value().map(|((stamp, _), _)| *stamp);
+    let revision = u64::try_from(scope.row.revision).map_err(|_| corrupt())?;
+    let mut unseen = Vec::new();
+    for event in candidates(pages, plan, filter, None)? {
+        let id = hex::decode(event["id"].as_str().ok_or_else(corrupt)?).map_err(|_| corrupt())?;
+        if !live.messages.owns_inbox_transport(&mut scope.store, revision, &cgka_traits::MessageId::new(id))? {
+            unseen.push(event);
+        }
+    }
+    let mut queue = live.custody.open(&mut scope.store, ACCOUNT)?;
+    let (accepted, refused) = queue.accept(unseen)?;
+    let account_view = cgka_traits::GroupId::new(Vec::new());
+    let (session, mut directories) = open_with_images(&mut scope, &account_view, ImageSelection::Committed(live), Vec::new())?;
+    let reader = directories.reader()?;
+    let result = reader.run(&session, async {
+        let hold = if refused != 0 { Some("custody_capacity") } else { window.hold };
+        let mut result = commit_sync_window(&session, plan, hold, window.until, newest, Vec::new())?;
+        if accepted != 0 {
+            directories.live.as_mut().ok_or_else(corrupt)?.custody_edit = Some(queue);
+        }
+        let trace = scope.commit_protocol_change(Some(&session), None, None, Some(ProtocolWrite::Update(directories)))?;
+        result["custodyAccepted"] = json!(accepted);
+        result["custodyRefused"] = json!(refused);
+        result["custodyTrace"] = json!(trace);
+        Ok(result)
+    }).await;
+    match result {
+        Err(error) if recovery_refused(&error) => Ok(json!({"stream":plan.stream,"failed":true,
+            "hold":"custody_capacity","custodyAccepted":0,"custodyRefused":accepted+refused,"ingested":0})),
+        result => result,
+    }
+}
+
+async fn recover_inbox(
+    sql: &AccountSql, key: [u8; 32], project: &str, row: &Row, initial: ScopedAccount<'_>, root: live::Root,
+) -> Result<Value> {
+    const WAITING: &str = "canonical inbox has not taken custody";
+    let mut view = Some((initial, root));
+    let mut target = None;
+    loop {
+        let (mut scope, live) = if let Some(view) = view.take() { view } else {
+            let mut scope = open_scope(sql, key, project, row)?;
+            let live = live::Root::open(&mut scope)?;
+            (scope, live)
+        };
+        let mut queue = live.custody.open(&mut scope.store, ACCOUNT)?;
+        let event = Session::verify_relay_event(queue.first()?, &marmot_worker_runtime::RelayFilter::new())
+            .ok_or_else(corrupt)?;
+        let empty = cgka_traits::GroupId::new(Vec::new());
+        let group = target.as_ref().unwrap_or(&empty);
+        let images = if target.is_some() {
+            let tag = hex::encode(group.as_slice());
+            if live.replay.get(&tag).is_some_and(|pass| !pass.parked)
+                || live.has_pending_output(group, u64::try_from(row.revision).map_err(|_| corrupt())?)?
+            {
+                return Ok(json!({"state":"custody_blocked","skip":ACCOUNT}));
+            }
+            ImageSelection::WelcomeTarget(live)
+        } else { ImageSelection::Committed(live) };
+        let opened = open_with_images(&mut scope, group, images, Vec::new());
+        let (session, mut directories) = match opened {
+            Err(error) if recovery_refused(&error) => return Ok(json!({"state":"custody_blocked","skip":ACCOUNT})),
+            opened => opened?,
+        };
+        let reader = directories.reader()?;
+        let attempt = reader.run(&session, async {
+            if session.ingest_scoped_account_event(event).await.map_err(|error| error.to_string())?.needs_relay_retry {
+                return Err(WAITING.into());
+            }
+            queue.remove_first();
+            directories.live.as_mut().ok_or_else(corrupt)?.custody_edit = Some(queue);
+            scope.commit_protocol_change(Some(&session), None, None, Some(ProtocolWrite::Update(directories)))
+        }).await;
+        if target.is_none() {
+            if let Some(discovered) = session.storage().requested_welcome_target().map_err(|error| error.to_string())? {
+                // The pinned join rolled back both the KeyPackage and the
+                // provisional unverified target. Retry the same signed input.
+                target = Some(discovered);
+                continue;
+            }
+        }
+        return match attempt {
+            Ok(trace) => Ok(json!({"state":"advanced","custody":1,
+                "reads":trace.record_reads,"writes":trace.records_written,
+                "readBytes":trace.payload_read,"writtenBytes":trace.payload_written})),
+            Err(error) if error == WAITING || recovery_refused(&error) => {
+                Ok(json!({"state":"custody_blocked","skip":ACCOUNT}))
+            }
+            Err(error) => Err(error),
+        };
+    }
 }
 
 fn capture_page(
@@ -172,7 +278,8 @@ fn recovery_exclusions(command: &Command) -> Result<BTreeSet<String>> {
 
 fn recovery_refused(error: &str) -> bool {
     matches!(error, ELECTIVE_CAPACITY | KEY_PACKAGE_SLOT_CAPACITY | "storage capacity exhausted"
-        | "storage: storage capacity exhausted" | "granular protocol capacity exhausted")
+        | "storage: storage capacity exhausted" | "granular protocol capacity exhausted"
+        | "retained image rehearsal envelope exceeded")
         || error.contains("exceeds its envelope")
         || error.contains("exceeds its transaction envelope")
         || error.contains("complete MDK selector exceeds its operation envelope")
@@ -216,6 +323,11 @@ pub(in crate::durable) async fn ingest_sync(
     filter: &marmot_worker_runtime::RelayFilter,
     fail_after_ingress: bool,
 ) -> Result<Value> {
+    if plan.stream == "inbox-1059" {
+        let mut scope = open_scope(sql, key, project, row)?;
+        let live = live::Root::open(&mut scope)?;
+        return capture_inbox(scope, live, plan, &pages, filter).await;
+    }
     let group = parse_group_hex(plan.scoped_group.as_deref().ok_or("scoped sync group is unavailable")?)?;
     let tag = hex::encode(group.as_slice());
     let mut anchors = false;

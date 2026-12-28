@@ -103,7 +103,17 @@ pub struct VerifiedRetainedImageBase<'a> {
     base: RetainedImageBase,
 }
 
-impl VerifiedRetainedImageBase<'_> {
+impl<'a> VerifiedRetainedImageBase<'a> {
+    pub fn empty_new_group(&self, group: &GroupId) -> Result<VerifiedRetainedImageDirectory<'a>, PersistError> {
+        if self.groups().any(|known| known == group) {
+            return Err(PersistError::Corrupt);
+        }
+        Ok(VerifiedRetainedImageDirectory {
+            authority:self.authority,
+            directory:RetainedImageDirectory {group:group.clone(), entries:Vec::new()},
+        })
+    }
+
     pub fn groups(&self) -> impl Iterator<Item = &GroupId> {
         self.base.groups()
     }
@@ -611,7 +621,7 @@ impl MemoryMdkStorage {
         let live_scopes = if let Some(live) = live {
             let groups = {
                 let bag = storage.lock().map_err(|_| PersistError::Busy)?;
-                bag.state.groups.keys().cloned().collect::<Vec<_>>()
+                bag.state.groups.keys().cloned().collect::<HashSet<_>>()
             };
             let mut keys = HashSet::new();
             let rows = live.openmls.into_iter().map(|row| {
@@ -622,6 +632,8 @@ impl MemoryMdkStorage {
                 row.decode()
             }).collect::<Result<Vec<_>, _>>()?;
             crate::import_mls(&storage.shared.mls, rows).map_err(|_| PersistError::Corrupt)?;
+            let mut groups = groups;
+            groups.extend(live.open_groups.iter().cloned());
             let scopes = groups.into_iter().map(|group| {
                 let count = live.group_counts.get(&hex::encode(group.as_slice())).copied().unwrap_or(0);
                 (group, count)
@@ -720,6 +732,22 @@ impl MemoryMdkStorage {
 
     pub fn needs_retained_image(&self) -> StorageResult<bool> {
         Ok(self.lock()?.retained_read_failed)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub fn requested_welcome_target(&self) -> StorageResult<Option<GroupId>> {
+        Ok(self.lock()?.welcome_target.clone())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(crate) fn require_scoped_welcome_target(&self, id: &GroupId) -> StorageResult<()> {
+        let mut bag = self.lock()?;
+        if bag.state.retained.as_ref().and_then(|view| view.output_group.as_ref()).is_some_and(|group| group != id) {
+            // Routing evidence survives the native rollback but is never committed.
+            bag.welcome_target = Some(id.clone());
+            return Err(StorageError::Backend("Welcome requires its selected group scope".into()));
+        }
+        Ok(())
     }
 
     pub fn retained_image_commit(&self) -> Result<RetainedImageCommit, PersistError> {

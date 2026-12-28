@@ -3,16 +3,25 @@ use super::*;
 #[tokio::test]
 #[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
 async fn scheduled_replay_resumes_and_settles_without_page_commands() {
-    scheduled_fixture(false).await;
+    scheduled_fixture(Scenario::Replay).await;
 }
 
 #[tokio::test]
 #[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
 async fn ordinary_mwil_alert_publishes_chat_and_push_through_d1() {
-    scheduled_fixture(true).await;
+    scheduled_fixture(Scenario::Ordinary).await;
 }
 
-async fn scheduled_fixture(ordinary: bool) {
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn account_inbox_welcome_survives_relay_loss_and_restart() {
+    scheduled_fixture(Scenario::Welcome).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scenario { Replay, Ordinary, Welcome }
+
+async fn scheduled_fixture(scenario: Scenario) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
     let worker_dir = root.join("crates/watchdog-marmot-worker/worker");
     let wrangler = worker_dir.join("node_modules/.bin/wrangler");
@@ -184,12 +193,57 @@ new_sqlite_classes = ["MarmotSender"]
     ).await.unwrap();
     let second_group = hex::encode(second_group_id.as_slice());
     assert_ne!(second_group, group);
-    assert_eq!(post(json!({"op":"join_welcome","welcome":welcomes.remove(0)}))["joined"], true);
+    let welcome = welcomes.remove(0);
+    if scenario != Scenario::Welcome {
+        assert_eq!(post(json!({"op":"join_welcome","welcome":welcome}))["joined"], true);
+    }
     let source = post(json!({"op":"phase3_retained_rehearsal","message":{"action":"preflight"}}));
     assert_eq!(post(json!({"op":"phase3_retained_rehearsal","message":{
         "action":"import","sourceRevision":source["sourceRevision"],"sourceGeneration":source["sourceGeneration"]
     }}))["imported"], true);
-    if ordinary {
+    if scenario == Scenario::Welcome {
+        let update = post(json!({"op":"self_update","groupIdHex":group,"operationId":"welcome-overlapping-update"}));
+        let buffered = orders.send_chat(&group_id, "primary history during account ingress").await.unwrap();
+        assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":"ingest","transport":buffered,"deferProjection":true,"verifyReplayInput":true}}))["retainedRaw"], true);
+        assert_eq!(post(json!({"op":"phase2a_receipt","operationId":"welcome-overlapping-update","message":{
+            "role":"message","outcome":"relay_accepted","eventId":update["messageEventId"],
+            "attemptId":"welcome-overlapping-update","relay":relay.url
+        }}))["phase"], "relay_accepted");
+        let pending = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"inspect"}}));
+        assert_eq!(pending["replay"]["after"], 0);
+
+        let signed = marmot_worker_runtime::Session::transport_json(&welcome).unwrap();
+        let welcome_id = signed["id"].clone();
+        publish_value(&worker_dir, &relay.url, &scratch.0, &signed);
+        let sync = post(json!({"op":"sync","message":{"relayOnly":true}}));
+        let inbox = sync["pages"].as_array().unwrap().iter().find(|page| page["stream"] == "inbox-1059").unwrap();
+        assert_eq!(inbox["custodyAccepted"], 1, "{sync}");
+        assert_eq!(inbox["caughtUp"], true, "{inbox}");
+        worker_json(&format!("{}/control", relay.http), Some(&json!({"forgetIds":[welcome_id]})));
+        assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[welcome_id]})).is_empty());
+
+        stop_child(&mut worker.0);
+        fs::write(&config, config_text.replace("DROP_RECOVERY_RESPONSE = \"1\"", "DROP_RECOVERY_RESPONSE = \"0\"")).unwrap();
+        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+        query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+        tick();
+        let joined = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"inspect","transportId":welcome_id}}));
+        assert_eq!(joined["epoch"], second.epoch(&second_group_id).unwrap(), "{joined}");
+        assert!(!joined["snapshots"].as_array().unwrap().is_empty(), "{joined}");
+        publish_value(&worker_dir, &relay.url, &scratch.0, &signed);
+        let duplicate = post(json!({"op":"sync","message":{"relayOnly":true}}));
+        let inbox_duplicate = duplicate["pages"].as_array().unwrap().iter().find(|page| page["stream"] == "inbox-1059").unwrap();
+        assert_eq!(inbox_duplicate["custodyAccepted"], 0, "{duplicate}");
+        assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"inspect"}}))["epoch"], joined["epoch"]);
+        println!("phase3_mwil_inbox_welcome {}", json!({"relayAvailableAtProcessing":false,"epoch":joined["epoch"],
+            "imageCount":joined["snapshots"].as_array().unwrap().len(),"custodyTrace":inbox["custodyTrace"],"duplicateAccepted":0}));
+        stop_child(&mut worker.0);
+        return;
+    }
+    if scenario == Scenario::Ordinary {
         let server = Keys::generate();
         let server_hex = server.public_key().to_hex();
         let token = b"isolated-mwil-device";

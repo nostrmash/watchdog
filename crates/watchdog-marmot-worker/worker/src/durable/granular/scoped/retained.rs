@@ -73,6 +73,7 @@ pub(super) struct ImageDirectories {
     previous: Option<Pointer>,
     loaded: HashMap<cgka_traits::GroupId, RetainedImageDirectory>,
     live: Option<live::View>,
+    provisional: Option<cgka_traits::GroupId>,
 }
 
 pub(super) struct PreparedImageWrite {
@@ -552,6 +553,8 @@ enum ImageSelection<'a> {
     ReplayAnchors(live::Root),
     #[cfg(mdk_selected_queries)]
     Committed(live::Root),
+    #[cfg(mdk_selected_queries)]
+    WelcomeTarget(live::Root),
 }
 
 pub(super) fn open_view(
@@ -646,6 +649,9 @@ fn open_with_images(
                 ImageSelection::None => false,
                 #[cfg(mdk_selected_queries)]
                 ImageSelection::Committed(_) => false,
+                #[cfg(mdk_selected_queries)]
+                ImageSelection::WelcomeTarget(_) => member.entry.id.kind == RetainedImageKind::Snapshot
+                    && marmot_worker_runtime::retained_anchor_epoch_from_snapshot_name(&member.entry.id.name).is_some(),
                 ImageSelection::Exact(name, kind) => {
                     member.entry.id.kind == *kind && member.entry.id.name == *name
                 }
@@ -664,8 +670,18 @@ fn open_with_images(
         return Err("retained image not found".into());
     }
     let known = groups.values().cloned().collect::<std::collections::HashSet<_>>();
+    #[cfg(mdk_selected_queries)]
+    let provisional = if matches!(&images, ImageSelection::WelcomeTarget(_)) && !known.contains(group) {
+        check_envelope(known.len() + 1, 0)?;
+        let empty = base.empty_new_group(group).map_err(|_| corrupt())?;
+        loaded.insert(group.clone(), empty.directory().clone());
+        proofs.push(empty);
+        Some(group.clone())
+    } else { None };
+    #[cfg(not(mdk_selected_queries))]
+    let provisional = None;
     let mut opened = std::collections::HashSet::new();
-    if known.contains(group) {
+    if known.contains(group) || provisional.is_some() {
         opened.insert(group.clone());
     }
     for tag in base.readiness_groups() {
@@ -676,10 +692,10 @@ fn open_with_images(
     }
     let live_root = match images {
         #[cfg(mdk_selected_queries)]
-        ImageSelection::ReplayAnchors(root) | ImageSelection::Committed(root) => root,
+        ImageSelection::ReplayAnchors(root) | ImageSelection::Committed(root) | ImageSelection::WelcomeTarget(root) => root,
         _ => live::Root::open(scope)?,
     };
-    let live = live::View::open(scope, live_root, &known, group, &opened)?;
+    let live = live::View::open(scope, live_root, &known, group, &opened, provisional.is_some())?;
     live.root.messages.validate(groups.values().cloned())?;
     let live_records = marmot_worker_runtime::LiveProtocolView {
         last_arrival: live.root.messages.last(),
@@ -720,6 +736,7 @@ fn open_with_images(
             previous: scope.head.retained_images.clone(),
             loaded,
             live: Some(live),
+            provisional,
         },
     ))
 }
@@ -770,6 +787,7 @@ impl ProtocolWrite {
                     previous: None,
                     loaded,
                     live: None,
+                    provisional: None,
                 };
                 let edits = records
                     .into_iter()
@@ -807,6 +825,9 @@ impl ProtocolWrite {
                     _ => return Err("retained image commit has unbound publication changes".into()),
                 }
                 let live: std::collections::HashSet<_> = commit.base.groups().cloned().collect();
+                if let Some(group) = directories.provisional.take().filter(|group| !live.contains(group)) {
+                    directories.loaded.remove(&group);
+                }
                 if live.iter().any(|group| !directories.loaded.contains_key(group)) {
                     return Err("retained image commit has an unopened group directory".into());
                 }

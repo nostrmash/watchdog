@@ -88,6 +88,8 @@ struct Bag {
     state: State,
     frames: Vec<Frame>,
     retained_read_failed: bool,
+    #[cfg(mdk_selected_queries)]
+    welcome_target: Option<GroupId>,
     hooks: Vec<Box<dyn FnOnce() + Send + 'static>>,
 }
 
@@ -215,6 +217,8 @@ impl MemoryMdkStorage {
                     state: State::new(),
                     frames: Vec::new(),
                     retained_read_failed: false,
+                    #[cfg(mdk_selected_queries)]
+                    welcome_target: None,
                     hooks: Vec::new(),
                 }),
                 mls: MemoryStorage::default(),
@@ -1026,6 +1030,11 @@ impl MemoryMdkStorage {
 }
 
 impl GroupStorage for MemoryMdkStorage {
+    #[cfg(mdk_selected_queries)]
+    fn require_welcome_target(&self, id: &GroupId) -> StorageResult<()> {
+        self.require_scoped_welcome_target(id)
+    }
+
     fn invitation_admission(&self, id: &GroupId) -> StorageResult<Option<InvitationAdmission>> {
         Ok(self.lock()?.state.admissions.get(id).cloned())
     }

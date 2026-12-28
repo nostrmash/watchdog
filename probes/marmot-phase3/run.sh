@@ -46,6 +46,7 @@ case "$mode" in
       git -C ../.phase3-mdk apply "$fixtures/cold-hydration.patch"
       git -C ../.phase3-mdk apply "$fixtures/selected-runtime.patch"
       git -C ../.phase3-mdk apply "$fixtures/live-buffered-replay.patch"
+      git -C ../.phase3-mdk apply "$fixtures/account-welcome-scope.patch"
       export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg mdk_selected_queries"
     else
       git -C ../.phase3-mdk apply "$fixtures/cold-hydration.patch" "$fixtures/semantic-queries.patch"
@@ -232,5 +233,6 @@ if [ "$mode" = workerd-selected ]; then
   done
   if [ "${WATCHDOG_PHASE3_ORDINARY_MWIL:-0}" = 1 ]; then
     qualify_workerd scheduled_replay::ordinary_mwil_alert_publishes_chat_and_push_through_d1
+    qualify_workerd scheduled_replay::account_inbox_welcome_survives_relay_loss_and_restart
   fi
 fi
