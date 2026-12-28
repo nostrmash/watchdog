@@ -76,6 +76,15 @@ pub(super) fn stage(
         .filter(|end| *end <= 4097 && count <= 64)
         .ok_or("fixture batch exceeds its envelope")?;
     let storage = session.storage();
+    if action == "fixture_selector_history" && input.get("retireFirst") == Some(&Value::Bool(true)) {
+        let id = fixture_id(0x9d, start);
+        let row = storage.get_message(&id).map_err(|error| error.to_string())?;
+        if &row.group_id != group || row.state != MessageState::Sent {
+            return Err("fixture selector record has different scope or state".into());
+        }
+        storage.update_message_state(&id, MessageState::Processed).map_err(|error| error.to_string())?;
+        return Ok(Vec::new());
+    }
     if action == "fixture_ingress_markers" {
         for number in start..end {
             storage

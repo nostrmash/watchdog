@@ -144,8 +144,9 @@ export class MarmotSender {{
       }}
       if (this.selectorEpoch && result.recovery?.state === "selector_pending") {{
         console.log(JSON.stringify({{fixtureProofThrough:result.recovery.examinedThrough, selectorNodes:result.recovery.selectorNodes}}));
-        if (!await this.storage.get("fixture:selector-reply-lost")) {{
-          await this.storage.put("fixture:selector-reply-lost", true);
+        const losses = (await this.storage.get("fixture:selector-reply-losses")) || 0;
+        if (losses < 2) {{
+          await this.storage.put("fixture:selector-reply-losses", losses + 1);
           return new Response(null, {{status:503}});
         }}
       }}
@@ -940,19 +941,30 @@ FIXTURE_SELECTOR_EPOCH = "{epoch}""#);
             "message":{"action":"fixture_selector_history","start":192,"count":2,"transport":buffered}}));
         stop_child(&mut worker.0);
         worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+        due();
+        tick();
+        let resumed = proofs();
+        assert_eq!(resumed.len(), 1, "{resumed:?}");
+        assert!(resumed[0].0 > initial_proofs[0].0 && resumed[0].1 <= 256, "{initial_proofs:?} {resumed:?}");
+        assert_eq!(inspect()["replay"]["after"], 0);
+        post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":"fixture_selector_history","start":0,"count":1,"retireFirst":true}}));
+        stop_child(&mut worker.0);
+        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
         for _ in 0..4 {
             due();
             tick();
             if inspect()["replay"].is_null() { break; }
         }
         let later_proofs = proofs();
-        assert!(later_proofs.iter().any(|(through, nodes)| *through > initial_proofs[0].0 && *nodes <= 256),
-            "{initial_proofs:?} {later_proofs:?}");
+        assert!(later_proofs.first().is_some_and(|(through, nodes)| *through < resumed[0].0 && *nodes <= 256),
+            "changed prefix did not invalidate its old certificate: {resumed:?} {later_proofs:?}");
         assert_eq!(inspect()["epoch"], epoch);
         assert!(inspect()["replay"].is_null(), "signed buffered replay did not settle");
         let logs = fs::read_to_string(&log).unwrap();
         assert_eq!(logs.lines().filter(|line| line.contains("fixtureOutput") && line.contains(&buffered_id)).count(), 1);
-        println!("phase3_durable_selector {}", json!({"first":initial_proofs,"later":later_proofs,"signedOutputs":1}));
+        println!("phase3_durable_selector {}", json!({"first":initial_proofs,"resumed":resumed,
+            "afterPrefixChange":later_proofs,"signedOutputs":1}));
         stop_child(&mut worker.0);
         return;
     }
