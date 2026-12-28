@@ -137,3 +137,43 @@ export MARMOT_INTEROP_TERMINAL_ROWS=256
 export WATCHDOG_PHASE3_WORKERD_TEST='scheduled_replay::terminal_forget_commits_without_history_and_recovers_cleanup_after_restart scheduled_replay::recovery_proof_survives_lost_response_and_unrelated_commit'
 sh probes/marmot-phase3/run.sh workerd-selected
 ```
+
+## Ordinal-preserving full images and stale relay pages
+
+At `3f61d4d4514cf568efbc5991ca25febb7afc65e9`, the optimized integrated
+regression restored two full images across a cold reopen, kept the original
+ordinals, and rejected an interrupted restore before it could advance
+authority. The fixture added 65 genuine messages to the selected conversation
+before capturing either image. Restoring the earlier image removed the later
+row. Restoring the later image reinserted that same row at its original
+ordinal. Native ingress and exact prepared retry still worked. Independent
+reproduction passed in 28.34 s and approved the same-epoch, single-record
+path. The image body, proof and aggregate mutation limits still apply.
+
+| Independent local operation | Record reads | Record writes | Sealed bytes read | Sealed bytes written |
+| --- | ---: | ---: | ---: | ---: |
+| First capture | 173 | 6 | 238,467 | 76,822 |
+| Second capture | 174 | 6 | 239,775 | 77,661 |
+| Earlier restore | 180 | 10 | 314,842 | 20,523 |
+| Later restore | 178 | 11 | 313,336 | 21,564 |
+
+All four operations opened zero unrelated message payloads. These are isolated
+operation measurements from one run. The same optimized interop regression
+covers native receipt, state-only and checkpoint restoration and receipt-only
+settlement.
+
+At `e06506042e1e1a8d3d5a230da0846d316b85a1ad`, a test relay held a signed
+group page before EOSE. Canonical forget committed before the page returned.
+The fetched page reported stale with zero ingestion. A fresh direct attempt
+also left authority unchanged. Independent reproduction with 256 signed
+history rows passed in 18.93 s, with 1,769 ms of remaining cleanup across
+two scheduler cycles.
+
+The matched cold-chat comparison at the same revision used 65 selected and
+65 unrelated signed messages. The Workerd run used isolated copies of the
+same source. The granular allocation includes its retained MWG5 source.
+
+| Format | Reads | Writes | Sealed bytes read | Sealed bytes written | Allocated SQLite bytes | Local elapsed ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| MWG5 | 12 | 7 | 159,402 | 128,671 | 229,376 | 152 |
+| Inactive granular | 41 | 20 | 93,260 | 36,093 | 610,304 | 126 |
