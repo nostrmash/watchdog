@@ -6842,14 +6842,81 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
     }));
     assert!(!other_images["snapshots"].as_array().unwrap().iter().any(|name| name == "retained-atomic-image"));
     assert_eq!(other_images["trace"]["readsByFamily"]["retained_body_rehearsal"].as_u64().unwrap_or(0), 0);
-    let before_full = post(inspect());
-    let (status, error) = post_status(json!({
-        "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"retained-full-chat",
-        "text":"full retained image","message":{"action":"chat","image":"retained-full-image","fullImage":true}
-    }));
-    assert_eq!(status, 400);
-    assert!(error.contains("preserved message arrival ordinals"), "{error}");
-    assert_eq!(post(inspect())["revision"], before_full["revision"]);
+    if cfg!(mdk_selected_queries) {
+        let image_command = |action, image| json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
+            "message":{"action":action,"image":image}});
+        let send = |transport| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
+            "message":{"action":"ingest","transport":transport,"deferProjection":true}}));
+        let capture_input_id = || {
+            let page = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
+                "message":{"action":"output_page"}}));
+            let (id, output) = page["events"].as_array().unwrap().iter().find_map(|value| {
+                let event: cgka_traits::GroupEvent = serde_json::from_value(value.clone()).ok()?;
+                if let cgka_traits::GroupEvent::MessageReceived {message_id, ..} = event {
+                    Some((hex::encode(message_id.as_slice()), value.clone()))
+                } else {
+                    None
+                }
+            }).expect("a signed peer output");
+            let ack = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
+                "message":{"action":"ack_output","events":[output]}}));
+            assert_eq!(ack["acknowledged"], 1, "{ack}");
+            id
+        };
+        let arrival = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
+            "message":{"action":"fixture_message_arrival","id":id}}))["ordinal"].clone();
+        send(other_peer.send_chat("full-image-first", &other, "included in both images").await.unwrap());
+        let first = capture_input_id();
+        let first_arrival = arrival(&first);
+        let first_image = post(image_command("capture_full", "retained-full-first"));
+        assert_eq!(first_image["captured"], true);
+        send(other_peer.send_chat("full-image-second", &other, "included in the later image").await.unwrap());
+        let second = capture_input_id();
+        let second_arrival = arrival(&second);
+        assert!(first_arrival.as_u64().unwrap() < second_arrival.as_u64().unwrap());
+        let second_image = post(image_command("capture_full", "retained-full-second"));
+        assert_eq!(second_image["captured"], true);
+
+        stop_child(&mut server);
+        server = start_phase2a(&worker_dir, &persist.0, false);
+        guard.0 = server.id();
+        let before = post(inspect())["revision"].clone();
+        let mut interrupted = image_command("restore_full", "retained-full-first");
+        interrupted["fault"] = json!("before_head");
+        assert_eq!(post_status(interrupted).0, 400);
+        assert_eq!(post(inspect())["revision"], before);
+        assert_eq!(arrival(&second), second_arrival);
+
+        let earlier = post(image_command("restore_full", "retained-full-first"));
+        assert_eq!(earlier["restored"], true);
+        assert_eq!(arrival(&first), first_arrival);
+        assert!(arrival(&second).is_null());
+        let later = post(image_command("restore_full", "retained-full-second"));
+        assert_eq!(later["restored"], true);
+        assert_eq!(arrival(&second), second_arrival);
+        assert_eq!(arrival(&first), first_arrival);
+        stop_child(&mut server);
+        server = start_phase2a(&worker_dir, &persist.0, false);
+        guard.0 = server.id();
+        assert_eq!(arrival(&second), second_arrival);
+        let continued = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
+            "message":{"action":"ingest","transport":other_peer.send_chat(
+                "post-full-image-restore",&other,"native peer after full-image restore").await.unwrap()}}));
+        assert_eq!(continued["chats"], json!(["native peer after full-image restore"]));
+        assert_eq!(post(chat())["message"], committed["message"]);
+        println!("phase3_small_full_image {}", json!({"originalOrdinals":true,"rollback":true,"nativeIngress":true,
+            "captureFirst":first_image["trace"],"captureSecond":second_image["trace"],
+            "restoreFirst":earlier["trace"],"restoreSecond":later["trace"]}));
+    } else {
+        let before_full = post(inspect());
+        let (status, error) = post_status(json!({
+            "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"retained-full-chat",
+            "text":"full retained image","message":{"action":"chat","image":"retained-full-image","fullImage":true}
+        }));
+        assert_eq!(status, 400);
+        assert!(error.contains("preserved message arrival ordinals"), "{error}");
+        assert_eq!(post(inspect())["revision"], before_full["revision"]);
+    }
 
     let update = post(json!({
         "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"retained-mls-update",

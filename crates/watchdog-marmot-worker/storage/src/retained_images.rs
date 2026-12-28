@@ -560,6 +560,11 @@ fn validate(entry: &RetainedImageEntry, image: &GroupImage) -> Result<(), Persis
         || !valid_kind
         || image.full_messages != image.messages.is_some()
         || image.full_messages != image.queued.is_some()
+        || image.arrival_ordinals.as_ref().is_some_and(|positions| {
+            image.messages.as_ref().is_none_or(|rows| positions.len() != rows.len())
+                || positions.first() == Some(&0)
+                || positions.windows(2).any(|pair| pair[0] >= pair[1])
+        })
         || image
             .messages
             .iter()

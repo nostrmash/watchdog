@@ -127,6 +127,7 @@ pub(crate) struct GroupImage {
     pub marker: Option<Option<Vec<u8>>>,
     pub group: Group,
     pub messages: Option<Vec<MessageRecord>>,
+    pub arrival_ordinals: Option<Vec<u64>>,
     pub queued: Option<Vec<QueuedOutboundIntent>>,
     pub mls: Vec<(Vec<u8>, Vec<u8>)>,
     pub checkpoint_epoch: Option<EpochId>,
@@ -380,6 +381,7 @@ impl State {
             marker: Some(self.markers.get(group_id).cloned()),
             group,
             messages: full_messages.then(|| self.messages_for(group_id, EpochId(0))),
+            arrival_ordinals: None,
             queued: full_messages.then(|| {
                 self.queued
                     .iter()
@@ -436,8 +438,10 @@ impl State {
         }
         if messages && image.full_messages {
             if let Some(records) = &image.messages {
-                self.messages.retain(|record| &record.group_id != group_id);
-                self.messages.extend(records.iter().cloned());
+                if self.message_overlay.is_none() {
+                    self.messages.retain(|record| &record.group_id != group_id);
+                    self.messages.extend(records.iter().cloned());
+                }
                 if self.retained.is_some() {
                     let restored: std::collections::HashSet<_> = records.iter().map(|record| &record.id).collect();
                     self.pending_events.retain(|event| {
@@ -865,6 +869,7 @@ impl GroupImage {
             marker: tri_save(&self.marker),
             group: serde_json::to_value(&self.group).map_err(|_| PersistError::Corrupt)?,
             messages: optional_json(&self.messages)?,
+            arrival_ordinals: self.arrival_ordinals.clone(),
             queued: optional_json(&self.queued)?,
             mls: encode_pairs(&self.mls),
             checkpoint_epoch: self.checkpoint_epoch,
@@ -1640,6 +1645,8 @@ pub(crate) struct SavedImage {
     pub marker: SavedTri,
     pub group: Value,
     pub messages: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_ordinals: Option<Vec<u64>>,
     pub queued: Option<Value>,
     pub mls: Vec<SavedPair>,
     #[serde(default)]
@@ -1663,6 +1670,7 @@ impl SavedImage {
             marker: tri_load(&self.marker),
             group,
             messages,
+            arrival_ordinals: self.arrival_ordinals,
             queued,
             mls: decode_pairs(&self.mls)?,
             checkpoint_epoch: self.checkpoint_epoch,

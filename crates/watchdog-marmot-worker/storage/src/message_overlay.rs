@@ -614,6 +614,11 @@ impl MemoryMdkStorage {
         Ok(rows.into_values().collect())
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub fn live_message_arrival(&self, id: &MessageId, group: &GroupId) -> StorageResult<Option<u64>> {
+        Ok(self.scoped_message_point(id)?.filter(|(_, row)| &row.group_id == group).map(|(ordinal, _)| ordinal))
+    }
+
     pub(super) fn scoped_message_point(
         &self,
         id: &MessageId,
@@ -670,6 +675,12 @@ impl MemoryMdkStorage {
         id: &MessageId,
         replacement: Option<&MessageRecord>,
     ) -> StorageResult<()> {
+        self.scoped_message_write_at(id, replacement, None)
+    }
+
+    fn scoped_message_write_at(
+        &self, id: &MessageId, replacement: Option<&MessageRecord>, snapshot_ordinal: Option<u64>,
+    ) -> StorageResult<()> {
         if self.lock()?.state.message_read_depth > 0 {
             return self.refuse_message_operation("message mutation inside a read-only snapshot");
         }
@@ -717,9 +728,11 @@ impl MemoryMdkStorage {
         };
         let next = match replacement {
             Some(row) => {
-                let position = match current.as_ref() {
-                    Some((position, _)) => *position,
-                    None => {
+                let position = match (snapshot_ordinal, current.as_ref()) {
+                    (Some(position), _) if position > 0 && position <= overlay.last => position,
+                    (Some(_), _) => return self.refuse_message_operation("invalid retained arrival ordinal"),
+                    (None, Some((position, _))) => *position,
+                    (None, None) => {
                         #[cfg(mdk_selected_queries)]
                         let reserved = overlay.owned_ingress.as_ref()
                             .filter(|input| &input.id == id && input.group == row.group_id)
@@ -773,6 +786,10 @@ impl MemoryMdkStorage {
         &self,
         query: MessageQuery,
     ) -> StorageResult<Vec<MessageRecord>> {
+        Ok(self.scoped_ordered_messages(query)?.into_iter().map(|(_, row)| row).collect())
+    }
+
+    pub(super) fn scoped_ordered_messages(&self, query: MessageQuery) -> StorageResult<Vec<OrderedMessage>> {
         if self.scoped_group_detached(&query.group)? {
             return Ok(Vec::new());
         }
@@ -818,7 +835,33 @@ impl MemoryMdkStorage {
                 rows.insert(*position, row.clone());
             }
         }
-        Ok(rows.into_values().collect())
+        Ok(rows.into_iter().collect())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn restore_scoped_message_image(
+        &self, group: &GroupId, rows: &[MessageRecord], positions: &[u64],
+    ) -> StorageResult<()> {
+        if rows.len() != positions.len() || rows.iter().any(|row| &row.group_id != group) {
+            return self.refuse_message_operation("retained image has invalid message ownership");
+        }
+        let current = self.scoped_ordered_messages(MessageQuery {
+            group:group.clone(), states: Vec::new(), after_epoch:cgka_traits::EpochId(0), through_epoch:None, content:None,
+        })?;
+        let restored = rows.iter().map(|row| &row.id).collect::<std::collections::HashSet<_>>();
+        let current_positions = current.iter().map(|(position, row)| (*position, &row.id)).collect::<BTreeMap<_, _>>();
+        for (&position, row) in positions.iter().zip(rows) {
+            if current_positions.get(&position).is_some_and(|id| *id != &row.id) {
+                return self.refuse_message_operation("retained arrival ordinal has a different live owner");
+            }
+        }
+        for (_, row) in current.iter().filter(|(_, row)| !restored.contains(&row.id)) {
+            self.scoped_message_write(&row.id, None)?;
+        }
+        for (&position, row) in positions.iter().zip(rows) {
+            self.scoped_message_write_at(&row.id, Some(row), Some(position))?;
+        }
+        Ok(())
     }
 
     pub(super) fn scoped_message_exists(&self, query: MessageQuery) -> StorageResult<bool> {

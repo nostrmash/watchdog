@@ -1720,6 +1720,15 @@ impl MemoryMdkStorage {
         include_policy: bool,
         _checkpoint: bool,
     ) -> StorageResult<()> {
+        #[cfg(mdk_selected_queries)]
+        let selected = if full_messages && self.message_ledger_bound()? {
+            Some(self.scoped_ordered_messages(MessageQuery {
+                group: group_id.clone(), states: Vec::new(), after_epoch: EpochId(0), through_epoch: None, content: None,
+            })?)
+        } else {
+            None
+        };
+        #[cfg(not(mdk_selected_queries))]
         if full_messages && self.message_ledger_bound()? {
             return self.refuse_message_operation("live full-image capture requires preserved message arrival ordinals");
         }
@@ -1732,6 +1741,13 @@ impl MemoryMdkStorage {
             return Err(StorageError::Capacity("group snapshot limit reached".into()));
         }
         let image = bag.state.capture_image(&self.shared.mls, group_id, full_messages, include_policy)?;
+        #[cfg(mdk_selected_queries)]
+        let image = if let Some(selected) = selected {
+            let (positions, rows) = selected.into_iter().unzip();
+            state::GroupImage {arrival_ordinals: Some(positions), messages: Some(rows), ..image}
+        } else {
+            image
+        };
         bag.state.snapshots.insert(key.clone(), ImageSlot::loaded(image));
         bag.record_image_edit(RetainedImageKind::Snapshot, key);
         Ok(())
@@ -1765,6 +1781,19 @@ impl MemoryMdkStorage {
             .ok_or_else(|| StorageError::SnapshotMissing(name.to_owned()))?;
         let Some(image) = slot.image.clone() else { return Err(bag.unloaded_image()); };
         if messages && image.full_messages && bag.state.message_overlay.is_some() {
+            #[cfg(mdk_selected_queries)]
+            {
+                drop(bag);
+                let positions = image.arrival_ordinals.as_deref().ok_or_else(||
+                    StorageError::Backend("live full-image restore requires preserved message arrival ordinals".into()))?;
+                let rows = image.messages.as_deref().ok_or_else(||
+                    StorageError::Corruption("full retained image has no messages".into()))?;
+                return self.with_transaction(|store| {
+                    store.restore_scoped_message_image(group_id, rows, positions)?;
+                    store.lock()?.state.restore_image(&store.shared.mls, group_id, &image, true)
+                });
+            }
+            #[cfg(not(mdk_selected_queries))]
             return self.refuse_message_operation("live full-image restore requires preserved message arrival ordinals");
         }
         bag.state.restore_image(&self.shared.mls, group_id, &image, messages)

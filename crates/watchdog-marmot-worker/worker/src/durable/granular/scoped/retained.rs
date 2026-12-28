@@ -387,6 +387,13 @@ pub(in crate::durable) async fn retained_rehearsal(
             "trace":scope.store.trace
             }))
         }
+        #[cfg(mdk_selected_queries)]
+        "fixture_message_arrival" => {
+            let id = input.get("id").and_then(Value::as_str).ok_or("message ID required")?;
+            let id = cgka_traits::MessageId::new(hex::decode(id).map_err(|_| "invalid message ID")?);
+            let ordinal = session.storage().live_message_arrival(&id, &group).map_err(|error| error.to_string())?;
+            Ok(json!({"ordinal": ordinal}))
+        }
         "verify_source" => {
             let pointer = &directories.root.legacy_protocol;
             let sealed = scope
@@ -451,11 +458,24 @@ pub(in crate::durable) async fn retained_rehearsal(
             )?;
             Ok(json!({"forgotten":true,"trace":trace}))
         }
-        "capture_state" | "restore" | "restore_full" | "restore_checkpoint" => {
+        "capture_state" | "capture_full" | "restore" | "restore_full" | "restore_checkpoint" => {
             let name = image.ok_or("image name required")?;
             let storage = session.storage();
+            #[cfg(mdk_selected_queries)]
+            if action == "restore_full" {
+                let tag = hex::encode(group.as_slice());
+                let view = directories.live.as_ref().ok_or_else(corrupt)?;
+                if view.root.custody.contains(&tag) || view.root.repairs.contains_key(&tag)
+                    || view.root.replay.contains_key(&tag)
+                    || view.root.messages.cutovers().any(|(_, group)| group == tag)
+                    || scope.has_unsettled_group_publication(&tag)?
+                {
+                    return Err("full-image restore requires settled group ownership".into());
+                }
+            }
             match action {
                 "capture_state" => storage.create_group_state_snapshot(&group, name),
+                "capture_full" => storage.create_group_snapshot(&group, name),
                 "restore_full" => storage.rollback_group_to_snapshot(&group, name),
                 "restore_checkpoint" => storage.restore_group_state_checkpoint(&group, name),
                 _ => storage.rollback_group_state_to_snapshot(&group, name),
@@ -467,7 +487,7 @@ pub(in crate::durable) async fn retained_rehearsal(
                 command.fault.as_deref(),
                 Some(ProtocolWrite::Update(directories)),
             )?;
-            if action == "capture_state" {
+            if matches!(action, "capture_state" | "capture_full") {
                 Ok(json!({"captured":true,"trace":trace}))
             } else {
                 Ok(json!({"restored":true,"trace":trace}))
