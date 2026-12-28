@@ -217,6 +217,18 @@ new_sqlite_classes = ["MarmotSender"]
         // fenced by the real D1 scheduler on every next cycle.
         query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
     };
+    if std::env::var("MARMOT_INTEROP_REPLAY_EXPECT_MANUAL").as_deref() == Ok("1") {
+        let baseline = inspect();
+        make_due();
+        tick();
+        let still_waiting = inspect();
+        assert_eq!(still_waiting["revision"], baseline["revision"]);
+        assert_eq!(still_waiting["replay"], baseline["replay"]);
+        assert_eq!(output()["events"], json!([]));
+        println!("phase3_scheduled_baseline_replay_unchanged rows={rows}");
+        stop_child(&mut worker.0);
+        return;
+    }
     let started = Instant::now();
     make_due();
     tick();
@@ -251,9 +263,18 @@ new_sqlite_classes = ["MarmotSender"]
 
     let late = orders.send_chat(&group_id, "arrived on the relay during recovery").await.unwrap();
     publish_value(&worker_dir, &relay.url, &scratch.0, &marmot_worker_runtime::Session::transport_json(&late).unwrap());
+    let cursors_before = inspect()["syncCursors"].clone();
+    let transport_id = marmot_worker_runtime::Session::message_id_hex(&late);
+    let status_for_late = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+        "message":{"action":"inspect","transportId":transport_id}}));
     let held = post(json!({"op":"sync","message":{"relayOnly":true}}));
     assert!(held["pages"].as_array().unwrap().iter().any(|page| page["stream"] == "group-445"
         && page["hold"] == "unowned_ingress" && page["ingested"] == 0), "{held}");
+    let held_view = status_for_late();
+    assert_eq!(held_view["processedTransport"], false);
+    let stream_cursor = |value: &Value| value.as_array().unwrap().iter()
+        .find(|cursor| cursor["stream"] == "group-445").cloned().unwrap_or(Value::Null);
+    assert_eq!(stream_cursor(&held_view["syncCursors"]), stream_cursor(&cursors_before));
     // Reopen both the D1 database and the Durable Object on the committed
     // output from the scheduler request whose response never arrived.
     let first_log = fs::read_to_string(scratch.0.join("watchdog-wrangler.log")).unwrap();
@@ -290,6 +311,7 @@ new_sqlite_classes = ["MarmotSender"]
         }
     }
     assert_eq!(output()["events"], json!([]));
+    assert_eq!(status_for_late()["processedTransport"], true);
     let duplicate = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
         "message":{"action":"ingest","transport":late}}));
     assert_eq!(duplicate["chats"], json!([]), "the ordinary relay cursor did not retry the deferred event");

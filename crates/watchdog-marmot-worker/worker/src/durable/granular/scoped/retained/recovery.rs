@@ -159,7 +159,7 @@ pub(in crate::durable) async fn ingest_sync(
             )?;
             Ok(result)
         }).await;
-        if attempt.is_ok() || anchors || !session.storage().needs_retained_image().map_err(display)? {
+        if attempt.is_ok() || anchors || !session.storage().needs_retained_image().map_err(|error| error.to_string())? {
             return attempt;
         }
         // The provider refused to commit the partial page. Retry that same

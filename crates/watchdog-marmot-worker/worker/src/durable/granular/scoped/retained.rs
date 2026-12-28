@@ -248,8 +248,21 @@ pub(in crate::durable) async fn retained_rehearsal(
             )?;
             Ok(json!({"markers":values,"trace":trace}))
         }
-        "inspect" => Ok(json!({
+        "inspect" => {
+            let processed = if let Some(value) = input.get("transportId").and_then(Value::as_str) {
+                let bytes = hex::decode(value).map_err(|_| "invalid transport identity")?;
+                if bytes.len() != 32 {
+                    return Err("invalid transport identity".into());
+                }
+                Some(session.storage().has_processed_transport_id(&cgka_traits::MessageId::new(bytes))
+                    .map_err(|error| error.to_string())?)
+            } else {
+                None
+            };
+            Ok(json!({
             "revision":row.revision,
+            "syncCursors":session.storage().sync_cursors().map_err(|error| error.to_string())?,
+            "processedTransport":processed,
             "snapshots":session.storage().list_group_snapshots(&group).map_err(|error| error.to_string())?,
             "checkpoints":session.storage().list_group_state_checkpoints(&group).map_err(|error| error.to_string())?,
             "epoch":session.epoch(&group).map_err(|error| error.to_string())?,
@@ -257,7 +270,8 @@ pub(in crate::durable) async fn retained_rehearsal(
             "archivedSourceBytes":directories.root.legacy_protocol.sealed_bytes,
             "databaseBytes":sql.database_bytes()?,
             "trace":scope.store.trace
-        })),
+            }))
+        }
         "verify_source" => {
             let pointer = &directories.root.legacy_protocol;
             let sealed = scope
