@@ -24,15 +24,19 @@
      ///
 --- a/crates/cgka-engine/src/openmls_projection.rs
 +++ b/crates/cgka-engine/src/openmls_projection.rs
-@@ -599,7 +599,11 @@
+@@ -599,7 +599,15 @@
      }
      let consumed: BTreeSet<&str> = consumed_proposal_refs.iter().map(String::as_str).collect();
      let provider = EngineOpenMlsProvider::<S>::new(crypto, storage.mls_storage());
 -    for record in storage.list_messages(group_id, source_epoch)? {
-+    for record in storage.list_messages_in_states_at_epoch(
++    for record in storage.list_openmls_messages_in_states(
 +        group_id,
 +        &[MessageState::Created, MessageState::Retryable],
 +        source_epoch,
++        cgka_traits::storage::OpenMlsContentFilter::CommitsAndProposalsBetween {
++            from: source_epoch,
++            through: source_epoch,
++        },
 +    )? {
          if record.epoch != source_epoch
              || !matches!(
