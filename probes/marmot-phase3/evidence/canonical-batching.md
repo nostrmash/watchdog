@@ -51,6 +51,13 @@ is retried after replay as ingress without advancing authority at the
 earlier refusal. Existing exact publication retry and retired-operation
 classification retain their established paths.
 
+The compact v5 build at `44c5bba` reproduced the same 32 byte-heavy
+signed inputs as the baseline. Its 542,208 B completed in 10 batches,
+with at most four outputs, two retained anchors and 310,565 sealed bytes
+read per batch. The 65-small-input case drained in 11 batches. The selected
+group history fixture also exercised receipt continuation at 229 then 89
+selector nodes before a single committed epoch advance.
+
 ## SQLite allocation
 
 The [machine-readable profiles](sqlite-density.jsonl) include actual page
@@ -93,15 +100,15 @@ use different signed bytes between runs.
 | 256 + 256 | 454,656 B | 2,875,392 B | 1,679,360 B | 1,531,904 / 1,183,744 B |
 | 1,024 + 0 | 774,144 B | 5,140,480 B | 2,899,968 B | 2,633,728 / 1,970,176 B |
 | 0 + 1,024 | 761,856 B | 5,169,152 B | 2,891,776 B | 2,629,632 / 1,978,368 B |
+| 1,536 + 0 | 1,089,536 B | 7,536,640 B | 4,100,096 B | 3,731,456 / 2,752,512 B |
 
-Occupied pages fell by 42–44%. On the 1,024 selected fixture, the full
+Occupied pages fell by 42–46%. On the 1,024 selected fixture, the full
 allocated file went from 5,771,264 B to 3,543,040 B. The table's overflow
 pages fell from 1,339,392 B to 749,568 B. The SQLite primary-key index
 stayed at 155,648 B. The archive's physical cost in the equivalent
-vacuumed v5 copies was 663,552 B. Across the 512- and 1,024-message
-fixtures, the archive-free occupied slope was about 1.54 KiB per added
-application input. The fixtures have different group distributions, and
-this local observation does not establish a production growth rate.
+vacuumed v5 copies was 663,552 B. Between 1,024 and 1,536 selected messages, the archive-free compact
+copies added 1,528 B per additional genuine application input. This
+local observation does not establish a production growth rate.
 
 ## Reproduction
 
