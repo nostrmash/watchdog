@@ -47,6 +47,10 @@ const PAGE_LIMIT: usize = 4096;
 // The ordered keys and slot map both hold all 128 64-character tags.
 const DIRECTORY_LIMIT: usize = 24 * 1024;
 const HISTORY_LIMIT: usize = 32 * 1024;
+#[cfg(mdk_selected_queries)]
+pub(super) fn is_retained_rehearsal(row: &Row) -> bool {
+    row.sealed.starts_with(LIVE_REHEARSAL_MAGIC)
+}
 const RECORD_LIMIT: usize = 512 * 1024;
 const PROTOCOL_LIMIT: usize = 1_900_000;
 pub(super) const INTEGRITY: &str = "granular account integrity check failed";

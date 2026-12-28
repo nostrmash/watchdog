@@ -1,0 +1,250 @@
+use super::*;
+
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn scheduled_replay_resumes_and_settles_without_page_commands() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
+    let worker_dir = root.join("crates/watchdog-marmot-worker/worker");
+    let wrangler = worker_dir.join("node_modules/.bin/wrangler");
+    let scratch = TestDirectory::new();
+    let persist = scratch.0.join("state");
+    let config = scratch.0.join("watchdog.toml");
+    let entry = scratch.0.join("fixture.mjs");
+    let relay = start_relay(&worker_dir);
+    let orders = OfficialRecipient::generate().unwrap();
+    let other = OfficialRecipient::generate().unwrap();
+    let sender = Keys::generate();
+    let other_sender = Keys::generate();
+
+    let production = root.join("crates/watchdog-worker/production.mjs");
+    let module = serde_json::to_string(production.to_str().unwrap()).unwrap();
+    fs::write(&entry, format!(r#"
+import production, {{ MarmotSender as Sender }} from {module};
+export class MarmotSender {{
+  constructor(state, env) {{
+    this.sender = new Sender(state, env);
+    this.dropRecoveryResponse = env.DROP_RECOVERY_RESPONSE === "1";
+  }}
+  async fetch(request) {{
+    const body = await request.clone().json().catch(() => null);
+    const response = await this.sender.fetch(request);
+    if (this.dropRecoveryResponse && body?.op === "recover_replay" && response.ok) {{
+      const result = await response.clone().json();
+      if (result.recovery?.batches === 1) {{
+        this.dropRecoveryResponse = false;
+        return new Response(null, {{status:503}});
+      }}
+    }}
+    return response;
+  }}
+}}
+export default {{
+  scheduled: production.scheduled,
+  fetch(request, env, ctx) {{
+    const url = new URL(request.url);
+    if (url.pathname === "/marmot" && url.hostname === "127.0.0.1") {{
+      return env.MARMOT_SENDER.get(env.MARMOT_SENDER.idFromName(url.searchParams.get("sender"))).fetch(request);
+    }}
+    return production.fetch(request, env, ctx);
+  }}
+}};
+"#)).unwrap();
+    let mut catalog: Value = serde_json::from_str(include_str!("../../../../../examples/orders/catalog.json")).unwrap();
+    catalog["monitors"][0]["http"]["path"] = json!("/healthcheck");
+    catalog["monitors"][0]["http"]["predicates"][0]["equals"] = json!("ok");
+    catalog["projects"].as_array_mut().unwrap().push(json!({
+        "id":"nostrmash", "name":"NostrMash", "senderSecret":"NOSTRMASH_BOT_NSEC"
+    }));
+    let config_text = format!(r#"
+name = "watchdog-scheduled-replay"
+main = "{entry}"
+compatibility_date = "2026-11-22"
+compatibility_flags = ["nodejs_compat", "disallow_importable_env"]
+[[d1_databases]]
+binding = "DB"
+database_name = "watchdog-scheduled-replay"
+database_id = "00000000-0000-4000-8000-0000000000ab"
+migrations_dir = "{migrations}"
+[vars]
+ENVIRONMENT = "test"
+WATCHDOG_CATALOG = '{catalog}'
+WATCHDOG_ENABLED = "true"
+ALERTS_ENABLED = "true"
+ENABLE_MARMOT = "true"
+PRIVATE_NETWORK_PROFILE = "true"
+ENABLE_ORDERS_API = "true"
+ORDERS_READY_URL = "{fixture}/healthcheck"
+CHECK_TIMEOUT_MS = "5000"
+MARMOT_ALLOW_LOOPBACK = "1"
+MARMOT_BOOTSTRAP_RELAYS = "{relay}"
+DROP_RECOVERY_RESPONSE = "1"
+[[durable_objects.bindings]]
+name = "MARMOT_SENDER"
+class_name = "MarmotSender"
+[[migrations]]
+tag = "test-v1"
+new_sqlite_classes = ["MarmotSender"]
+"#, entry = entry.display(), migrations = root.join("migrations").display(), fixture = relay.http, relay = relay.url);
+    fs::write(&config, &config_text).unwrap();
+    let recipients = json!({"orders":orders.public_key_hex(),"nostrmash":other.public_key_hex()});
+    fs::write(scratch.0.join(".dev.vars"), format!(
+        "OPERATOR_TOKEN={TOKEN}\nMARMOT_OPERATOR_TOKEN={TOKEN}\nMARMOT_STORAGE_KEY={}\nORDERS_BOT_NSEC={}\nNOSTRMASH_BOT_NSEC={}\nPROJECT_RECIPIENTS='{recipients}'\n",
+        Keys::generate().secret_key().to_secret_hex(),
+        sender.secret_key().to_bech32().unwrap(),
+        other_sender.secret_key().to_bech32().unwrap(),
+    )).unwrap();
+    let config_path = config.to_str().unwrap();
+    let state = persist.to_str().unwrap();
+    let d1 = |action: &[&str]| {
+        let output = Command::new(&wrangler)
+            .arg("d1").args(action).args(["--local","--persist-to",state,"--config",config_path])
+            .output().unwrap();
+        assert!(output.status.success(), "D1: {}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    d1(&["migrations","apply","watchdog-scheduled-replay"]);
+    let query = |sql: &str| {
+        let result = d1(&["execute","watchdog-scheduled-replay","--json","--command",sql]);
+        serde_json::from_slice::<Value>(&result).unwrap()[0]["results"].clone()
+    };
+    let _standalone = choose_standalone_port();
+    let port = standalone_port();
+    let endpoint = format!("http://127.0.0.1:{port}");
+    let mut worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+    let tick = || worker_json(&format!("{endpoint}/__scheduled?cron=*+*+*+*+*"), None);
+    let post_status = |body: Value| post_raw(port, "orders", &serde_json::to_vec(&body).unwrap(), true);
+    let post = |body: Value| {
+        let (status, response) = post_status(body.clone());
+        assert_eq!(status, 200, "{}: {response}", body["op"]);
+        serde_json::from_str::<Value>(&response).unwrap()
+    };
+    let onboarding = format!("{endpoint}/v1/diagnostics/marmot/onboard");
+    for project in ["orders", "nostrmash"] {
+        let onboarded = worker_json(&onboarding, Some(&json!({"projectId":project,"operationId":format!("replay-{project}")})));
+        assert_eq!(onboarded["connected"], true, "{onboarded}");
+    }
+    publish_key_package(&worker_dir, &relay.url, &scratch.0, &orders).await;
+    publish_key_package(&worker_dir, &relay.url, &scratch.0, &other).await;
+    tick();
+    let welcome = |peer: &OfficialRecipient| {
+        let events = query_relay(&worker_dir, &relay.url, &json!({"kinds":[1059],"#p":[peer.public_key_hex()]}));
+        assert_eq!(events.len(), 1);
+        retrieved_transport(events[0].clone())
+    };
+    let group_id = orders.join_welcome(welcome(&orders)).await.unwrap();
+    let group = hex::encode(group_id.as_slice());
+    let other_group = other.join_welcome(welcome(&other)).await.unwrap();
+
+    let migrate = |step| post(json!({"op":"phase2a_migration","text":step}));
+    let readiness = post(json!({"op":"readiness"}));
+    if readiness["storageFormat"] != "granular_publications_v5_outcomes" {
+        assert_eq!(migrate("stage")["staged"], true);
+        assert!((0..96).any(|_| migrate("validate_history")["historyReady"] == true));
+        assert_eq!(migrate("promote")["format"], "granular");
+        assert!((0..96).any(|_| post(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true));
+        assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
+            "segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true,"admissionBudgetBytes":27_500_000
+        }}))["active"], true);
+    }
+    let source = post(json!({"op":"phase3_retained_rehearsal","message":{"action":"preflight"}}));
+    assert_eq!(post(json!({"op":"phase3_retained_rehearsal","message":{
+        "action":"import","sourceRevision":source["sourceRevision"],"sourceGeneration":source["sourceGeneration"]
+    }}))["imported"], true);
+    let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"inspect"}}));
+    let output = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"output_page"}}));
+    let update = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+        "operationId":"scheduler-replay-update","message":{"action":"self_update"}}));
+    let rows = std::env::var("MARMOT_INTEROP_REPLAY_ROWS").map_or(65, |value| value.parse::<usize>().unwrap());
+    let content_bytes = std::env::var("MARMOT_INTEROP_REPLAY_CONTENT_BYTES").map_or(0, |value| value.parse::<usize>().unwrap());
+    let expected = (0..rows).map(|row| format!("scheduled replay {row} {}", "x".repeat(content_bytes))).collect::<Vec<_>>();
+    let mut signed_bytes = 0;
+    for text in &expected {
+        let incoming = orders.send_chat(&group_id, text).await.unwrap();
+        signed_bytes += incoming.payload.len();
+        let buffered = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":"ingest","transport":incoming,"deferProjection":true,"verifyReplayInput":true}}));
+        assert_eq!(buffered["retainedRaw"], true);
+    }
+    let before = inspect();
+    assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"scheduler-replay-update",
+        "message":{"action":"ack","eventId":update["messageEventId"],"attemptId":"replay-confirm","relay":relay.url}}))["phase"], "relay_accepted");
+    let wake = inspect();
+    assert_eq!(wake["epoch"].as_u64().unwrap(), before["epoch"].as_u64().unwrap() + 1);
+    assert_eq!(wake["replay"]["after"], 0);
+    orders.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
+    orders.settle(&group_id).await.unwrap();
+
+    let notify = worker_json(&format!("{endpoint}/v1/diagnostics/test-alert"),
+        Some(&json!({"projectId":"nostrmash","transport":"marmot","dispatch":"scheduled"})));
+    assert_eq!(notify["queueStatus"], "queued", "{notify}");
+    let alert = notify["alertId"].as_str().unwrap();
+    let make_due = || {
+        // Advance the synthetic cron cadence. Ownership is still claimed and
+        // fenced by the real D1 scheduler on every next cycle.
+        query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+    };
+    let started = Instant::now();
+    make_due();
+    tick();
+    let interrupted = inspect();
+    assert!(interrupted["replay"]["after"].as_u64().unwrap() > 0, "{interrupted}");
+    let page = output();
+    let first = page["events"].as_array().unwrap().iter().filter_map(|value| {
+        match serde_json::from_value::<cgka_traits::GroupEvent>(value.clone()).unwrap() {
+            cgka_traits::GroupEvent::MessageReceived {payload, ..} =>
+                Some(cgka_traits::app_event::MarmotAppEvent::decode(&payload).unwrap().content),
+            _ => None,
+        }
+    }).collect::<Vec<_>>();
+    assert!(!first.is_empty());
+    assert!(expected.starts_with(&first));
+    let delivery = query(&format!("SELECT message_state, message_event_id FROM alert_outbox WHERE id = '{alert}'"));
+    assert_eq!(delivery[0]["message_state"], "relay_accepted", "{delivery}");
+    let first_alert_ms = started.elapsed().as_millis();
+    let events = query_relay(&worker_dir, &relay.url, &json!({"kinds":[445],"ids":[delivery[0]["message_event_id"]]}));
+    assert_eq!(events.len(), 1);
+    assert_eq!(other.ingest(retrieved_transport(events[0].clone())).await.unwrap().len(), 1);
+    assert!(other.epoch(&other_group).unwrap() >= 1);
+
+    // Reopen both the D1 database and the Durable Object on the committed
+    // output from the scheduler request whose response never arrived.
+    let first_log = fs::read_to_string(scratch.0.join("watchdog-wrangler.log")).unwrap();
+    stop_child(&mut worker.0);
+    fs::write(&config, config_text.replace("DROP_RECOVERY_RESPONSE = \"1\"", "DROP_RECOVERY_RESPONSE = \"0\"")).unwrap();
+    worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+    assert_eq!(output()["events"], page["events"]);
+    let initial_revision = inspect()["revision"].as_u64().unwrap();
+    tick();
+    assert_eq!(inspect()["revision"], initial_revision, "an overlapping lease performed work");
+
+    let late = orders.send_chat(&group_id, "arrived on the relay during recovery").await.unwrap();
+    publish_value(&worker_dir, &relay.url, &scratch.0, &marmot_worker_runtime::Session::transport_json(&late).unwrap());
+    let mut cycles = 1;
+    while inspect()["replay"].is_object() || output()["events"] != json!([]) {
+        assert!(cycles < 16, "autonomous replay did not drain");
+        make_due();
+        tick();
+        cycles += 1;
+    }
+    assert_eq!(output()["events"], json!([]));
+    let continuation = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+        "operationId":"after-autonomous-replay","text":"current conversation after autonomous replay",
+        "message":{"action":"chat"}}));
+    assert_eq!(orders.ingest(serde_json::from_value(continuation["message"].clone()).unwrap()).await.unwrap(),
+        ["current conversation after autonomous replay"]);
+    let final_log = fs::read_to_string(scratch.0.join("watchdog-wrangler.log")).unwrap();
+    let metrics = first_log.lines().chain(final_log.lines()).filter_map(|line| {
+        let start = line.find('{')?;
+        let end = line.rfind('}')?;
+        let value: Value = serde_json::from_str(line.get(start..=end)?).ok()?;
+        (value["event"] == "marmot_recovery_cycle" && value["projectId"] == "orders").then_some(value)
+    }).collect::<Vec<_>>();
+    let settled: u64 = metrics.iter().filter_map(|row| row["settledOutputs"].as_u64()).sum();
+    assert_eq!(settled, rows as u64, "{metrics:?}");
+    println!("phase3_scheduled_recovery {}", json!({
+        "rows":rows,"signedBytes":signed_bytes,"cycles":cycles,"elapsedMs":started.elapsed().as_millis(),
+        "freshAlertObservedMs":first_alert_ms,"settledOutputs":settled,"cycleMetrics":metrics,
+        "databaseBytes":inspect()["databaseBytes"]
+    }));
+    stop_child(&mut worker.0);
+}

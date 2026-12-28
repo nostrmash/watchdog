@@ -185,6 +185,19 @@ qualify_workerd() {
   cat "$scratch/workerd.log"
   grep -q '^test result: ok\. 1 passed;' "$scratch/workerd.log"
 }
+if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_SCHEDULER_CASES:-}" ]; then
+  # The monitoring Worker uses the repository lock and its ordinary build.
+  # Only the Marmot bundle applies the selected inactive MDK patches.
+  if [ -n "${WATCHDOG_PHASE3_MONITOR_BUNDLE:-}" ]; then
+    cp -R "$WATCHDOG_PHASE3_MONITOR_BUNDLE" crates/watchdog-worker/build
+  else
+    (
+      unset RUSTFLAGS
+      sh scripts/build-console.sh
+      worker-build --release crates/watchdog-worker -- --locked
+    )
+  fi
+fi
 if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_HISTORY_CASES:-}" ]; then
   for pair in $WATCHDOG_PHASE3_HISTORY_CASES; do
     selected=${pair%:*}
@@ -204,5 +217,12 @@ if [ "$mode" = workerd-selected ]; then
   for pair in ${WATCHDOG_PHASE3_REPLAY_CASES:-}; do
     MARMOT_INTEROP_REPLAY_ROWS="${pair%:*}" MARMOT_INTEROP_REPLAY_CONTENT_BYTES="${pair#*:}" \
       qualify_workerd canonical_receipt_drains_large_buffered_backlog
+  done
+fi
+
+if [ "$mode" = workerd-selected ]; then
+  for pair in ${WATCHDOG_PHASE3_SCHEDULER_CASES:-}; do
+    MARMOT_INTEROP_REPLAY_ROWS="${pair%:*}" MARMOT_INTEROP_REPLAY_CONTENT_BYTES="${pair#*:}" \
+      qualify_workerd scheduled_replay_resumes_and_settles_without_page_commands
   done
 fi

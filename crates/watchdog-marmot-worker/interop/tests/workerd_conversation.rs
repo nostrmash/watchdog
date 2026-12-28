@@ -6341,6 +6341,10 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
 }
 
 #[cfg(mdk_selected_queries)]
+#[path = "fixtures/scheduled_replay.rs"]
+mod scheduled_replay;
+
+#[cfg(mdk_selected_queries)]
 #[tokio::test]
 #[ignore = "requires an optimized inactive Worker bundle and local workerd"]
 async fn canonical_receipt_drains_large_buffered_backlog() {

@@ -2,6 +2,7 @@
 //! the existing D1 sync lease. A DO request claims only its current SQLite
 //! authority and commits one output or replay action.
 use super::*;
+use std::collections::BTreeSet;
 
 pub(in crate::durable) async fn recover(
     sql: &AccountSql,

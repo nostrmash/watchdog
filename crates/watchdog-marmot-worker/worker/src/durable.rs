@@ -789,7 +789,7 @@ async fn execute(
             return Err("fault injection is test-only".into());
         }
         let row = load(sql)?.ok_or("account is not initialized")?;
-        if allow_loopback && row.sealed.starts_with(granular::LIVE_REHEARSAL_MAGIC) {
+        if allow_loopback && granular::is_retained_rehearsal(&row) {
             let recovery = granular::recover(sql, storage_key, project, &row, &command).await?;
             return Ok(response_gate(json!({"projectId":project,"recovery":recovery})));
         }
@@ -1404,7 +1404,7 @@ fn sync_plan(
 ) -> std::result::Result<Gate, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
     #[cfg(mdk_selected_queries)]
-    if allow_loopback && row.sealed.starts_with(granular::LIVE_REHEARSAL_MAGIC) {
+    if allow_loopback && granular::is_retained_rehearsal(&row) {
         let (binding, cursors, runnable) = granular::retained_sync_metadata(sql, storage_key, project, &row, command)?;
         if runnable {
             return Ok(response_gate(json!({"projectId":project,"recoveryRequired":true})));
@@ -1505,7 +1505,7 @@ async fn ingest_pulled(
 ) -> std::result::Result<Value, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
     #[cfg(mdk_selected_queries)]
-    if row.sealed.starts_with(granular::LIVE_REHEARSAL_MAGIC) {
+    if granular::is_retained_rehearsal(&row) {
         return granular::ingest_sync(sql, storage_key, project, &row, plan, relay_pages, filter, fail_after_ingress).await;
     }
     let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
