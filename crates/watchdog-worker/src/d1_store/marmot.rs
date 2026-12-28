@@ -138,12 +138,15 @@ impl D1Store<'_> {
         sender: &str,
         recipient: &str,
         now: i64,
+        owner: &str,
     ) -> Result<(), StoreError> {
         self.run(
             "UPDATE marmot_projects SET last_sync_at = MAX(COALESCE(last_sync_at, 0), ?4),
                last_sync_error = NULL, updated_at = MAX(updated_at, ?4)
-             WHERE project_id = ?1 AND pubkey = ?2 AND peer_pubkey = ?3",
-            &[text(project), text(sender), text(recipient), number(now)],
+             WHERE project_id = ?1 AND pubkey = ?2 AND peer_pubkey = ?3
+               AND EXISTS (SELECT 1 FROM scheduler_leases
+                 WHERE job_name = 'marmot-sync:' || ?1 AND owner = ?5 AND lease_until > ?4)",
+            &[text(project), text(sender), text(recipient), number(now), text(owner)],
         )
         .await?;
         Ok(())
@@ -155,16 +158,20 @@ impl D1Store<'_> {
         recipient: &str,
         reason: &str,
         now: i64,
+        owner: &str,
     ) -> Result<(), StoreError> {
         self.run(
             "UPDATE marmot_projects SET last_sync_error = ?4, updated_at = MAX(updated_at, ?5)
-             WHERE project_id = ?1 AND pubkey = ?2 AND peer_pubkey = ?3",
+             WHERE project_id = ?1 AND pubkey = ?2 AND peer_pubkey = ?3
+               AND EXISTS (SELECT 1 FROM scheduler_leases
+                 WHERE job_name = 'marmot-sync:' || ?1 AND owner = ?6 AND lease_until > ?5)",
             &[
                 text(project),
                 text(sender),
                 text(recipient),
                 text(reason),
                 number(now),
+                text(owner),
             ],
         )
         .await?;

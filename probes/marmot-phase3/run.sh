@@ -223,6 +223,6 @@ fi
 if [ "$mode" = workerd-selected ]; then
   for pair in ${WATCHDOG_PHASE3_SCHEDULER_CASES:-}; do
     MARMOT_INTEROP_REPLAY_ROWS="${pair%:*}" MARMOT_INTEROP_REPLAY_CONTENT_BYTES="${pair#*:}" \
-      qualify_workerd scheduled_replay_resumes_and_settles_without_page_commands
+      qualify_workerd scheduled_replay::scheduled_replay_resumes_and_settles_without_page_commands
   done
 fi

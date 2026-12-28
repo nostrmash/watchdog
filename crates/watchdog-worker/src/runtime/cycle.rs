@@ -196,11 +196,14 @@ pub(super) async fn drive_marmot_lifecycle(
             .skip(1)
             .collect::<Vec<_>>();
         let call = |op, publish, message: Value| {
-            post_marmot(namespace, token, &url, serde_json::json!({
+            let mut command = serde_json::json!({
                 "op": op, "projectId": project.id, "senderPubkey": sender, "recipient": recipient,
                 "extraRecipients": extras.clone(), "publish": publish, "conversation": conversation,
-                "message": message,
-            }).to_string(), remaining_timeout(deadline, notifier.timeout_ms))
+            });
+            if !message.is_null() {
+                command["message"] = message;
+            }
+            post_marmot(namespace, token, &url, command.to_string(), remaining_timeout(deadline, notifier.timeout_ms))
         };
         // A terminal D1 notification may still own DO delivery evidence.
         // Offer independently bounded expiry work every project cycle.
@@ -221,10 +224,13 @@ pub(super) async fn drive_marmot_lifecycle(
             let mut read_bytes = 0;
             let mut written_bytes = 0;
             let mut steps = 0;
+            let mut output_pages = 0;
+            let mut output_read_bytes = 0;
+            let mut output_written_bytes = 0;
             let mut state = "slice_exhausted";
             let recovery_started = now_ms();
             for _ in 0..48 {
-                if remaining_timeout(deadline, notifier.timeout_ms) < 1_500 {
+                if deadline.saturating_sub(now_ms()) < 4_000 {
                     break;
                 }
                 steps += 1;
@@ -248,6 +254,9 @@ pub(super) async fn drive_marmot_lifecycle(
                         writes += count("writes");
                         read_bytes += count("readBytes");
                         written_bytes += count("writtenBytes");
+                        output_pages += count("outputPages");
+                        output_read_bytes += count("outputReadBytes");
+                        output_written_bytes += count("outputWrittenBytes");
                     }
                     Some("output_blocked" | "resource_refused") => {
                         let Some(group) = recovery["skip"].as_str() else { break; };
@@ -258,9 +267,6 @@ pub(super) async fn drive_marmot_lifecycle(
                     Some("idle" | "parked") => {
                         state = if !skipped.is_empty() { "blocked" }
                             else if recovery["state"] == "parked" { "parked" } else { "complete" };
-                        if skipped.is_empty() && remaining_timeout(deadline, notifier.timeout_ms) >= 1_500 {
-                            synced = call("sync", false, Value::Null).await;
-                        }
                         break;
                     }
                     _ => {
@@ -273,14 +279,18 @@ pub(super) async fn drive_marmot_lifecycle(
                 "event":"marmot_recovery_cycle","projectId":project.id,"state":state,
                 "steps":steps,"batches":batches,"settledOutputs":settled,
                 "reads":reads,"writes":writes,"readBytes":read_bytes,"writtenBytes":written_bytes,
+                "outputPages":output_pages,"outputReadBytes":output_read_bytes,"outputWrittenBytes":output_written_bytes,
                 "blockedGroups":skipped.len(),"elapsedMs":now_ms().saturating_sub(recovery_started),
             }));
+            if remaining_timeout(deadline, notifier.timeout_ms) >= 1_500 {
+                synced = call("sync", false, serde_json::json!({"relayOnly":true})).await;
+            }
         }
         if let MarmotCall::Response(200, value) = synced {
             if value["projectId"].as_str() == Some(project.id.as_ref()) {
                 if value["ok"] == true {
                     let _ = store
-                        .record_marmot_sync(&project.id, &sender, &recipient, now_ms())
+                        .record_marmot_sync(&project.id, &sender, &recipient, now_ms(), &owner)
                         .await;
                 } else if value["recoveryRequired"] != true {
                     let reason = marmot_sync_hold(&value);
@@ -291,6 +301,7 @@ pub(super) async fn drive_marmot_lifecycle(
                             &recipient,
                             reason,
                             now_ms(),
+                            &owner,
                         )
                         .await;
                 }

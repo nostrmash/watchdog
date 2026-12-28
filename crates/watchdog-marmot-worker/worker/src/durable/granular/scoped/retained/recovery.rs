@@ -43,7 +43,10 @@ pub(in crate::durable) async fn recover(
         Ok((settled, trace)) => Ok(json!({
             "state":"advanced", "batches":usize::from(!output), "settled":settled,
             "reads":trace.record_reads,"writes":trace.records_written,
-            "readBytes":trace.payload_read,"writtenBytes":trace.payload_written
+            "readBytes":trace.payload_read,"writtenBytes":trace.payload_written,
+            "outputPages":usize::from(output),
+            "outputReadBytes":trace.read_bytes_by_family.get(output::FAMILY).copied().unwrap_or(0),
+            "outputWrittenBytes":trace.write_bytes_by_family.get(output::FAMILY).copied().unwrap_or(0)
         })),
         // Treat refusal as no ownership transfer. Skip this group for this
         // lease cycle so an independent group can still complete work.

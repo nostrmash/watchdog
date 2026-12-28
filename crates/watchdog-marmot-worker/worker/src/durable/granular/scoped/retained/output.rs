@@ -4,7 +4,7 @@ use cgka_traits::{GroupEvent, GroupId};
 use marmot_worker_runtime::pending_output_identity;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const FAMILY: &str = "retained_live_output";
+pub(super) const FAMILY: &str = "retained_live_output";
 
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

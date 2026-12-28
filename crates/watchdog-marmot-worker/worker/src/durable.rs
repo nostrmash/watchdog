@@ -1406,7 +1406,7 @@ fn sync_plan(
     #[cfg(mdk_selected_queries)]
     if allow_loopback && granular::is_retained_rehearsal(&row) {
         let (binding, cursors, runnable) = granular::retained_sync_metadata(sql, storage_key, project, &row, command)?;
-        if runnable {
+        if runnable && command.message.as_ref().is_none_or(|value| value["relayOnly"] != true) {
             return Ok(response_gate(json!({"projectId":project,"recoveryRequired":true})));
         }
         return plan_sync(binding, cursors, row.account_hex, allow_loopback, command, true);

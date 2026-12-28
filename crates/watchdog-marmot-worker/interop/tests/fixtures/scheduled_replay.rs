@@ -13,6 +13,7 @@ async fn scheduled_replay_resumes_and_settles_without_page_commands() {
     let relay = start_relay(&worker_dir);
     let orders = OfficialRecipient::generate().unwrap();
     let other = OfficialRecipient::generate().unwrap();
+    let second = OfficialRecipient::generate().unwrap();
     let sender = Keys::generate();
     let other_sender = Keys::generate();
 
@@ -24,14 +25,22 @@ export class MarmotSender {{
   constructor(state, env) {{
     this.sender = new Sender(state, env);
     this.dropRecoveryResponse = env.DROP_RECOVERY_RESPONSE === "1";
+    this.dropSettlementResponse = env.DROP_RECOVERY_RESPONSE === "2";
   }}
   async fetch(request) {{
     const body = await request.clone().json().catch(() => null);
     const response = await this.sender.fetch(request);
-    if (this.dropRecoveryResponse && body?.op === "recover_replay" && response.ok) {{
+    if (body?.operationId === "scheduler-replay-update" && body?.message?.action === "ack" && response.ok) {{
+      return new Response(null, {{status:503}});
+    }}
+    if (body?.op === "recover_replay" && response.ok) {{
       const result = await response.clone().json();
-      if (result.recovery?.batches === 1) {{
+      if (this.dropRecoveryResponse && result.recovery?.batches === 1) {{
         this.dropRecoveryResponse = false;
+        return new Response(null, {{status:503}});
+      }}
+      if (this.dropSettlementResponse && result.recovery?.settled > 0) {{
+        this.dropSettlementResponse = false;
         return new Response(null, {{status:503}});
       }}
     }}
@@ -146,6 +155,18 @@ new_sqlite_classes = ["MarmotSender"]
             "segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true,"admissionBudgetBytes":27_500_000
         }}))["active"], true);
     }
+    let package = second.fresh_key_package().await.unwrap();
+    let second_created = post(json!({
+        "op":"create_group","operationId":"replay-second-welcome","relays":[relay.url],
+        "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"2d".repeat(32)}]
+    }));
+    let second_group = second_created["groupIdHex"].as_str().unwrap();
+    assert_ne!(second_group, group);
+    let second_welcome: TransportMessage = serde_json::from_value(second_created["welcomes"][0].clone()).unwrap();
+    let welcome_event = marmot_worker_runtime::Session::message_id_hex(&second_welcome);
+    let second_group_id = second.join_welcome(second_welcome).await.unwrap();
+    assert_eq!(post(json!({"op":"phase2a_receipt","operationId":"replay-second-welcome",
+        "message":{"eventId":welcome_event,"role":"message","outcome":"relay_accepted","attemptId":"replay-second-welcome","relay":relay.url}}))["phase"], "relay_accepted");
     let source = post(json!({"op":"phase3_retained_rehearsal","message":{"action":"preflight"}}));
     assert_eq!(post(json!({"op":"phase3_retained_rehearsal","message":{
         "action":"import","sourceRevision":source["sourceRevision"],"sourceGeneration":source["sourceGeneration"]
@@ -165,9 +186,22 @@ new_sqlite_classes = ["MarmotSender"]
             "message":{"action":"ingest","transport":incoming,"deferProjection":true,"verifyReplayInput":true}}));
         assert_eq!(buffered["retainedRaw"], true);
     }
+    let second_update = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+        "operationId":"replay-second-update","message":{"action":"self_update"}}));
+    let mut second_signed_bytes = 0;
+    for row in 0..4 {
+        let incoming = second.send_chat(&second_group_id, &format!("independent conversation {row}")).await.unwrap();
+        second_signed_bytes += incoming.payload.len();
+        assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"ingest","transport":incoming,"deferProjection":true,"verifyReplayInput":true}}))["retainedRaw"], true);
+    }
     let before = inspect();
-    assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"scheduler-replay-update",
-        "message":{"action":"ack","eventId":update["messageEventId"],"attemptId":"replay-confirm","relay":relay.url}}))["phase"], "relay_accepted");
+    assert_eq!(post_status(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"scheduler-replay-update",
+        "message":{"action":"ack","eventId":update["messageEventId"],"attemptId":"replay-confirm","relay":relay.url}})).0, 503);
+    assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,"operationId":"replay-second-update",
+        "message":{"action":"ack","eventId":second_update["messageEventId"],"attemptId":"replay-second-confirm","relay":relay.url}}))["phase"], "relay_accepted");
+    second.ingest(serde_json::from_value(second_update["message"].clone()).unwrap()).await.unwrap();
+    second.settle(&second_group_id).await.unwrap();
     let wake = inspect();
     assert_eq!(wake["epoch"].as_u64().unwrap(), before["epoch"].as_u64().unwrap() + 1);
     assert_eq!(wake["replay"]["after"], 0);
@@ -206,27 +240,56 @@ new_sqlite_classes = ["MarmotSender"]
     assert_eq!(other.ingest(retrieved_transport(events[0].clone())).await.unwrap().len(), 1);
     assert!(other.epoch(&other_group).unwrap() >= 1);
 
+    let stale_ack = |events: Value| post_status(json!({
+        "op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"ack_output","events":events}
+    }));
+    assert_eq!(stale_ack(json!([page["events"].as_array().unwrap().last().unwrap()])).0, 400);
+    assert_eq!(inspect()["revision"], interrupted["revision"]);
+
+    let late = orders.send_chat(&group_id, "arrived on the relay during recovery").await.unwrap();
+    publish_value(&worker_dir, &relay.url, &scratch.0, &marmot_worker_runtime::Session::transport_json(&late).unwrap());
+    let held = post(json!({"op":"sync","message":{"relayOnly":true}}));
+    assert!(held["pages"].as_array().unwrap().iter().any(|page| page["stream"] == "group-445"
+        && page["hold"] == "unowned_ingress" && page["ingested"] == 0), "{held}");
     // Reopen both the D1 database and the Durable Object on the committed
     // output from the scheduler request whose response never arrived.
     let first_log = fs::read_to_string(scratch.0.join("watchdog-wrangler.log")).unwrap();
     stop_child(&mut worker.0);
-    fs::write(&config, config_text.replace("DROP_RECOVERY_RESPONSE = \"1\"", "DROP_RECOVERY_RESPONSE = \"0\"")).unwrap();
+    fs::write(&config, config_text.replace("DROP_RECOVERY_RESPONSE = \"1\"", "DROP_RECOVERY_RESPONSE = \"2\"")).unwrap();
     worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
     assert_eq!(output()["events"], page["events"]);
     let initial_revision = inspect()["revision"].as_u64().unwrap();
     tick();
     assert_eq!(inspect()["revision"], initial_revision, "an overlapping lease performed work");
 
-    let late = orders.send_chat(&group_id, "arrived on the relay during recovery").await.unwrap();
-    publish_value(&worker_dir, &relay.url, &scratch.0, &marmot_worker_runtime::Session::transport_json(&late).unwrap());
     let mut cycles = 1;
-    while inspect()["replay"].is_object() || output()["events"] != json!([]) {
+    make_due();
+    tick();
+    cycles += 1;
+    let lost_settlement = first.len() as u64;
+    assert_ne!(output()["events"], page["events"], "committed output survived acknowledgement response loss");
+    let stale_revision = inspect()["revision"];
+    assert_eq!(stale_ack(page["events"].clone()).0, 400);
+    assert_eq!(inspect()["revision"], stale_revision);
+    let inspect_second = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+        "message":{"action":"inspect"}}));
+    let second_pending = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+        "message":{"action":"output_page"}}))["events"] != json!([]);
+    while inspect()["replay"].is_object() || output()["events"] != json!([])
+        || inspect_second()["replay"].is_object() || second_pending()
+    {
         assert!(cycles < 16, "autonomous replay did not drain");
         make_due();
         tick();
         cycles += 1;
+        if cycles == 3 {
+            assert!(inspect_second()["replay"].is_null() && !second_pending(), "the second conversation missed its turn");
+        }
     }
     assert_eq!(output()["events"], json!([]));
+    let duplicate = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+        "message":{"action":"ingest","transport":late}}));
+    assert_eq!(duplicate["chats"], json!([]), "the ordinary relay cursor did not retry the deferred event");
     let continuation = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
         "operationId":"after-autonomous-replay","text":"current conversation after autonomous replay",
         "message":{"action":"chat"}}));
@@ -240,10 +303,11 @@ new_sqlite_classes = ["MarmotSender"]
         (value["event"] == "marmot_recovery_cycle" && value["projectId"] == "orders").then_some(value)
     }).collect::<Vec<_>>();
     let settled: u64 = metrics.iter().filter_map(|row| row["settledOutputs"].as_u64()).sum();
-    assert_eq!(settled, rows as u64, "{metrics:?}");
+    assert_eq!(settled + lost_settlement, rows as u64 + 4, "{metrics:?}");
     println!("phase3_scheduled_recovery {}", json!({
         "rows":rows,"signedBytes":signed_bytes,"cycles":cycles,"elapsedMs":started.elapsed().as_millis(),
-        "freshAlertObservedMs":first_alert_ms,"settledOutputs":settled,"cycleMetrics":metrics,
+        "freshAlertObservedMs":first_alert_ms,"settledOutputs":settled+lost_settlement,"lostSettlementOutputs":lost_settlement,
+        "secondGroupRows":4,"secondGroupSignedBytes":second_signed_bytes,"cycleMetrics":metrics,
         "databaseBytes":inspect()["databaseBytes"]
     }));
     stop_child(&mut worker.0);
