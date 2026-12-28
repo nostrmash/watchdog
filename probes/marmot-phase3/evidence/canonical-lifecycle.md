@@ -208,3 +208,11 @@ order and lock verification as a build input to the existing release Worker
 build. The format gate remains disabled. The present evidence uses the
 optimized isolated build. Its monitoring Worker uses
 the ordinary repository lock and the current scheduler source.
+
+
+At `bce08c18517c488b7d503c7439118bd14099c711`, the 256-message terminal
+regression also retained a newer genuine Welcome for the same group ID while
+the old locators were still draining. The Welcome survived restart without a
+relay copy. The scheduler installed epoch 3 after cleanup and ordinary
+synchronization accepted fresh signed traffic for that group. The optimized
+test completed in 18.00 s. The named CI regression enables this case.
