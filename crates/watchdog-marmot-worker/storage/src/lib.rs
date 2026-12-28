@@ -968,19 +968,23 @@ impl MemoryMdkStorage {
         })
     }
 
-    /// Install the floor for the exact copy just accepted by native consent.
-    /// Other epoch updates still require the existing monotonic floor.
+    /// Install the floor for the exact copy accepted by the pinned join.
+    /// The native transaction must already have staged its replacement boundary.
     #[cfg(mdk_selected_queries)]
-    pub fn note_confirmed_rejoin(&self, group_id: &GroupId, welcome: &MessageId) -> StorageResult<()> {
+    pub fn note_welcome_replacement(&self, group_id: &GroupId, welcome: &MessageId, explicit_consent: bool) -> StorageResult<()> {
         self.mutate(|state| {
             let group = state.groups.get(group_id).ok_or(StorageError::NotFound)?;
             let admission = state.admissions.get(group_id).ok_or(StorageError::NotFound)?;
             let cutover = state.message_overlay.as_ref().and_then(|overlay| overlay.live_cutover());
             if group.removed || group.unrecoverable || group.epoch != group.local_copy_install_epoch
                 || admission.via_welcome.as_ref() != Some(welcome)
-                || !cutover.is_some_and(|draft| draft.discard_fork && draft.group.as_ref() == Some(group_id) && &draft.welcome == welcome)
+                || !cutover.is_some_and(|draft| {
+                    draft.discard_fork == explicit_consent
+                        && (explicit_consent || draft.before_epoch == group.epoch.0)
+                        && draft.group.as_ref() == Some(group_id) && &draft.welcome == welcome
+                })
             {
-                return Err(StorageError::Backend("epoch floor change lacks native installation consent".into()));
+                return Err(StorageError::Backend("epoch floor change lacks native replacement evidence".into()));
             }
             state.floors.insert(group_id.clone(), group.epoch.0);
             let tag = hex::encode(group_id.as_slice());

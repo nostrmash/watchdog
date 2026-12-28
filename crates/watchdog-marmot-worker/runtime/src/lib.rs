@@ -797,7 +797,7 @@ impl Session {
         }
         let events = engine.drain_events();
         drop(engine);
-        self.storage.note_confirmed_rejoin(group, welcome).map_err(map_storage)?;
+        self.storage.note_welcome_replacement(group, welcome, true).map_err(map_storage)?;
         self.record_unqueued_group_events(prior.into_iter().chain(events))?;
         self.note_epochs()?;
         Ok(())
@@ -830,7 +830,16 @@ impl Session {
         &self, mut engine: Engine<MemoryMdkStorage>, message: TransportMessage, defer_projection: bool,
     ) -> Result<RelayIngress, SessionError> {
         let prior = engine.drain_events();
+        #[cfg(mdk_selected_queries)]
+        let welcome = matches!(&message.envelope, cgka_traits::TransportEnvelope::Welcome{..}).then(|| message.id.clone());
         let outcome = engine.ingest(message).await.map_err(map_engine)?;
+        #[cfg(mdk_selected_queries)]
+        if let Some(welcome) = welcome {
+            if let Some(draft) = self.storage.live_supersession().map_err(map_storage)? {
+                let group = draft.group.as_ref().ok_or_else(|| SessionError::Engine("replacement group missing".into()))?;
+                self.storage.note_welcome_replacement(group, &welcome, false).map_err(map_storage)?;
+            }
+        }
         #[cfg(mdk_selected_queries)]
         if !defer_projection {
             self.storage.stage_live_convergence(engine.drain_pending_convergence_groups()).map_err(map_storage)?;
