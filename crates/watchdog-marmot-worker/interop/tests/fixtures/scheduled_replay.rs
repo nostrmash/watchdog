@@ -67,7 +67,7 @@ export class MarmotSender {{
     const body = await request.clone().json().catch(() => null);
     if (body?.op === "recover_replay") {{
       body.message = {{...body.message, qualificationOutputIds:true}};
-      if (this.refuseOutputGroup && (await this.storage.get("fixture:refused-outputs") || 0) < 2) {{
+      if (this.refuseOutputGroup && (await this.storage.get(`fixture:refused-outputs:${{this.refuseOutputGroup}}`) || 0) < 2) {{
         body.message.qualificationOutputFailure = this.refuseOutputGroup;
       }}
       request = new Request(request, {{body:JSON.stringify(body)}});
@@ -95,8 +95,8 @@ export class MarmotSender {{
         console.log(JSON.stringify({{fixtureOutput:result.recovery.qualificationOutputIds}}));
       }}
       if (result.recovery?.qualificationOutputRolledBack) {{
-        const failures = (await this.storage.get("fixture:refused-outputs") || 0) + 1;
-        await this.storage.put("fixture:refused-outputs", failures);
+        const failures = (await this.storage.get(`fixture:refused-outputs:${{this.refuseOutputGroup}}`) || 0) + 1;
+        await this.storage.put(`fixture:refused-outputs:${{this.refuseOutputGroup}}`, failures);
       }}
       const fault = this.dropRecoveryResponse && result.recovery?.batches === 1 ? "replay"
         : this.dropSettlementResponse && result.recovery?.settled > 0 ? "output" : null;
@@ -304,20 +304,28 @@ new_sqlite_classes = ["MarmotSender"]
         let before = post(json!({"op":"readiness"}));
         assert_eq!(before["storageFormat"], "granular_live_v5_inactive");
         let mut observed_pushes = std::collections::BTreeSet::new();
-        for during_recovery in [false, true] {
-            if during_recovery {
-                let update = post(json!({"op":"self_update","groupIdHex":second_group,"operationId":"foreground-independent-update"}));
+        for (blocked_group, same_conversation) in [(None, false), (Some(&second_group), false), (Some(&group), true)] {
+            if let Some(blocked_group) = blocked_group {
+                let operation = format!("foreground-update-{}", if same_conversation { "same" } else { "independent" });
+                let update = post(json!({"op":"self_update","groupIdHex":blocked_group,"operationId":operation}));
                 for index in 0..4 {
-                    let input = second.send_chat(&format!("during-foreground-{index}"), &second_group_id, "independent replay").await.unwrap();
-                    assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                    let input = if same_conversation {
+                        orders.send_chat(&group_id, &format!("foreground deferred backlog {index}")).await.unwrap()
+                    } else {
+                        second.send_chat(&format!("during-foreground-{index}"), &second_group_id, "independent replay").await.unwrap()
+                    };
+                    assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":blocked_group,
                         "message":{"action":"ingest","transport":input,"deferProjection":true,"verifyReplayInput":true}}))["retainedRaw"], true);
                 }
-                assert_eq!(post(json!({"op":"phase2a_receipt","operationId":"foreground-independent-update","message":{
+                assert_eq!(post(json!({"op":"phase2a_receipt","operationId":operation,"message":{
                     "role":"message","outcome":"relay_accepted","eventId":update["messageEventId"],
-                    "attemptId":"foreground-independent-update","relay":relay.url
+                    "attemptId":operation,"relay":relay.url
                 }}))["phase"], "relay_accepted");
+                if same_conversation {
+                    orders.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
+                }
                 stop_child(&mut worker.0);
-                let fault = format!("DROP_RECOVERY_RESPONSE = \"0\"\nREFUSE_OUTPUT_GROUP = \"{second_group}\"");
+                let fault = format!("DROP_RECOVERY_RESPONSE = \"0\"\nREFUSE_OUTPUT_GROUP = \"{blocked_group}\"");
                 fs::write(&config, config_text.replace("DROP_RECOVERY_RESPONSE = \"1\"", &fault)).unwrap();
                 worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
             }
@@ -328,17 +336,21 @@ new_sqlite_classes = ["MarmotSender"]
             let id = alert["alertId"].as_str().unwrap();
             let sql = format!("SELECT payload_text,message_state,push_state,message_event_id,transport_disposition,message_updated_at-created_at AS ms FROM alert_outbox WHERE id='{id}'");
             let mut row = Value::Null;
-            for _ in 0..4 {
+            for attempt in 0..6 {
                 query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
                 query(&format!("UPDATE alert_outbox SET next_attempt_at = 0 WHERE id='{id}'"));
                 tick();
                 row = query(&sql)[0].clone();
+                if same_conversation && attempt == 0 {
+                    assert_ne!(row["transport_disposition"], "settled", "alert bypassed the selected conversation's pending output");
+                    assert_ne!(row["message_state"], "relay_accepted", "blocked alert published before recovery");
+                }
                 if row["transport_disposition"] == "settled" { break; }
             }
             assert_eq!(row["message_state"], "relay_accepted", "{row}");
             assert_eq!(row["push_state"], "relay_accepted", "{row}");
             assert_eq!(row["transport_disposition"], "settled", "{row}");
-            if !during_recovery {
+            if blocked_group.is_none() {
                 let log = fs::read_to_string(scratch.0.join("watchdog-wrangler.log")).unwrap();
                 let lost = json!({"fixtureAmbiguousPreparation": row["message_event_id"]});
                 assert!(log.contains(&lost.to_string()), "retry did not publish the exact committed event");
@@ -355,8 +367,8 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(trigger.rumor.kind, Kind::Custom(446));
             let body = base64::engine::general_purpose::STANDARD.decode(&trigger.rumor.content).unwrap();
             assert!(body.windows(encrypted.len()).any(|bytes| bytes == encrypted));
-            println!("phase3_mwil_scheduled_alert {}", json!({"relayLatencyMs":row["ms"],"chat":true,"push":true,"settled":true,"duringIndependentRecovery":during_recovery}));
-            if during_recovery {
+            println!("phase3_mwil_scheduled_alert {}", json!({"relayLatencyMs":row["ms"],"chat":true,"push":true,"settled":true,"duringIndependentRecovery":blocked_group.is_some() && !same_conversation,"afterSelectedRecovery":same_conversation}));
+            if blocked_group.is_some() && !same_conversation {
                 let output = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
                     "message":{"action":"output_page"}}));
                 assert_eq!(output()["events"].as_array().unwrap().len(), 4, "foreground alert did not settle while the independent queue was blocked");
