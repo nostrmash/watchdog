@@ -1868,7 +1868,7 @@ impl ScopedAccount<'_> {
             "key_package" | "welcome"
         );
         if (confirm || needs_readiness) && self.head.retained_images.is_some() {
-            let (session, directories) = retained::open_view(&mut self, &edit.current.group_id, None, Vec::new())?;
+            let (session, directories) = retained::open_view(&mut self, &edit.current.group_id, retained::ImageSelection::None, Vec::new())?;
             let reader = directories.reader()?;
             reader.resume_selectors(selector_continuation)?;
             let committed = reader.run(&session, async {

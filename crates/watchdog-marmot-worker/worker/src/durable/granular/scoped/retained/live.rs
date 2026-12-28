@@ -207,9 +207,9 @@ impl Edit {
                 let mut root = Root::default();
                 let replay_groups = if cfg!(mdk_selected_queries) {
                     records.messages.iter().filter(|row| replay::raw(row))
-                        .map(|row| row.group_id.clone()).collect::<BTreeSet<_>>()
+                        .map(|row| row.group_id.clone()).collect::<HashSet<_>>()
                 } else {
-                    BTreeSet::new()
+                    HashSet::new()
                 };
                 root.messages.import(store, revision, records.messages)?;
                 root.replay.extend(replay_groups.into_iter().map(|group| {

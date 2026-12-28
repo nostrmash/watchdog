@@ -16,6 +16,8 @@ pub use mdk_do_storage::{
     VerifiedRetainedImageBase, VerifiedRetainedImageDirectory, VerifiedRetainedImageRecord,
 };
 pub use mdk_do_storage::{AccountBinding, SyncCursor};
+#[cfg(mdk_selected_queries)]
+pub use cgka_engine::openmls_projection::retained_anchor_epoch_from_snapshot_name;
 pub use watchdog_core::marmot_failure;
 pub mod inbox;
 pub mod publication;

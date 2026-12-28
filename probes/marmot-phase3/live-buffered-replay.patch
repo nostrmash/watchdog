@@ -551,3 +551,16 @@
          Ok(())
      }
  
+diff --git a/crates/cgka-engine/src/openmls_projection.rs b/crates/cgka-engine/src/openmls_projection.rs
+--- a/crates/cgka-engine/src/openmls_projection.rs
++++ b/crates/cgka-engine/src/openmls_projection.rs
+@@ -4834,7 +4834,8 @@ fn retained_anchor_snapshot_name(epoch: u64) -> String {
+     format!("openmls-retained-anchor-{epoch}")
+ }
+ 
+-pub(crate) fn retained_anchor_epoch_from_snapshot_name(name: &str) -> Option<u64> {
++/// The retained anchor identity used by canonical past-epoch processing.
++pub fn retained_anchor_epoch_from_snapshot_name(name: &str) -> Option<u64> {
+     name.strip_prefix("openmls-retained-anchor-")?.parse().ok()
+ }
+ 

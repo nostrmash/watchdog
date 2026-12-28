@@ -187,14 +187,14 @@ pub(in crate::durable) async fn retained_rehearsal(
         "restore_checkpoint" => Some(RetainedImageKind::Checkpoint),
         _ => None,
     };
-    let restore = restore_kind
-        .map(|kind| {
-            image
-                .map(|name| (group.clone(), name, kind))
-                .ok_or("image name required")
-        })
-        .transpose()?;
-    let (session, directories) = open_view(&mut scope, &group, restore.as_ref(), journal)?;
+    let images = if let Some(kind) = restore_kind {
+        ImageSelection::Exact(image.ok_or("image name required")?, kind)
+    } else if action == "replay_page" {
+        ImageSelection::ReplayAnchors
+    } else {
+        ImageSelection::None
+    };
+    let (session, directories) = open_view(&mut scope, &group, images, journal)?;
     let reader = directories.reader()?;
     reader.resume_selectors(continuation)?;
     let result = reader.run(&session, async {
@@ -466,10 +466,16 @@ fn parse_group_hex(text: &str) -> Result<cgka_traits::GroupId> {
     Ok(cgka_traits::GroupId::new(bytes))
 }
 
+pub(super) enum ImageSelection<'a> {
+    None,
+    Exact(&'a str, RetainedImageKind),
+    ReplayAnchors,
+}
+
 pub(super) fn open_view(
     scope: &mut ScopedAccount<'_>,
     group: &cgka_traits::GroupId,
-    restore: Option<&(cgka_traits::GroupId, &str, RetainedImageKind)>,
+    images: ImageSelection<'_>,
     journal: Vec<PreparedPublication>,
 ) -> Result<(Session, ImageDirectories)> {
     let root: ImageRoot = scope.store.read(
@@ -487,7 +493,7 @@ pub(super) fn open_view(
         scope
             .store
             .bytes(METADATA, ACCOUNT, &scope.head.protocol, PROTOCOL_LIMIT)?;
-    // Read bodies only for explicit restoration. Enumerate the bounded
+    // Bodies are scoped to restoration or the selected replay anchors. Enumerate the bounded
     // directory metadata needed for the current upstream startup contract.
     let mut directory_bytes = Vec::with_capacity(root.groups.len());
     for (name, pointer) in &root.groups {
@@ -499,31 +505,6 @@ pub(super) fn open_view(
                 .bytes(DIRECTORY, name, pointer, DIRECTORY_BYTES)?,
         ));
     }
-    let selected = if let Some((group, name, kind)) = restore {
-        let group_tag = group_key(&scope.store.cipher, group)?;
-        let (_, pointer, bytes) = directory_bytes
-            .iter()
-            .find(|(tag, _, _)| **tag == group_tag)
-            .ok_or_else(corrupt)?;
-        let authority =
-            RetainedImageAuthority::new(&scope.store.cipher, scope.head.generation, revision);
-        let verified = RetainedImageDirectory::open(authority, group, pointer, bytes)
-            .map_err(|_| corrupt())?;
-        let member = verified
-            .directory()
-            .entries
-            .iter()
-            .find(|member| member.entry.id.kind == *kind && member.entry.id.name == *name)
-            .cloned()
-            .ok_or("retained image not found")?;
-        let path = body_key(&scope.store.cipher, &member.entry.id)?;
-        let bytes = scope
-            .store
-            .bytes(BODY, &path, &member.pointer, IMAGE_BYTES)?;
-        Some((member, bytes))
-    } else {
-        None
-    };
     let cipher = scope.store.cipher.clone();
     let authority = RetainedImageAuthority::new(&cipher, scope.head.generation, revision);
     let base = RetainedImageBase::open(authority, &scope.head.protocol, &base_bytes)
@@ -549,12 +530,34 @@ pub(super) fn open_view(
     if loaded.len() != groups.len() {
         return Err(corrupt());
     }
-    let bodies = match &selected {
-        Some((member, bytes)) => {
-            vec![RetainedImageRecord::open(authority, member, bytes).map_err(|_| corrupt())?]
+    let mut bodies = Vec::new();
+    if let Some(directory) = loaded.get(group) {
+        for member in &directory.entries {
+            let needed = match images {
+                ImageSelection::None => false,
+                ImageSelection::Exact(name, kind) => {
+                    member.entry.id.kind == kind && member.entry.id.name == name
+                }
+                ImageSelection::ReplayAnchors => {
+                    #[cfg(mdk_selected_queries)]
+                    {
+                        member.entry.id.kind == RetainedImageKind::Snapshot
+                            && marmot_worker_runtime::retained_anchor_epoch_from_snapshot_name(&member.entry.id.name).is_some()
+                    }
+                    #[cfg(not(mdk_selected_queries))]
+                    { false }
+                }
+            };
+            if needed {
+                let key = body_key(&scope.store.cipher, &member.entry.id)?;
+                let bytes = scope.store.bytes(BODY, &key, &member.pointer, IMAGE_BYTES)?;
+                bodies.push(RetainedImageRecord::open(authority, member, &bytes).map_err(|_| corrupt())?);
+            }
         }
-        None => Vec::new(),
-    };
+    }
+    if matches!(images, ImageSelection::Exact(..)) && bodies.is_empty() {
+        return Err("retained image not found".into());
+    }
     let known = groups.values().cloned().collect::<std::collections::HashSet<_>>();
     let mut opened = std::collections::HashSet::new();
     if known.contains(group) {
