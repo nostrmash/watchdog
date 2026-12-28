@@ -173,6 +173,10 @@ pub(super) struct MessageRoot {
 }
 
 impl MessageRoot {
+    pub(super) fn group_last(&self, group: &GroupId) -> u64 {
+        self.groups.get(&hex::encode(group.as_slice())).map_or(0, Ledger::last)
+    }
+
     pub(super) fn last(&self) -> u64 {
         self.last
     }
@@ -205,6 +209,17 @@ impl MessageRoot {
 
     fn read(&self, db: &mut Store<'_>, progress: &mut SelectorProgress, query: MessageRead) -> Result<MessageReadResult> {
         match query {
+            #[cfg(mdk_selected_queries)]
+            MessageRead::Replay(group, window) => {
+                let page = match self.groups.get(&hex::encode(group.as_slice())) {
+                    Some(ledger) => ledger.buffered_page(db, &group, window)?,
+                    None => cgka_traits::storage::BufferedReplayPage {
+                        records: Vec::new(), more: false, examined_through: window.through,
+                    },
+                };
+                self.verify(db, &page.records)?;
+                Ok(MessageReadResult::Replay(page))
+            }
             MessageRead::ProcessedTransport(id) => self.processed.find(db, &id)
                 .map(MessageReadResult::ProcessedTransport),
             MessageRead::Ingress(id) => self.ingress.find(db, &id).map(|ordinal| {

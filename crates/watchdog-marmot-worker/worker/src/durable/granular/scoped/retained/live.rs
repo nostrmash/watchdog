@@ -16,6 +16,7 @@ pub(super) struct Root {
     pub(super) messages: live_messages::MessageRoot,
     openmls_scopes: BTreeMap<String, Pointer>,
     outputs: output::Root,
+    pub(super) replay: BTreeMap<String, replay::Pass>,
 }
 
 type Records = BTreeMap<String, (Pointer, LiveOpenMlsRecord)>;
@@ -25,6 +26,7 @@ pub(super) struct View {
     pub(super) reader: live_messages::Reader,
     before: BTreeMap<String, Records>,
     pub(super) outputs: output::View,
+    pub(super) replay_dirty: bool,
 }
 
 pub(super) enum Edit {
@@ -38,6 +40,8 @@ pub(super) enum Edit {
         processed: Vec<(MessageId, GroupId)>,
         ingress: Vec<MessageId>,
         processed_wipes: HashSet<GroupId>,
+        replay_wakes: Vec<GroupId>,
+        removed_groups: Vec<GroupId>,
     },
 }
 
@@ -124,6 +128,12 @@ impl View {
         {
             return Err(corrupt());
         }
+        for (tag, pass) in &root.replay {
+            let group = parse_group_hex(tag)?;
+            if !known.contains(&group) || !pass.valid(root.messages.group_last(&group), revision) {
+                return Err(corrupt());
+            }
+        }
         let mut before = BTreeMap::new();
         let selected_tag = owner(Some(selected));
         let tags: BTreeSet<_> = opened
@@ -172,6 +182,7 @@ impl View {
             reader,
             before,
             outputs,
+            replay_dirty: false,
         })
     }
 
@@ -208,6 +219,8 @@ impl Edit {
                 processed,
                 ingress,
                 processed_wipes,
+                replay_wakes,
+                removed_groups,
             } => {
                 view.reader.collect(&mut store.trace);
                 if messages.len() > 128 {
@@ -230,6 +243,10 @@ impl Edit {
                     store, revision, &processed, &processed_wipes,
                 )?;
                 let ingress_changed = view.root.messages.commit_ingress(store, revision, &ingress)?;
+                let replay_changed = (cfg!(mdk_selected_queries) && replay::update(
+                    &mut view.root.replay, &view.root.messages, revision, &messages,
+                    &replay_wakes, &removed_groups,
+                )) || view.replay_dirty;
                 let output_changed =
                     view.root
                         .outputs
@@ -239,7 +256,7 @@ impl Edit {
                     view.before,
                     openmls,
                     false,
-                    changed || output_changed || processed_changed || ingress_changed,
+                    changed || output_changed || processed_changed || ingress_changed || replay_changed,
                 )
             }
         };

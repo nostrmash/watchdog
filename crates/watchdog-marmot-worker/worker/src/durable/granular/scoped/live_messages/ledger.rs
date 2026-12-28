@@ -752,6 +752,31 @@ impl Ledger {
         }
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn buffered_page(
+        &self,
+        db: &mut Store<'_>,
+        group: &GroupId,
+        window: cgka_traits::storage::BufferedReplayWindow,
+    ) -> Fallible<cgka_traits::storage::BufferedReplayPage> {
+        window.validate().map_err(display)?;
+        let owner = scope(db, group)?;
+        let through = window.through.min(self.last);
+        let mut walk = Query::new(&owner, group, QueryBounds {
+            first: window.after.saturating_add(1), last: through, rows: window.rows,
+            bytes: window.bytes, refused_floor: None, refused_source_revision: None,
+            message_query: None, excluded: None,
+        }, self.cutover.as_ref(), false);
+        walk.page_proof_nodes = Some(256);
+        if let Some(head) = self.head.as_ref().filter(|_| window.after < through) {
+            walk.visit(db, head, 0, self.root_depth)?;
+        }
+        Ok(cgka_traits::storage::BufferedReplayPage {
+            examined_through: if walk.result.more { walk.examined_through } else { window.through },
+            more: walk.result.more, records: walk.result.records,
+        })
+    }
+
     #[cfg(archive_ledger)]
     pub(super) fn page(
         &self,

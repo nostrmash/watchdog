@@ -1,0 +1,553 @@
+--- a/crates/traits/src/storage.rs
++++ b/crates/traits/src/storage.rs
+@@ -387,6 +387,46 @@
+     CommitsAndProposalsBetween { from: EpochId, through: EpochId },
+ }
+ 
++/// Bounded, arrival-ordered examination of retained buffered replay inputs.
++/// The host owns the durable pass ceiling and exclusive progress ordinal.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct BufferedReplayWindow {
++    pub after: u64,
++    pub through: u64,
++    pub rows: usize,
++    pub bytes: usize,
++}
++
++impl BufferedReplayWindow {
++    pub fn validate(&self) -> StorageResult<()> {
++        if self.after > self.through || self.rows == 0 || self.rows > 64 || self.bytes == 0 {
++            return Err(StorageError::Backend("invalid buffered replay window".into()));
++        }
++        Ok(())
++    }
++}
++
++pub const BUFFERED_REPLAY_STATES: [MessageState; 3] = [
++    MessageState::Created,
++    MessageState::Retryable,
++    MessageState::PeelDeferred,
++];
++
++/// A complete bounded prefix of the eligible rows in the requested interval.
++/// If more is false there are no additional eligible rows through the ceiling.
++pub struct BufferedReplayPage {
++    pub records: Vec<(u64, MessageRecord)>,
++    pub examined_through: u64,
++    pub more: bool,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum BufferedReplayProgress {
++    More { after: u64 },
++    Complete,
++    Parked { after: u64, forked: bool },
++}
++
+ /// Messages + epoch-scoped snapshot/rollback hooks.
+ ///
+ /// Snapshots are name-keyed per-group: the engine's `EpochManager` creates
+@@ -401,6 +441,22 @@
+ /// and the removed copy's retention ring treats the first row visited as the
+ /// oldest. A backend that cannot retain arrival order is not conforming.
+ pub trait MessageStorage {
++    /// A host with durable replay scheduling can accept the wake inside the
++    /// lifecycle transaction. Returning false keeps the existing inline path.
++    fn stage_buffered_replay_wake(&self, _group: &GroupId) -> StorageResult<bool> {
++        Ok(false)
++    }
++
++    /// Select retained replay inputs in insertion order without materializing
++    /// the complete backlog. The default does not opt into bounded replay.
++    fn buffered_replay_page(
++        &self,
++        _group: &GroupId,
++        _window: BufferedReplayWindow,
++    ) -> StorageResult<BufferedReplayPage> {
++        Err(StorageError::Backend("bounded buffered replay is not supported".into()))
++    }
++
+     fn put_message(&self, record: &MessageRecord) -> StorageResult<()>;
+     fn get_message(&self, id: &MessageId) -> StorageResult<MessageRecord>;
+     fn delete_message(&self, id: &MessageId) -> StorageResult<()>;
+--- a/crates/cgka-engine/src/message_processor/mod.rs
++++ b/crates/cgka-engine/src/message_processor/mod.rs
+@@ -4449,8 +4449,6 @@
+         group_id: &GroupId,
+         mut execution: Option<&mut DeferredPeelExecution<'_>>,
+     ) -> Result<bool, EngineError> {
+-        use ingest::GroupMessageIngestOutcome::{Deferred, Outcome};
+-
+         if execution
+             .as_ref()
+             .is_some_and(|budget| budget.exhausted(self.monotonic.elapsed()))
+@@ -4462,11 +4460,7 @@
+         // keeps a re-join from re-parsing the group's whole message history.
+         let mut records = self.storage.list_messages_in_states(
+             group_id,
+-            &[
+-                MessageState::Created,
+-                MessageState::Retryable,
+-                MessageState::PeelDeferred,
+-            ],
++            &cgka_traits::storage::BUFFERED_REPLAY_STATES,
+             EpochId(0),
+         )?;
+         if execution.is_some() {
+@@ -4488,167 +4482,11 @@
+                 }
+                 budget.consume_row();
+             }
+-            if !matches!(
+-                record.state,
+-                MessageState::Created | MessageState::Retryable | MessageState::PeelDeferred
+-            ) {
++            if !cgka_traits::storage::BUFFERED_REPLAY_STATES.contains(&record.state) {
+                 continue;
+             }
+-            let stored_payload = StoredMessagePayload::decode(&record.payload)
+-                .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
+-            let Some(msg) = stored_payload.as_raw_transport().cloned() else {
+-                if execution.is_some() {
+-                    self.deferred_peel
+-                        .entry(group_id.clone())
+-                        .or_default()
+-                        .confirmation_replay_visited
+-                        .insert(record.id);
+-                }
+-                continue;
+-            };
+-            let was_peel_deferred = record.state == MessageState::PeelDeferred;
+-            // Fetched per row: a row that applies invalidates the contexts,
+-            // and the rows behind it must not be offered stale ones.
+-            let past_contexts = self.past_peel_contexts(group_id);
+-            match self
+-                .ingest_group_message_from_sweep(
+-                    &msg,
+-                    group_id.as_slice().to_vec(),
+-                    ingest::DeferredPeelSweep::LIVE.with_past_contexts(past_contexts.as_deref()),
+-                )
+-                .await
+-            {
+-                Ok(
+-                    Deferred(_)
+-                    | Outcome(
+-                        IngestOutcome::Buffered { .. }
+-                        | IngestOutcome::LocalState {
+-                            state: LocalIngestState::Quarantined,
+-                        }
+-                        | IngestOutcome::Ignored {
+-                            category: InputRejectionCategory::UnknownGroup,
+-                        },
+-                    ),
+-                ) => {
+-                    // Leave the row in its retry state so a later pass
+-                    // re-attempts it.
+-                    //
+-                    // `Buffered`: not the caller's to retire — see AGENTS.md,
+-                    // "a `Buffered` outcome never lets the caller retire the
+-                    // wrapper". `Deferred`: still un-peelable, or a
+-                    // terminal-after-peel path inside ingest already settled the row
+-                    // (`mark_raw_transport_message_failed_if_awaiting_retry`,
+-                    // `PeelDeferred`/`Retryable` alike). `Quarantined`: the group
+-                    // is frozen; the row replays once repair clears it.
+-                    // `UnknownGroup`: no local group matches yet — `ingest`
+-                    // deliberately re-buffered the row `Retryable` because a later
+-                    // welcome may create the group, so terminalizing it here would
+-                    // drop a recoverable message.
+-                    //
+-                    // The cap slot is the one thing this arm still owes: a row
+-                    // that left `PeelDeferred` without going through
+-                    // `retire_raw_wrapper` (the direct path, where wrapper and
+-                    // content share an id) has no other release site.
+-                    let current = self.stored_message_state(&record.id)?;
+-                    self.release_cap_slot_if_row_left_peel_deferred(&record, current);
+-                }
+-                Ok(Outcome(IngestOutcome::LocalState {
+-                    state: LocalIngestState::Removed,
+-                })) => {
+-                    // Refused on our own removal before any peel — either on the
+-                    // durable record or by the realizing arm that writes that
+-                    // marker. Both retain the input, and neither re-stamps a row
+-                    // that already exists, so this one is exactly as retained.
+-                    // Leave it and stop: the record is terminal from here, so
+-                    // every row behind this one gets the same refusal.
+-                    //
+-                    // Never relabel it `Processed`: `recorded_message_outcome`
+-                    // answers `Duplicate` for every terminal state, so retiring a
+-                    // row nothing ever opened makes its id permanently
+-                    // undeliverable — redelivery is the only way these bytes
+-                    // arrive again. Retained is also the useful
+-                    // state: a commit published after our removal is the "raced
+-                    // ahead of the re-add Welcome" case, and this replay runs
+-                    // again from `do_join_welcome`. Nothing spins on it meanwhile
+-                    // (`prepare_convergence_input_advance`'s terminal gate is the
+-                    // convergence door, and the send gates refuse a removed copy),
+-                    // and a `PeelDeferred` row's cap slot was already returned
+-                    // when the removal retired the deferred backlog.
+-                    break;
+-                }
+-                Ok(Outcome(IngestOutcome::ResourceRefused { .. })) => {
+-                    // Refused for lack of room, not on the message's merits: the
+-                    // group's deferred-peel cap had no slot for this row right
+-                    // now. Leave it exactly as ingest found it — still awaiting
+-                    // retry, still the redelivery source — and release nothing:
+-                    // only a `PeelDeferred` row holds a cap slot, and such a row
+-                    // cannot be refused here, because re-ingesting an already
+-                    // retained row asks `has_peel_deferred_capacity` for no
+-                    // additional rows or bytes.
+-                    //
+-                    // Never relabel it `Processed`, for the same reason as the
+-                    // `Removed` arm above: `recorded_message_outcome` answers
+-                    // `Duplicate` for every terminal state, so a row retired here
+-                    // would be dead for this device forever — the one thing
+-                    // `IngestOutcome::ResourceRefused` promises a local resource
+-                    // bound must never do.
+-                    //
+-                    // Continue rather than stop: the cap bounds only rows that
+-                    // need parking, so a later row may still peel and apply. This
+-                    // replay runs again on every publish cycle, so the retry cost
+-                    // stays bounded by the rows still retained.
+-                }
+-                Ok(Outcome(_)) => {
+-                    // Terminal reclassification of the raw wrapper: the content-
+-                    // derived row now carries the real verdict — applied
+-                    // (`Processed`), a same-epoch fork the incumbent won
+-                    // (`AlreadyAtEpoch`, content row `EpochInvalidated`), a
+-                    // duplicate (`Ignored { category: Duplicate }`), or our own
+-                    // echo (`Ignored { category: OwnEcho }`). Retire the raw
+-                    // wrapper so it leaves the retry lifecycle instead of being
+-                    // re-peeled on every subsequent publish-cycle replay — but
+-                    // ONLY while it is still awaiting retry. `record.state` is
+-                    // the pre-ingest snapshot; `ingest_group_message` may have
+-                    // already committed a terminal state to this same row
+-                    // during the call, and that ingest-committed verdict is
+-                    // authoritative. Our own eviction does NOT arrive here: it
+-                    // has its own arm above, which keeps the row retained
+-                    // rather than sweeping a never-applied message back into
+-                    // canonicalization. Re-read the row and retire only a state
+-                    // ingest left awaiting retry.
+-                    if self.raw_transport_row_awaiting_retry(&record.id)? {
+-                        self.update_stored_message_state(&record.id, MessageState::Processed)?;
+-                    }
+-                    // Only a `PeelDeferred` row holds a flood-cap slot (mdk#339);
+-                    // its accounting tracks the original deferred count, so release
+-                    // the slot whenever the row leaves the retry lifecycle — whether
+-                    // this arm retired it or ingest already terminalized it.
+-                    if was_peel_deferred {
+-                        self.note_peel_deferred_row_retired(&record);
+-                    }
+-                }
+-                Err(EngineError::ForkedEpoch {
+-                    group_id: forked_group_id,
+-                    last_stable,
+-                    conflicting_epoch,
+-                }) => {
+-                    self.update_stored_message_state(&record.id, MessageState::EpochInvalidated)?;
+-                    if was_peel_deferred {
+-                        self.note_peel_deferred_row_retired(&record);
+-                    }
+-                    return Err(EngineError::ForkedEpoch {
+-                        group_id: forked_group_id,
+-                        last_stable,
+-                        conflicting_epoch,
+-                    });
+-                }
+-                Err(e) => {
+-                    self.update_stored_message_state(&record.id, MessageState::Retryable)?;
+-                    if was_peel_deferred {
+-                        self.note_peel_deferred_row_retired(&record);
+-                    }
+-                    return Err(e);
+-                }
++            if !self.replay_buffered_record(group_id, &record).await? {
++                break;
+             }
+             if execution.is_some() {
+                 self.deferred_peel
+@@ -4665,6 +4503,225 @@
+             .clear();
+         Ok(true)
+     }
++
++    /// Drive one bounded prefix through the canonical replay reducer. The host
++    /// commits progress and any output in the transaction owning these effects.
++    /// The ordinary unpaged native entry points retain their existing contract.
++    pub async fn advance_buffered_replay_page(
++        &mut self,
++        group_id: &GroupId,
++        window: cgka_traits::storage::BufferedReplayWindow,
++    ) -> Result<cgka_traits::storage::BufferedReplayProgress, EngineError> {
++        use cgka_traits::storage::{BufferedReplayProgress, BUFFERED_REPLAY_STATES};
++
++        window.validate()?;
++        if !self.prepare_convergence_input_advance(group_id)? {
++            return Ok(BufferedReplayProgress::Parked { after: window.after, forked: false });
++        }
++        let page = self.storage.buffered_replay_page(group_id, window)?;
++        if page.records.len() > window.rows || page.examined_through > window.through
++            || page.examined_through < window.after || (page.more && page.examined_through == window.after) {
++            return Err(StorageError::Backend("invalid buffered replay page size".into()).into());
++        }
++        let mut after = window.after;
++        let mut bytes = 0usize;
++        for (ordinal, record) in &page.records {
++            bytes = bytes.saturating_add(record.payload.len());
++            if *ordinal <= after || *ordinal > page.examined_through || &record.group_id != group_id
++                || !BUFFERED_REPLAY_STATES.contains(&record.state)
++                || (bytes > window.bytes && !(page.records.len() == 1 && bytes <= 512 * 1024))
++            {
++                return Err(StorageError::Backend("invalid buffered replay page binding".into()).into());
++            }
++            after = *ordinal;
++        }
++
++        // Every selected row is admitted before processing begins. Revisit
++        // the canonical gate when an earlier row changes local readiness.
++        after = window.after;
++        for (ordinal, record) in page.records {
++            if after != window.after && !self.prepare_convergence_input_advance(group_id)? {
++                return Ok(BufferedReplayProgress::Parked { after, forked: false });
++            }
++            match self.replay_buffered_record(group_id, &record).await {
++                Ok(true) => after = ordinal,
++                Ok(false) => return Ok(BufferedReplayProgress::Parked { after, forked: false }),
++                Err(EngineError::ForkedEpoch { .. }) => {
++                    // The shared reducer wrote the terminal invalidation.
++                    // Give the host a commit-capable parked result for it.
++                    return Ok(BufferedReplayProgress::Parked { after: ordinal, forked: true });
++                }
++                Err(error) => return Err(error),
++            }
++        }
++        Ok(if page.more {
++            BufferedReplayProgress::More { after: page.examined_through }
++        } else {
++            BufferedReplayProgress::Complete
++        })
++    }
++
++    /// Examine one input using the single canonical replay disposition reducer.
++    /// Removal parks the pass; it never terminalizes unopened wrappers.
++    async fn replay_buffered_record(
++        &mut self,
++        group_id: &GroupId,
++        record: &MessageRecord,
++    ) -> Result<bool, EngineError> {
++        use ingest::GroupMessageIngestOutcome::{Deferred, Outcome};
++
++        let stored_payload = StoredMessagePayload::decode(&record.payload)
++            .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
++        let Some(msg) = stored_payload.as_raw_transport().cloned() else {
++            return Ok(true);
++        };
++        let was_peel_deferred = record.state == MessageState::PeelDeferred;
++        // Fetched per row: a row that applies invalidates the contexts,
++        // and the rows behind it must not be offered stale ones.
++        let past_contexts = self.past_peel_contexts(group_id);
++        match self
++            .ingest_group_message_from_sweep(
++                &msg,
++                group_id.as_slice().to_vec(),
++                ingest::DeferredPeelSweep::LIVE.with_past_contexts(past_contexts.as_deref()),
++            )
++            .await
++        {
++            Ok(
++                Deferred(_)
++                | Outcome(
++                    IngestOutcome::Buffered { .. }
++                    | IngestOutcome::LocalState {
++                        state: LocalIngestState::Quarantined,
++                    }
++                    | IngestOutcome::Ignored {
++                        category: InputRejectionCategory::UnknownGroup,
++                    },
++                ),
++            ) => {
++                // Leave the row in its retry state so a later pass
++                // re-attempts it.
++                //
++                // `Buffered`: not the caller's to retire — see AGENTS.md,
++                // "a `Buffered` outcome never lets the caller retire the
++                // wrapper". `Deferred`: still un-peelable, or a
++                // terminal-after-peel path inside ingest already settled the row
++                // (`mark_raw_transport_message_failed_if_awaiting_retry`,
++                // `PeelDeferred`/`Retryable` alike). `Quarantined`: the group
++                // is frozen; the row replays once repair clears it.
++                // `UnknownGroup`: no local group matches yet — `ingest`
++                // deliberately re-buffered the row `Retryable` because a later
++                // welcome may create the group, so terminalizing it here would
++                // drop a recoverable message.
++                //
++                // The cap slot is the one thing this arm still owes: a row
++                // that left `PeelDeferred` without going through
++                // `retire_raw_wrapper` (the direct path, where wrapper and
++                // content share an id) has no other release site.
++                let current = self.stored_message_state(&record.id)?;
++                self.release_cap_slot_if_row_left_peel_deferred(record, current);
++            }
++            Ok(Outcome(IngestOutcome::LocalState {
++                state: LocalIngestState::Removed,
++            })) => {
++                // Refused on our own removal before any peel — either on the
++                // durable record or by the realizing arm that writes that
++                // marker. Both retain the input, and neither re-stamps a row
++                // that already exists, so this one is exactly as retained.
++                // Leave it and stop: the record is terminal from here, so
++                // every row behind this one gets the same refusal.
++                //
++                // Never relabel it `Processed`: `recorded_message_outcome`
++                // answers `Duplicate` for every terminal state, so retiring a
++                // row nothing ever opened makes its id permanently
++                // undeliverable — redelivery is the only way these bytes
++                // arrive again. Retained is also the useful
++                // state: a commit published after our removal is the "raced
++                // ahead of the re-add Welcome" case, and this replay runs
++                // again from `do_join_welcome`. Nothing spins on it meanwhile
++                // (`prepare_convergence_input_advance`'s terminal gate is the
++                // convergence door, and the send gates refuse a removed copy),
++                // and a `PeelDeferred` row's cap slot was already returned
++                // when the removal retired the deferred backlog.
++                return Ok(false);
++            }
++            Ok(Outcome(IngestOutcome::ResourceRefused { .. })) => {
++                // Refused for lack of room, not on the message's merits: the
++                // group's deferred-peel cap had no slot for this row right
++                // now. Leave it exactly as ingest found it — still awaiting
++                // retry, still the redelivery source — and release nothing:
++                // only a `PeelDeferred` row holds a cap slot, and such a row
++                // cannot be refused here, because re-ingesting an already
++                // retained row asks `has_peel_deferred_capacity` for no
++                // additional rows or bytes.
++                //
++                // Never relabel it `Processed`, for the same reason as the
++                // `Removed` arm above: `recorded_message_outcome` answers
++                // `Duplicate` for every terminal state, so a row retired here
++                // would be dead for this device forever — the one thing
++                // `IngestOutcome::ResourceRefused` promises a local resource
++                // bound must never do.
++                //
++                // Continue rather than stop: the cap bounds only rows that
++                // need parking, so a later row may still peel and apply. This
++                // replay runs again on every publish cycle, so the retry cost
++                // stays bounded by the rows still retained.
++            }
++            Ok(Outcome(_)) => {
++                // Terminal reclassification of the raw wrapper: the content-
++                // derived row now carries the real verdict — applied
++                // (`Processed`), a same-epoch fork the incumbent won
++                // (`AlreadyAtEpoch`, content row `EpochInvalidated`), a
++                // duplicate (`Ignored { category: Duplicate }`), or our own
++                // echo (`Ignored { category: OwnEcho }`). Retire the raw
++                // wrapper so it leaves the retry lifecycle instead of being
++                // re-peeled on every subsequent publish-cycle replay — but
++                // ONLY while it is still awaiting retry. `record.state` is
++                // the pre-ingest snapshot; `ingest_group_message` may have
++                // already committed a terminal state to this same row
++                // during the call, and that ingest-committed verdict is
++                // authoritative. Our own eviction does NOT arrive here: it
++                // has its own arm above, which keeps the row retained
++                // rather than sweeping a never-applied message back into
++                // canonicalization. Re-read the row and retire only a state
++                // ingest left awaiting retry.
++                if self.raw_transport_row_awaiting_retry(&record.id)? {
++                    self.update_stored_message_state(&record.id, MessageState::Processed)?;
++                }
++                // Only a `PeelDeferred` row holds a flood-cap slot (mdk#339);
++                // its accounting tracks the original deferred count, so release
++                // the slot whenever the row leaves the retry lifecycle — whether
++                // this arm retired it or ingest already terminalized it.
++                if was_peel_deferred {
++                    self.note_peel_deferred_row_retired(record);
++                }
++            }
++            Err(EngineError::ForkedEpoch {
++                group_id: forked_group_id,
++                last_stable,
++                conflicting_epoch,
++            }) => {
++                self.update_stored_message_state(&record.id, MessageState::EpochInvalidated)?;
++                if was_peel_deferred {
++                    self.note_peel_deferred_row_retired(record);
++                }
++                return Err(EngineError::ForkedEpoch {
++                    group_id: forked_group_id,
++                    last_stable,
++                    conflicting_epoch,
++                });
++            }
++            Err(e) => {
++                self.update_stored_message_state(&record.id, MessageState::Retryable)?;
++                if was_peel_deferred {
++                    self.note_peel_deferred_row_retired(record);
++                }
++                return Err(e);
++            }
++        }
++        Ok(true)
++    }
++
+ }
+ 
+ fn record_group_id(msg: &TransportMessage) -> GroupId {
+--- a/crates/cgka-engine/src/publish.rs
++++ b/crates/cgka-engine/src/publish.rs
+@@ -166,6 +166,7 @@
+         // `Processed` write ran AFTER the slot was consumed and a lock there
+         // left an unrecoverable `UnknownPending` on retry.
+         let mut membership_effects = None;
++        let mut host_owns_replay = false;
+         // The merge leaves a disband's committer alone in the tree. Its roster
+         // is the members it ends, read from the tree it is staged on before
+         // the merge, as its candidate holds them (`disband::former_members_of`).
+@@ -388,6 +389,9 @@
+                             &after,
+                         )?);
+                 }
++                if kind != crate::epoch_manager::PendingKind::Disband {
++                    host_owns_replay = storage.stage_buffered_replay_wake(&group_id)?;
++                }
+                 Ok(())
+             })?;
+ 
+@@ -499,7 +503,7 @@
+         if let Some(prepared) = membership_effects {
+             self.finish_canonical_membership_effects(&replay_group_id, prepared);
+         }
+-        if let Err(error) = self.replay_buffered_messages(&replay_group_id).await {
++        if !host_owns_replay && let Err(error) = self.replay_buffered_messages(&replay_group_id).await {
+             // The pending slot is consumed and confirmation is durable. A
+             // failed replay remains retained work, not a failed publication.
+             tracing::warn!(
+@@ -593,8 +597,8 @@
+                 matches!(queued.proposal(), openmls::prelude::Proposal::SelfRemove)
+             }) && count > 0
+         });
+-        self.storage
+-            .with_transaction(|storage| -> Result<(), EngineError> {
++        let host_owns_replay = self.storage
++            .with_transaction(|storage| -> Result<bool, EngineError> {
+                 // No endpoint accepted the commit, so nothing can supersede it
+                 // later: the caller already learned the failure directly and
+                 // the retained intent must not be re-issued behind its back.
+@@ -677,7 +681,7 @@
+                         storage.put_disband_request(&request)?;
+                     }
+                 }
+-                Ok(())
++                Ok(storage.stage_buffered_replay_wake(&group_id)?)
+             })?;
+ 
+         if let (Some(fanout), Some(rolled_back)) = (fanout.take(), rolled_back_fanout) {
+@@ -731,7 +735,9 @@
+             prior_epoch,
+             self.convergence_now_ms(),
+         )?;
+-        self.replay_buffered_messages(&group_id).await?;
++        if !host_owns_replay {
++            self.replay_buffered_messages(&group_id).await?;
++        }
+         Ok(())
+     }
+ 

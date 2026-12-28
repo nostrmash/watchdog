@@ -5,6 +5,7 @@ use super::*;
 use cgka_traits::storage::MessageStorage;
 mod live;
 mod output;
+mod replay;
 #[cfg(mdk_selected_queries)]
 mod qualification;
 use marmot_worker_runtime::{
@@ -211,6 +212,7 @@ pub(in crate::durable) async fn retained_rehearsal(
             "snapshots":session.storage().list_group_snapshots(&group).map_err(|error| error.to_string())?,
             "checkpoints":session.storage().list_group_state_checkpoints(&group).map_err(|error| error.to_string())?,
             "epoch":session.epoch(&group).map_err(|error| error.to_string())?,
+            "replay":directories.live.as_ref().and_then(|view| view.root.replay.get(&hex::encode(group.as_slice()))),
             "archivedSourceBytes":directories.root.legacy_protocol.sealed_bytes,
             "databaseBytes":sql.database_bytes()?,
             "trace":scope.store.trace
@@ -223,6 +225,40 @@ pub(in crate::durable) async fn retained_rehearsal(
             Ok(
                 json!({"sourceBytes":sealed.len(),"sourceRevision":pointer.revision,"trace":scope.store.trace}),
             )
+        }
+        #[cfg(mdk_selected_queries)]
+        "replay_page" => {
+            let mut directories = directories;
+            let live = directories.live.as_mut().ok_or_else(corrupt)?;
+            let tag = hex::encode(group.as_slice());
+            let Some(pass) = live.root.replay.get(&tag).copied() else {
+                return Ok(json!({"complete":true}));
+            };
+            if session.pending_output_page(&group).map_err(|error| error.to_string())?.0.first().is_some() {
+                return Ok(json!({"outputPending":true,"replay":pass}));
+            }
+            if input.get("replayRevision").and_then(Value::as_u64) != Some(pass.revision) {
+                return Err("buffered replay pass changed".into());
+            }
+            if pass.parked {
+                return Ok(json!({"parked":true,"replay":pass}));
+            }
+            let progress = session.advance_buffered_replay(&group, cgka_traits::storage::BufferedReplayWindow {
+                after: pass.after, through: pass.through, rows: 8, bytes: 256 * 1024,
+            }).await.map_err(|error| error.to_string())?;
+            let before = u64::try_from(row.revision).map_err(|_| corrupt())?;
+            let next = before.checked_add(1).ok_or_else(corrupt)?;
+            let planned = pass.advance(progress, live.root.messages.group_last(&group), next);
+            if let Some(value) = planned {
+                live.root.replay.insert(tag, value);
+            } else {
+                live.root.replay.remove(&tag);
+            }
+            live.replay_dirty = true;
+            let trace = scope.commit_protocol_change(
+                Some(&session), None, command.fault.as_deref(), Some(ProtocolWrite::Update(directories)),
+            )?;
+            Ok(json!({"committedRevision":next,"trace":trace}))
         }
         "output_page" => {
             let (events, more) = session.pending_output_page(&group).map_err(|error| error.to_string())?;
@@ -670,6 +706,8 @@ impl ProtocolWrite {
                     processed: commit.live_processed,
                     ingress: commit.live_ingress,
                     processed_wipes: commit.processed_wipes,
+                    replay_wakes: session.storage().buffered_replay_wakes().map_err(|error| error.to_string())?,
+                    removed_groups: removed.clone(),
                 };
                 (
                     commit.base,

@@ -44,6 +44,7 @@ case "$mode" in
     if [ "$mode" = workerd-selected ]; then
       git -C ../.phase3-mdk apply "$fixtures/cold-hydration.patch"
       git -C ../.phase3-mdk apply "$fixtures/selected-runtime.patch"
+      git -C ../.phase3-mdk apply "$fixtures/live-buffered-replay.patch"
       export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg mdk_selected_queries"
     else
       git -C ../.phase3-mdk apply "$fixtures/cold-hydration.patch" "$fixtures/semantic-queries.patch"

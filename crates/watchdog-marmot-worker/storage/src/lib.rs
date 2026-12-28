@@ -1203,6 +1203,18 @@ impl CommittedRosterStorage for MemoryMdkStorage {
 }
 
 impl MessageStorage for MemoryMdkStorage {
+    #[cfg(mdk_selected_queries)]
+    fn stage_buffered_replay_wake(&self, group: &GroupId) -> StorageResult<bool> {
+        self.stage_live_buffered_replay(group)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn buffered_replay_page(&self, group: &GroupId, window: cgka_traits::storage::BufferedReplayWindow)
+        -> StorageResult<cgka_traits::storage::BufferedReplayPage>
+    {
+        self.live_buffered_replay_page(group, window)
+    }
+
     fn put_message(&self, record: &MessageRecord) -> StorageResult<()> {
         if self.message_ledger_bound()? {
             return self.scoped_message_write(&record.id, Some(record));

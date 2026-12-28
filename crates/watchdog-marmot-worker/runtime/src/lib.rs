@@ -688,8 +688,15 @@ impl Session {
     pub async fn ingest_in_group(
         &self, group: &GroupId, message: TransportMessage, defer_projection: bool,
     ) -> Result<Vec<String>, SessionError> {
+        #[cfg(mdk_selected_queries)]
+        let prior_epoch = self.epoch(group)?;
         let engine = self.engine_for(group)?;
-        Ok(self.ingest_with_engine(engine, message, defer_projection).await?.chats)
+        let ingested = self.ingest_with_engine(engine, message, defer_projection).await?;
+        #[cfg(mdk_selected_queries)]
+        if self.epoch(group)? != prior_epoch {
+            self.storage.stage_buffered_replay_wake(group).map_err(map_storage)?;
+        }
+        Ok(ingested.chats)
     }
 
     async fn ingest_observed(&self, message: TransportMessage) -> Result<RelayIngress, SessionError> {
@@ -713,6 +720,23 @@ impl Session {
         self.note_epochs()?;
         let _ = self.storage.bump_revision().map_err(map_storage)?;
         Ok(RelayIngress { position: None, outcome: Some(outcome), chats, needs_relay_retry })
+    }
+
+    /// Advance the pinned MDK reducer and leave app output in durable order.
+    #[cfg(mdk_selected_queries)]
+    pub async fn advance_buffered_replay(&self, group: &GroupId, window: cgka_traits::storage::BufferedReplayWindow)
+        -> Result<cgka_traits::storage::BufferedReplayProgress, SessionError>
+    {
+        let prior_epoch = self.epoch(group)?;
+        let mut engine = self.engine_for(group)?;
+        let prior = engine.drain_events();
+        let progress = engine.advance_buffered_replay_page(group, window).await.map_err(map_engine)?;
+        self.record_unqueued_group_events(prior.into_iter().chain(engine.drain_events()))?;
+        self.note_epochs()?;
+        if self.epoch(group)? != prior_epoch {
+            self.storage.stage_buffered_replay_wake(group).map_err(map_storage)?;
+        }
+        Ok(progress)
     }
 
     /// Discover a group-local page without applying or acknowledging it.

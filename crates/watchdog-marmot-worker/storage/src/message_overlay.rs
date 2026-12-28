@@ -18,6 +18,8 @@ pub enum MessageRead {
     Point(MessageId),
     Select(MessageQuery),
     Deferred(GroupId),
+    #[cfg(mdk_selected_queries)]
+    Replay(GroupId, cgka_traits::storage::BufferedReplayWindow),
     ProcessedTransport(MessageId),
     Ingress(MessageId),
     Exists {
@@ -28,6 +30,8 @@ pub enum MessageRead {
 
 pub enum MessageReadResult {
     Records(Vec<OrderedMessage>),
+    #[cfg(mdk_selected_queries)]
+    Replay(cgka_traits::storage::BufferedReplayPage),
     Deferred(Vec<(u64, DeferredMessageMetadata)>),
     ProcessedTransport(Option<GroupId>),
     Ingress { last: u64, ordinal: Option<u64> },
@@ -102,6 +106,8 @@ pub(super) struct MessageOverlay {
     pub(super) last: u64,
     points: BTreeMap<Vec<u8>, Option<OrderedMessage>>,
     pub(super) changes: BTreeMap<Vec<u8>, MessageMutation>,
+    #[cfg(mdk_selected_queries)]
+    replay_wakes: BTreeSet<Vec<u8>>,
     #[cfg(archive_ledger)]
     released: Vec<MessageRecord>,
     #[cfg(archive_ledger)]
@@ -135,6 +141,8 @@ impl MemoryMdkStorage {
                 last,
                 points: BTreeMap::new(),
                 changes: BTreeMap::new(),
+                #[cfg(mdk_selected_queries)]
+                replay_wakes: BTreeSet::new(),
                 #[cfg(archive_ledger)]
                 released: Vec::new(),
                 #[cfg(archive_ledger)]
@@ -178,6 +186,45 @@ impl MemoryMdkStorage {
             overlay.last = (next & !(width - 1)) - 1;
             Ok(())
         })
+    }
+
+    pub fn buffered_replay_wakes(&self) -> StorageResult<Vec<GroupId>> {
+        #[cfg(mdk_selected_queries)]
+        {
+            let bag = self.lock()?;
+            return Ok(bag.state.message_overlay.as_ref().map(|overlay| {
+                overlay.replay_wakes.iter().cloned().map(GroupId::new).collect()
+            }).unwrap_or_default());
+        }
+        #[cfg(not(mdk_selected_queries))]
+        Ok(Vec::new())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn stage_live_buffered_replay(&self, group: &GroupId) -> StorageResult<bool> {
+        self.mutate(|state| {
+            let Some(overlay) = state.message_overlay.as_mut() else { return Ok(false) };
+            if !overlay.groups.contains_key(group.as_slice()) {
+                return Err(StorageError::Backend("buffered replay wake outside the bound groups".into()));
+            }
+            overlay.replay_wakes.insert(group.as_slice().to_vec());
+            Ok(true)
+        })
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn live_buffered_replay_page(&self, group: &GroupId, window: cgka_traits::storage::BufferedReplayWindow)
+        -> StorageResult<cgka_traits::storage::BufferedReplayPage>
+    {
+        let unchanged = self.lock()?.state.message_overlay.as_ref()
+            .is_some_and(|overlay| overlay.groups.contains_key(group.as_slice()) && overlay.changes.is_empty());
+        if !unchanged {
+            return self.refuse_message_operation("buffered replay page requires the committed message view");
+        }
+        match self.read_message_scope(MessageRead::Replay(group.clone(), window))? {
+            MessageReadResult::Replay(page) => Ok(page),
+            _ => self.refuse_message_operation("unexpected authenticated replay result"),
+        }
     }
 
     pub(super) fn remove_scoped_message(&self, id: &MessageId) -> StorageResult<()> {

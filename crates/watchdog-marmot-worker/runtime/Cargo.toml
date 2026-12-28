@@ -35,3 +35,6 @@ openmls = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mdk_selected_queries)'] }
