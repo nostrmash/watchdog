@@ -15,6 +15,8 @@ mod settlement;
 pub(super) use settlement::{settle_due, settled_preparation};
 
 pub(super) use scoped::{mutate_attempt, retained_rehearsal, ScopedAccount, ScopedPush};
+#[cfg(mdk_selected_queries)]
+pub(super) use scoped::{ingest_sync, recover, retained_sync_metadata};
 
 const MAGIC: &[u8] = b"MWGP";
 const ADAPTIVE_MAGIC: &[u8] = b"MWG2";

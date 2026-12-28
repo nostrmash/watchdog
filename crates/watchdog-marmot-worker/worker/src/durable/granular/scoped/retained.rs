@@ -8,6 +8,10 @@ mod output;
 mod replay;
 #[cfg(mdk_selected_queries)]
 mod qualification;
+#[cfg(mdk_selected_queries)]
+mod recovery;
+#[cfg(mdk_selected_queries)]
+pub(in crate::durable) use recovery::{ingest_sync, recover, retained_sync_metadata};
 use marmot_worker_runtime::{
     RetainedImageAuthority, RetainedImageBase, RetainedImageDirectory, RetainedImageEdit,
     RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
@@ -266,21 +270,8 @@ pub(in crate::durable) async fn retained_rehearsal(
         #[cfg(mdk_selected_queries)]
         "replay_page" => {
             let mut directories = directories;
-            let live = directories.live.as_mut().ok_or_else(corrupt)?;
-            let tag = hex::encode(group.as_slice());
-            let pass = live.root.replay.get(&tag).copied().ok_or_else(corrupt)?;
-            let progress = session.advance_buffered_replay(&group, cgka_traits::storage::BufferedReplayWindow {
-                after: pass.after, through: pass.through, rows: 8, bytes: 256 * 1024,
-            }).await.map_err(|error| error.to_string())?;
-            let before = u64::try_from(row.revision).map_err(|_| corrupt())?;
-            let next = before.checked_add(1).ok_or_else(corrupt)?;
-            let planned = pass.advance(progress, live.root.messages.group_last(&group), next);
-            if let Some(value) = planned {
-                live.root.replay.insert(tag, value);
-            } else {
-                live.root.replay.remove(&tag);
-            }
-            live.replay_dirty = true;
+            advance_replay(&session, &group, &mut directories, row.revision).await?;
+            let next = next_revision(&row)?;
             let trace = scope.commit_protocol_change(
                 Some(&session), None, command.fault.as_deref(), Some(ProtocolWrite::Update(directories)),
             )?;
@@ -422,6 +413,26 @@ pub(in crate::durable) async fn retained_rehearsal(
         return Ok(progress);
     }
     result
+}
+
+#[cfg(mdk_selected_queries)]
+async fn advance_replay(
+    session: &Session, group: &cgka_traits::GroupId, directories: &mut ImageDirectories, revision: i64,
+) -> Result<()> {
+    let live = directories.live.as_mut().ok_or_else(corrupt)?;
+    let tag = hex::encode(group.as_slice());
+    let pass = live.root.replay.get(&tag).copied().ok_or_else(corrupt)?;
+    let progress = session.advance_buffered_replay(group, cgka_traits::storage::BufferedReplayWindow {
+        after: pass.after, through: pass.through, rows: 8, bytes: 256 * 1024,
+    }).await.map_err(|error| error.to_string())?;
+    let next = u64::try_from(revision).map_err(|_| corrupt())?.checked_add(1).ok_or_else(corrupt)?;
+    if let Some(value) = pass.advance(progress, live.root.messages.group_last(group), next) {
+        live.root.replay.insert(tag, value);
+    } else {
+        live.root.replay.remove(&tag);
+    }
+    live.replay_dirty = true;
+    Ok(())
 }
 
 fn preflight(scope: &mut ScopedAccount<'_>) -> Result<Value> {

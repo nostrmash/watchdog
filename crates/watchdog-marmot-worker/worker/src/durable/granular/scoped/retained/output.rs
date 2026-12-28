@@ -48,6 +48,11 @@ pub(super) fn check_import(groups: &HashSet<GroupId>, events: &[GroupEvent]) -> 
 
 impl Root {
     #[cfg(mdk_selected_queries)]
+    pub(super) fn groups(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.groups.iter().map(|(group, pointer)| (group.as_str(), pointer.revision))
+    }
+
+    #[cfg(mdk_selected_queries)]
     pub(super) fn contains_group(&self, group: &GroupId, revision: u64) -> Result<bool> {
         let Some(pointer) = self.groups.get(&owner(group)) else {
             return Ok(false);

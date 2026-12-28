@@ -121,6 +121,16 @@ impl Root {
     }
 
     #[cfg(mdk_selected_queries)]
+    pub(super) fn recovery_work(&self, excluded: &BTreeSet<String>) -> Option<(&str, bool)> {
+        let outputs = self.outputs.groups().map(|(group, revision)| (revision, group, true));
+        let replay = self.replay.iter()
+            .filter(|(group, pass)| !pass.parked && !self.outputs.groups().any(|(pending, _)| pending == *group))
+            .map(|(group, pass)| (pass.revision, group.as_str(), false));
+        outputs.chain(replay).filter(|(_, group, _)| !excluded.contains(*group))
+            .min().map(|(_, group, output)| (group, output))
+    }
+
+    #[cfg(mdk_selected_queries)]
     pub(super) fn has_pending_output(&self, group: &GroupId, revision: u64) -> Result<bool> {
         self.outputs.contains_group(group, revision)
     }

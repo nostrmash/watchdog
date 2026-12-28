@@ -108,6 +108,14 @@ impl VerifiedRetainedImageBase<'_> {
         self.base.groups()
     }
 
+    pub fn account_binding(&self) -> &crate::AccountBinding {
+        &self.base.protocol_without_retained_images.state.binding
+    }
+
+    pub fn sync_cursors(&self) -> &[crate::SyncCursor] {
+        &self.base.protocol_without_retained_images.state.sync_cursors
+    }
+
     pub fn readiness_groups(&self) -> impl Iterator<Item = &str> {
         let binding = &self.base.protocol_without_retained_images.state.binding;
         binding.group_id_hex.as_deref().into_iter().chain(binding.migrations.values()

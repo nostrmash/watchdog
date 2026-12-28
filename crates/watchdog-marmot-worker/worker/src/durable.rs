@@ -783,6 +783,18 @@ async fn execute(
             follow_push: false,
         });
     }
+    #[cfg(mdk_selected_queries)]
+    if command.op == "recover_replay" {
+        if command.fault.is_some() {
+            return Err("fault injection is test-only".into());
+        }
+        let row = load(sql)?.ok_or("account is not initialized")?;
+        if allow_loopback && row.sealed.starts_with(granular::LIVE_REHEARSAL_MAGIC) {
+            let recovery = granular::recover(sql, storage_key, project, &row, &command).await?;
+            return Ok(response_gate(json!({"projectId":project,"recovery":recovery})));
+        }
+        return Err("recovery format is inactive".into());
+    }
     if command.op == "sync" {
         return sync_plan(sql, storage_key, allow_loopback, project, &command)
             .map_err(GateFailure::at(Stage::OpenAccount));
@@ -1375,6 +1387,7 @@ const SYNC_PAGE_LIMIT: usize = 20;
 #[derive(Clone)]
 struct SyncPlan {
     stream: String,
+    scoped_group: Option<String>,
     expected: Option<marmot_worker_runtime::SyncCursor>,
     account: String,
     owner: marmot_worker_runtime::AccountBinding,
@@ -1390,32 +1403,56 @@ fn sync_plan(
     command: &Command,
 ) -> std::result::Result<Gate, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
+    #[cfg(mdk_selected_queries)]
+    if allow_loopback && row.sealed.starts_with(granular::LIVE_REHEARSAL_MAGIC) {
+        let (binding, cursors, runnable) = granular::retained_sync_metadata(sql, storage_key, project, &row, command)?;
+        if runnable {
+            return Ok(response_gate(json!({"projectId":project,"recoveryRequired":true})));
+        }
+        return plan_sync(binding, cursors, row.account_hex, allow_loopback, command, true);
+    }
     let session = match granular::ScopedAccount::open(sql, storage_key, project, &row)? {
         Some(mut scope) => scope.protocol()?,
         None => open_committed(sql, storage_key, project, &row)?,
     };
     verify_configured_identity(&session, command)?;
     let binding = session.binding().map_err(|error| error.to_string())?;
+    let cursors = session.storage().sync_cursors().map_err(|error| error.to_string())?;
+    plan_sync(binding, cursors, session.public_key_hex(), allow_loopback, command, false)
+}
+
+fn plan_sync(
+    binding: marmot_worker_runtime::AccountBinding,
+    stored_cursors: Vec<marmot_worker_runtime::SyncCursor>,
+    recipient: String,
+    allow_loopback: bool,
+    command: &Command,
+    scoped: bool,
+) -> std::result::Result<Gate, String> {
     let relays = if allow_loopback && !command.relays.is_empty() {
         command.relays.clone()
     } else {
         binding.relays.clone()
     };
     relay::validate_relays(&relays, allow_loopback)?;
-    let stored_cursors = session.storage().sync_cursors().map_err(|error| error.to_string())?;
-    let recipient = session.public_key_hex();
     let mut filters = Vec::new();
     let mut sync_pages = Vec::new();
-    let mut add_stream = |stream: String, filter: Value| {
+    let mut add_stream = |stream: String, filter: Value, scoped_group: Option<String>| {
         let expected = stored_cursors.iter().find(|cursor| cursor.stream == stream).cloned();
         let since = expected.as_ref().map_or(0, |cursor| cursor.since);
         let until = expected.as_ref().and_then(|cursor| cursor.until);
         filters.push(cursor_filter(filter, since, until));
-        sync_pages.push(SyncPlan { stream, expected, account: recipient.clone(), owner: binding.clone() });
+        sync_pages.push(SyncPlan { stream, scoped_group, expected, account: recipient.clone(), owner: binding.clone() });
     };
-    let mut routes = binding.nostr_group_hex.iter().collect::<Vec<_>>();
-    routes.extend(binding.migrations.values().filter(|saved| saved.pending()).map(|saved| &saved.target_route));
-    for route in routes {
+    let mut routes = binding.nostr_group_hex.iter().map(|route| (route, binding.group_id_hex.as_ref())).collect::<Vec<_>>();
+    routes.extend(binding.migrations.values().filter(|saved| saved.pending())
+        .map(|saved| (&saved.target_route, Some(&saved.target_group))));
+    for (route, group) in routes {
+        let scoped_group = if scoped {
+            Some(group.cloned().ok_or("scoped sync group is unavailable")?)
+        } else {
+            None
+        };
         for (prefix, kinds) in [("group-445", &[445][..]), ("group-gossip", &[447, 448, 449][..])] {
             let stream = if binding.migrations.values().all(|saved| !saved.committed)
                 && binding.nostr_group_hex.as_ref() == Some(route) {
@@ -1423,10 +1460,13 @@ fn sync_plan(
             } else {
                 format!("{prefix}:{route}")
             };
-            add_stream(stream, json!({"kinds": kinds, "#h": [route], "limit": SYNC_PAGE_LIMIT}));
+            add_stream(stream, json!({"kinds": kinds, "#h": [route], "limit": SYNC_PAGE_LIMIT}), scoped_group.clone());
         }
     }
-    add_stream("inbox-1059".into(), json!({"kinds": [1059], "#p": [recipient], "limit": SYNC_PAGE_LIMIT}));
+    if !scoped || binding.group_id_hex.is_some() {
+        let inbox_group = if scoped { binding.group_id_hex.clone() } else { None };
+        add_stream("inbox-1059".into(), json!({"kinds": [1059], "#p": [recipient], "limit": SYNC_PAGE_LIMIT}), inbox_group);
+    }
     Ok(Gate {
         response: json!({
             "syncCursors": stored_cursors.iter().map(|cursor| json!({
@@ -1464,25 +1504,55 @@ async fn ingest_pulled(
     fail_after_ingress: bool,
 ) -> std::result::Result<Value, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
+    #[cfg(mdk_selected_queries)]
+    if row.sealed.starts_with(granular::LIVE_REHEARSAL_MAGIC) {
+        return granular::ingest_sync(sql, storage_key, project, &row, plan, relay_pages, filter, fail_after_ingress).await;
+    }
     let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
     let session = match scoped.as_mut() {
         Some(scope) => scope.protocol()?,
         None => open_committed(sql, storage_key, project, &row)?,
     };
-    let stream = &plan.stream;
-    let current = session.storage().sync_cursors().map_err(|error| error.to_string())?;
-    if current.iter().find(|cursor| cursor.stream == *stream) != plan.expected.as_ref()
-        || session.public_key_hex() != plan.account
-        || {
-            let binding = session.binding().map_err(|error| error.to_string())?;
-            binding.relays != plan.owner.relays
-                || binding.nostr_group_hex != plan.owner.nostr_group_hex
-                || binding.migrations != plan.owner.migrations
-        }
-    {
-        return Ok(json!({"stream":stream,"failed":true,"hold":"stale_page","ingested":0}));
+    if !sync_matches(&session, plan)? {
+        return Ok(json!({"stream":plan.stream,"failed":true,"hold":"stale_page","ingested":0}));
     }
+    let result = match apply_sync_page(&session, relay_pages, plan, filter, fail_after_ingress, None).await {
+        Ok(result) => result,
+        Err(error) => {
+            drop(session);
+            drop(scoped);
+            clear_sync_ready(sql, storage_key, project, &plan.stream)?;
+            return Err(error);
+        }
+    };
+    if let Some(scope) = scoped {
+        scope.commit_protocol(&session)?;
+    } else {
+        commit_account(sql, storage_key, project, &session, Some(row.revision as u64), None)?;
+    }
+    Ok(result)
+}
 
+fn sync_matches(session: &Session, plan: &SyncPlan) -> std::result::Result<bool, String> {
+    let current = session.storage().sync_cursors().map_err(|error| error.to_string())?;
+    let binding = session.binding().map_err(|error| error.to_string())?;
+    Ok(current.iter().find(|cursor| cursor.stream == plan.stream) == plan.expected.as_ref()
+        && session.public_key_hex() == plan.account
+        && binding.relays == plan.owner.relays
+        && binding.nostr_group_hex == plan.owner.nostr_group_hex
+        && binding.group_id_hex == plan.owner.group_id_hex
+        && binding.migrations == plan.owner.migrations)
+}
+
+async fn apply_sync_page(
+    session: &Session,
+    relay_pages: Vec<std::result::Result<Vec<Value>, String>>,
+    plan: &SyncPlan,
+    filter: &marmot_worker_runtime::RelayFilter,
+    fail_after_ingress: bool,
+    group: Option<&cgka_traits::GroupId>,
+) -> std::result::Result<Value, String> {
+    let stream = &plan.stream;
     let mut verified = BTreeMap::new();
     let mut hold = None;
     let mut until = None;
@@ -1510,25 +1580,13 @@ async fn ingest_pulled(
     let newest = verified.last_key_value().map(|((stamp, _), _)| *stamp);
     let mut chats = Vec::new();
     for event in verified.into_values() {
-        let staged = session.ingest_verified_relay_event(event).await
-            .map_err(|error| error.to_string())
-            .and_then(|ingress| {
-                if fail_after_ingress && !ingress.chats.is_empty() {
-                    return Err("injected late ingress failure".to_owned());
-                }
-                Ok(ingress)
-            });
-        let ingress = match staged {
-            Ok(ingress) => ingress,
-            Err(error) => {
-                // Ingress can fail after tentative changes. Discard its
-                // entire page and clear readiness from committed state only.
-                drop(session);
-                drop(scoped);
-                clear_sync_ready(sql, storage_key, project, stream)?;
-                return Err(error);
-            }
-        };
+        let ingress = match group {
+            Some(group) => session.ingest_verified_relay_event_in_group(group, event).await,
+            None => session.ingest_verified_relay_event(event).await,
+        }.map_err(|error| error.to_string())?;
+        if fail_after_ingress && !ingress.chats.is_empty() {
+            return Err("injected late ingress failure".to_owned());
+        }
         if ingress.needs_relay_retry {
             hold = Some("unowned_ingress");
         }
@@ -1549,11 +1607,6 @@ async fn ingest_pulled(
     session.note_sync_result(stream, page).map_err(|error| error.to_string())?;
     let cursor = session.storage().sync_cursors().map_err(|error| error.to_string())?
         .into_iter().find(|cursor| cursor.stream == *stream).ok_or("missing synchronization cursor")?;
-    if let Some(scope) = scoped {
-        scope.commit_protocol(&session)?;
-    } else {
-        commit_account(sql, storage_key, project, &session, Some(row.revision as u64), None)?;
-    }
     Ok(json!({
         "stream": stream,
         "chats": chats,

@@ -685,6 +685,23 @@ impl Session {
         Ok(ingress)
     }
 
+    pub async fn ingest_verified_relay_event_in_group(
+        &self, group: &GroupId, event: VerifiedRelayEvent,
+    ) -> Result<RelayIngress, SessionError> {
+        let VerifiedRelayEvent { position, message } = event;
+        let mut ingress = match message {
+            Some(message) if matches!(message.envelope, cgka_traits::TransportEnvelope::GroupMessage { .. }) => {
+                self.ingest_in_group(group, message, false).await?
+            }
+            // The selected scope cannot own a Welcome or another account
+            // envelope. Keep the relay window until that path can own it.
+            Some(_) => RelayIngress { position: None, outcome: None, chats: Vec::new(), needs_relay_retry: true },
+            None => RelayIngress { position: None, outcome: None, chats: Vec::new(), needs_relay_retry: false },
+        };
+        ingress.position = Some(position);
+        Ok(ingress)
+    }
+
     pub async fn ingest(&self, message: TransportMessage) -> Result<Vec<String>, SessionError> {
         Ok(self.ingest_observed(message).await?.chats)
     }
@@ -756,9 +773,32 @@ impl Session {
         if projected.is_empty() || !current.starts_with(&projected) {
             return Err(SessionError::Storage("pending output page changed".into()));
         }
-        // Run the pinned builder's authority-retry upgrade only for the
-        // selected page, before the existing exact-value acknowledgement.
-        drop(self.build_engine(self.storage.scoped_startup(Some((group, projected.len()))))?);
+        self.refresh_pending_output(group, projected.len())?;
+        self.project_pending_output(group, projected)
+    }
+
+    /// The scheduled consumer applies the authoritative value and removes it
+    /// in the same account transaction. The caller commits both effects.
+    #[cfg(mdk_selected_queries)]
+    pub fn settle_pending_output(&self, group: &GroupId) -> Result<usize, SessionError> {
+        let (page, _) = self.pending_output_page(group)?;
+        if page.is_empty() {
+            return Ok(0);
+        }
+        self.refresh_pending_output(group, page.len())?;
+        let (page, _) = self.pending_output_page(group)?;
+        let count = page.len();
+        self.project_pending_output(group, page)?;
+        Ok(count)
+    }
+
+    fn refresh_pending_output(&self, group: &GroupId, count: usize) -> Result<(), SessionError> {
+        // The builder can upgrade an older same-ID output in this view.
+        drop(self.build_engine(self.storage.scoped_startup(Some((group, count))))?);
+        Ok(())
+    }
+
+    fn project_pending_output(&self, group: &GroupId, events: Vec<GroupEvent>) -> Result<(), SessionError> {
         // Old output still belongs to the consumer, but it no longer proves
         // that its sender's leaf participates in the current group copy.
         let active = match self.storage.get_group(group) {
@@ -766,7 +806,7 @@ impl Session {
             Ok(_) | Err(cgka_traits::StorageError::NotFound) => Vec::new(),
             Err(error) => return Err(map_storage(error)),
         };
-        self.project_group_events(projected, Some((group, &active)))?;
+        self.project_group_events(events, Some((group, &active)))?;
         Ok(())
     }
 
