@@ -507,6 +507,34 @@ new_sqlite_classes = ["MarmotSender"]
                 assert_eq!(started["lifecycle"]["removed"], false, "{started}");
                 let remaining = started["lifecycle"]["refusedRepair"]["remaining"].as_u64().unwrap_or(0);
                 assert!((1..64).contains(&remaining), "repair did not checkpoint before the lost reply: {started}");
+                // Queue another genuine Welcome before the first repair drains.
+                use cgka_traits::app_components::{AppComponentData, NOSTR_ROUTING_COMPONENT_ID,
+                    NostrRoutingV1, encode_nostr_routing_v1};
+                let original_route = second.conversation_route(&second_group_id).unwrap().0;
+                second.qualification_evolve_membership(SendIntent::RemoveMembers {
+                    group_id: second_group_id.clone(),
+                    members: vec![MemberId::new(hex::decode(account_identity).unwrap())],
+                }).await.unwrap();
+                let routing = NostrRoutingV1::new([173; 32], vec![relay.url.clone()]).unwrap();
+                second.qualification_evolve_membership(SendIntent::UpdateAppComponents {
+                    group_id: second_group_id.clone(),
+                    updates: vec![AppComponentData { component_id: NOSTR_ROUTING_COMPONENT_ID,
+                        data: encode_nostr_routing_v1(&routing).unwrap() }],
+                }).await.unwrap();
+                assert_ne!(original_route, second.conversation_route(&second_group_id).unwrap().0);
+                let package_event = post(json!({"op":"key_package"}));
+                let package = marmot_worker_runtime::Session::key_package_from_relay_event(
+                    &package_event["event"], account_identity,
+                ).unwrap();
+                let (_, mut welcomes) = second.qualification_evolve_membership(SendIntent::Invite {
+                    group_id: second_group_id.clone(), key_packages: vec![package], initial_admins: Vec::new(),
+                }).await.unwrap();
+                let later = welcomes.pop().unwrap();
+                let later_id = marmot_worker_runtime::Session::message_id_hex(&later);
+                assert_eq!(post(json!({"op":"ingest","message":later}))["custody"], "retained");
+                assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[later_id]})).is_empty());
+                assert_eq!(inspect()["lifecycle"]["refusedRepair"], started["lifecycle"]["refusedRepair"]);
+                assert_eq!(offers(), json!([]));
                 stop_child(&mut worker.0);
                 worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
                 for _ in 0..10 {
@@ -528,6 +556,26 @@ new_sqlite_classes = ["MarmotSender"]
                         "message":{"action":"inspect","transportId":id}}));
                     assert_eq!(state["processedTransport"], true, "{id}: {state}");
                 }
+                let later_offer = (0..5).find_map(|_| {
+                    due();
+                    tick();
+                    offers().as_array()?.iter().find(|offer| offer["welcomeId"] == later_id).cloned()
+                }).expect("scheduler must promote the exact retained Welcome to a native consent offer");
+                let later_epoch = second.epoch(&second_group_id).unwrap();
+                assert_eq!(inspect()["epoch"], started["epoch"]);
+                let response = post(json!({"op":"confirm_rejoin","groupIdHex":second_group,
+                    "message":{"welcomeId":later_id,"localStateToken":later_offer["localStateToken"]}}));
+                assert_eq!(response["installedEpoch"], later_epoch, "{response}");
+                let follow_up = second.send_chat("serialized-welcome-follow-up", &second_group_id,
+                    "new route after serialized installation").await.unwrap();
+                publish(&follow_up);
+                due();
+                tick();
+                let after_rejoin = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                    "message":{"action":"inspect","transportId":marmot_worker_runtime::Session::message_id_hex(&follow_up)}}));
+                assert_eq!(after_rejoin["processedTransport"], true, "{after_rejoin}");
+                println!("phase3_serial_installations {}", json!({"firstEpoch":started["epoch"],"nextEpoch":later_epoch,
+                    "welcomeAvailableFromRelay":false,"repairRemainingWhenQueued":remaining,"newRouteIngress":true}));
                 println!("phase3_refused_repair {}", json!({"signedInputs":ROWS,"legacyDispositions":ROWS,
                     "recoveredWithoutRelay":ROWS,"initialRepair":started["lifecycle"]["refusedRepair"],
                     "databaseBytes":finished["databaseBytes"]}));
