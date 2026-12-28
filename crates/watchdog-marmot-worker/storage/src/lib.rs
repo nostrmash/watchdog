@@ -799,14 +799,28 @@ impl MemoryMdkStorage {
         &self, group_id_hex: &str, member_id_hex: &str, leaf_index: u32, epoch: Option<u64>,
     ) -> StorageResult<()> {
         self.mutate(|state| {
-            for leaf in state.observed_leaves.iter_mut() {
-                if leaf.group_id_hex == group_id_hex
+            let existing = state.observed_leaves.iter_mut().find(|leaf| {
+                leaf.group_id_hex == group_id_hex
                     && leaf.member_id_hex == member_id_hex
                     && leaf.leaf_index == leaf_index
-                {
-                    leaf.removed = true;
-                    leaf.retired_at_epoch = leaf.retired_at_epoch.max(epoch);
+            });
+            if let Some(leaf) = existing {
+                leaf.removed = true;
+                leaf.retired_at_epoch = leaf.retired_at_epoch.max(epoch);
+            } else if let Some(epoch) = epoch {
+                // The first observation may itself still be queued. Its late
+                // acknowledgement must encounter the same retirement fence.
+                if state.observed_leaves.len() > 1_024 {
+                    return Err(StorageError::Backend("observed leaf table exceeded its bound".into()));
                 }
+                state.observed_leaves.push(state::ObservedLeaf {
+                    group_id_hex: group_id_hex.to_owned(),
+                    member_id_hex: member_id_hex.to_owned(),
+                    leaf_index,
+                    epoch,
+                    retired_at_epoch: Some(epoch),
+                    removed: true,
+                });
             }
             for wake in &mut state.wakes {
                 if wake.group_id_hex == group_id_hex

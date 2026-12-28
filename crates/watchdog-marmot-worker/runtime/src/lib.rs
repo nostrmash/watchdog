@@ -2961,6 +2961,11 @@ mod tests {
 
     #[tokio::test]
     async fn staged_ingress_retires_removed_leaves_before_output_acknowledgement() {
+        verify_staged_removal(true).await;
+        verify_staged_removal(false).await;
+    }
+
+    async fn verify_staged_removal(preobserved: bool) {
         let owner = Session::generate().unwrap();
         let observer = Session::generate().unwrap();
         let removed = Session::generate().unwrap();
@@ -2983,7 +2988,9 @@ mod tests {
         let member = MemberId::new(hex::decode(removed.public_key_hex()).unwrap());
         let leaf = observer.engine().unwrap().canonical_group_membership(&group).unwrap()
             .member_leaves.into_iter().find(|leaf| leaf.member == member).unwrap().leaf_index;
+        if preobserved {
         observer.storage().observe_leaf(&group_hex, &removed.public_key_hex(), leaf, observer.epoch(&group).unwrap()).unwrap();
+        }
         observer.storage().put_wakes(vec![StoredWake {
             group_id_hex: group_hex.clone(), member_id_hex: removed.public_key_hex(), leaf_index: leaf,
             platform: "ios".into(), token_fingerprint: "synthetic-token".into(), server_pubkey_hex: owner.public_key_hex(),
@@ -2999,6 +3006,8 @@ mod tests {
         let (old_page, more) = observer.pending_output_page(&group).unwrap();
         assert!(!more);
         assert!(old_page.iter().any(|event| matches!(event, GroupEvent::MessageReceived { .. })));
+        assert_eq!(observer.storage().observed_leaves().unwrap().iter()
+            .any(|row| row.member_id_hex == removed.public_key_hex()), preobserved);
         let mut engine = owner.engine().unwrap();
         let SendResult::GroupEvolution { msg, pending, .. } = engine.send(SendIntent::RemoveMembers {
             group_id: group.clone(), members: vec![member],
