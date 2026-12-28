@@ -789,6 +789,62 @@ impl<'a> ScopedAccount<'a> {
         Ok(recovery_response_view(requested_operation, group, relays, view, Some((id, phase, &messages))))
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub(in crate::durable) fn establishment_binding(&mut self, command: &Command) -> Result<marmot_worker_runtime::AccountBinding> {
+        let binding = self.store.retained_sync_state(self.row, &self.head)?.binding;
+        if command.sender_pubkey.as_ref().is_some_and(|sender| sender != &self.row.account_hex) {
+            return Err("sender identity mismatch".into());
+        }
+        if command.recipient.as_ref().is_some_and(|recipient| recipient != &binding.recipient_hex) {
+            return Err("recipient identity mismatch".into());
+        }
+        command.conversation.validate()?;
+        Ok(binding)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(in crate::durable) async fn establish_retained(
+        mut self, operation: &str, conversation: &ConversationConfig, events: &[Value], relays: Vec<String>,
+    ) -> Result<Value> {
+        let binding = self.store.retained_sync_state(self.row, &self.head)?.binding;
+        if let Some(tag) = binding.group_id_hex {
+            let group = decode_group(Some(tag.clone()))?;
+            let (session, directories) = retained::open_view(&mut self, &group)?;
+            let relays = if binding.welcome_relays.is_empty() { binding.relays } else { binding.welcome_relays };
+            return directories.reader()?.run(&session, async {
+                self.recover_welcome(&session, operation, &tag, &relays)
+            }).await;
+        }
+        let packages = establishment_packages(&binding, events)?;
+        let mut bytes = [0; 32];
+        getrandom::getrandom(&mut bytes).map_err(|_| "randomness failed")?;
+        let group = GroupId::new(bytes);
+        let (session, directories) = retained::open_new_conversation(&mut self, &group)?;
+        let reader = directories.reader()?;
+        reader.run(&session, async {
+            use cgka_traits::storage::GroupStorage;
+            if !session.storage().list_groups().map_err(|error| error.to_string())?.is_empty() {
+                return Err("unbound account has existing conversations requiring scoped reuse".into());
+            }
+            if self.consult_welcome_admission(&session, operation)?.is_some() {
+                return Err("existing Welcome is not bound to the conversation".into());
+            }
+            let (created, _) = session.create_scoped_conversation(&group, operation, &conversation.name, packages, relays.clone())
+                .await.map_err(|error| error.to_string())?;
+            if created != group || session.conversation_membership(&group).map_err(|error| error.to_string())?.is_none() {
+                return Err("conversation member accounts do not match the authorized accounts".into());
+            }
+            let response = recovery_response(&session, operation, &hex::encode(group.as_slice()), &relays)?;
+            let publication = session.storage().publication(operation).map_err(|error| error.to_string())?.ok_or_else(corrupt)?;
+            if reader.pending_selectors()?.is_some() {
+                return Err("scoped conversation creation requires an unresolved selector".into());
+            }
+            self.commit_protocol_change(Some(&session), Some(PublicationChange::Admit(publication)), None,
+                Some(retained::ProtocolWrite::Update(directories)))?;
+            Ok(response)
+        }).await
+    }
+
     pub(in crate::durable) async fn recover_bound_welcome(mut self, command: &Command) -> Result<Value> {
         let binding = self.store.retained_sync_state(self.row, &self.head)?.binding;
         let tag = binding.group_id_hex.ok_or("scoped conversation establishment is unavailable")?;

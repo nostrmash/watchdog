@@ -43,8 +43,14 @@ async fn removed_copy_releases_previously_accepted_inputs_to_autonomous_custody(
     scheduled_fixture(Scenario::Repair).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn ordinary_mwil_establishment_reuses_the_committed_welcome_after_restart() {
+    scheduled_fixture(Scenario::Outbound).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, Repeated }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, Outbound, Repeated }
 
 async fn scheduled_fixture(scenario: Scenario) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
@@ -177,7 +183,7 @@ class_name = "MarmotSender"
 tag = "test-v1"
 new_sqlite_classes = ["MarmotSender"]
 "#, entry = entry.display(), migrations = root.join("migrations").display(), fixture = relay.http, relay = relay.url);
-    let config_text = if scenario == Scenario::Ordinary {
+    let config_text = if matches!(scenario, Scenario::Ordinary | Scenario::Outbound) {
         config_text.replace("DROP_RECOVERY_RESPONSE = \"1\"", "DROP_RECOVERY_RESPONSE = \"1\"\nDROP_FOREGROUND_PREPARE = \"1\"")
     } else { config_text };
     fs::write(&config, &config_text).unwrap();
@@ -218,8 +224,42 @@ new_sqlite_classes = ["MarmotSender"]
         let onboarded = worker_json(&onboarding, Some(&json!({"projectId":project,"operationId":format!("replay-{project}")})));
         assert_eq!(onboarded["connected"], true, "{onboarded}");
     }
+    let migrate_orders = || {
+        let migrate = |step| post(json!({"op":"phase2a_migration","text":step}));
+        let readiness = post(json!({"op":"readiness"}));
+        if readiness["storageFormat"] != "granular_publications_v5_outcomes" {
+            assert_eq!(migrate("stage")["staged"], true);
+            assert!((0..96).any(|_| migrate("validate_history")["historyReady"] == true));
+            assert_eq!(migrate("promote")["format"], "granular");
+            assert!((0..96).any(|_| post(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true));
+            assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
+                "segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true,"admissionBudgetBytes":27_500_000
+            }}))["active"], true);
+        }
+    };
+    let import_orders = || {
+        let source = post(json!({"op":"phase3_retained_rehearsal","message":{"action":"preflight"}}));
+        assert_eq!(post(json!({"op":"phase3_retained_rehearsal","message":{
+            "action":"import","sourceRevision":source["sourceRevision"],"sourceGeneration":source["sourceGeneration"]
+        }}))["imported"], true);
+    };
+    if scenario == Scenario::Outbound {
+        migrate_orders();
+        import_orders();
+    }
     publish_key_package(&worker_dir, &relay.url, &scratch.0, &orders).await;
     publish_key_package(&worker_dir, &relay.url, &scratch.0, &other).await;
+    let prepared_welcome = if scenario == Scenario::Outbound {
+        let established = post(json!({"op":"establish","operationId":"outbound-restart-welcome","fault":"before_welcome_publish"}));
+        assert_eq!(established["groupBound"], true, "{established}");
+        assert!(query_relay(&worker_dir, &relay.url, &json!({"kinds":[1059],"#p":[orders.public_key_hex()]})).is_empty());
+        stop_child(&mut worker.0);
+        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+        let retry = post(json!({"op":"establish","operationId":"outbound-restart-welcome"}));
+        assert_eq!(established["welcomes"], retry["welcomes"]);
+        assert_eq!(retry["messagePhase"], "relay_accepted", "{retry}");
+        Some((established["groupIdHex"].clone(), established["welcomes"][0].clone()))
+    } else { None };
     tick();
     let welcome = |peer: &OfficialRecipient| {
         let events = query_relay(&worker_dir, &relay.url, &json!({"kinds":[1059],"#p":[peer.public_key_hex()]}));
@@ -230,16 +270,12 @@ new_sqlite_classes = ["MarmotSender"]
     let group = hex::encode(group_id.as_slice());
     let other_group = other.join_welcome(welcome(&other)).await.unwrap();
 
-    let migrate = |step| post(json!({"op":"phase2a_migration","text":step}));
-    let readiness = post(json!({"op":"readiness"}));
-    if readiness["storageFormat"] != "granular_publications_v5_outcomes" {
-        assert_eq!(migrate("stage")["staged"], true);
-        assert!((0..96).any(|_| migrate("validate_history")["historyReady"] == true));
-        assert_eq!(migrate("promote")["format"], "granular");
-        assert!((0..96).any(|_| post(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true));
-        assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
-            "segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true,"admissionBudgetBytes":27_500_000
-        }}))["active"], true);
+    if let Some((expected_group, expected_welcome)) = prepared_welcome {
+        assert_eq!(expected_group, group);
+        assert_eq!(serde_json::to_value(welcome(&orders)).unwrap(), expected_welcome);
+        println!("phase3_mwil_new_outbound {}", json!({"restartedBeforePublish":true,"exactWelcome":true,"nativeJoin":true}));
+    } else {
+        migrate_orders();
     }
     // Join the second peer's conversation using the existing Watchdog KeyPackage.
     let account_package = post(json!({"op":"key_package"}));
@@ -254,13 +290,16 @@ new_sqlite_classes = ["MarmotSender"]
     let second_group = hex::encode(second_group_id.as_slice());
     assert_ne!(second_group, group);
     let welcome = welcomes.remove(0);
-    if !matches!(scenario, Scenario::Welcome | Scenario::Replacement | Scenario::Repair) {
+    if scenario == Scenario::Outbound {
+        assert_eq!(post(json!({"op":"ingest","message":welcome}))["custody"], "retained");
+        query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+        tick();
+    } else if !matches!(scenario, Scenario::Welcome | Scenario::Replacement | Scenario::Repair) {
         assert_eq!(post(json!({"op":"join_welcome","welcome":welcome}))["joined"], true);
     }
-    let source = post(json!({"op":"phase3_retained_rehearsal","message":{"action":"preflight"}}));
-    assert_eq!(post(json!({"op":"phase3_retained_rehearsal","message":{
-        "action":"import","sourceRevision":source["sourceRevision"],"sourceGeneration":source["sourceGeneration"]
-    }}))["imported"], true);
+    if scenario != Scenario::Outbound {
+        import_orders();
+    }
     if matches!(scenario, Scenario::Welcome | Scenario::Replacement | Scenario::Repair) {
         let update = post(json!({"op":"self_update","groupIdHex":group,"operationId":"welcome-overlapping-update"}));
         let buffered = orders.send_chat(&group_id, "primary history during account ingress").await.unwrap();
@@ -372,9 +411,8 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(post_status(consent(&offer["localStateToken"], Some("before_head"))).0, 400);
             assert_eq!(inspect()["revision"], held["revision"]);
             assert_eq!(offers()[0], offer);
-            let old_operation = "replacement-unsettled-chat";
-            let prepare = || post(json!({"op":"phase3_retained_rehearsal","operationId":old_operation,"groupIdHex":second_group,
-                "text":"admitted before native consent","message":{"action":"chat"}}));
+            let old_operation = "replacement-unsettled-update";
+            let prepare = || post(json!({"op":"self_update","operationId":old_operation,"groupIdHex":second_group}));
             let old = prepare();
             let mut uppercase = consent(&offer["localStateToken"], None);
             uppercase["groupIdHex"] = json!(second_group.to_uppercase());
@@ -382,9 +420,10 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(inspect()["epoch"], 5);
             assert_eq!(prepare()["messageEventId"], old["messageEventId"]);
             assert_eq!(post(json!({"op":"phase2a_receipt","operationId":old_operation,"message":{
-                "role":"message","outcome":"relay_accepted","eventId":old["messageEventId"],
+                "role":"message","outcome":"rejected","eventId":old["messageEventId"],
                 "attemptId":old_operation,"relay":relay.url
-            }}))["phase"], "relay_accepted");
+            }}))["phase"], "rejected");
+            assert_eq!(inspect()["epoch"], 5);
             let reply = post(consent(&offer["localStateToken"], None));
             assert_eq!(reply["installedEpoch"], 3, "{reply}");
             assert_eq!(inspect()["epoch"], 3);
@@ -407,9 +446,9 @@ new_sqlite_classes = ["MarmotSender"]
             publish(&current);
             due();
             tick();
-            let state = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            let current_state = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
                 "message":{"action":"inspect","transportId":marmot_worker_runtime::Session::message_id_hex(&current)}}));
-            assert_eq!(state["processedTransport"], true, "{state}");
+            assert_eq!(current_state["processedTransport"], true, "{current_state}");
             println!("phase3_live_replacement_consent {}", json!({"before":5,"installed":3,"after":4,
                 "staleConsentRejected":true,"rollback":true,"schedulerFollowUp":true,"unsettledPreparationFenced":true}));
 
@@ -484,7 +523,7 @@ new_sqlite_classes = ["MarmotSender"]
         stop_child(&mut worker.0);
         return;
     }
-    if scenario == Scenario::Ordinary {
+    if matches!(scenario, Scenario::Ordinary | Scenario::Outbound) {
         let server = Keys::generate();
         let server_hex = server.public_key().to_hex();
         let token = b"isolated-mwil-device";

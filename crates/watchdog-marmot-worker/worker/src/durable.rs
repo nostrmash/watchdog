@@ -1146,13 +1146,20 @@ async fn establish_plan(
         return Err("fault injection is test-only".into());
     }
     let row = load(sql)?.ok_or("account is not initialized")?;
+    #[cfg(mdk_selected_queries)]
     if granular::retained_runtime(&row, allow_loopback) {
         if command.op != "establish" {
             return Err("scoped conversation establishment is unavailable".into());
         }
-        let scope = granular::ScopedAccount::open_operational(sql, storage_key, project, &row, allow_loopback)?
+        let mut scope = granular::ScopedAccount::open_operational(sql, storage_key, project, &row, allow_loopback)?
             .ok_or("scoped conversation establishment is unavailable")?;
-        return Ok(response_gate(scope.recover_bound_welcome(command).await?));
+        let state = scope.establishment_binding(command)?;
+        if state.group_id_hex.is_some() {
+            return Ok(response_gate(scope.recover_bound_welcome(command).await?));
+        }
+        let operation = command.operation_id.clone().or(command.operation_id_camel.clone())
+            .unwrap_or_else(|| "establish".into());
+        return establish_relay_plan(&state, &row.account_hex, allow_loopback, command, operation, None);
     }
     let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
     let session = match scoped.as_mut() {
@@ -1201,13 +1208,20 @@ async fn establish_plan(
         };
         return Ok(response_gate(response));
     }
+    establish_relay_plan(&binding, &session.public_key_hex(), allow_loopback, command, operation, migration_source)
+}
+
+fn establish_relay_plan(
+    binding: &marmot_worker_runtime::AccountBinding, account: &str, allow_loopback: bool,
+    command: &Command, operation: String, migration_source: Option<String>,
+) -> std::result::Result<Gate, String> {
     let relays = if allow_loopback && !command.relays.is_empty() {
         command.relays.clone()
     } else {
         binding.relays.clone()
     };
     relay::validate_relays(&relays, allow_loopback)?;
-    if binding.recipient_hex.len() != 64 || binding.recipient_hex == session.public_key_hex() {
+    if binding.recipient_hex.len() != 64 || binding.recipient_hex == account {
         return Err("a distinct recipient account is required".into());
     }
     if !binding.extra_recipients.is_empty() {
@@ -1249,8 +1263,19 @@ async fn establish_from(
     events: Vec<Value>,
     conversation: &ConversationConfig,
     migration_source: Option<&str>,
+    allow_loopback: bool,
 ) -> std::result::Result<Value, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
+    #[cfg(mdk_selected_queries)]
+    if granular::retained_runtime(&row, allow_loopback) {
+        if migration_source.is_some() {
+            return Err("scoped conversation migration is unavailable".into());
+        }
+        let scope = granular::ScopedAccount::open_operational(sql, storage_key, project, &row, allow_loopback)?
+            .ok_or("scoped conversation establishment is unavailable")?;
+        return scope.establish_retained(operation_id, conversation, &events, relays).await;
+    }
+    let _ = allow_loopback;
     let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?
         .filter(granular::ScopedAccount::supports_conversation_admission);
     let session = match scoped.as_mut() {
@@ -1314,16 +1339,7 @@ async fn establish_from(
         };
     }
 
-    let mut packages = Vec::new();
-    for recipient in std::iter::once(binding.recipient_hex.as_str())
-        .chain(binding.extra_recipients.iter().map(String::as_str))
-    {
-        let found = Session::recipient_key_packages(&events, recipient);
-        if found.is_empty() {
-            return Err("recipient key package was not found".into());
-        }
-        packages.extend(found);
-    }
+    let packages = establishment_packages(&binding, &events)?;
     let welcome_operation = migration_source.map_or_else(|| operation_id.to_owned(), |_| format!("migration-welcome:{operation_id}"));
     match scoped.as_mut() {
         Some(scope) => {
@@ -1356,6 +1372,22 @@ async fn establish_from(
             recovery_response(&session, operation_id, &group, &relays)
         }
     }
+}
+
+fn establishment_packages(binding: &marmot_worker_runtime::AccountBinding, events: &[Value])
+    -> std::result::Result<Vec<cgka_traits::KeyPackage>, String>
+{
+    let mut packages = Vec::new();
+    for recipient in std::iter::once(binding.recipient_hex.as_str())
+        .chain(binding.extra_recipients.iter().map(String::as_str))
+    {
+        let found = Session::recipient_key_packages(events, recipient);
+        if found.is_empty() {
+            return Err("recipient key package was not found".into());
+        }
+        packages.extend(found);
+    }
+    Ok(packages)
 }
 
 fn response_gate(response: Value) -> Gate {

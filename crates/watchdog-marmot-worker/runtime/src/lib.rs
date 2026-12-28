@@ -491,6 +491,26 @@ impl Session {
         relays: Vec<String>,
         migration: Option<(&str, &str)>,
     ) -> Result<(GroupId, Vec<TransportMessage>), SessionError> {
+        self.create_conversation_in_scope(operation_id, name, members, relays, migration, None).await
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub async fn create_scoped_conversation(
+        &self, group: &GroupId, operation_id: &str, name: &str, members: Vec<KeyPackage>, relays: Vec<String>,
+    ) -> Result<(GroupId, Vec<TransportMessage>), SessionError> {
+        self.storage.require_live_group(group).map_err(map_storage)?;
+        self.create_conversation_in_scope(operation_id, name, members, relays, None, Some(group)).await
+    }
+
+    async fn create_conversation_in_scope(
+        &self,
+        operation_id: &str,
+        name: &str,
+        members: Vec<KeyPackage>,
+        relays: Vec<String>,
+        migration: Option<(&str, &str)>,
+        _scoped: Option<&GroupId>,
+    ) -> Result<(GroupId, Vec<TransportMessage>), SessionError> {
         if let Some(existing) = self.storage.publication(operation_id).map_err(map_storage)? {
             if existing.operation_kind != "welcome" {
                 return Err(SessionError::OperationConflict {
@@ -516,21 +536,26 @@ impl Session {
             .map_err(|error| SessionError::Engine(error))?;
         let routing_bytes = encode_nostr_routing_v1(&routing)
             .map_err(|error| SessionError::Engine(error))?;
-        let mut engine = self.engine()?;
-        let (group_id, result) = engine
-            .create_group(CreateGroupRequest {
-                name: name.to_owned(),
-                description: String::new(),
-                members,
-                required_features: Vec::new(),
-                app_components: vec![AppComponentData {
-                    component_id: NOSTR_ROUTING_COMPONENT_ID,
-                    data: routing_bytes,
-                }],
-                initial_admins: Vec::new(),
-            })
-            .await
-            .map_err(map_engine)?;
+        let request = CreateGroupRequest {
+            name: name.to_owned(),
+            description: String::new(),
+            members,
+            required_features: Vec::new(),
+            app_components: vec![AppComponentData {
+                component_id: NOSTR_ROUTING_COMPONENT_ID,
+                data: routing_bytes,
+            }],
+            initial_admins: Vec::new(),
+        };
+        #[cfg(mdk_selected_queries)]
+        let (group_id, result) = if let Some(group) = _scoped {
+            self.build_engine(self.storage.scoped_startup(None))?
+                .create_conversation_with_id(request, group.clone()).await.map_err(map_engine)?
+        } else {
+            self.engine()?.create_group(request).await.map_err(map_engine)?
+        };
+        #[cfg(not(mdk_selected_queries))]
+        let (group_id, result) = self.engine()?.create_group(request).await.map_err(map_engine)?;
         let (welcomes, pending, needs_confirm) = match result {
             SendResult::FoundingGroupCreated { welcomes } => (welcomes, None, false),
             SendResult::GroupCreated { welcomes, pending } => {
@@ -542,7 +567,6 @@ impl Session {
                 )));
             }
         };
-        drop(engine);
         let welcome = welcomes
             .first()
             .cloned()

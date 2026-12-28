@@ -208,6 +208,7 @@ impl MarmotSender {
         let project_for_group = project.to_owned();
         let conversation = pull.conversation;
         let migration_source = pull.migration_source;
+        let allow_loopback = self.allow_loopback;
         let created = self
             .state
             .block_concurrency_while(async move {
@@ -220,6 +221,7 @@ impl MarmotSender {
                     events,
                     &conversation,
                     migration_source.as_deref(),
+                    allow_loopback,
                 )
                 .await)
             })

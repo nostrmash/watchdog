@@ -49,6 +49,7 @@ case "$mode" in
       git -C ../.phase3-mdk apply "$fixtures/account-welcome-scope.patch"
       git -C ../.phase3-mdk apply "$fixtures/replacement-supersession.patch"
       git -C ../.phase3-mdk apply "$fixtures/live-refused-repair.patch"
+      git -C ../.phase3-mdk apply "$fixtures/scoped-group-create.patch"
       export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg mdk_selected_queries"
     else
       git -C ../.phase3-mdk apply "$fixtures/cold-hydration.patch" "$fixtures/semantic-queries.patch"

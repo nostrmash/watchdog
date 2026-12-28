@@ -635,6 +635,12 @@ pub(super) fn open_view(
     open_with_images(scope, group, ImageSelection::None, Vec::new())
 }
 
+#[cfg(mdk_selected_queries)]
+pub(super) fn open_new_conversation(scope: &mut ScopedAccount<'_>, group: &GroupId) -> Result<(Session, ImageDirectories)> {
+    let live = live::Root::open(scope)?;
+    open_with_images(scope, group, ImageSelection::WelcomeTarget(live), Vec::new())
+}
+
 pub(super) fn open_publication_view(
     scope: &mut ScopedAccount<'_>, group: &cgka_traits::GroupId, journal: Vec<PreparedPublication>,
     _fresh_admission: bool,
