@@ -119,13 +119,23 @@ pub(super) struct MessageOverlay {
     #[cfg(mdk_selected_queries)]
     repair: Option<(GroupId, cgka_traits::EpochId)>,
     #[cfg(mdk_selected_queries)]
-    live_releases: Vec<MessageRecord>,
+    live_releases: Vec<OrderedMessage>,
+    #[cfg(mdk_selected_queries)]
+    owned_ingress: Option<OwnedIngress>,
     #[cfg(archive_ledger)]
     released: Vec<MessageRecord>,
     #[cfg(archive_ledger)]
     has_cutover: bool,
     #[cfg(any(archive_ledger, mdk_selected_queries))]
     cutover: Option<SupersessionDraft>,
+}
+
+#[cfg(mdk_selected_queries)]
+#[derive(Clone)]
+struct OwnedIngress {
+    id: MessageId,
+    group: GroupId,
+    ordinal: Option<u64>,
 }
 
 #[cfg(mdk_selected_queries)]
@@ -168,6 +178,8 @@ impl MemoryMdkStorage {
                 repair: None,
                 #[cfg(mdk_selected_queries)]
                 live_releases: Vec::new(),
+                #[cfg(mdk_selected_queries)]
+                owned_ingress: None,
                 #[cfg(archive_ledger)]
                 released: Vec::new(),
                 #[cfg(archive_ledger)]
@@ -274,25 +286,45 @@ impl MemoryMdkStorage {
     #[cfg(mdk_selected_queries)]
     pub(super) fn retain_live_release(&self, record: &MessageRecord) -> StorageResult<()> {
         self.with_transaction(|store| {
-            if store.scoped_message_point(&record.id)?.as_ref().is_none_or(|(_, row)| row != record) {
-                return store.refuse_message_operation("released input disagrees with the canonical preimage");
-            }
+            let (ordinal, old) = store.scoped_message_point(&record.id)?
+                .filter(|(_, row)| row == record)
+                .ok_or_else(|| StorageError::Backend("released input disagrees with the canonical preimage".into()))?;
             store.remove_scoped_message(&record.id)?;
             store.mutate(|state| {
                 let overlay = state.message_overlay.as_mut().expect("scoped release");
-                overlay.live_releases.push(record.clone());
+                overlay.live_releases.push((ordinal, old));
                 Ok(())
             })
         })
     }
 
     #[cfg(mdk_selected_queries)]
-    pub fn live_message_releases(&self) -> StorageResult<Vec<MessageRecord>> {
+    pub fn live_message_releases(&self) -> StorageResult<Vec<OrderedMessage>> {
         let bag = self.lock()?;
         let Some(overlay) = bag.state.message_overlay.as_ref() else { return Ok(Vec::new()) };
-        Ok(overlay.live_releases.iter().filter(|row| {
+        Ok(overlay.live_releases.iter().filter(|(_, row)| {
             overlay.changes.get(row.id.as_slice()).is_some_and(|change| change.current.is_none())
         }).cloned().collect())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub fn scope_owned_ingress(&self, id: MessageId, group: GroupId, ordinal: Option<u64>) -> StorageResult<()> {
+        self.mutate(|state| {
+            let overlay = state.message_overlay.as_mut().ok_or(StorageError::NotFound)?;
+            if overlay.owned_ingress.is_some() || !overlay.groups.contains_key(group.as_slice())
+                || ordinal.is_some_and(|ordinal| ordinal == 0 || ordinal > overlay.last)
+            {
+                return Err(StorageError::Backend("invalid owned transport scope".into()));
+            }
+            overlay.owned_ingress = Some(OwnedIngress {id, group, ordinal});
+            Ok(())
+        })
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn live_owned_transport_group(&self, id: &MessageId) -> StorageResult<Option<GroupId>> {
+        Ok(self.lock()?.state.message_overlay.as_ref().and_then(|view| view.owned_ingress.as_ref())
+            .filter(|input| &input.id == id).map(|input| input.group.clone()))
     }
 
     #[cfg(mdk_selected_queries)]
@@ -596,10 +628,20 @@ impl MemoryMdkStorage {
                 let position = match current.as_ref() {
                     Some((position, _)) => *position,
                     None => {
-                        overlay.last = overlay.last.checked_add(1).ok_or_else(|| {
-                            StorageError::Capacity("message order exhausted".into())
-                        })?;
-                        overlay.last
+                        #[cfg(mdk_selected_queries)]
+                        let reserved = overlay.owned_ingress.as_ref()
+                            .filter(|input| &input.id == id && input.group == row.group_id)
+                            .and_then(|input| input.ordinal);
+                        #[cfg(not(mdk_selected_queries))]
+                        let reserved = None;
+                        if let Some(position) = reserved {
+                            position
+                        } else {
+                            overlay.last = overlay.last.checked_add(1).ok_or_else(|| {
+                                StorageError::Capacity("message order exhausted".into())
+                            })?;
+                            overlay.last
+                        }
                     }
                 };
                 Some((position, row.clone()))

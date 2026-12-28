@@ -384,7 +384,8 @@ async fn recover_custody(
     let reader = directories.reader()?;
     resume_scoped_selectors(&reader, command, &selector_scope)?;
     let attempt = reader.run(&session, async {
-        let ingress = session.ingest_verified_relay_event_in_group(group, event).await.map_err(|error| error.to_string())?;
+        let ordinal = queue.original_arrival(&event.position.1);
+        let ingress = session.ingest_owned_relay_event(group, event, ordinal).await.map_err(|error| error.to_string())?;
         if ingress.needs_relay_retry || reader.pending_selectors()?.is_some() {
             return Err(WAITING.into());
         }
@@ -493,7 +494,7 @@ pub(in crate::durable) async fn ingest_sync(
     loop {
         let mut scope = open_scope(sql, key, project, row)?;
         let state = scope.store.retained_sync_state(row, &scope.head)?;
-        let installation = state.joined.iter().find(|route| route.group == tag && Some(&route.route) == plan.scoped_route.as_ref());
+        let installation = state.joined.iter().find(|route| route.group == tag);
         if plan.joined.as_ref() != installation
             || !sync_window_matches(&state.binding, &state.cursors, &row.account_hex, plan)
         {

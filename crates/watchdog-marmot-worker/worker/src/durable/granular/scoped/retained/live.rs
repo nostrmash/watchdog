@@ -59,7 +59,7 @@ pub(super) enum Edit {
         #[cfg(mdk_selected_queries)]
         repair: Option<(GroupId, repair::Pass)>,
         #[cfg(mdk_selected_queries)]
-        releases: Vec<cgka_traits::message::MessageRecord>,
+        releases: Vec<marmot_worker_runtime::OrderedMessage>,
     },
 }
 
@@ -182,13 +182,13 @@ impl Root {
     #[cfg(mdk_selected_queries)]
     fn retain_releases(
         &mut self, store: &mut Store<'_>, revision: u64,
-        releases: Vec<cgka_traits::message::MessageRecord>, pending: &mut Option<custody::Queue>,
+        releases: Vec<marmot_worker_runtime::OrderedMessage>, pending: &mut Option<custody::Queue>,
     ) -> Result<bool> {
         use cgka_traits::message::StoredMessagePayload;
-        let Some(first) = releases.first() else { return Ok(false) };
+        let Some((_, first)) = releases.first() else { return Ok(false) };
         let group = hex::encode(first.group_id.as_slice());
         let mut events = Vec::with_capacity(releases.len());
-        for record in releases {
+        for (ordinal, record) in releases {
             if hex::encode(record.group_id.as_slice()) != group {
                 return Err(corrupt());
             }
@@ -203,16 +203,15 @@ impl Root {
             if verified.position.1 != Session::message_id_hex(transport) {
                 return Err(corrupt());
             }
-            events.push(event);
+            events.push((ordinal, event));
         }
         let mut queue = if pending.as_ref().is_some_and(|queue| queue.owns(&group)) {
             pending.take().expect("selected custody edit")
         } else {
             self.custody.open(store, &group)?
         };
-        let (_, refused) = queue.accept(events)?;
-        if refused != 0 {
-            return Err(ELECTIVE_CAPACITY.into());
+        for (ordinal, event) in events {
+            queue.accept_release(ordinal, event)?;
         }
         self.custody.commit(store, revision, queue)?;
         Ok(true)

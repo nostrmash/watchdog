@@ -1273,6 +1273,11 @@ impl CommittedRosterStorage for MemoryMdkStorage {
 
 impl MessageStorage for MemoryMdkStorage {
     #[cfg(mdk_selected_queries)]
+    fn owned_transport_group(&self, id: &MessageId) -> StorageResult<Option<GroupId>> {
+        self.live_owned_transport_group(id)
+    }
+
+    #[cfg(mdk_selected_queries)]
     fn stage_refused_repair_wake(&self, group: &GroupId, floor: EpochId) -> StorageResult<bool> {
         self.stage_live_refused_repair(group, floor)
     }

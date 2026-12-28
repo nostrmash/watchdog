@@ -10,9 +10,17 @@ const MAX_EVENTS: usize = 16;
 #[serde(transparent)]
 pub(super) struct Directory(BTreeMap<String, Pointer>);
 
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Payload {
+    Relay(Vec<Value>),
+    WithArrivals { events: Vec<Value>, arrivals: BTreeMap<String, u64> },
+}
+
 pub(super) struct Queue {
     owner: String,
     events: Vec<Value>,
+    arrivals: BTreeMap<String, u64>,
     pub(super) admitting: bool,
 }
 
@@ -49,9 +57,12 @@ impl Directory {
     }
 
     pub(super) fn open(&self, store: &mut Store<'_>, owner: &str) -> Result<Queue> {
-        let events: Vec<Value> = match self.0.get(owner) {
-            Some(point) => store.read(FAMILY, &name(&store.cipher, owner)?, point, RECORD_LIMIT)?,
-            None => Vec::new(),
+        let (events, arrivals) = match self.0.get(owner) {
+            Some(point) => match store.read(FAMILY, &name(&store.cipher, owner)?, point, RECORD_LIMIT)? {
+                Payload::Relay(events) => (events, BTreeMap::new()),
+                Payload::WithArrivals { events, arrivals } => (events, arrivals),
+            },
+            None => (Vec::new(), BTreeMap::new()),
         };
         let mut ids = std::collections::BTreeSet::new();
         if events.len() > MAX_EVENTS || events.iter().any(|event| !event["id"].as_str().is_some_and(|id| {
@@ -59,7 +70,13 @@ impl Directory {
         })) {
             return Err(corrupt());
         }
-        Ok(Queue {owner:owner.to_owned(), events, admitting:false})
+        let mut ordinals = std::collections::BTreeSet::new();
+        if arrivals.iter().any(|(id, ordinal)| owner == ACCOUNT || !ids.contains(id.as_str())
+            || *ordinal == 0 || !ordinals.insert(*ordinal))
+        {
+            return Err(corrupt());
+        }
+        Ok(Queue {owner:owner.to_owned(), events, arrivals, admitting:false})
     }
 
     pub(super) fn commit(&mut self, store: &mut Store<'_>, revision: u64, queue: Queue) -> Result<()> {
@@ -68,7 +85,12 @@ impl Directory {
             self.0.remove(&queue.owner).ok_or_else(corrupt)?;
             live::remove(store, FAMILY, &key)?;
         } else {
-            let point = store.write(FAMILY, &key, revision, &queue.events, RECORD_LIMIT)?;
+            let payload = if queue.arrivals.is_empty() {
+                Payload::Relay(queue.events)
+            } else {
+                Payload::WithArrivals {events:queue.events, arrivals:queue.arrivals}
+            };
+            let point = store.write(FAMILY, &key, revision, &payload, RECORD_LIMIT)?;
             self.0.insert(queue.owner, point);
         }
         self.validate(revision)
@@ -99,6 +121,21 @@ impl Queue {
         Ok((accepted, refused))
     }
 
+    pub(super) fn accept_release(&mut self, ordinal: u64, event: Value) -> Result<()> {
+        let id = event["id"].as_str().ok_or_else(corrupt)?.to_owned();
+        if self.accept([event])?.1 != 0 {
+            return Err(ELECTIVE_CAPACITY.into());
+        }
+        if self.arrivals.insert(id, ordinal).is_some_and(|prior| prior != ordinal) {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+
+    pub(super) fn original_arrival(&self, id: &str) -> Option<u64> {
+        self.arrivals.get(id).copied()
+    }
+
     pub(super) fn owns(&self, owner: &str) -> bool {
         self.owner == owner
     }
@@ -108,6 +145,8 @@ impl Queue {
     }
 
     pub(super) fn remove_first(&mut self) {
-        self.events.remove(0);
+        if let Some(id) = self.events.remove(0)["id"].as_str() {
+            self.arrivals.remove(id);
+        }
     }
 }

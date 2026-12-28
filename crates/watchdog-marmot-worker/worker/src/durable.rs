@@ -1533,7 +1533,7 @@ fn plan_sync(
             } else {
                 format!("{prefix}:{route}")
             };
-            let installation = joined.iter().find(|joined| group.is_some_and(|group| group == &joined.group) && route == &joined.route).cloned();
+            let installation = joined.iter().find(|joined| group.is_some_and(|group| group == &joined.group)).cloned();
             add_stream(stream, json!({"kinds": kinds, "#h": [route], "limit": SYNC_PAGE_LIMIT}), scoped_group.clone(), scoped.then(|| route.clone()), installation);
         }
     }

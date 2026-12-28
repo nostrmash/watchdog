@@ -756,6 +756,18 @@ impl Session {
     }
 
     #[cfg(mdk_selected_queries)]
+    pub async fn ingest_owned_relay_event(
+        &self, group: &GroupId, event: VerifiedRelayEvent, ordinal: Option<u64>,
+    ) -> Result<RelayIngress, SessionError> {
+        let message = event.message.as_ref().ok_or_else(|| SessionError::Engine("owned transport envelope is missing".into()))?;
+        if !matches!(&message.envelope, cgka_traits::TransportEnvelope::GroupMessage { .. }) {
+            return Err(SessionError::Engine("owned transport is outside the group scope".into()));
+        }
+        self.storage.scope_owned_ingress(message.id.clone(), group.clone(), ordinal).map_err(map_storage)?;
+        self.ingest_verified_relay_event_in_group(group, event).await
+    }
+
+    #[cfg(mdk_selected_queries)]
     pub async fn ingest_scoped_account_event(&self, event: VerifiedRelayEvent) -> Result<RelayIngress, SessionError> {
         let VerifiedRelayEvent { position, message } = event;
         let message = message.ok_or_else(|| SessionError::Engine("account envelope is missing".into()))?;
