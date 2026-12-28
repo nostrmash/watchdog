@@ -6672,9 +6672,11 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
     }
 
     let before_names = before["snapshots"].clone();
+    let readiness = post(json!({"op":"readiness"}));
+    assert_eq!(readiness["storageFormat"], "granular_live_v5_inactive");
+    assert_eq!(readiness["storageCapacity"]["committedRevision"], before["revision"]);
     for command in [
         json!({"op":"status"}),
-        json!({"op":"readiness"}),
         json!({"op":"phase2a_history","text":"stage"}),
         json!({"op":"phase2a_history","text":"qualify_insert","message":{"bucket":0,"records":1}}),
         json!({"op":"phase2a_integrity","operationId":"retained-welcome"}),
