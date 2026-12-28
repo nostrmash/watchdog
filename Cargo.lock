@@ -2615,7 +2615,7 @@ dependencies = [
 name = "watchdog-core"
 version = "0.5.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "hex",
  "hmac",
@@ -2677,7 +2677,7 @@ dependencies = [
 name = "watchdog-notify"
 version = "0.5.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "nostr",
  "serde_json",
  "thiserror",
