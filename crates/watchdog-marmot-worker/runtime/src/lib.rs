@@ -59,6 +59,9 @@ use transport_nostr_peeler::NostrMlsPeeler;
 
 pub use nostr::filter::Filter as RelayFilter;
 
+#[cfg(mdk_selected_queries)]
+use cgka_traits::storage::MessageStorage;
+
 /// A relay page may advance only when MDK owns every recoverable input.
 #[derive(Debug)]
 pub struct RelayIngress {
@@ -687,7 +690,7 @@ impl Session {
     /// The caller has already checked the authenticated transport route for this group.
     pub async fn ingest_in_group(
         &self, group: &GroupId, message: TransportMessage, defer_projection: bool,
-    ) -> Result<Vec<String>, SessionError> {
+    ) -> Result<RelayIngress, SessionError> {
         #[cfg(mdk_selected_queries)]
         let prior_epoch = self.epoch(group)?;
         let engine = self.engine_for(group)?;
@@ -696,7 +699,7 @@ impl Session {
         if self.epoch(group)? != prior_epoch {
             self.storage.stage_buffered_replay_wake(group).map_err(map_storage)?;
         }
-        Ok(ingested.chats)
+        Ok(ingested)
     }
 
     async fn ingest_observed(&self, message: TransportMessage) -> Result<RelayIngress, SessionError> {

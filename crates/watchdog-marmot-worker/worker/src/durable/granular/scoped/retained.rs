@@ -323,12 +323,21 @@ pub(in crate::durable) async fn retained_rehearsal(
                 return Err("scoped ingress group does not match".into());
             }
             let defer_projection = input.get("deferProjection").and_then(Value::as_bool) == Some(true);
-            let chats = session.ingest_in_group(&group, incoming, defer_projection).await.map_err(|error| error.to_string())?;
+            let id = incoming.id.clone();
+            let ingested = session.ingest_in_group(&group, incoming, defer_projection).await.map_err(|error| error.to_string())?;
+            let retained_raw = if input.get("verifyReplayInput").and_then(Value::as_bool) == Some(true) {
+                Some(match session.storage().get_message(&id) {
+                    Ok(row) => cgka_traits::message::StoredMessagePayload::decode(&row.payload)
+                        .is_ok_and(|payload| payload.as_raw_transport().is_some()),
+                    Err(cgka_traits::StorageError::NotFound) => false,
+                    Err(error) => return Err(error.to_string()),
+                })
+            } else { None };
             let trace = scope.commit_protocol_change(
                 Some(&session), None, command.fault.as_deref(),
                 Some(ProtocolWrite::Update(directories)),
             )?;
-            Ok(json!({"chats":chats,"trace":trace}))
+            Ok(json!({"chats":ingested.chats,"retainedRaw":retained_raw,"trace":trace}))
         }
         "chat" | "self_update" => {
             let operation = operation.ok_or("operationId required")?;

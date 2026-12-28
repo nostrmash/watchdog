@@ -95,7 +95,7 @@ pub(super) fn update(
         let last = ledger.group_last(&row.group_id);
         let pass = passes.entry(key).or_insert_with(|| {
             changed = true;
-            Pass::new(ordinal - 1, last, revision)
+            Pass::new(0, last, revision)
         });
         if ordinal <= pass.after {
             let revisit = Some(

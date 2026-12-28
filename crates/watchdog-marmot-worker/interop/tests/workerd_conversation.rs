@@ -6752,9 +6752,10 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
             let input = peer.send_chat(&group_id, text).await.unwrap();
             signed_bytes += input.payload.len();
             let command = json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
-                "message":{"action":"ingest","transport":input,"deferProjection":true}});
+                "message":{"action":"ingest","transport":input,"deferProjection":true,"verifyReplayInput":true}});
             let buffered = post(command.clone());
             assert_eq!(buffered["chats"], json!([]), "{buffered}");
+            assert_eq!(buffered["retainedRaw"], true, "{buffered}");
             if original.is_none() {
                 original = Some(command);
             }
