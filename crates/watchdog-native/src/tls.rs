@@ -34,12 +34,13 @@ pub async fn certificate_not_after(
     timeout: Duration,
 ) -> Result<i64, String> {
     let name = ServerName::try_from(host.to_string()).map_err(|_| "probe_tls_name_invalid")?;
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|_| "probe_tls_failed")?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| "probe_tls_failed")?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let handshake = async {
         let stream = TcpStream::connect(address)
             .await
