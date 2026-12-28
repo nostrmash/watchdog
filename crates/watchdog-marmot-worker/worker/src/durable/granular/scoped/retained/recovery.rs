@@ -552,7 +552,7 @@ pub(in crate::durable) async fn ingest_sync(
         let mut scope = open_scope(sql, key, project, row)?;
         let state = scope.store.retained_sync_state(row, &scope.head)?;
         let installation = state.joined.iter().find(|route| route.group == tag);
-        if plan.joined.as_ref() != installation
+        if !state.groups.contains(&group) || plan.joined.as_ref() != installation
             || !sync_window_matches(&state.binding, &state.cursors, &row.account_hex, plan)
         {
             return Ok(json!({"stream":plan.stream,"failed":true,"hold":"stale_page","ingested":0}));
