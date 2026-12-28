@@ -4,10 +4,13 @@ mod identities;
 mod ledger;
 
 use super::*;
-use cgka_traits::{GroupId, message::MessageRecord, storage::StorageError};
+use cgka_traits::message::{
+    DeferredMessageMetadata, DeferredPeelLifecycle, MessageRecord, MessageState,
+};
+use cgka_traits::{EpochId, GroupId, MessageId, storage::StorageError};
 use identities::{IdIndex, Location};
 use ledger::Ledger;
-use marmot_worker_runtime::{MessageMutation, MessageRead, OrderedMessage};
+use marmot_worker_runtime::{MessageMutation, MessageRead, MessageReadResult};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -43,6 +46,7 @@ struct Store<'a> {
     revision: u64,
     remaining: Option<usize>,
     cache: Option<&'a mut ReadCache>,
+    selected_group: Option<&'a str>,
 }
 
 impl Store<'_> {
@@ -74,6 +78,13 @@ impl Store<'_> {
         };
         if revision > self.revision {
             return Err(corrupt());
+        }
+        if let Some(selected) = self.selected_group.filter(|_| family == "mdk-message") {
+            if key.split_once('/').map(|(owner, _)| owner) == Some(selected) {
+                self.inner.trace.selected_message_reads += 1;
+            } else {
+                self.inner.trace.unrelated_message_reads += 1;
+            }
         }
         if let Some(remaining) = &mut self.remaining {
             *remaining -= bytes.len();
@@ -126,12 +137,35 @@ impl Store<'_> {
     }
 }
 
+const DEFERRED: &str = "retained_live_deferred";
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DeferredRow {
+    id: MessageId,
+    epoch: EpochId,
+    payload_len: usize,
+    lifecycle: Option<DeferredPeelLifecycle>,
+}
+
+impl From<&MessageRecord> for DeferredRow {
+    fn from(row: &MessageRecord) -> Self {
+        Self {
+            id: row.id.clone(),
+            epoch: row.epoch,
+            payload_len: row.payload.len(),
+            lifecycle: row.deferred_peel.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MessageRoot {
     last: u64,
     identities: IdIndex,
     groups: BTreeMap<String, Ledger>,
+    deferred: BTreeMap<String, super::super::Pointer>,
 }
 
 impl MessageRoot {
@@ -143,7 +177,12 @@ impl MessageRoot {
         let tags = groups
             .map(|group| hex::encode(group.as_slice()))
             .collect::<BTreeSet<_>>();
-        if !self.groups.keys().all(|tag| tags.contains(tag)) {
+        if !self.groups.keys().all(|tag| tags.contains(tag))
+            || !self
+                .deferred
+                .keys()
+                .all(|tag| self.groups.contains_key(tag))
+        {
             return Err(corrupt());
         }
         for ledger in self.groups.values() {
@@ -159,11 +198,47 @@ impl MessageRoot {
             .collect()
     }
 
-    fn read(&self, db: &mut Store<'_>, query: MessageRead) -> Result<Vec<OrderedMessage>> {
+    fn read(&self, db: &mut Store<'_>, query: MessageRead) -> Result<MessageReadResult> {
         match query {
+            MessageRead::Deferred(group) => {
+                let tag = hex::encode(group.as_slice());
+                let rows: BTreeMap<u64, DeferredRow> = if let Some(pointer) =
+                    self.deferred.get(&tag)
+                {
+                    let key = db
+                        .inner
+                        .cipher
+                        .operation_key(&format!("live-deferred/{tag}"))
+                        .map_err(|_| corrupt())?;
+                    let name = format!("{DEFERRED}/{key}");
+                    let (revision, bytes) = db.raw(&name)?.ok_or_else(corrupt)?;
+                    if !pointer.matches(u64::try_from(revision).map_err(|_| corrupt())?, &bytes) {
+                        return Err(corrupt());
+                    }
+                    db.decode(&name, revision, &bytes)?
+                } else {
+                    BTreeMap::new()
+                };
+                Ok(MessageReadResult::Deferred(
+                    rows.into_iter()
+                        .map(|(ordinal, row)| {
+                            (
+                                ordinal,
+                                DeferredMessageMetadata {
+                                    group_id: group.clone(),
+                                    id: row.id,
+                                    epoch: row.epoch,
+                                    payload_len: row.payload_len,
+                                    deferred_peel: row.lifecycle,
+                                },
+                            )
+                        })
+                        .collect(),
+                ))
+            }
             MessageRead::Point(id) => {
                 let Some(at) = self.identities.find(db, &id)? else {
-                    return Ok(Vec::new());
+                    return Ok(MessageReadResult::Records(Vec::new()));
                 };
                 let ledger = self
                     .groups
@@ -175,28 +250,32 @@ impl MessageRoot {
                 if row.id != id {
                     return Err(corrupt());
                 }
-                Ok(vec![(at.ordinal, row)])
+                Ok(MessageReadResult::Records(vec![(at.ordinal, row)]))
             }
             MessageRead::Select(query) => {
                 let Some(ledger) = self.groups.get(&hex::encode(query.group.as_slice())) else {
-                    return Ok(Vec::new());
+                    return Ok(MessageReadResult::Records(Vec::new()));
                 };
                 let records = ledger.complete_selection(db, &query)?;
                 self.verify(db, &records)?;
-                Ok(records)
+                Ok(MessageReadResult::Records(records))
             }
             MessageRead::Exists { query, excluded } => {
                 let Some(ledger) = self.groups.get(&hex::encode(query.group.as_slice())) else {
-                    return Ok(Vec::new());
+                    return Ok(MessageReadResult::Records(Vec::new()));
                 };
                 let records = ledger.witness(db, &query, &excluded)?;
                 self.verify(db, &records)?;
-                Ok(records)
+                Ok(MessageReadResult::Records(records))
             }
         }
     }
 
-    fn verify(&self, db: &mut Store<'_>, records: &[OrderedMessage]) -> Result<()> {
+    fn verify(
+        &self,
+        db: &mut Store<'_>,
+        records: &[marmot_worker_runtime::OrderedMessage],
+    ) -> Result<()> {
         for (ordinal, row) in records {
             if self.identities.find(db, &row.id)? != Some(location(*ordinal, row)) {
                 return Err(corrupt());
@@ -205,12 +284,32 @@ impl MessageRoot {
         Ok(())
     }
 
+    fn deferred_rows(
+        &self,
+        store: &mut super::super::Store<'_>,
+        revision: u64,
+        tag: &str,
+    ) -> Result<BTreeMap<u64, DeferredRow>> {
+        let Some(pointer) = self.deferred.get(tag) else {
+            return Ok(BTreeMap::new());
+        };
+        if pointer.revision > revision {
+            return Err(corrupt());
+        }
+        let key = store
+            .cipher
+            .operation_key(&format!("live-deferred/{tag}"))
+            .map_err(|_| corrupt())?;
+        store.read(DEFERRED, &key, pointer, LIMIT)
+    }
+
     pub(super) fn commit(
         &mut self,
         store: &mut super::super::Store<'_>,
         revision: u64,
         last: u64,
         changes: &[MessageMutation],
+        selected_group: Option<&str>,
     ) -> Result<()> {
         if last < self.last {
             return Err(corrupt());
@@ -220,8 +319,10 @@ impl MessageRoot {
             revision,
             remaining: None,
             cache: None,
+            selected_group,
         };
         let next = i64::try_from(revision).map_err(|_| corrupt())?;
+        let mut deferred = BTreeMap::new();
         for change in changes {
             let from = change.previous.as_ref();
             let to = change.current.as_ref();
@@ -233,10 +334,28 @@ impl MessageRoot {
             }) {
                 return Err(corrupt());
             }
-            let ledger = self
-                .groups
-                .entry(hex::encode(row.group_id.as_slice()))
-                .or_default();
+            let tag = hex::encode(row.group_id.as_slice());
+            let old_deferred = from.filter(|(_, row)| row.state == MessageState::PeelDeferred);
+            let new_deferred = to.filter(|(_, row)| row.state == MessageState::PeelDeferred);
+            if old_deferred.is_some() || new_deferred.is_some() {
+                let rows = match deferred.entry(tag.clone()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(self.deferred_rows(&mut adapter.inner, revision, &tag)?)
+                    }
+                };
+                if let Some((ordinal, old)) = old_deferred {
+                    if rows.remove(ordinal).as_ref() != Some(&DeferredRow::from(old)) {
+                        return Err(corrupt());
+                    }
+                }
+                if let Some((ordinal, new)) = new_deferred {
+                    if rows.insert(*ordinal, DeferredRow::from(new)).is_some() {
+                        return Err(corrupt());
+                    }
+                }
+            }
+            let ledger = self.groups.entry(tag).or_default();
             if let Some((ordinal, old)) = from {
                 if to.is_none_or(|(new_ordinal, _)| new_ordinal != ordinal) {
                     ledger.edit(
@@ -272,6 +391,22 @@ impl MessageRoot {
                     .edit(&mut adapter, next, &row.id, old.as_ref(), new)?;
             }
         }
+        for (tag, rows) in deferred {
+            let key = adapter
+                .inner
+                .cipher
+                .operation_key(&format!("live-deferred/{tag}"))
+                .map_err(|_| corrupt())?;
+            if rows.is_empty() {
+                self.deferred.remove(&tag);
+                adapter.remove_ledger_row(&format!("{DEFERRED}/{key}"))?;
+            } else {
+                let pointer = adapter
+                    .inner
+                    .write(DEFERRED, &key, revision, &rows, LIMIT)?;
+                self.deferred.insert(tag, pointer);
+            }
+        }
         self.groups.retain(|_, ledger| ledger.len() != 0);
         self.last = last;
         store.trace.merge_records(adapter.inner.trace);
@@ -292,7 +427,7 @@ impl MessageRoot {
                 current: Some((ordinal, row)),
             })
             .collect::<Vec<_>>();
-        self.commit(store, revision, changes.len() as u64, &changes)
+        self.commit(store, revision, changes.len() as u64, &changes, None)
     }
 }
 
@@ -316,11 +451,17 @@ struct ReadScope {
     trace: Trace,
     remaining: usize,
     cache: ReadCache,
+    selected_group: String,
 }
 
 impl Reader {
-    pub(super) fn new(scope: &ScopedAccount<'_>, root: MessageRoot) -> Self {
-        Self(Rc::new(RefCell::new(ReadScope {
+    pub(super) fn new(
+        scope: &ScopedAccount<'_>,
+        root: MessageRoot,
+        group: &GroupId,
+    ) -> Result<Self> {
+        let selected_group = ledger::group_owner(&scope.store.cipher, group)?;
+        Ok(Self(Rc::new(RefCell::new(ReadScope {
             sql: scope.store.sql.clone(),
             cipher: scope.store.cipher.clone(),
             writer: scope.row.writer.clone(),
@@ -330,7 +471,8 @@ impl Reader {
             trace: Trace::default(),
             remaining: READ_BYTES,
             cache: ReadCache::default(),
-        })))
+            selected_group,
+        }))))
     }
 
     pub(super) async fn run<T>(
@@ -359,13 +501,17 @@ impl Reader {
         .map_err(display)?
     }
 
+    pub(super) fn selected_group(&self) -> String {
+        self.0.borrow().selected_group.clone()
+    }
+
     pub(super) fn collect(&self, trace: &mut Trace) {
         trace.merge_records(std::mem::take(&mut self.0.borrow_mut().trace));
     }
 }
 
 impl ReadScope {
-    fn read(&mut self, query: MessageRead) -> Result<Vec<OrderedMessage>> {
+    fn read(&mut self, query: MessageRead) -> Result<MessageReadResult> {
         if self.sql.exec("SELECT 1 FROM marmot_account WHERE id=? AND revision=? AND writer=? AND account_hex=?",
             vec![ACCOUNT.into(), self.revision.into(), self.writer.as_str().into(), self.account.as_str().into()],
         ).map_err(display)?.raw().next().transpose().map_err(display)?.is_none() {
@@ -382,6 +528,7 @@ impl ReadScope {
             revision: self.revision.try_into().map_err(|_| corrupt())?,
             remaining: Some(self.remaining),
             cache: Some(&mut self.cache),
+            selected_group: Some(&self.selected_group),
         };
         let rows = self.root.read(&mut adapter, query);
         self.remaining = adapter.remaining.expect("bound message read allowance");

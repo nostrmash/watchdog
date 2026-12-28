@@ -6350,6 +6350,16 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     let welcome: TransportMessage = serde_json::from_value(created["welcomes"][0].clone()).unwrap();
     let welcome_event_id = marmot_worker_runtime::Session::message_id_hex(&welcome);
     assert_eq!(peer.join_welcome(welcome).await.unwrap(), group_from_hex(group));
+    let history_rows = std::env::var("MARMOT_INTEROP_LIVE_HISTORY").ok().map(|value| {
+        if value == "1" { 65 } else { value.parse::<usize>().unwrap() }
+    });
+    let scale_history = history_rows.is_some();
+    let native_branch = "selective-history-native-branch";
+    if scale_history {
+        cgka_traits::storage::MessageStorage::create_group_snapshot(
+            peer.storage(), &group_from_hex(group), native_branch,
+        ).unwrap();
+    }
     let account_package = post(json!({"op":"key_package"}));
     for (operation, event_id) in [
         ("retained-welcome", welcome_event_id.as_str()),
@@ -6452,6 +6462,33 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     stop_child(&mut server);
     server = start_phase2a(&worker_dir, &persist.0, false);
     guard.0 = server.id();
+    if scale_history {
+        // Both readers start with the same source and issue the same ordinary
+        // chat. Keep these timing and I/O samples separate from image capture.
+        stop_child(&mut server);
+        let eager_worker = std::env::var_os("MARMOT_MWIL_V1_READER_WORKER").map(PathBuf::from);
+        for (name, reader) in [("phase3_selective_small_chat", Some(worker_dir.clone())), ("phase3_eager_small_chat", eager_worker)] {
+            let Some(reader) = reader else { continue };
+            let fixture = TestDirectory::new();
+            copy_fixture(&persist.0, &fixture.0);
+            write_dev_vars(&reader);
+            server = start_phase2a(&reader, &fixture.0, false);
+            guard.0 = server.id();
+            assert_eq!(post(import(&current))["imported"], true);
+            stop_child(&mut server);
+            server = start_phase2a(&reader, &fixture.0, false);
+            guard.0 = server.id();
+            let started = Instant::now();
+            let chat = post(json!({
+                "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"retained-atomic-chat",
+                "text":"atomic retained chat","message":{"action":"chat"}
+            }));
+            println!("{name} {}", json!({"elapsedMs":started.elapsed().as_millis(),"trace":chat["trace"],"databaseBytes":post(inspect())["databaseBytes"]}));
+            stop_child(&mut server);
+        }
+        server = start_phase2a(&worker_dir, &persist.0, false);
+        guard.0 = server.id();
+    }
     let imported = post(import(&current));
     assert_eq!(imported["imported"], true);
     assert_eq!(imported["trace"]["writesByFamily"]["retained_directory_rehearsal"], 2);
@@ -6489,6 +6526,30 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
         assert_eq!(trace["readsByFamily"]["retained_mwg5_source_rehearsal"].as_u64().unwrap_or(0), 0, "{trace}");
         assert!(trace["readsByFamily"]["retained_live_openmls"].as_u64().unwrap_or(0) > 0, "{trace}");
     };
+    let output_page = || json!({
+        "op":"phase3_retained_rehearsal","groupIdHex":other_group,"message":{"action":"output_page"}
+    });
+    let mut queued = None;
+    if scale_history {
+        assert_eq!(post(output_page())["events"], json!([]));
+        for index in 0..35 {
+            let incoming = other_peer.send_chat(
+                &format!("live-output-{index}"), &other, &format!("durable output {index}"),
+            ).await.unwrap();
+            let staged = post(json!({
+                "op":"phase3_retained_rehearsal","groupIdHex":other_group,
+                "message":{"action":"ingest","transport":incoming,"deferProjection":true}
+            }));
+            assert_eq!(staged["chats"], json!([]));
+            if index == 0 {
+                assert_eq!(post(output_page())["events"].as_array().unwrap().len(), 1);
+            }
+        }
+        let first = post(output_page());
+        assert_eq!(first["more"], true);
+        assert_eq!(first["events"].as_array().unwrap().len(), 32);
+        queued = Some(first["events"].clone());
+    }
     let started = Instant::now();
     let committed = post(chat());
     println!("phase3_live_send {}", json!({"elapsedMs":started.elapsed().as_millis(),"trace":committed["trace"]}));
@@ -6516,6 +6577,45 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     assert_eq!(peer.ingest(serde_json::from_value(retry["message"].clone()).unwrap()).await.unwrap(),
         ["atomic retained chat"]);
     assert_eq!(post(acknowledgement("retained-atomic-chat", &committed["messageEventId"], "retained-atomic-attempt"))["phase"], "relay_accepted");
+
+    if let Some(first) = queued {
+        assert_eq!(committed["trace"]["readsByFamily"]["retained_live_output"].as_u64().unwrap_or(0), 0);
+        let second_retrieval = post(output_page());
+        assert_eq!(second_retrieval["events"], first);
+        let ack_page = |events: &Value| json!({
+            "op":"phase3_retained_rehearsal","groupIdHex":other_group,
+            "message":{"action":"ack_output","events":events}
+        });
+        let mut failed = ack_page(&first);
+        failed["fault"] = json!("before_head");
+        let prior = post(inspect())["revision"].clone();
+        assert_eq!(post_status(failed).0, 400);
+        assert_eq!(post(inspect())["revision"], prior);
+        assert_eq!(post(output_page())["events"], first);
+        assert_eq!(post(ack_page(&first))["acknowledged"], true);
+        stop_child(&mut server);
+        server = start_phase2a(&worker_dir, &persist.0, false);
+        guard.0 = server.id();
+        let tail = post(output_page());
+        assert_eq!(tail["more"], false);
+        let tail_events = tail["events"].as_array().unwrap();
+        assert_eq!(tail_events.len(), 3);
+        let mut ids = std::collections::HashSet::new();
+        for (index, event) in first.as_array().unwrap().iter().chain(tail_events).enumerate() {
+            let event: cgka_traits::GroupEvent = serde_json::from_value(event.clone()).unwrap();
+            let cgka_traits::GroupEvent::MessageReceived { message_id, group_id, payload, .. } = event else {
+                panic!("expected a committed chat output");
+            };
+            assert_eq!(group_id, other);
+            assert!(ids.insert(message_id));
+            assert_eq!(cgka_traits::app_event::MarmotAppEvent::decode(&payload).unwrap().content,
+                format!("durable output {index}"));
+        }
+        assert_eq!(post_status(ack_page(&first)).0, 400);
+        assert_eq!(post(ack_page(&tail["events"]))["acknowledged"], true);
+        assert_eq!(post(output_page())["events"], json!([]));
+        println!("phase3_live_output first=32 tail=3 unrelatedBodyReads=0");
+    }
 
     let restored = post(json!({
         "op":"phase3_retained_rehearsal","groupIdHex":group,
@@ -6633,13 +6733,13 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
         ["peer exchange after checkpoint restore"]);
     assert!(!post(inspect())["snapshots"].as_array().unwrap().iter().any(|name| name == guard_name));
 
-    for reader_env in ["MARMOT_HISTORY_READER_WORKER", "MARMOT_MWIR_READER_WORKER"] {
+    for reader_env in ["MARMOT_HISTORY_READER_WORKER", "MARMOT_MWIR_READER_WORKER", "MARMOT_MWIL_V1_READER_WORKER"] {
         let Some(reader) = std::env::var_os(reader_env).map(PathBuf::from) else { continue };
         assert_ne!(reader.canonicalize().unwrap(), worker_dir.canonicalize().unwrap());
         let before_rollback = post(inspect());
         stop_child(&mut server);
         write_dev_vars(&reader);
-        let loopback_rehearsal = reader_env == "MARMOT_MWIR_READER_WORKER";
+        let loopback_rehearsal = reader_env != "MARMOT_HISTORY_READER_WORKER";
         server = start_phase2a(&reader, &persist.0, !loopback_rehearsal);
         guard.0 = server.id();
         let incoming = peer.send_chat(&group_from_hex(group), "peer after old reader refusal").await.unwrap();
@@ -6663,7 +6763,12 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
                 "retained-checkpoint-peer", &after_checkpoint["messageEventId"], "incompatible-receipt",
             ));
             assert_eq!(status, 400);
-            assert!(error.contains("retained image rehearsal is inactive"), "{error}");
+            let expected = if reader_env == "MARMOT_MWIR_READER_WORKER" {
+                "retained image rehearsal is inactive"
+            } else {
+                "integrity"
+            };
+            assert!(error.contains(expected), "{error}");
         }
         stop_child(&mut server);
         server = start_phase2a(&worker_dir, &persist.0, false);
@@ -6673,6 +6778,27 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
         assert_eq!(after_rollback["snapshots"], before_rollback["snapshots"]);
         assert_eq!(post(chat())["message"], committed["message"]);
         println!("phase3_incompatible_reader_refused {reader_env}");
+    }
+    if scale_history {
+        let surviving = TestDirectory::new();
+        stop_child(&mut server);
+        copy_fixture(&persist.0, &surviving.0);
+        server = start_phase2a(&worker_dir, &surviving.0, false);
+        guard.0 = server.id();
+        assert_eq!(post(json!({
+            "op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"forget_local"}
+        }))["forgotten"], true);
+        stop_child(&mut server);
+        server = start_phase2a(&worker_dir, &surviving.0, false);
+        guard.0 = server.id();
+        let incoming = other_peer.send_chat("retained-surviving-group", &other, "after forgetting the bound group").await.unwrap();
+        assert_eq!(post(json!({
+            "op":"phase3_retained_rehearsal","groupIdHex":other_group,
+            "message":{"action":"ingest","transport":incoming}
+        }))["chats"], json!(["after forgetting the bound group"]));
+        stop_child(&mut server);
+        server = start_phase2a(&worker_dir, &persist.0, false);
+        guard.0 = server.id();
     }
     let owned_body_rows = || {
         let output = Command::new("python3").args(["-c", r#"
@@ -6726,40 +6852,85 @@ else:
         imported["trace"]["payloadWritten"], committed["trace"]["payloadWritten"],
         retry["trace"]["payloadRead"], restored["trace"]["payloadRead"]);
     stop_child(&mut server);
-    if std::env::var_os("MARMOT_INTEROP_LIVE_HISTORY").is_some() {
+    if scale_history {
         // This fork is the same MWG5 source as the small measurement. Build
         // real terminal history in the unrelated group before live import.
         server = start_phase2a(&worker_dir, &compatibility.0, false);
         guard.0 = server.id();
-        for index in 0..65 {
+        for index in 0..history_rows.unwrap() {
             let text = format!("terminal history {index}");
-            let incoming = other_peer.send_chat(
-                &format!("live-history-{index}"), &other, &text,
-            ).await.unwrap();
+            let operation = format!("live-history-{index}");
+            let incoming = other_peer.send_chat(&operation, &other, &text).await.unwrap();
             assert_eq!(post(json!({"op":"ingest","message":incoming}))["chats"], json!([text]));
+            other_peer.note_publication(&operation, true).await.unwrap();
         }
+        let comparison_text = "cold chat with unrelated history";
         let history_source = preflight();
-        let compatible = post(json!({
-            "op":"send","groupIdHex":group,"operationId":"history-compatible-chat","text":"cold chat with unrelated history"
-        }));
-        assert_eq!(compatible["trace"]["protocolHydrations"], 1);
-        println!("phase3_mwg5_unrelated_history {}", compatible["trace"]);
-        assert!(post(import(&preflight()))["imported"] == true);
-        assert!(history_source["sourceRevision"].as_u64().unwrap() < post(inspect())["revision"].as_u64().unwrap());
-        let revision = post(inspect())["revision"].clone();
-        for (target, expected) in [
-            (group, "message ledger scope failed"),
-            (other_group.as_str(), "a roster transition is pending for this conversation"),
-        ] {
+        let history_compatibility = TestDirectory::new();
+        stop_child(&mut server);
+        if let Some(reader) = std::env::var_os("MARMOT_MWIL_V1_READER_WORKER").map(PathBuf::from) {
+            let eager = TestDirectory::new();
+            copy_fixture(&compatibility.0, &eager.0);
+            server = start_phase2a(&reader, &eager.0, false);
+            guard.0 = server.id();
+            assert_eq!(post(import(&history_source))["imported"], true);
+            let revision = post(inspect())["revision"].clone();
+            stop_child(&mut server);
+            server = start_phase2a(&reader, &eager.0, false);
+            guard.0 = server.id();
             let (status, error) = post_status(json!({
-                "op":"phase3_retained_rehearsal","groupIdHex":target,"operationId":"history-live-chat",
-                "text":"cold chat with history","message":{"action":"chat"}
+                "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"history-cold-chat",
+                "text":comparison_text,"message":{"action":"chat"}
             }));
             assert_eq!(status, 400);
-            assert!(error.contains(expected), "{error}");
+            assert!(error.contains("message ledger scope failed"), "{error}");
             assert_eq!(post(inspect())["revision"], revision);
-            println!("phase3_live_history_refused {error}");
+            println!("phase3_eager_history_refused rows={} {error}", history_rows.unwrap());
+            stop_child(&mut server);
         }
+
+        copy_fixture(&compatibility.0, &history_compatibility.0);
+        server = start_phase2a(&worker_dir, &history_compatibility.0, false);
+        guard.0 = server.id();
+        let started = Instant::now();
+        let compatible = post(json!({
+            "op":"send","groupIdHex":group,"operationId":"history-cold-chat","text":comparison_text
+        }));
+        assert_eq!(compatible["trace"]["protocolHydrations"], 1);
+        println!("phase3_mwg5_unrelated_history {}", json!({"elapsedMs":started.elapsed().as_millis(),"trace":compatible["trace"]}));
+        stop_child(&mut server);
+        server = start_phase2a(&worker_dir, &compatibility.0, false);
+        guard.0 = server.id();
+        assert_eq!(post(import(&history_source))["imported"], true);
+        stop_child(&mut server);
+        server = start_phase2a(&worker_dir, &compatibility.0, false);
+        guard.0 = server.id();
+        let live_chat = || json!({
+            "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"history-cold-chat",
+            "text":comparison_text,"message":{"action":"chat"}
+        });
+        let started = Instant::now();
+        let live = post(live_chat());
+        assert_granular(&live["trace"]);
+        assert_eq!(live["trace"]["unrelatedMessageReads"], 0);
+        assert_eq!(live["trace"]["unrelatedOpenmlsReads"], 0);
+        assert!(live["trace"]["selectedOpenmlsReads"].as_u64().unwrap() > 0);
+        assert!(live["trace"]["readsByFamily"]["retained_live_openmls_directory"].as_u64().unwrap() <= 2);
+        assert_eq!(live["trace"]["readsByFamily"]["retained_body_rehearsal"].as_u64().unwrap_or(0), 0);
+        assert_eq!(live["trace"]["writesByFamily"]["retained_body_rehearsal"].as_u64().unwrap_or(0), 0);
+        println!("phase3_live_unrelated_history {}", json!({"elapsedMs":started.elapsed().as_millis(),"trace":live["trace"]}));
+        // Reopen the synthetic native peer at the matching source branch.
+        cgka_traits::storage::MessageStorage::rollback_group_to_snapshot(
+            peer.storage(), &group_from_hex(group), native_branch,
+        ).unwrap();
+        assert_eq!(peer.ingest(serde_json::from_value(live["message"].clone()).unwrap()).await.unwrap(), [comparison_text]);
+        stop_child(&mut server);
+        server = start_phase2a(&worker_dir, &compatibility.0, false);
+        guard.0 = server.id();
+        let retry = post(live_chat());
+        assert_eq!(retry["retry"], true);
+        assert_eq!(retry["message"], live["message"]);
+        assert_eq!(retry["trace"]["recordsWritten"], 0);
         stop_child(&mut server);
     }
     stop_child(&mut relay.child);

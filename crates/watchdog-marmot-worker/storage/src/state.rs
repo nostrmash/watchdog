@@ -913,7 +913,7 @@ fn pending_authority_upgrade(existing: &GroupEvent, incoming: &GroupEvent) -> St
     Ok(&upgraded == incoming)
 }
 
-pub(super) fn event_ids(event: &GroupEvent) -> StorageResult<(GroupId, MessageId)> {
+pub fn event_ids(event: &GroupEvent) -> StorageResult<(GroupId, MessageId)> {
     match event {
         GroupEvent::MessageReceived {
             group_id,

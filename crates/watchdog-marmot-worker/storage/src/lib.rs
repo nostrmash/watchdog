@@ -13,7 +13,7 @@ mod openmls_keys;
 mod persist;
 mod message_query;
 mod message_overlay;
-pub use message_overlay::{MessageMutation, MessageRead, OrderedMessage, SupersessionDraft, with_message_reader};
+pub use message_overlay::{MessageMutation, MessageRead, MessageReadResult, OrderedMessage, SupersessionDraft, with_message_reader};
 pub use message_query::{MessageContent, MessageQuery, message_content};
 mod retained_images;
 mod state;
@@ -65,6 +65,7 @@ pub use retained_images::{
     VerifiedRetainedImageBase, VerifiedRetainedImageDirectory, VerifiedRetainedImageRecord,
 };
 
+pub use state::event_ids as pending_output_identity;
 pub use state::{
     HistoryManifest,
     AccountBinding, ConversationMigration, MembershipIntent, ObservedLeaf, OperationTombstone, PreparedPublication, PublicationRecord, is_terminal_push_target,
@@ -99,7 +100,18 @@ struct Shared {
 #[derive(Clone)]
 pub struct MemoryMdkStorage {
     shared: Arc<Shared>,
+    startup_outputs: Option<StartupOutputs>,
 }
+
+/// The canonical engine is opened either without prior output, or with
+/// one explicit group page that the host owns until exact acknowledgement.
+#[derive(Clone)]
+enum StartupOutputs {
+    Skip,
+    Group(GroupId, usize),
+}
+
+pub const STARTUP_OUTPUT_PAGE: usize = 32;
 
 #[derive(Clone, Copy, serde::Serialize)]
 pub struct CapacityReading {
@@ -207,7 +219,35 @@ impl MemoryMdkStorage {
                 mls: MemoryStorage::default(),
                 message_read_failed: Default::default(),
             }),
+            startup_outputs: None,
         }
+    }
+
+    pub fn scoped_startup(&self, output_group: Option<(&GroupId, usize)>) -> Self {
+        let mut storage = self.clone();
+        storage.startup_outputs = Some(output_group.map_or(StartupOutputs::Skip, |(group, count)| {
+            StartupOutputs::Group(group.clone(), count.min(STARTUP_OUTPUT_PAGE))
+        }));
+        storage
+    }
+
+    pub fn has_pending_group_output(&self, group: &GroupId) -> StorageResult<bool> {
+        Ok(self.lock()?.state.pending_events.iter().any(|event| {
+            state::event_ids(event).is_ok_and(|(owner, _)| &owner == group)
+        }))
+    }
+
+    pub fn scoped_output_page(&self, group: &GroupId) -> StorageResult<(Vec<GroupEvent>, bool)> {
+        self.output_prefix(group, STARTUP_OUTPUT_PAGE)
+    }
+
+    fn output_prefix(&self, group: &GroupId, count: usize) -> StorageResult<(Vec<GroupEvent>, bool)> {
+        let bag = self.lock()?;
+        let mut events = bag.state.pending_events.iter().filter(|event| {
+            state::event_ids(event).is_ok_and(|(owner, _)| &owner == group)
+        });
+        let page = events.by_ref().take(count).cloned().collect();
+        Ok((page, events.next().is_some()))
     }
 
     pub fn from_document(document: Document) -> Result<Self, PersistError> {
@@ -277,9 +317,10 @@ impl MemoryMdkStorage {
                     || peak_per_group(state.messages.iter().map(|item| &item.group_id)),
                     |overlay| overlay.groups.values().copied().max().unwrap_or(0),
                 ),
-                state::MAX_MESSAGES_PER_GROUP,
+                if state.message_overlay.is_some() { usize::MAX } else { state::MAX_MESSAGES_PER_GROUP },
             )),
-            ("mlsEntries", reading(mls.len(), state::MAX_MLS_ENTRIES)),
+            (if state.message_overlay.is_some() { "openedMlsEntries" } else { "mlsEntries" },
+                reading(mls.len(), state::MAX_MLS_ENTRIES)),
             ("snapshotsPerGroup", reading(
                 peak_per_group(state.snapshots.keys().map(|key| &key.group)),
                 state::MAX_SNAPSHOTS_PER_GROUP,
@@ -1300,8 +1341,7 @@ impl MessageStorage for MemoryMdkStorage {
         group_id: &GroupId,
     ) -> StorageResult<Vec<DeferredMessageMetadata>> {
         if self.message_ledger_bound()? {
-            return Ok(self.list_messages_in_states(group_id, &[MessageState::PeelDeferred], EpochId(0))?
-                .into_iter().map(DeferredMessageMetadata::from).collect());
+            return self.scoped_deferred_metadata(group_id);
         }
         let bag = self.lock()?;
         Ok(bag
@@ -1322,6 +1362,7 @@ impl MessageStorage for MemoryMdkStorage {
     fn put_pending_application_event(&self, event: &GroupEvent) -> StorageResult<()> {
         let known = if self.message_ledger_bound()? {
             let (group, id) = state::event_ids(event)?;
+            self.require_live_output_group(&group)?;
             Some(self.scoped_message_point(&id)?.is_some_and(|(_, row)| row.group_id == group))
         } else {
             None
@@ -1330,7 +1371,11 @@ impl MessageStorage for MemoryMdkStorage {
     }
 
     fn list_pending_application_events(&self) -> StorageResult<Vec<GroupEvent>> {
-        Ok(self.lock()?.state.pending_events.clone())
+        match &self.startup_outputs {
+            Some(StartupOutputs::Skip) => Ok(Vec::new()),
+            Some(StartupOutputs::Group(group, count)) => self.output_prefix(group, *count).map(|(page, _)| page),
+            None => Ok(self.lock()?.state.pending_events.clone()),
+        }
     }
 
     fn pending_application_authority_batch(

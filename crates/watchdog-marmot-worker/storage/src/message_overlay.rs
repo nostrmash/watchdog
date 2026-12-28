@@ -7,7 +7,7 @@ use std::{
 };
 
 use super::{MemoryMdkStorage, MessageQuery};
-use cgka_traits::message::MessageRecord;
+use cgka_traits::message::{DeferredMessageMetadata, MessageRecord, MessageState};
 use cgka_traits::storage::{StorageError, StorageProvider, StorageResult};
 use cgka_traits::{GroupId, MessageId};
 
@@ -17,10 +17,16 @@ pub type OrderedMessage = (u64, MessageRecord);
 pub enum MessageRead {
     Point(MessageId),
     Select(MessageQuery),
+    Deferred(GroupId),
     Exists {
         query: MessageQuery,
         excluded: BTreeSet<u64>,
     },
+}
+
+pub enum MessageReadResult {
+    Records(Vec<OrderedMessage>),
+    Deferred(Vec<(u64, DeferredMessageMetadata)>),
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -31,7 +37,8 @@ pub struct SupersessionDraft {
     pub discard_fork: bool,
 }
 
-type ReadMessages = dyn Fn(MessageRead, Option<SupersessionDraft>) -> StorageResult<Vec<OrderedMessage>>;
+type ReadMessages =
+    dyn Fn(MessageRead, Option<SupersessionDraft>) -> StorageResult<MessageReadResult>;
 
 thread_local! {
     static READER: RefCell<Option<(usize, Rc<ReadMessages>)>> = const { RefCell::new(None) };
@@ -41,7 +48,8 @@ thread_local! {
 /// enters provider state and is cleared before another request can run.
 pub async fn with_message_reader<T>(
     storage: &MemoryMdkStorage,
-    reader: impl Fn(MessageRead, Option<SupersessionDraft>) -> StorageResult<Vec<OrderedMessage>> + 'static,
+    reader: impl Fn(MessageRead, Option<SupersessionDraft>) -> StorageResult<MessageReadResult>
+    + 'static,
     future: impl Future<Output = T>,
 ) -> StorageResult<T> {
     struct ClearReadScope;
@@ -114,12 +122,10 @@ impl MemoryMdkStorage {
                     "message ledger conflicts with live compatibility records".into(),
                 ));
             }
-            let groups: BTreeMap<_, _> = groups.into_iter()
+            let groups: BTreeMap<_, _> = groups
+                .into_iter()
                 .map(|(group, count)| (group.as_slice().to_vec(), count))
                 .collect();
-            if groups.values().any(|count| *count > super::state::MAX_MESSAGES_PER_GROUP) {
-                return Err(StorageError::Capacity("group message limit reached".into()));
-            }
             state.message_overlay = Some(MessageOverlay {
                 groups,
                 last,
@@ -184,6 +190,13 @@ impl MemoryMdkStorage {
     }
 
     fn read_message_records(&self, query: MessageRead) -> StorageResult<Vec<OrderedMessage>> {
+        match self.read_message_scope(query)? {
+            MessageReadResult::Records(records) => Ok(records),
+            _ => self.refuse_message_operation("unexpected authenticated message result"),
+        }
+    }
+
+    fn read_message_scope(&self, query: MessageRead) -> StorageResult<MessageReadResult> {
         let reader = READER.with(|slot| {
             slot.borrow()
                 .as_ref()
@@ -209,6 +222,51 @@ impl MemoryMdkStorage {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         result
+    }
+
+    pub(super) fn scoped_deferred_metadata(
+        &self,
+        group: &GroupId,
+    ) -> StorageResult<Vec<DeferredMessageMetadata>> {
+        let MessageReadResult::Deferred(base) =
+            self.read_message_scope(MessageRead::Deferred(group.clone()))?
+        else {
+            return self.refuse_message_operation("unexpected authenticated deferred result");
+        };
+        let bag = self.lock()?;
+        let overlay = bag
+            .state
+            .message_overlay
+            .as_ref()
+            .expect("active message overlay");
+        let mut rows = BTreeMap::new();
+        for (ordinal, row) in base {
+            if &row.group_id != group {
+                return self.refuse_message_operation("deferred metadata outside its group");
+            }
+            if !overlay.changes.contains_key(row.id.as_slice()) {
+                rows.insert(ordinal, row);
+            }
+        }
+        for (ordinal, row) in overlay
+            .changes
+            .values()
+            .filter_map(|change| change.current.as_ref())
+        {
+            if &row.group_id == group && row.state == MessageState::PeelDeferred {
+                rows.insert(
+                    *ordinal,
+                    DeferredMessageMetadata {
+                        group_id: group.clone(),
+                        id: row.id.clone(),
+                        epoch: row.epoch,
+                        payload_len: row.payload.len(),
+                        deferred_peel: row.deferred_peel.clone(),
+                    },
+                );
+            }
+        }
+        Ok(rows.into_values().collect())
     }
 
     pub(super) fn scoped_message_point(
@@ -274,19 +332,22 @@ impl MemoryMdkStorage {
             || replacement.is_some_and(|row| {
                 !overlay.groups.contains_key(row.group_id.as_slice())
                     || &row.id != id
-                    || overlay.points.get(id.as_slice()).and_then(Option::as_ref)
+                    || overlay
+                        .points
+                        .get(id.as_slice())
+                        .and_then(Option::as_ref)
                         .is_some_and(|(_, before)| before.group_id != row.group_id)
             })
         {
             return self.refuse_message_operation("message mutation outside the bound group");
         }
         let count = match current.as_ref().map(|(_, row)| row).or(replacement) {
-            Some(row) => overlay.groups.get_mut(row.group_id.as_slice()).expect("validated group"),
+            Some(row) => overlay
+                .groups
+                .get_mut(row.group_id.as_slice())
+                .expect("validated group"),
             None => return Err(StorageError::NotFound),
         };
-        if current.is_none() && *count >= super::state::MAX_MESSAGES_PER_GROUP {
-            return self.refuse_message_operation("group message limit reached");
-        }
         let next = match replacement {
             Some(row) => {
                 let position = match current.as_ref() {
@@ -307,7 +368,9 @@ impl MemoryMdkStorage {
             (false, true) => *count += 1,
             (true, false) => {
                 *count = count.checked_sub(1).ok_or_else(|| {
-                    self.shared.message_read_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.shared
+                        .message_read_failed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     StorageError::Backend("message ledger count disagrees with proven point".into())
                 })?;
             }

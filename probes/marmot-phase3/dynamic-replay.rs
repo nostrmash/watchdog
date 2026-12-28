@@ -15,7 +15,7 @@ use cgka_traits::{
     EpochId, GroupId, MessageId, StorageError, StorageProvider, StorageResult, TransportMessage,
 };
 use marmot_worker_runtime::{
-    with_message_reader, MessageQuery, MessageRead, OrderedMessage, SupersessionDraft,
+    with_message_reader, MessageQuery, MessageRead, MessageReadResult, OrderedMessage, SupersessionDraft,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -548,7 +548,13 @@ impl MessageReader {
         &mut self,
         query: MessageRead,
         draft: Option<SupersessionDraft>,
-    ) -> StorageResult<Vec<OrderedMessage>> {
+    ) -> StorageResult<MessageReadResult> {
+        let (query, deferred) = match query {
+            MessageRead::Deferred(group) => (MessageRead::Select(MessageQuery {
+                group, states: vec![MessageState::PeelDeferred], after_epoch: EpochId(0), through_epoch: None, content: None,
+            }), true),
+            other => (other, false),
+        };
         self.reads += 1;
         if self.reads > 128 {
             return Err(StorageError::Capacity(
@@ -575,6 +581,7 @@ impl MessageReader {
                 &self.ledger
             };
             match query {
+                MessageRead::Deferred(_) => unreachable!("archive metadata is projected from the qualified ledger"),
                 MessageRead::Point(id) => {
                     let Some(at) = self.identities.find(&mut db, &id)? else {
                         return Ok(Vec::new());
@@ -624,7 +631,11 @@ impl MessageReader {
                 "message operation exceeded its verified working-set allowance".into(),
             ));
         }
-        Ok(result)
+        Ok(if deferred {
+            MessageReadResult::Deferred(result.into_iter().map(|(ordinal, row)| (ordinal, row.into())).collect())
+        } else {
+            MessageReadResult::Records(result)
+        })
     }
 }
 

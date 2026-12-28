@@ -29,7 +29,7 @@ shutil.copyfile(source, storage / "message_query.rs")
 replace(provider, "mod buffered_provider;", """mod buffered_provider;
 mod message_overlay;
 mod message_query;
-pub use message_overlay::{with_message_reader, MessageMutation, MessageRead, OrderedMessage,
+pub use message_overlay::{with_message_reader, MessageMutation, MessageRead, MessageReadResult, OrderedMessage,
     SupersessionDraft};
 pub use message_query::{message_content, MessageContent, MessageQuery};""")
 replace(state, "    pub(crate) probe_replay_enabled: bool,", """    pub(crate) probe_replay_enabled: bool,
@@ -42,7 +42,7 @@ with (workspace / "runtime/src/lib.rs").open("a") as runtime:
     runtime.write("""
 pub use cgka_engine::openmls_projection::replacement_superseded_source_epoch;
 pub use mdk_do_storage::{message_content, with_message_reader, MessageContent, MessageMutation,
-    MessageQuery, MessageRead, OrderedMessage, SupersessionDraft};
+    MessageQuery, MessageRead, MessageReadResult, OrderedMessage, SupersessionDraft};
 """)
 
 for method, code in {

@@ -1,24 +1,30 @@
-//! Typed live rows under the retained authority's account root.
+//! Typed OpenMLS directories under the retained authority's account root.
 use super::{super::live_messages, *};
+use cgka_traits::{GroupEvent, GroupId};
 use marmot_worker_runtime::{LiveOpenMlsRecord, LiveProtocolRecords, MessageMutation};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub(super) const LIVE: &str = "retained_live";
 const MLS: &str = "retained_live_openmls";
-const MAX_MLS: usize = 512;
+const MLS_DIRECTORY: &str = "retained_live_openmls_directory";
+const MAX_SCOPE_MLS: usize = 512;
 const MAX_IMPORT_MESSAGES: usize = 4096;
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Root {
     pub(super) messages: live_messages::MessageRoot,
-    openmls: BTreeMap<String, Pointer>,
+    openmls_scopes: BTreeMap<String, Pointer>,
+    outputs: output::Root,
 }
+
+type Records = BTreeMap<String, (Pointer, LiveOpenMlsRecord)>;
 
 pub(super) struct View {
     pub(super) root: Root,
     pub(super) reader: live_messages::Reader,
-    before: BTreeMap<String, LiveOpenMlsRecord>,
+    before: BTreeMap<String, Records>,
+    pub(super) outputs: output::View,
 }
 
 pub(super) enum Edit {
@@ -28,24 +34,37 @@ pub(super) enum Edit {
         last: u64,
         messages: Vec<MessageMutation>,
         openmls: Vec<LiveOpenMlsRecord>,
+        outputs: Vec<GroupEvent>,
     },
 }
 
-fn key(cipher: &RecordCipher, row: &LiveOpenMlsRecord) -> Result<String> {
-    let (label, _) = row.classify().map_err(|_| corrupt())?;
+fn owner(group: Option<&GroupId>) -> String {
+    group.map_or_else(|| ACCOUNT.into(), |group| hex::encode(group.as_slice()))
+}
+
+fn directory_key(cipher: &RecordCipher, owner: &str) -> Result<String> {
     cipher
-        .operation_key(&format!("live-openmls/{label}/{}", row.key_hex))
+        .operation_key(&format!("live-openmls-directory/{owner}"))
         .map_err(|_| corrupt())
 }
 
+fn key(cipher: &RecordCipher, row: &LiveOpenMlsRecord) -> Result<(String, String)> {
+    let (label, group) = row.classify().map_err(|_| corrupt())?;
+    let name = cipher
+        .operation_key(&format!("live-openmls/{label}/{}", row.key_hex))
+        .map_err(|_| corrupt())?;
+    Ok((owner(group.as_ref()), name))
+}
+
 pub(super) fn check_import(
-    groups: impl Iterator<Item = cgka_traits::GroupId>,
+    groups: impl Iterator<Item = GroupId>,
     records: &LiveProtocolRecords,
 ) -> Result<()> {
-    if records.messages.len() > MAX_IMPORT_MESSAGES || records.openmls.len() > MAX_MLS {
+    if records.messages.len() > MAX_IMPORT_MESSAGES {
         return Err("live import requires bounded staging".into());
     }
     let groups = groups.collect::<HashSet<_>>();
+    output::check_import(&groups, &records.outputs)?;
     let mut ids = HashSet::new();
     for row in &records.messages {
         if !groups.contains(&row.group_id) || !ids.insert(&row.id) {
@@ -53,47 +72,97 @@ pub(super) fn check_import(
         }
     }
     let mut keys = HashSet::new();
+    let mut counts = BTreeMap::new();
     for row in &records.openmls {
-        let (_, owner) = row.classify().map_err(|_| corrupt())?;
-        if owner.is_some_and(|group| !groups.contains(&group)) || !keys.insert(&row.key_hex) {
+        let (_, group) = row.classify().map_err(|_| corrupt())?;
+        if group.as_ref().is_some_and(|group| !groups.contains(group)) || !keys.insert(&row.key_hex)
+        {
             return Err(corrupt());
+        }
+        let count = counts.entry(owner(group.as_ref())).or_insert(0);
+        *count += 1;
+        if *count > MAX_SCOPE_MLS {
+            return Err("typed OpenMLS scope exceeds its rehearsal envelope".into());
         }
     }
     Ok(())
 }
 
 impl View {
-    pub(super) fn open(scope: &mut ScopedAccount<'_>) -> Result<Self> {
+    pub(super) fn open(
+        scope: &mut ScopedAccount<'_>,
+        known: &HashSet<GroupId>,
+        selected: &GroupId,
+        opened: &HashSet<GroupId>,
+    ) -> Result<Self> {
         let revision = u64::try_from(scope.row.revision).map_err(|_| corrupt())?;
         let pointer = scope.head.live_protocol.as_ref().ok_or_else(corrupt)?;
         if pointer.revision > revision {
             return Err(corrupt());
         }
         let root: Root = scope.store.read(LIVE, ACCOUNT, pointer, RECORD_LIMIT)?;
-        if root.openmls.len() > MAX_MLS {
+        let mut allowed: HashSet<_> = known.iter().map(|group| owner(Some(group))).collect();
+        allowed.insert(ACCOUNT.into());
+        if !root.openmls_scopes.keys().all(|tag| allowed.contains(tag)) || !opened.is_subset(known)
+        {
             return Err(corrupt());
         }
         let mut before = BTreeMap::new();
-        for (name, pointer) in &root.openmls {
-            if pointer.revision > revision {
-                return Err(corrupt());
+        let selected_tag = owner(Some(selected));
+        let tags: BTreeSet<_> = opened
+            .iter()
+            .map(|group| owner(Some(group)))
+            .chain(std::iter::once(ACCOUNT.into()))
+            .collect();
+        for tag in tags {
+            let mut rows = BTreeMap::new();
+            if let Some(pointer) = root.openmls_scopes.get(&tag) {
+                if pointer.revision > revision {
+                    return Err(corrupt());
+                }
+                let directory = directory_key(&scope.store.cipher, &tag)?;
+                let pointers: BTreeMap<String, Pointer> =
+                    scope
+                        .store
+                        .read(MLS_DIRECTORY, &directory, pointer, RECORD_LIMIT)?;
+                if pointers.len() > MAX_SCOPE_MLS || pointers.is_empty() {
+                    return Err(corrupt());
+                }
+                for (name, pointer) in pointers {
+                    if pointer.revision > revision {
+                        return Err(corrupt());
+                    }
+                    let row = scope.store.read(MLS, &name, &pointer, RECORD_LIMIT)?;
+                    if key(&scope.store.cipher, &row)? != (tag.clone(), name.clone()) {
+                        return Err(corrupt());
+                    }
+                    if tag == selected_tag {
+                        scope.store.trace.selected_openmls_reads += 1;
+                    } else if tag != ACCOUNT {
+                        scope.store.trace.unrelated_openmls_reads += 1;
+                    }
+                    rows.insert(name, (pointer, row));
+                }
             }
-            let row = scope.store.read(MLS, name, pointer, RECORD_LIMIT)?;
-            if key(&scope.store.cipher, &row)? != *name {
-                return Err(corrupt());
-            }
-            before.insert(name.clone(), row);
+            before.insert(tag, rows);
         }
-        let reader = live_messages::Reader::new(scope, root.messages.clone());
+        let outputs = root
+            .outputs
+            .open(&mut scope.store, revision, selected, known)?;
+        let reader = live_messages::Reader::new(scope, root.messages.clone(), selected)?;
         Ok(Self {
             root,
             reader,
             before,
+            outputs,
         })
     }
 
     pub(super) fn openmls(&self) -> Vec<LiveOpenMlsRecord> {
-        self.before.values().cloned().collect()
+        self.before
+            .values()
+            .flat_map(|rows| rows.values().map(|(_, row)| row.clone()))
+            .collect()
     }
 }
 
@@ -104,17 +173,19 @@ impl Edit {
         revision: u64,
         old: Option<Pointer>,
     ) -> Result<Pointer> {
-        let (mut root, before, openmls, mut changed) = match self {
+        let (mut root, mut before, openmls, importing, mut changed) = match self {
             Self::Import(records) => {
                 let mut root = Root::default();
                 root.messages.import(store, revision, records.messages)?;
-                (root, BTreeMap::new(), records.openmls, true)
+                root.outputs.import(store, revision, records.outputs)?;
+                (root, BTreeMap::new(), records.openmls, true, true)
             }
             Self::Update {
                 mut view,
                 last,
                 messages,
                 openmls,
+                outputs,
             } => {
                 view.reader.collect(&mut store.trace);
                 if messages.len() > 128 {
@@ -122,39 +193,68 @@ impl Edit {
                 }
                 let changed = !messages.is_empty() || view.root.messages.last() != last;
                 if changed {
-                    view.root
-                        .messages
-                        .commit(store, revision, last, &messages)?;
+                    view.root.messages.commit(
+                        store,
+                        revision,
+                        last,
+                        &messages,
+                        Some(&view.reader.selected_group()),
+                    )?;
                 }
-                (view.root, view.before, openmls, changed)
+                let output_changed =
+                    view.root
+                        .outputs
+                        .commit(store, revision, view.outputs, outputs)?;
+                (
+                    view.root,
+                    view.before,
+                    openmls,
+                    false,
+                    changed || output_changed,
+                )
             }
         };
-        if openmls.len() > MAX_MLS {
-            return Err("typed OpenMLS scope exceeds its rehearsal envelope".into());
-        }
-        let mut remaining = std::mem::take(&mut root.openmls);
+        let mut current: BTreeMap<String, BTreeMap<String, Pointer>> = BTreeMap::new();
+        let mut edited = BTreeSet::new();
         for row in openmls {
-            let name = key(&store.cipher, &row)?;
-            let previous = remaining.remove(&name);
+            let (tag, name) = key(&store.cipher, &row)?;
+            if !importing && !before.contains_key(&tag) {
+                return Err("OpenMLS mutation outside the bound scope".into());
+            }
+            let previous = before.get_mut(&tag).and_then(|rows| rows.remove(&name));
             let pointer = match previous {
-                Some(pointer) if before.get(&name) == Some(&row) => pointer,
+                Some((pointer, old)) if old == row => pointer,
                 _ => {
-                    changed = true;
+                    edited.insert(tag.clone());
                     store.write(MLS, &name, revision, &row, RECORD_LIMIT)?
                 }
             };
-            if root.openmls.insert(name, pointer).is_some() {
+            let scoped = current.entry(tag).or_default();
+            if scoped.insert(name, pointer).is_some() {
                 return Err(corrupt());
             }
+            if scoped.len() > MAX_SCOPE_MLS {
+                return Err("typed OpenMLS scope exceeds its rehearsal envelope".into());
+            }
         }
-        for name in remaining.keys() {
-            store
-                .sql
-                .exec(
-                    "DELETE FROM marmot_granular WHERE generation = ? AND family = ? AND name = ?",
-                    vec![(GENERATION as i64).into(), MLS.into(), name.as_str().into()],
-                )
-                .map_err(|error| error.to_string())?;
+        for (tag, rows) in before {
+            if !rows.is_empty() {
+                edited.insert(tag);
+                for name in rows.keys() {
+                    remove(store, MLS, name)?;
+                }
+            }
+        }
+        for tag in edited {
+            let directory = directory_key(&store.cipher, &tag)?;
+            if let Some(entries) = current.remove(&tag) {
+                let pointer =
+                    store.write(MLS_DIRECTORY, &directory, revision, &entries, RECORD_LIMIT)?;
+                root.openmls_scopes.insert(tag, pointer);
+            } else {
+                root.openmls_scopes.remove(&tag);
+                remove(store, MLS_DIRECTORY, &directory)?;
+            }
             changed = true;
         }
         if !changed {
@@ -162,4 +262,15 @@ impl Edit {
         }
         store.write(LIVE, ACCOUNT, revision, &root, RECORD_LIMIT)
     }
+}
+
+fn remove(store: &Store<'_>, family: &str, name: &str) -> Result<()> {
+    store
+        .sql
+        .exec(
+            "DELETE FROM marmot_granular WHERE generation = ? AND family = ? AND name = ?",
+            vec![(GENERATION as i64).into(), family.into(), name.into()],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }

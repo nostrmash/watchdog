@@ -23,8 +23,8 @@ const INDEXED_MAGIC: &[u8] = b"MWG4";
 const OUTCOMES_MAGIC: &[u8] = b"MWG5";
 // The inactive workerd rehearsal has a distinct envelope. Only its explicit
 // loopback entry point accepts this marker.
-const LIVE_REHEARSAL_MAGIC: &[u8] = b"MWIL";
-const LIVE_REHEARSAL_SCOPE: &str = "head_live_rehearsal_v1";
+const LIVE_REHEARSAL_MAGIC: &[u8] = b"MWIL\x02";
+const LIVE_REHEARSAL_SCOPE: &str = "head_live_rehearsal_v2";
 // Earlier MWG5 experiments never served an authoritative production account.
 // The authenticated head pins the supported attempt and expiry evidence shape.
 const OUTCOME_EVIDENCE_SCHEMA: u8 = 1;
@@ -248,6 +248,10 @@ pub(super) struct Trace {
     read_bytes_by_family: BTreeMap<String, usize>,
     writes_by_family: BTreeMap<String, usize>,
     unrelated_attempt_reads: usize,
+    selected_message_reads: usize,
+    unrelated_message_reads: usize,
+    selected_openmls_reads: usize,
+    unrelated_openmls_reads: usize,
 }
 
 struct Store<'a> {
@@ -263,6 +267,8 @@ impl Trace {
         self.record_reads += other.record_reads;
         self.payload_read += other.payload_read;
         self.records_written += other.records_written;
+        self.selected_message_reads += other.selected_message_reads;
+        self.unrelated_message_reads += other.unrelated_message_reads;
         self.payload_written += other.payload_written;
         for (key, count) in other.reads_by_family {
             *self.reads_by_family.entry(key).or_default() += count;

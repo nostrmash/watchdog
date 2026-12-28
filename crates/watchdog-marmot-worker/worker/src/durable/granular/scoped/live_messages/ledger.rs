@@ -1,5 +1,6 @@
 //! Authenticated arrival index for persisted MDK message rows.
 use super::{Fallible, LIMIT, Pointer, Store, display};
+use marmot_worker_runtime::RecordCipher;
 use cgka_traits::message::{MessageRecord, MessageState, StoredMessagePayload};
 #[cfg(archive_ledger)]
 use cgka_traits::storage::{BufferedReplayWindow, RefusedRepairWindow};
@@ -30,7 +31,7 @@ const WIDTH: u8 = 16;
 const DEPTH: u8 = 16;
 const SEAL_OVERHEAD: usize = 30;
 const NODE_BYTES: usize = 16 * 1024;
-const MAX_LINK_JSON_BYTES: usize = 832;
+const MAX_LINK_JSON_BYTES: usize = 1008;
 const _: () = assert!(16 * (MAX_LINK_JSON_BYTES + 8) + 2 < NODE_BYTES);
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -144,9 +145,36 @@ type Children = BTreeMap<u8, Link>;
 struct Summary {
     records: usize,
     state_epochs: [Option<(u64, u64)>; 8],
+    #[serde(with = "epoch_residue_codec")]
+    epoch_residues: [u64; 8],
     state_content: [u8; 8],
     application_epochs: Option<(u64, u64)>,
     convergence_epochs: Option<(u64, u64)>,
+}
+
+// Fixed-width representation keeps a fully populated branch inside its
+// existing physical row envelope, regardless of the residue values.
+mod epoch_residue_codec {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(bits: &[u64; 8], serializer: S) -> Result<S::Ok, S::Error> {
+        let mut bytes = [0; 64];
+        for (chunk, mask) in bytes.chunks_exact_mut(8).zip(bits) {
+            chunk.copy_from_slice(&mask.to_le_bytes());
+        }
+        serializer.serialize_str(&hex::encode(bytes))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u64; 8], D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        let mut bytes = [0; 64];
+        hex::decode_to_slice(encoded, &mut bytes).map_err(D::Error::custom)?;
+        let mut bits = [0; 8];
+        for (mask, chunk) in bits.iter_mut().zip(bytes.chunks_exact(8)) {
+            *mask = u64::from_le_bytes(chunk.try_into().expect("eight-byte chunk"));
+        }
+        Ok(bits)
+    }
 }
 
 const STATES: [MessageState; 8] = [
@@ -180,6 +208,7 @@ impl Summary {
         let (content, epoch) = message_content(row);
         let mut summary = Self { records: 1, ..Self::default() };
         summary.state_epochs[row.state as usize] = Some((row.epoch.0, row.epoch.0));
+        summary.epoch_residues[row.state as usize] = 1 << (row.epoch.0 % 64);
         summary.state_content[row.state as usize] = 1 << (content as u8);
         match content {
             MessageContent::Application => summary.application_epochs = Some((epoch, epoch)),
@@ -201,6 +230,17 @@ impl Summary {
             let Some((from, through)) = self.state_epochs[state as usize] else {
                 return false;
             };
+            let lo = from.max(query.after_epoch.0);
+            let hi = query.through_epoch.map_or(through, |epoch| through.min(epoch.0));
+            // A residue may collide with a later epoch, but a missing bit is
+            // a proof that this state has no row at that epoch. Use the same
+            // original stored epochs for both sides of a logical cutover.
+            if lo > hi || (hi - lo < 63 &&
+                self.epoch_residues[state as usize] &
+                   ((1_u64 << (hi - lo + 1)) - 1).rotate_left((lo % 64) as u32) == 0)
+            {
+                return false;
+            }
             CONTENTS.into_iter().any(|content| {
                 if self.state_content[state as usize] & (1 << (content as u8)) == 0 {
                     return false;
@@ -262,6 +302,7 @@ impl Summary {
         self.records = self.records.saturating_add(other.records);
         for state in 0..STATES.len() {
             union(&mut self.state_epochs[state], other.state_epochs[state]);
+            self.epoch_residues[state] |= other.epoch_residues[state];
             self.state_content[state] |= other.state_content[state];
         }
         union(&mut self.application_epochs, other.application_epochs);
@@ -291,6 +332,7 @@ pub(super) fn maximum_node_encoding() -> Fallible<usize> {
         summary: Summary {
             records: usize::MAX,
             state_epochs: [epochs; 8],
+            epoch_residues: [u64::MAX; 8],
             state_content: [31; 8],
             application_epochs: epochs,
             convergence_epochs: epochs,
@@ -330,8 +372,12 @@ fn check_leaf(row: &MessageRecord, link: &Link, group: &GroupId) -> Fallible<()>
 }
 
 fn scope(db: &Store<'_>, group: &GroupId) -> Fallible<String> {
-    db.cipher()?
-        .operation_key(&format!("mdk-messages\0{}", hex::encode(group.as_slice())))
+    let cipher = db.cipher()?;
+    group_owner(&cipher, group)
+}
+
+pub(super) fn group_owner(cipher: &RecordCipher, group: &GroupId) -> Fallible<String> {
+    cipher.operation_key(&format!("mdk-messages\0{}", hex::encode(group.as_slice())))
         .map_err(display)
 }
 

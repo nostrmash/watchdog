@@ -297,7 +297,7 @@ async fn sparse_supersession_exact_epoch_completes_without_matching_rows() {
 
 #[tokio::test]
 #[ignore = "requires isolated replacement-Welcome qualification"]
-async fn sparse_single_state_hole_refuses_incomplete_proof() {
+async fn sparse_single_state_hole_completes_exact_epoch_proof() {
     phase3_replacement_fixture(false, Some(true)).await;
 }
 
@@ -520,20 +520,13 @@ async fn phase3_replacement_fixture(repeat_replacement: bool, sparse_selection: 
     if let Some(single_state) = sparse_selection {
         let before = post(json!({"op":"probe_dynamic_supersession_status"}));
         let query = json!({"op":"probe_dynamic_supersession_witness","text":"49"});
-        if single_state {
-            let (status, body) = post_raw(standalone_port(), SENDER, &serde_json::to_vec(&query).unwrap(), true);
-            assert_eq!(status, 200, "{body}");
-            assert!(body.contains("message query exceeded its authenticated route envelope"), "{body}");
-            assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["ok"], false, "{body}");
-        } else {
-            let result = post(query);
-            assert_eq!(result["witness"], true, "{result}");
-            assert_eq!(result["range"], json!([]), "{result}");
-            assert!(result["trace"]["mdk-selector"]["rowsRead"].as_u64().unwrap() <= 32, "{result}");
-            let suffix = post(json!({"op":"probe_dynamic_supersession_witness","text":"113"}));
-            assert_eq!(suffix["range"], json!([synthetic_ids[63]]), "{suffix}");
-            println!("phase3_sparse_supersession {}", result["trace"]);
-        }
+        let result = post(query);
+        assert_eq!(result["witness"], true, "{result}");
+        assert_eq!(result["range"], json!([]), "{result}");
+        assert!(result["trace"]["mdk-selector"]["rowsRead"].as_u64().unwrap() <= 32, "{result}");
+        let suffix = post(json!({"op":"probe_dynamic_supersession_witness","text":"113"}));
+        assert_eq!(suffix["range"], json!([synthetic_ids[63]]), "{suffix}");
+        println!("phase3_sparse_supersession {}", json!({"singleState":single_state,"trace":result["trace"]}));
         assert_eq!(post(json!({"op":"probe_dynamic_supersession_status"})), before);
         drop(guard);
         let _ = server.wait();

@@ -107,6 +107,12 @@ impl VerifiedRetainedImageBase<'_> {
     pub fn groups(&self) -> impl Iterator<Item = &GroupId> {
         self.base.groups()
     }
+
+    pub fn readiness_groups(&self) -> impl Iterator<Item = &str> {
+        let binding = &self.base.protocol_without_retained_images.state.binding;
+        binding.group_id_hex.as_deref().into_iter().chain(binding.migrations.values()
+            .find(|migration| migration.pending()).map(|migration| migration.target_group.as_str()))
+    }
 }
 
 /// A live OpenMLS record keyed by the exact upstream storage bytes.
@@ -144,12 +150,16 @@ impl LiveOpenMlsRecord {
 pub struct LiveProtocolRecords {
     pub messages: Vec<cgka_traits::message::MessageRecord>,
     pub openmls: Vec<LiveOpenMlsRecord>,
+    pub outputs: Vec<cgka_traits::engine::GroupEvent>,
 }
 
 pub struct LiveProtocolView {
     pub last_arrival: u64,
     pub group_counts: std::collections::BTreeMap<String, usize>,
     pub openmls: Vec<LiveOpenMlsRecord>,
+    pub open_groups: HashSet<GroupId>,
+    pub output_group: GroupId,
+    pub outputs: Vec<cgka_traits::engine::GroupEvent>,
 }
 
 impl RetainedImageBase {
@@ -165,6 +175,7 @@ impl RetainedImageBase {
         let state = &mut self.protocol_without_retained_images.state;
         LiveProtocolRecords {
             messages: std::mem::take(&mut state.messages),
+            outputs: std::mem::take(&mut state.pending_events),
             openmls: std::mem::take(&mut state.mls).into_iter().map(|row| LiveOpenMlsRecord {
                 key_hex: row.key_hex,
                 value_hex: row.value_hex,
@@ -331,6 +342,7 @@ pub struct RetainedImageCommit {
     pub publications: crate::PublicationChanges,
     pub base: RetainedImageBase,
     pub live_openmls: Option<Vec<LiveOpenMlsRecord>>,
+    pub live_outputs: Vec<cgka_traits::engine::GroupEvent>,
     pub edits: Vec<RetainedImageEdit>,
 }
 
@@ -338,6 +350,8 @@ pub struct RetainedImageCommit {
 pub(crate) struct Overlay {
     binding: [u8; 32],
     scopes: HashSet<GroupId>,
+    live_groups: Option<HashSet<GroupId>>,
+    output_group: Option<GroupId>,
     edits: HashSet<RetainedImageId>,
 }
 
@@ -558,12 +572,12 @@ impl MemoryMdkStorage {
         {
             return Err(PersistError::Corrupt);
         }
-        if live.is_some() && (!document.state.messages.is_empty() || !document.state.mls.is_empty()) {
+        if live.is_some() && (!document.state.messages.is_empty() || !document.state.mls.is_empty() || !document.state.pending_events.is_empty()) {
             return Err(PersistError::Corrupt);
         }
         document.set_publications(journal);
         let storage = Self::from_document(document)?;
-        if let Some(live) = live {
+        let live_scopes = if let Some(live) = live {
             let groups = {
                 let bag = storage.lock().map_err(|_| PersistError::Busy)?;
                 bag.state.groups.keys().cloned().collect::<Vec<_>>()
@@ -571,7 +585,7 @@ impl MemoryMdkStorage {
             let mut keys = HashSet::new();
             let rows = live.openmls.into_iter().map(|row| {
                 let (_, owner) = row.classify()?;
-                if !keys.insert(row.key_hex.clone()) || owner.is_some_and(|group| !groups.contains(&group)) {
+                if !keys.insert(row.key_hex.clone()) || owner.is_some_and(|group| !live.open_groups.contains(&group)) {
                     return Err(PersistError::Corrupt);
                 }
                 row.decode()
@@ -582,11 +596,26 @@ impl MemoryMdkStorage {
                 (group, count)
             });
             storage.bind_live_message_ledger(scopes, live.last_arrival).map_err(|_| PersistError::Corrupt)?;
-        }
+            let mut ids = HashSet::new();
+            for event in &live.outputs {
+                let (group, id) = crate::state::event_ids(event).map_err(|_| PersistError::Corrupt)?;
+                if group != live.output_group || !ids.insert(id) {
+                    return Err(PersistError::Corrupt);
+                }
+            }
+            storage.lock().map_err(|_| PersistError::Busy)?.state.pending_events = live.outputs;
+            Some((live.open_groups, live.output_group))
+        } else {
+            None
+        };
         {
             let mut bag = storage.lock().map_err(|_| PersistError::Busy)?;
             let mut overlay = Overlay::default();
             overlay.binding = base.binding;
+            if let Some((groups, output_group)) = live_scopes {
+                overlay.live_groups = Some(groups);
+                overlay.output_group = Some(output_group);
+            }
             let mut committed_images = HashMap::new();
             for VerifiedRetainedImageDirectory {
                 authority: directory_authority,
@@ -636,6 +665,28 @@ impl MemoryMdkStorage {
         Ok(storage)
     }
 
+    pub fn require_live_group(&self, group: &GroupId) -> StorageResult<()> {
+        let bag = self.lock()?;
+        if !bag.state.groups.contains_key(group) {
+            return Err(StorageError::NotFound);
+        }
+        if bag.state.retained.as_ref().and_then(|overlay| overlay.live_groups.as_ref())
+            .is_some_and(|groups| !groups.contains(group))
+        {
+            return self.refuse_message_operation("group is outside the live protocol view");
+        }
+        Ok(())
+    }
+
+    pub fn require_live_output_group(&self, group: &GroupId) -> StorageResult<()> {
+        if self.lock()?.state.retained.as_ref().and_then(|overlay| overlay.output_group.as_ref())
+            .is_some_and(|selected| selected != group)
+        {
+            return self.refuse_message_operation("output is outside the live protocol view");
+        }
+        Ok(())
+    }
+
     pub fn retained_image_commit(&self) -> Result<RetainedImageCommit, PersistError> {
         let bag = self.lock().map_err(|_| PersistError::Busy)?;
         if !bag.frames.is_empty() || bag.retained_read_failed {
@@ -664,14 +715,17 @@ impl MemoryMdkStorage {
             key_hex: hex::encode(key),
             value_hex: hex::encode(value),
         }).collect());
+        let mut state = bag.state.save_inner(if bound { &[] } else { &mls }, false, false)?;
+        let live_outputs = if bound { std::mem::take(&mut state.pending_events) } else { Vec::new() };
         Ok(RetainedImageCommit {
             publications,
             live_openmls,
+            live_outputs,
             base: RetainedImageBase {
                 binding: overlay.binding,
                 protocol_without_retained_images: Document {
                     format: crate::persist::FORMAT_VERSION,
-                    state: bag.state.save_inner(if bound { &[] } else { &mls }, false, false)?,
+                    state,
                 },
             },
             edits,

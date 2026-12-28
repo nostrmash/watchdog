@@ -10,7 +10,7 @@ use roster::Admission;
 pub use roster::{test_id as roster_test_id, welcome_id as roster_welcome_id};
 pub use mdk_do_storage::{
     LiveOpenMlsRecord, LiveProtocolRecords, LiveProtocolView, MessageContent, MessageMutation,
-    MessageQuery, MessageRead, OrderedMessage, SupersessionDraft, message_content, with_message_reader,
+    MessageQuery, MessageRead, MessageReadResult, OrderedMessage, SupersessionDraft, message_content, pending_output_identity, with_message_reader,
     RetainedImageAuthority, RetainedImageBase, RetainedImageCommit, RetainedImageDirectory, RetainedImageEdit,
     RetainedImageEntry, RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
     VerifiedRetainedImageBase, VerifiedRetainedImageDirectory, VerifiedRetainedImageRecord,
@@ -556,7 +556,7 @@ impl Session {
             return Ok(None);
         }
         // Hydration gates access to committed state after a partial restore.
-        self.engine()?.epoch(group_id).map_err(map_engine)?;
+        self.engine_for(group_id)?.epoch(group_id).map_err(map_engine)?;
         let name = group.name.trim().to_owned();
         let roster = self.storage.committed_roster(group_id).map_err(map_storage)?
             .ok_or_else(|| SessionError::Engine("committed conversation roster is unavailable".into()))?;
@@ -618,7 +618,7 @@ impl Session {
     }
 
     pub fn conversation_route(&self, id: &GroupId) -> Result<(String, Vec<String>), SessionError> {
-        let engine = self.engine()?;
+        let engine = self.engine_for(id)?;
         let bytes = engine.app_component(id, NOSTR_ROUTING_COMPONENT_ID).map_err(map_engine)?
             .ok_or_else(|| SessionError::Engine("conversation routing is unavailable".into()))?;
         let routing = decode_nostr_routing_v1(&bytes).map_err(SessionError::Engine)?;
@@ -627,7 +627,7 @@ impl Session {
 
     /// Apply MDK's local-forget transition in an isolated retained rehearsal.
     pub fn forget_retained_rehearsal_group(&self, group: &GroupId) -> Result<bool, SessionError> {
-        self.engine()?.forget_group_local(group).map_err(map_engine)
+        self.engine_for(group)?.forget_group_local(group).map_err(map_engine)
     }
 
     pub async fn join_welcome(&self, welcome: TransportMessage) -> Result<(), SessionError> {
@@ -684,18 +684,54 @@ impl Session {
         Ok(self.ingest_observed(message).await?.chats)
     }
 
+    /// The caller has already checked the authenticated transport route for this group.
+    pub async fn ingest_in_group(
+        &self, group: &GroupId, message: TransportMessage, defer_projection: bool,
+    ) -> Result<Vec<String>, SessionError> {
+        let engine = self.engine_for(group)?;
+        Ok(self.ingest_with_engine(engine, message, defer_projection).await?.chats)
+    }
+
     async fn ingest_observed(&self, message: TransportMessage) -> Result<RelayIngress, SessionError> {
-        let mut engine = self.engine()?;
+        self.ingest_with_engine(self.engine()?, message, false).await
+    }
+
+    async fn ingest_with_engine(
+        &self, mut engine: Engine<MemoryMdkStorage>, message: TransportMessage, defer_projection: bool,
+    ) -> Result<RelayIngress, SessionError> {
         let prior = engine.drain_events();
         let outcome = engine.ingest(message).await.map_err(map_engine)?;
         let needs_relay_retry = engine.last_ingest_left_object_unpersisted();
         let events = engine.drain_events();
         drop(engine);
-        self.record_group_events(prior)?;
-        let chats = self.record_group_events(events)?.chats;
+        let chats = if defer_projection {
+            Vec::new()
+        } else {
+            self.record_group_events(prior)?;
+            self.record_group_events(events)?.chats
+        };
         self.note_epochs()?;
         let _ = self.storage.bump_revision().map_err(map_storage)?;
         Ok(RelayIngress { position: None, outcome: Some(outcome), chats, needs_relay_retry })
+    }
+
+    /// Discover a group-local page without applying or acknowledging it.
+    pub fn pending_output_page(&self, group: &GroupId) -> Result<(Vec<GroupEvent>, bool), SessionError> {
+        self.storage.require_live_output_group(group).map_err(map_storage)?;
+        self.storage.scoped_output_page(group).map_err(map_storage)
+    }
+
+    /// Settle only the exact page already delivered to the consumer.
+    pub fn acknowledge_output_page(&self, group: &GroupId, projected: Vec<GroupEvent>) -> Result<(), SessionError> {
+        let (current, _) = self.pending_output_page(group)?;
+        if projected.is_empty() || !current.starts_with(&projected) {
+            return Err(SessionError::Storage("pending output page changed".into()));
+        }
+        // Run the pinned builder's authority-retry upgrade only for the
+        // selected page, before the existing exact-value acknowledgement.
+        drop(self.build_engine(self.storage.scoped_startup(Some((group, projected.len()))))?);
+        self.record_group_events(projected)?;
+        Ok(())
     }
 
     fn record_group_events(&self, events: Vec<GroupEvent>) -> Result<GroupProjection, SessionError> {
@@ -827,7 +863,12 @@ impl Session {
         if binding.recipient_hex.len() != 64 {
             return Err(SessionError::RecipientAbsent);
         }
-        let mut engine = self.engine()?;
+        if self.storage.message_ledger_bound().map_err(map_storage)?
+            && self.storage.has_pending_group_output(group_id).map_err(map_storage)?
+        {
+            return Err(SessionError::Storage("selected group has pending application output".into()));
+        }
+        let mut engine = self.engine_for(group_id)?;
         let allowed = member_ids_for(&self.public_key_hex(), &admission.roster);
         let app = MarmotAppEvent::new(
             self.public_key_hex(),
@@ -931,7 +972,7 @@ impl Session {
             })?;
             return Ok((existing.message, pending));
         }
-        let mut engine = self.engine()?;
+        let mut engine = self.engine_for(group_id)?;
         let result = engine
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
@@ -991,7 +1032,7 @@ impl Session {
         let stored_pending = existing.pending_ref.ok_or_else(|| {
             SessionError::Engine("publication has no pending reference".into())
         })?;
-        let mut engine = self.engine()?;
+        let mut engine = self.engine_for(&existing.group_id)?;
         // A restarted engine restores a staged evolution under a new pending
         // reference and queues the original ciphertext on the auto-publish
         // buffer. Confirm that reference. The ciphertext does not change.
@@ -1145,7 +1186,7 @@ impl Session {
     }
 
     pub fn member_ids(&self, group_id: &GroupId) -> Result<Vec<String>, SessionError> {
-        let engine = self.engine()?;
+        let engine = self.engine_for(group_id)?;
         Ok(engine
             .members(group_id)
             .map_err(map_engine)?
@@ -1504,7 +1545,7 @@ impl Session {
     }
 
     fn active_leaves(&self, group_id: &GroupId) -> Result<Vec<(String, u32)>, SessionError> {
-        let engine = self.engine()?;
+        let engine = self.engine_for(group_id)?;
         let membership = engine.canonical_group_membership(group_id).map_err(map_engine)?;
         if !membership.local_leaf_active {
             return Ok(Vec::new());
@@ -1812,7 +1853,28 @@ impl Session {
     }
 
     fn engine(&self) -> Result<Engine<MemoryMdkStorage>, SessionError> {
-        let mut engine = EngineBuilder::new(self.storage.clone())
+        let mut engine = self.build_engine(self.storage.clone())?;
+        engine.hydrate_all_stored_groups()
+            .map_err(|error| SessionError::protocol("hydrate_groups", error))?;
+        Ok(engine)
+    }
+
+    fn engine_for(&self, group: &GroupId) -> Result<Engine<MemoryMdkStorage>, SessionError> {
+        if !self.storage.message_ledger_bound().map_err(map_storage)? {
+            return self.engine();
+        }
+        self.storage.require_live_group(group).map_err(map_storage)?;
+        let mut engine = self.build_engine(self.storage.scoped_startup(None))?;
+        engine.hydrate_stable_groups_from_storage()
+            .map_err(|error| SessionError::protocol("seed_groups", error))?;
+        // Forget can address a stored group whose native state was already
+        // quarantined. Preserve the eager opener's handling of that result.
+        let _ = engine.ensure_hydrated(group);
+        Ok(engine)
+    }
+
+    fn build_engine(&self, storage: MemoryMdkStorage) -> Result<Engine<MemoryMdkStorage>, SessionError> {
+        EngineBuilder::new(storage)
             .identity(self.keys.public_key().to_bytes().to_vec())
             .account_identity_proof_signer(self.proof.clone())
             .feature_registry(FeatureRegistry::new())
@@ -1825,10 +1887,7 @@ impl Session {
             .monotonic_clock(Arc::new(clock::PortableMonotonic::new()))
             .convergence_clock(Arc::new(clock::PortableConvergence::new()))
             .build()
-            .map_err(|error| SessionError::protocol("open_engine", error))?;
-        engine.hydrate_all_stored_groups()
-            .map_err(|error| SessionError::protocol("hydrate_groups", error))?;
-        Ok(engine)
+            .map_err(|error| SessionError::protocol("open_engine", error))
     }
 
     fn note_epochs(&self) -> Result<(), SessionError> {
@@ -2894,6 +2953,48 @@ mod tests {
         assert_eq!(SessionError::TransitionPending.admission_observation(), ("roster_admission", "transition_pending"));
         assert_eq!(SessionError::Provider(cgka_traits::StorageError::Busy("fixture database detail".into()))
             .admission_observation(), ("chat_storage", "storage_busy"));
+    }
+
+    #[tokio::test]
+    async fn scoped_deferred_metadata_preserves_lengths_and_overlay_rollback() {
+        use cgka_traits::message::{MessageRecord, MessageState};
+        use cgka_traits::storage::{MessageStorage, StorageError, StorageProvider};
+        use cgka_traits::MessageId;
+
+        let store = MemoryMdkStorage::empty();
+        let group = GroupId::new(vec![77]);
+        let initial = MessageRecord {
+            id: MessageId::new(vec![1]), group_id: group.clone(), epoch: EpochId(3),
+            state: MessageState::PeelDeferred, payload: vec![8; 1025], deferred_peel: None,
+        };
+        store.bind_live_message_ledger([(group.clone(), 1)], 1).unwrap();
+        let committed = initial.clone();
+        mdk_do_storage::with_message_reader(&store, move |query, _| {
+            match query {
+                MessageRead::Deferred(group) if group == committed.group_id => {
+                    Ok(MessageReadResult::Deferred(vec![(1, committed.clone().into())]))
+                }
+                MessageRead::Point(id) if id == committed.id => Ok(MessageReadResult::Records(vec![(1, committed.clone())])),
+                MessageRead::Point(_) => Ok(MessageReadResult::Records(Vec::new())),
+                _ => Err(StorageError::Backend("unexpected payload query".into())),
+            }
+        }, async {
+            let lengths = || store.list_deferred_message_metadata(&group).unwrap().into_iter()
+                .map(|row| row.payload_len).collect::<Vec<_>>();
+            assert_eq!(lengths(), [1025]);
+            let failed: Result<(), StorageError> = store.with_transaction(|tx| {
+                let mut next = initial.clone();
+                next.id = MessageId::new(vec![2]);
+                next.payload.truncate(27);
+                tx.put_message(&next)?;
+                assert_eq!(lengths(), [1025, 27]);
+                tx.update_message_state(&initial.id, MessageState::Processed)?;
+                assert_eq!(lengths(), [27]);
+                Err(StorageError::Backend("injected rollback".into()))
+            });
+            assert!(failed.is_err());
+            assert_eq!(lengths(), [1025]);
+        }).await.unwrap();
     }
 
     #[test]
