@@ -273,6 +273,13 @@ impl MessageRoot {
     fn read(&self, db: &mut Store<'_>, progress: &mut SelectorProgress, query: MessageRead) -> Result<MessageReadResult> {
         match query {
             #[cfg(mdk_selected_queries)]
+            MessageRead::RefusedRepair(group, window) => {
+                let ledger = self.groups.get(&hex::encode(group.as_slice())).ok_or_else(corrupt)?;
+                let page = ledger.repair_page(db, &group, window)?;
+                self.verify(db, &page.records)?;
+                Ok(MessageReadResult::RefusedRepair(page))
+            }
+            #[cfg(mdk_selected_queries)]
             MessageRead::Replay(group, window) => {
                 let page = match self.groups.get(&hex::encode(group.as_slice())) {
                     Some(ledger) => ledger.buffered_page(db, &group, window)?,

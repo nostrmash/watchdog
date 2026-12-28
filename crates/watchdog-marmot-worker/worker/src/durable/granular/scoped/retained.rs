@@ -13,6 +13,8 @@ mod qualification;
 #[cfg(mdk_selected_queries)]
 mod recovery;
 #[cfg(mdk_selected_queries)]
+mod repair;
+#[cfg(mdk_selected_queries)]
 pub(in crate::durable) use recovery::{ingest_direct, ingest_sync, recover, rejoin, retained_sync_metadata};
 use marmot_worker_runtime::{
     RetainedImageAuthority, RetainedImageBase, RetainedImageDirectory, RetainedImageEdit,
@@ -495,10 +497,22 @@ pub(in crate::durable) async fn retained_rehearsal(
 #[cfg(mdk_selected_queries)]
 async fn advance_replay(
     session: &Session, group: &cgka_traits::GroupId, directories: &mut ImageDirectories, revision: i64,
-) -> Result<()> {
+) -> Result<bool> {
     let live = directories.live.as_mut().ok_or_else(corrupt)?;
     let tag = hex::encode(group.as_slice());
     let pass = live.root.replay.get(&tag).copied().ok_or_else(corrupt)?;
+    if pass.converge {
+        let settled = session.advance_scoped_convergence(group).await.map_err(|error| error.to_string())?;
+        if settled {
+            if live.root.messages.has_buffered_replay(group) {
+                live.root.replay.get_mut(&tag).ok_or_else(corrupt)?.converge = false;
+            } else {
+                live.root.replay.remove(&tag);
+            }
+            live.replay_dirty = true;
+        }
+        return Ok(!settled);
+    }
     let progress = session.advance_buffered_replay(group, cgka_traits::storage::BufferedReplayWindow {
         after: pass.after, through: pass.through, rows: 8, bytes: 256 * 1024,
     }).await.map_err(|error| error.to_string())?;
@@ -509,7 +523,7 @@ async fn advance_replay(
         live.root.replay.remove(&tag);
     }
     live.replay_dirty = true;
-    Ok(())
+    Ok(false)
 }
 
 fn preflight(scope: &mut ScopedAccount<'_>) -> Result<Value> {
@@ -904,6 +918,15 @@ impl ProtocolWrite {
                         return Err("supersession is not bound to the installed Welcome".into());
                     }
                 }
+                #[cfg(mdk_selected_queries)]
+                let repair = if let Some((group, floor)) = session.storage().live_refused_repair().map_err(|error| error.to_string())? {
+                    let view = directories.live.as_ref().ok_or_else(corrupt)?;
+                    let through = view.root.messages.group_last(&group);
+                    let source = u64::try_from(view.reader.revision()).map_err(|_| corrupt())?;
+                    Some((group.clone(), repair::Pass::start(session, &group, floor, through, source)?))
+                } else {
+                    None
+                };
                 let live = live::Edit::Update {
                     view: directories.live.take().ok_or_else(corrupt)?,
                     last,
@@ -914,9 +937,14 @@ impl ProtocolWrite {
                     ingress: commit.live_ingress,
                     processed_wipes: commit.processed_wipes,
                     replay_wakes: session.storage().buffered_replay_wakes().map_err(|error| error.to_string())?,
+                    convergence_wakes: session.storage().convergence_wakes().map_err(|error| error.to_string())?,
                     removed_groups: removed.clone(),
                     #[cfg(mdk_selected_queries)]
                     cutover,
+                    #[cfg(mdk_selected_queries)]
+                    repair,
+                    #[cfg(mdk_selected_queries)]
+                    releases: session.storage().live_message_releases().map_err(|error| error.to_string())?,
                 };
                 (
                     commit.base,

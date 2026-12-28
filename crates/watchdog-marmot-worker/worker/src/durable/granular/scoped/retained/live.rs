@@ -21,6 +21,9 @@ pub(super) struct Root {
     #[cfg(mdk_selected_queries)]
     #[serde(default, skip_serializing_if = "custody::Directory::is_empty")]
     pub(super) custody: custody::Directory,
+    #[cfg(mdk_selected_queries)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) repairs: BTreeMap<String, repair::Pass>,
 }
 
 type Records = BTreeMap<String, (Pointer, LiveOpenMlsRecord)>;
@@ -31,6 +34,8 @@ pub(super) struct View {
     before: BTreeMap<String, Records>,
     pub(super) outputs: output::View,
     pub(super) replay_dirty: bool,
+    #[cfg(mdk_selected_queries)]
+    pub(super) repair_dirty: bool,
     #[cfg(mdk_selected_queries)]
     pub(super) custody_edit: Option<custody::Queue>,
 }
@@ -47,9 +52,14 @@ pub(super) enum Edit {
         ingress: Vec<MessageId>,
         processed_wipes: HashSet<GroupId>,
         replay_wakes: Vec<GroupId>,
+        convergence_wakes: Vec<GroupId>,
         removed_groups: Vec<GroupId>,
         #[cfg(mdk_selected_queries)]
         cutover: Option<marmot_worker_runtime::SupersessionDraft>,
+        #[cfg(mdk_selected_queries)]
+        repair: Option<(GroupId, repair::Pass)>,
+        #[cfg(mdk_selected_queries)]
+        releases: Vec<cgka_traits::message::MessageRecord>,
     },
 }
 
@@ -126,7 +136,18 @@ impl Root {
         }
         let root: Self = scope.store.read(LIVE, ACCOUNT, pointer, RECORD_LIMIT)?;
         #[cfg(mdk_selected_queries)]
-        root.custody.validate(revision)?;
+        {
+            root.custody.validate(revision)?;
+            if root.repairs.len() > MAX_GROUPS {
+                return Err(corrupt());
+            }
+            for (tag, pass) in &root.repairs {
+                let group = parse_group_hex(tag)?;
+                if !pass.valid(root.messages.group_last(&group), revision) {
+                    return Err(corrupt());
+                }
+            }
+        }
         Ok(root)
     }
 
@@ -140,16 +161,61 @@ impl Root {
         let outputs = self.outputs.groups().map(|(group, revision)| (revision, group, Action::Output));
         let replay = self.replay.iter()
             .filter(|(group, pass)| !pass.parked && !self.outputs.groups().any(|(pending, _)| pending == *group))
+            .filter(|(group, _)| self.repairs.get(*group).is_none_or(|pass| !pass.reopening() && self.custody.contains(group)))
             .map(|(group, pass)| (pass.revision, group.as_str(), Action::Replay));
         let custody = self.custody.work().filter(|(_, group)| {
-            !self.replay.get(*group).is_some_and(|pass| !pass.parked)
+            self.repairs.get(*group).is_none_or(|pass| !pass.reopening())
+                && !self.replay.get(*group).is_some_and(|pass| !pass.parked)
                 && !self.outputs.groups().any(|(pending, _)| pending == *group)
         }).map(|(revision, group)| (revision, group, Action::Custody));
         let cutovers = self.messages.cutovers()
             .filter(|(_, group)| !self.outputs.groups().any(|(pending, _)| pending == *group))
             .map(|(revision, group)| (revision.saturating_add(1), group, Action::Supersession));
-        outputs.chain(cutovers).chain(replay).chain(custody).filter(|(_, group, _)| !excluded.contains(*group))
+        let repairs = self.repairs.iter()
+            .filter(|(group, pass)| pass.reopening() || !self.custody.contains(group))
+            .filter(|(group, _)| !self.outputs.groups().any(|(pending, _)| pending == *group))
+            .map(|(group, pass)| (pass.revision(), group.as_str(), Action::Repair));
+        outputs.chain(cutovers).chain(repairs).chain(replay).chain(custody).filter(|(_, group, _)| !excluded.contains(*group))
             .min_by_key(|(revision, group, _)| (*revision, *group)).map(|(_, group, action)| (group, action))
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn retain_releases(
+        &mut self, store: &mut Store<'_>, revision: u64,
+        releases: Vec<cgka_traits::message::MessageRecord>, pending: &mut Option<custody::Queue>,
+    ) -> Result<bool> {
+        use cgka_traits::message::StoredMessagePayload;
+        let Some(first) = releases.first() else { return Ok(false) };
+        let group = hex::encode(first.group_id.as_slice());
+        let mut events = Vec::with_capacity(releases.len());
+        for record in releases {
+            if hex::encode(record.group_id.as_slice()) != group {
+                return Err(corrupt());
+            }
+            let payload = StoredMessagePayload::decode(&record.payload).map_err(|_| corrupt())?;
+            let transport = payload.as_raw_transport().ok_or_else(corrupt)?;
+            if transport.id != record.id || !matches!(transport.envelope, cgka_traits::TransportEnvelope::GroupMessage { .. }) {
+                return Err(corrupt());
+            }
+            let event = Session::transport_json(transport).map_err(|_| corrupt())?;
+            let verified = Session::verify_relay_event(event.clone(), &marmot_worker_runtime::RelayFilter::new())
+                .ok_or_else(corrupt)?;
+            if verified.position.1 != Session::message_id_hex(transport) {
+                return Err(corrupt());
+            }
+            events.push(event);
+        }
+        let mut queue = if pending.as_ref().is_some_and(|queue| queue.owns(&group)) {
+            pending.take().expect("selected custody edit")
+        } else {
+            self.custody.open(store, &group)?
+        };
+        let (_, refused) = queue.accept(events)?;
+        if refused != 0 {
+            return Err(ELECTIVE_CAPACITY.into());
+        }
+        self.custody.commit(store, revision, queue)?;
+        Ok(true)
     }
 
     #[cfg(mdk_selected_queries)]
@@ -231,6 +297,8 @@ impl View {
             outputs,
             replay_dirty: false,
             #[cfg(mdk_selected_queries)]
+            repair_dirty: false,
+            #[cfg(mdk_selected_queries)]
             custody_edit: None,
         })
     }
@@ -279,9 +347,14 @@ impl Edit {
                 ingress,
                 processed_wipes,
                 replay_wakes,
+                convergence_wakes,
                 removed_groups,
                 #[cfg(mdk_selected_queries)]
                 cutover,
+                #[cfg(mdk_selected_queries)]
+                repair,
+                #[cfg(mdk_selected_queries)]
+                releases,
             } => {
                 view.reader.collect(&mut store.trace);
                 if messages.len() > 128 {
@@ -313,8 +386,23 @@ impl Edit {
                 let ingress_changed = view.root.messages.commit_ingress(store, revision, &ingress)?;
                 let replay_changed = (cfg!(mdk_selected_queries) && replay::update(
                     &mut view.root.replay, &view.root.messages, revision, &messages,
-                    &replay_wakes, &removed_groups,
+                    &replay_wakes, &convergence_wakes, &removed_groups,
                 )) || view.replay_dirty;
+                #[cfg(mdk_selected_queries)]
+                let replay_changed = {
+                    let mut changed = replay_changed || view.repair_dirty;
+                    if let Some((group, repair)) = repair {
+                        let group = hex::encode(group.as_slice());
+                        if view.root.repairs.insert(group, repair).is_some() {
+                            return Err("prior refused repair still owns this installation".into());
+                        }
+                        changed = true;
+                    }
+                    if removed_groups.iter().any(|group| view.root.repairs.contains_key(&hex::encode(group.as_slice()))) {
+                        return Err("terminal transition has unresolved refused repair ownership".into());
+                    }
+                    view.root.retain_releases(store, revision, releases, &mut view.custody_edit)? || changed
+                };
                 let output_changed =
                     view.root
                         .outputs

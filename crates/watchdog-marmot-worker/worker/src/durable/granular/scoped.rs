@@ -1020,7 +1020,9 @@ impl<'a> ScopedAccount<'a> {
         retained: Option<retained::ProtocolWrite>,
     ) -> Result<Trace> {
         #[cfg(mdk_selected_queries)]
-        let accepting_custody = retained.as_ref().is_some_and(retained::ProtocolWrite::admits_custody);
+        let accepting_custody = retained.as_ref().is_some_and(retained::ProtocolWrite::admits_custody)
+            || protocol.map(|session| session.storage().live_message_releases())
+                .transpose().map_err(|error| error.to_string())?.is_some_and(|releases| !releases.is_empty());
         #[cfg(mdk_selected_queries)]
         let (live_write, retained) = match retained {
             Some(retained::ProtocolWrite::Live(write)) if protocol.is_none() => (Some(write), None),

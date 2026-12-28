@@ -13,6 +13,8 @@ pub(super) struct Pass {
     pub(super) through: u64,
     pub(super) revision: u64,
     pub(super) parked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) converge: bool,
     revisit_after: Option<u64>,
 }
 
@@ -23,6 +25,7 @@ impl Pass {
             through,
             revision,
             parked: false,
+            converge: false,
             revisit_after: None,
         }
     }
@@ -76,6 +79,7 @@ pub(super) fn update(
     revision: u64,
     edits: &[MessageMutation],
     wakes: &[GroupId],
+    convergence: &[GroupId],
     removed: &[GroupId],
 ) -> bool {
     let mut changed = false;
@@ -114,12 +118,21 @@ pub(super) fn update(
     for group in wakes.iter().filter(|group| !removed.contains(group)) {
         let key = hex::encode(group.as_slice());
         let last = ledger.group_last(group);
-        if !ledger.has_buffered_replay(group) {
+        let converge = passes.get(&key).is_some_and(|pass| pass.converge);
+        if !ledger.has_buffered_replay(group) && !converge {
             changed |= passes.remove(&key).is_some();
         } else {
-            passes.insert(key, Pass::new(0, last, revision));
+            passes.insert(key, Pass { converge, ..Pass::new(0, last, revision) });
             changed = true;
         }
+    }
+    for group in convergence.iter().filter(|group| !removed.contains(group)) {
+        let key = hex::encode(group.as_slice());
+        let last = ledger.group_last(group);
+        let pass = passes.entry(key).or_insert_with(|| Pass::new(0, last, revision));
+        pass.converge = true;
+        pass.parked = false;
+        changed = true;
     }
     for group in removed {
         changed |= passes.remove(&hex::encode(group.as_slice())).is_some();

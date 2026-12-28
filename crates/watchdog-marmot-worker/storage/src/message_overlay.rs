@@ -20,6 +20,8 @@ pub enum MessageRead {
     Deferred(GroupId),
     #[cfg(mdk_selected_queries)]
     Replay(GroupId, cgka_traits::storage::BufferedReplayWindow),
+    #[cfg(mdk_selected_queries)]
+    RefusedRepair(GroupId, cgka_traits::storage::RefusedRepairWindow),
     ProcessedTransport(MessageId),
     Ingress(MessageId),
     Exists {
@@ -32,6 +34,8 @@ pub enum MessageReadResult {
     Records(Vec<OrderedMessage>),
     #[cfg(mdk_selected_queries)]
     Replay(cgka_traits::storage::BufferedReplayPage),
+    #[cfg(mdk_selected_queries)]
+    RefusedRepair(cgka_traits::storage::RefusedRepairPage),
     Deferred(Vec<(u64, DeferredMessageMetadata)>),
     ProcessedTransport(Option<GroupId>),
     Ingress { last: u64, ordinal: Option<u64> },
@@ -110,6 +114,12 @@ pub(super) struct MessageOverlay {
     pub(super) changes: BTreeMap<Vec<u8>, MessageMutation>,
     #[cfg(mdk_selected_queries)]
     replay_wakes: BTreeSet<Vec<u8>>,
+    #[cfg(mdk_selected_queries)]
+    convergence_wakes: BTreeSet<Vec<u8>>,
+    #[cfg(mdk_selected_queries)]
+    repair: Option<(GroupId, cgka_traits::EpochId)>,
+    #[cfg(mdk_selected_queries)]
+    live_releases: Vec<MessageRecord>,
     #[cfg(archive_ledger)]
     released: Vec<MessageRecord>,
     #[cfg(archive_ledger)]
@@ -152,6 +162,12 @@ impl MemoryMdkStorage {
                 changes: BTreeMap::new(),
                 #[cfg(mdk_selected_queries)]
                 replay_wakes: BTreeSet::new(),
+                #[cfg(mdk_selected_queries)]
+                convergence_wakes: BTreeSet::new(),
+                #[cfg(mdk_selected_queries)]
+                repair: None,
+                #[cfg(mdk_selected_queries)]
+                live_releases: Vec::new(),
                 #[cfg(archive_ledger)]
                 released: Vec::new(),
                 #[cfg(archive_ledger)]
@@ -221,6 +237,88 @@ impl MemoryMdkStorage {
     #[cfg(mdk_selected_queries)]
     pub fn live_supersession(&self) -> StorageResult<Option<SupersessionDraft>> {
         Ok(self.lock()?.state.message_overlay.as_ref().and_then(|overlay| overlay.cutover.clone()))
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn stage_live_refused_repair(&self, group: &GroupId, floor: cgka_traits::EpochId) -> StorageResult<bool> {
+        self.mutate(|state| {
+            let Some(overlay) = state.message_overlay.as_mut() else { return Ok(false) };
+            if overlay.repair.is_some() || !overlay.groups.contains_key(group.as_slice()) {
+                return Err(StorageError::Backend("refused repair wake outside the selected installation".into()));
+            }
+            overlay.repair = Some((group.clone(), floor));
+            Ok(true)
+        })
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub fn live_refused_repair(&self) -> StorageResult<Option<(GroupId, cgka_traits::EpochId)>> {
+        Ok(self.lock()?.state.message_overlay.as_ref().and_then(|overlay| overlay.repair.clone()))
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn live_refused_page(
+        &self, group: &GroupId, window: cgka_traits::storage::RefusedRepairWindow,
+    ) -> StorageResult<cgka_traits::storage::RefusedRepairPage> {
+        let unchanged = self.lock()?.state.message_overlay.as_ref()
+            .is_some_and(|overlay| overlay.groups.contains_key(group.as_slice()) && overlay.changes.is_empty());
+        if !unchanged {
+            return self.refuse_message_operation("refused repair requires the committed message view");
+        }
+        match self.read_message_scope(MessageRead::RefusedRepair(group.clone(), window))? {
+            MessageReadResult::RefusedRepair(page) => Ok(page),
+            _ => self.refuse_message_operation("unexpected authenticated refused repair result"),
+        }
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn retain_live_release(&self, record: &MessageRecord) -> StorageResult<()> {
+        self.with_transaction(|store| {
+            if store.scoped_message_point(&record.id)?.as_ref().is_none_or(|(_, row)| row != record) {
+                return store.refuse_message_operation("released input disagrees with the canonical preimage");
+            }
+            store.remove_scoped_message(&record.id)?;
+            store.mutate(|state| {
+                let overlay = state.message_overlay.as_mut().expect("scoped release");
+                overlay.live_releases.push(record.clone());
+                Ok(())
+            })
+        })
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub fn live_message_releases(&self) -> StorageResult<Vec<MessageRecord>> {
+        let bag = self.lock()?;
+        let Some(overlay) = bag.state.message_overlay.as_ref() else { return Ok(Vec::new()) };
+        Ok(overlay.live_releases.iter().filter(|row| {
+            overlay.changes.get(row.id.as_slice()).is_some_and(|change| change.current.is_none())
+        }).cloned().collect())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub fn stage_live_convergence(&self, groups: Vec<GroupId>) -> StorageResult<()> {
+        self.mutate(|state| {
+            if let Some(overlay) = &mut state.message_overlay {
+                for group in groups {
+                    if overlay.groups.contains_key(group.as_slice()) {
+                        overlay.convergence_wakes.insert(group.as_slice().to_vec());
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn convergence_wakes(&self) -> StorageResult<Vec<GroupId>> {
+        #[cfg(mdk_selected_queries)]
+        {
+            let bag = self.lock()?;
+            return Ok(bag.state.message_overlay.as_ref().map(|overlay| {
+                overlay.convergence_wakes.iter().cloned().map(GroupId::new).collect()
+            }).unwrap_or_default());
+        }
+        #[cfg(not(mdk_selected_queries))]
+        Ok(Vec::new())
     }
 
     pub fn buffered_replay_wakes(&self) -> StorageResult<Vec<GroupId>> {

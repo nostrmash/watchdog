@@ -17,7 +17,7 @@ pub use mdk_do_storage::{
 };
 pub use mdk_do_storage::{AccountBinding, SyncCursor};
 #[cfg(mdk_selected_queries)]
-pub use cgka_engine::openmls_projection::{retained_anchor_epoch_from_snapshot_name, replacement_superseded_source_epoch};
+pub use cgka_engine::openmls_projection::{refused_repair_allowance, retained_anchor_epoch_from_snapshot_name, replacement_superseded_source_epoch};
 pub use watchdog_core::marmot_failure;
 pub mod inbox;
 pub mod publication;
@@ -799,6 +799,10 @@ impl Session {
     ) -> Result<RelayIngress, SessionError> {
         let prior = engine.drain_events();
         let outcome = engine.ingest(message).await.map_err(map_engine)?;
+        #[cfg(mdk_selected_queries)]
+        if !defer_projection {
+            self.storage.stage_live_convergence(engine.drain_pending_convergence_groups()).map_err(map_storage)?;
+        }
         let needs_relay_retry = engine.last_ingest_left_object_unpersisted();
         let events = engine.drain_events();
         drop(engine);
@@ -813,6 +817,30 @@ impl Session {
         Ok(RelayIngress { position: None, outcome: Some(outcome), chats, needs_relay_retry })
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub fn advance_refused_repair(&self, group: &GroupId, window: cgka_traits::storage::RefusedRepairWindow)
+        -> Result<cgka_traits::storage::RefusedRepairProgress, SessionError>
+    {
+        self.engine_for(group)?.advance_refused_repair_page(group, window).map_err(map_engine)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub async fn advance_scoped_convergence(&self, group: &GroupId) -> Result<bool, SessionError> {
+        let prior_epoch = self.epoch(group)?;
+        let mut engine = self.engine_for(group)?;
+        if engine.prepare_convergence_cutoff_delay_ms(group).map_err(map_engine)?.is_some_and(|delay| delay > 0) {
+            return Ok(false);
+        }
+        let prior = engine.drain_events();
+        let settled = engine.advance_convergence_inputs(group).await.map_err(map_engine)?;
+        self.record_unqueued_group_events(prior.into_iter().chain(engine.drain_events()))?;
+        self.note_epochs()?;
+        if self.epoch(group)? != prior_epoch {
+            self.storage.stage_buffered_replay_wake(group).map_err(map_storage)?;
+        }
+        Ok(settled)
+    }
+
     /// Advance the pinned MDK reducer and leave app output in durable order.
     #[cfg(mdk_selected_queries)]
     pub async fn advance_buffered_replay(&self, group: &GroupId, window: cgka_traits::storage::BufferedReplayWindow)
@@ -822,6 +850,7 @@ impl Session {
         let mut engine = self.engine_for(group)?;
         let prior = engine.drain_events();
         let progress = engine.advance_buffered_replay_page(group, window).await.map_err(map_engine)?;
+        self.storage.stage_live_convergence(engine.drain_pending_convergence_groups()).map_err(map_storage)?;
         self.record_unqueued_group_events(prior.into_iter().chain(engine.drain_events()))?;
         self.note_epochs()?;
         if self.epoch(group)? != prior_epoch {

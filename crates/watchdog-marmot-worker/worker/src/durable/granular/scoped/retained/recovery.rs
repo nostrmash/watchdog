@@ -5,7 +5,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Action { Output, Replay, Custody, Supersession }
+pub(super) enum Action { Output, Replay, Custody, Supersession, Repair }
 
 pub(in crate::durable) async fn recover(
     sql: &AccountSql,
@@ -34,10 +34,32 @@ pub(in crate::durable) async fn recover(
         return recover_custody(scope, live, &group, &tag, command).await;
     }
     if action == Action::Supersession {
-        let trace = scope.commit_protocol_change(None, None, None,
-            Some(ProtocolWrite::Live(LiveWrite(LiveChange::Supersession(live, group)))))?;
-        return Ok(json!({"state":"advanced","reads":trace.record_reads,"writes":trace.records_written,
-            "readBytes":trace.payload_read,"writtenBytes":trace.payload_written}));
+        return match scope.commit_protocol_change(None, None, None,
+            Some(ProtocolWrite::Live(LiveWrite(LiveChange::Supersession(live, group))))) {
+            Ok(trace) => Ok(json!({"state":"advanced","reads":trace.record_reads,"writes":trace.records_written,
+                "readBytes":trace.payload_read,"writtenBytes":trace.payload_written})),
+            Err(error) if recovery_refused(&error) => Ok(json!({"state":"resource_refused","skip":tag})),
+            Err(error) => Err(error),
+        };
+    }
+    if action == Action::Repair {
+        let (session, mut directories) = open_with_images(&mut scope, &group, ImageSelection::Committed(live), Vec::new())?;
+        let reader = directories.reader()?;
+        let result = reader.run(&session, async {
+            let view = directories.live.as_mut().ok_or_else(corrupt)?;
+            let pass = view.root.repairs.remove(&tag).ok_or_else(corrupt)?;
+            if let Some(next) = pass.advance(&session, &group)? {
+                view.root.repairs.insert(tag.clone(), next);
+            }
+            view.repair_dirty = true;
+            scope.commit_protocol_change(Some(&session), None, None, Some(ProtocolWrite::Update(directories)))
+        }).await;
+        return match result {
+            Ok(trace) => Ok(json!({"state":"advanced","reads":trace.record_reads,"writes":trace.records_written,
+                "readBytes":trace.payload_read,"writtenBytes":trace.payload_written})),
+            Err(error) if recovery_refused(&error) => Ok(json!({"state":"resource_refused","skip":tag})),
+            Err(error) => Err(error),
+        };
     }
     let output = action == Action::Output;
     let images = if output { ImageSelection::Committed(live) } else { ImageSelection::ReplayAnchors(live) };
@@ -52,6 +74,7 @@ pub(in crate::durable) async fn recover(
     reader.resume_selectors(token)?;
     let action = reader.run(&session, async {
         let mut output_ids = Vec::new();
+        let mut convergence_pending = false;
         let (settled, chats) = if output {
             session.settle_pending_output(&group, |events| {
                 if qualify_output {
@@ -62,7 +85,7 @@ pub(in crate::durable) async fn recover(
                 }
             }).map_err(|error| error.to_string())?
         } else {
-            advance_replay(&session, &group, &mut directories, row.revision).await?;
+            convergence_pending = advance_replay(&session, &group, &mut directories, row.revision).await?;
             (0, 0)
         };
         if reader.pending_selectors()?.is_some() {
@@ -71,7 +94,7 @@ pub(in crate::durable) async fn recover(
         let trace = scope.commit_protocol_change(
             Some(&session), None, qualify_rollback.then_some("before_head"), Some(ProtocolWrite::Update(directories)),
         )?;
-        Ok::<_, String>((settled, chats, trace, output_ids))
+        Ok::<_, String>((settled, chats, trace, output_ids, convergence_pending))
     }).await;
     if let Some(proof) = reader.pending_selectors()? {
         return Ok(json!({
@@ -82,7 +105,7 @@ pub(in crate::durable) async fn recover(
         }));
     }
     match action {
-        Ok((settled, chats, trace, output_ids)) => {
+        Ok((settled, chats, trace, output_ids, convergence_pending)) => {
             let mut result = json!({
             "state":"advanced", "batches":usize::from(!output), "settled":settled, "chats":chats,
             "reads":trace.record_reads,"writes":trace.records_written,
@@ -91,6 +114,10 @@ pub(in crate::durable) async fn recover(
             "outputReadBytes":trace.read_bytes_by_family.get(output::FAMILY).copied().unwrap_or(0),
             "outputWrittenBytes":trace.write_bytes_by_family.get(output::FAMILY).copied().unwrap_or(0)
             });
+            if convergence_pending {
+                result["state"] = json!("convergence_pending");
+                result["skip"] = json!(tag);
+            }
             if qualify_output && output { result["qualificationOutputIds"] = json!({"group":tag,"ids":output_ids}); }
             Ok(result)
         }
@@ -112,10 +139,12 @@ pub(in crate::durable) async fn rejoin(
     let tag = command.group_id_hex.as_ref().or(command.group_id_hex_camel.as_ref())
         .ok_or("groupIdHex is required")?;
     let group = parse_group_hex(tag)?;
+    let tag = hex::encode(group.as_slice());
     let live = live::Root::open(&mut scope)?;
     let confirming = command.op == "confirm_rejoin";
     if confirming && (live.messages.cutovers().any(|(_, group)| group == tag)
-        || live.replay.get(tag).is_some_and(|pass| !pass.parked)
+        || live.repairs.contains_key(&tag)
+        || live.replay.get(&tag).is_some_and(|pass| !pass.parked)
         || live.has_pending_output(&group, u64::try_from(row.revision).map_err(|_| corrupt())?)?)
     {
         return Err("group epoch is unsettled".into());
@@ -225,6 +254,7 @@ async fn recover_inbox(
         let images = if target.is_some() {
             let tag = hex::encode(group.as_slice());
             if live.messages.cutovers().any(|(_, group)| group == tag)
+                || live.repairs.contains_key(&tag)
                 || live.replay.get(&tag).is_some_and(|pass| !pass.parked)
                 || live.has_pending_output(group, u64::try_from(row.revision).map_err(|_| corrupt())?)?
             {

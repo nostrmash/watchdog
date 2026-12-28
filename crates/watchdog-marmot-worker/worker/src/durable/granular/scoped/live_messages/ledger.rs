@@ -817,6 +817,30 @@ impl Ledger {
         )
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn repair_page(
+        &self, db: &mut Store<'_>, group: &GroupId, window: cgka_traits::storage::RefusedRepairWindow,
+    ) -> Fallible<cgka_traits::storage::RefusedRepairPage> {
+        if window.before == 0 || window.through > self.last || window.source_revision > db.revision {
+            return Err("invalid live refused repair scope".into());
+        }
+        let owner = scope(db, group)?;
+        let last = window.through.min(window.before - 1);
+        let mut walk = Query::new(&owner, group, QueryBounds {
+            first: 1, last, rows: window.rows, bytes: window.bytes,
+            refused_floor: Some(window.floor.0),
+            refused_source_revision: Some(i64::try_from(window.source_revision).map_err(display)?),
+            message_query: None, excluded: None,
+        }, self.cutover.as_ref(), false);
+        walk.page_proof_nodes = Some(256);
+        if let Some(head) = self.head.as_ref().filter(|_| last > 0) {
+            walk.visit(db, head, 0, self.root_depth)?;
+        }
+        Ok(cgka_traits::storage::RefusedRepairPage {
+            records: walk.result.records, before: walk.resume_before,
+        })
+    }
+
     #[cfg(archive_ledger)]
     pub(super) fn refused_page(
         &self,
@@ -1222,6 +1246,8 @@ struct Query<'a> {
     payload_reads: usize,
     matched_bytes: usize,
     examined_through: u64,
+    #[cfg(mdk_selected_queries)]
+    resume_before: Option<u64>,
     result: Selection,
 }
 
@@ -1245,6 +1271,8 @@ impl<'a> Query<'a> {
             payload_reads: 0,
             matched_bytes: 0,
             examined_through: bounds.first.saturating_sub(1),
+            #[cfg(mdk_selected_queries)]
+            resume_before: None,
             result: Selection {
                 records: Vec::new(),
                 more: false,
@@ -1318,6 +1346,10 @@ impl<'a> Query<'a> {
                     return Err("authenticated replay row exceeds the query envelope".into());
                 }
                 self.result.more = true;
+                #[cfg(mdk_selected_queries)]
+                if self.bounds.refused_floor.is_some() {
+                    self.resume_before = Some(base + 1);
+                }
                 return Ok(());
             }
             let mut row: MessageRecord = read(db, &name, link, LIMIT)?;
@@ -1356,6 +1388,12 @@ impl<'a> Query<'a> {
         if self.proof_nodes == proof_limit {
             if self.materialize || self.page_proof_nodes.is_some() {
                 self.result.more = true;
+                #[cfg(mdk_selected_queries)]
+                if self.bounds.refused_floor.is_some() {
+                    // Reverse traversal has already proved every ordinal
+                    // above this unopened branch's clipped upper boundary.
+                    self.resume_before = Some(through + 1);
+                }
                 return Ok(());
             }
             return Err("message query exceeded its authenticated route envelope".into());

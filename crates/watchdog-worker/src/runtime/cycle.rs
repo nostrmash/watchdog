@@ -271,7 +271,11 @@ pub(super) async fn drive_marmot_lifecycle(
                         read_bytes += recovery["readBytes"].as_u64().unwrap_or(0);
                         selector = recovery["selector"].clone();
                     }
-                    Some("output_blocked" | "resource_refused" | "custody_blocked") => {
+                    Some("output_blocked" | "resource_refused" | "custody_blocked" | "convergence_pending") => {
+                        reads += recovery["reads"].as_u64().unwrap_or(0);
+                        writes += recovery["writes"].as_u64().unwrap_or(0);
+                        read_bytes += recovery["readBytes"].as_u64().unwrap_or(0);
+                        written_bytes += recovery["writtenBytes"].as_u64().unwrap_or(0);
                         let Some(group) = recovery["skip"].as_str() else { break; };
                         if skipped.len() >= 9 || !skipped.insert(group.to_owned()) {
                             break;

@@ -99,6 +99,10 @@ impl Queue {
         Ok((accepted, refused))
     }
 
+    pub(super) fn owns(&self, owner: &str) -> bool {
+        self.owner == owner
+    }
+
     pub(super) fn first(&self) -> Result<Value> {
         self.events.first().cloned().ok_or_else(corrupt)
     }

@@ -1240,6 +1240,27 @@ impl CommittedRosterStorage for MemoryMdkStorage {
 
 impl MessageStorage for MemoryMdkStorage {
     #[cfg(mdk_selected_queries)]
+    fn stage_refused_repair_wake(&self, group: &GroupId, floor: EpochId) -> StorageResult<bool> {
+        self.stage_live_refused_repair(group, floor)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn refused_raw_repair_page(
+        &self, group: &GroupId, window: cgka_traits::storage::RefusedRepairWindow,
+    ) -> StorageResult<cgka_traits::storage::RefusedRepairPage> {
+        self.live_refused_page(group, window)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn release_message_for_replay(&self, record: &MessageRecord) -> StorageResult<()> {
+        if self.message_ledger_bound()? {
+            self.retain_live_release(record)
+        } else {
+            self.delete_message(&record.id)
+        }
+    }
+
+    #[cfg(mdk_selected_queries)]
     fn stage_replacement_supersession(
         &self, group: &GroupId, welcome: &MessageId, before_epoch: u64, discard_fork: bool,
     ) -> StorageResult<bool> {
