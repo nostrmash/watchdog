@@ -147,6 +147,11 @@ pub(in crate::durable) async fn recover(
                 }
             }).map_err(|error| error.to_string())?
         } else {
+            if qualify_output {
+                if let Some(epoch) = command.message.as_ref().and_then(|input| input["qualificationSelectorEpoch"].as_u64()) {
+                    qualification::require_empty_selector(&session, &group, cgka_traits::EpochId(epoch))?;
+                }
+            }
             convergence_pending = advance_replay(&session, &group, &mut directories, row.revision).await?;
             (0, 0)
         };

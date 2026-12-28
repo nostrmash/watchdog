@@ -61,8 +61,14 @@ async fn terminal_forget_commits_without_history_and_recovers_cleanup_after_rest
     scheduled_fixture(Scenario::Terminal).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn recovery_proof_survives_lost_response_and_unrelated_commit() {
+    scheduled_fixture(Scenario::Selector).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, PublicationFence, Outbound, Repeated, Terminal }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, PublicationFence, Outbound, Repeated, Terminal, Selector }
 
 async fn scheduled_fixture(scenario: Scenario) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
@@ -91,6 +97,7 @@ export class MarmotSender {{
     this.dropRecoveryResponse = env.DROP_RECOVERY_RESPONSE === "1";
     this.dropSettlementResponse = env.DROP_RECOVERY_RESPONSE === "2";
     this.dropRepairResponse = env.DROP_REPAIR_RESPONSE === "1";
+    this.selectorEpoch = Number(env.FIXTURE_SELECTOR_EPOCH || 0);
     this.refuseOutputGroup = env.REFUSE_OUTPUT_GROUP;
     this.dropForegroundPrepare = env.DROP_FOREGROUND_PREPARE === "1";
   }}
@@ -98,6 +105,7 @@ export class MarmotSender {{
     const body = await request.clone().json().catch(() => null);
     if (body?.op === "recover_replay") {{
       body.message = {{...body.message, qualificationOutputIds:true}};
+      if (this.selectorEpoch && body.projectId === "orders") body.message.qualificationSelectorEpoch = this.selectorEpoch;
       if (this.refuseOutputGroup && (await this.storage.get(`fixture:refused-outputs:${{this.refuseOutputGroup}}`) || 0) < 2) {{
         body.message.qualificationOutputFailure = this.refuseOutputGroup;
       }}
@@ -131,6 +139,13 @@ export class MarmotSender {{
       if (result.recovery?.qualificationOutputRolledBack) {{
         const failures = (await this.storage.get(`fixture:refused-outputs:${{this.refuseOutputGroup}}`) || 0) + 1;
         await this.storage.put(`fixture:refused-outputs:${{this.refuseOutputGroup}}`, failures);
+      }}
+      if (this.selectorEpoch && result.recovery?.state === "selector_pending") {{
+        console.log(JSON.stringify({{fixtureProofThrough:result.recovery.examinedThrough, selectorNodes:result.recovery.selectorNodes}}));
+        if (!await this.storage.get("fixture:selector-reply-lost")) {{
+          await this.storage.put("fixture:selector-reply-lost", true);
+          return new Response(null, {{status:503}});
+        }}
       }}
       const fault = this.dropRecoveryResponse && result.recovery?.batches === 1 ? "replay"
         : this.dropSettlementResponse && result.recovery?.settled > 0 ? "output"
@@ -753,6 +768,66 @@ new_sqlite_classes = ["MarmotSender"]
         println!("phase3_terminal_forget {}", json!({"signedHistoryRows":rows,"cycles":cycles,
             "cleanupMs":started.elapsed().as_millis(),"transitionTrace":forgotten["trace"],
             "beforeBytes":before["databaseBytes"],"afterBytes":final_state["databaseBytes"]}));
+        stop_child(&mut worker.0);
+        return;
+    }
+    if scenario == Scenario::Selector {
+        let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"inspect"}}));
+        let update = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "operationId":"selector-checkpoint-update","message":{"action":"self_update"}}));
+        let buffered = orders.send_chat(&group_id, "signed input after the selector checkpoint").await.unwrap();
+        let buffered_id = native_output_id(orders.storage(), &buffered);
+        assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":"ingest","transport":buffered,"deferProjection":true,"verifyReplayInput":true}}))["retainedRaw"], true);
+        let receipt = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "operationId":"selector-checkpoint-update","message":{"action":"ack","eventId":update["messageEventId"],
+                "attemptId":"selector-commit","relay":relay.url}}));
+        assert_eq!(receipt["phase"], "relay_accepted");
+        orders.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
+        orders.settle(&group_id).await.unwrap();
+        let epoch = inspect()["epoch"].as_u64().unwrap();
+        for start in (0..192).step_by(32) {
+            post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+                "message":{"action":"fixture_selector_history","start":start,"count":32,"transport":buffered}}));
+        }
+        let log = scratch.0.join("watchdog-wrangler.log");
+        let proofs = || fs::read_to_string(&log).unwrap().lines().filter_map(|line| {
+            let item: Value = serde_json::from_str(line.get(line.find(r#"{"fixtureProofThrough":"#)?..)?).ok()?;
+            Some((item["fixtureProofThrough"].as_u64()?, item["selectorNodes"].as_u64()?))
+        }).collect::<Vec<_>>();
+        let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+        stop_child(&mut worker.0);
+        let flags = format!(r#"DROP_RECOVERY_RESPONSE = "0"
+FIXTURE_SELECTOR_EPOCH = "{epoch}""#);
+        fs::write(&config, config_text.replace(r#"DROP_RECOVERY_RESPONSE = "1""#, &flags)).unwrap();
+        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+        due();
+        tick();
+        let initial_proofs = proofs();
+        assert_eq!(initial_proofs.len(), 1, "{initial_proofs:?}");
+        let after_lost = inspect();
+        assert_eq!(after_lost["replay"]["after"], 0);
+        let other_input = second.send_chat("selector-unrelated-commit", &second_group_id,
+            "independent activity while holding proof").await.unwrap();
+        let handled = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"ingest","transport":other_input}}));
+        assert_eq!(handled["chats"], ["independent activity while holding proof"]);
+        assert!(inspect()["revision"].as_u64().unwrap() > after_lost["revision"].as_u64().unwrap());
+        stop_child(&mut worker.0);
+        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+        for _ in 0..4 {
+            due();
+            tick();
+            if inspect()["replay"].is_null() { break; }
+        }
+        let later_proofs = proofs();
+        assert!(later_proofs.iter().any(|(through, nodes)| *through > initial_proofs[0].0 && *nodes <= 256),
+            "{initial_proofs:?} {later_proofs:?}");
+        assert_eq!(inspect()["epoch"], epoch);
+        assert!(inspect()["replay"].is_null(), "signed buffered replay did not settle");
+        let logs = fs::read_to_string(&log).unwrap();
+        assert_eq!(logs.lines().filter(|line| line.contains("fixtureOutput") && line.contains(&buffered_id)).count(), 1);
+        println!("phase3_durable_selector {}", json!({"first":initial_proofs,"later":later_proofs,"signedOutputs":1}));
         stop_child(&mut worker.0);
         return;
     }

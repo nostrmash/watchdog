@@ -18,6 +18,15 @@ pub(super) fn mark_legacy_refusal(session: &Session, group: &GroupId, id: &Messa
     storage.update_message_state(id, MessageState::Failed).map_err(|error| error.to_string())
 }
 
+pub(super) fn require_empty_selector(session: &Session, group: &GroupId, epoch: EpochId) -> Result<()> {
+    let rows = session.storage().list_messages_in_states_at_epoch(group, &[MessageState::Sent], epoch)
+        .map_err(|error| error.to_string())?;
+    if !rows.is_empty() {
+        return Err("fixture selector was expected to prove absence".into());
+    }
+    Ok(())
+}
+
 fn fixture_id(domain: u8, number: u64) -> MessageId {
     let mut bytes = [domain; 32];
     bytes[..8].copy_from_slice(&number.to_be_bytes());
