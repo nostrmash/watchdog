@@ -760,12 +760,35 @@ new_sqlite_classes = ["MarmotSender"]
         interrupted["fault"] = json!("before_head");
         assert_eq!(post_status(interrupted).0, 400);
         assert_eq!(post(inspect_request(&second_group))["revision"], before["revision"]);
+        let late = second.send_chat("forgotten-route-late", &second_group_id, "late input to forgotten copy").await.unwrap();
+        publish_value(&worker_dir, &relay.url, &scratch.0,
+            &marmot_worker_runtime::Session::transport_json(&late).unwrap());
+        let route = second.conversation_route(&second_group_id).unwrap().0;
+        worker_json(&format!("{}/control", relay.http), Some(&json!({"holdChatRoute":route})));
+        let sync = std::thread::spawn(move || {
+            post_raw(port, "orders", br#"{"op":"sync","message":{"relayOnly":true}}"#, true)
+        });
+        let mut held = false;
+        for _ in 0..80 {
+            if worker_json(&format!("{}/stats", relay.http), None)["chatPageHeld"] == true {
+                held = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(held, "the native relay page was not in flight");
         let forgotten = post(forget);
+        worker_json(&format!("{}/control", relay.http), Some(&json!({"releaseChatPage":true})));
+        let (status, body) = sync.join().unwrap();
+        assert_eq!(status, 200, "{body}");
+        let sync: Value = serde_json::from_str(&body).unwrap();
+        assert!(sync["pages"].as_array().unwrap().iter().any(|page|
+            page["stream"].as_str().is_some_and(|stream| stream.starts_with(&format!("joined:{second_group}:445:")))
+                && page["hold"] == "stale_page" && page["ingested"] == 0), "{sync}");
         assert_eq!(forgotten["forgotten"], true);
         assert_eq!(forgotten["trace"]["selectedMessageReads"], 0, "{forgotten}");
         assert_eq!(post_status(inspect_request(&second_group)).0, 400);
         assert_eq!(post(inspect_request(&group))["terminalCleanup"], true);
-        let late = second.send_chat("forgotten-route-late", &second_group_id, "late input to forgotten copy").await.unwrap();
         let authority = post(inspect_request(&group))["revision"].clone();
         assert_eq!(post_status(json!({"op":"ingest","message":late})).0, 400);
         assert_eq!(post(inspect_request(&group))["revision"], authority);
