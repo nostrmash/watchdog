@@ -271,7 +271,7 @@ new_sqlite_classes = ["MarmotSender"]
     cycles += 1;
     let lost_settlement = first.len() as u64;
     assert_ne!(output()["events"], page["events"], "committed output survived acknowledgement response loss");
-    let stale_revision = inspect()["revision"];
+    let stale_revision = inspect()["revision"].clone();
     assert_eq!(stale_ack(page["events"].clone()).0, 400);
     assert_eq!(inspect()["revision"], stale_revision);
     let inspect_second = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
