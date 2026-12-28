@@ -13,18 +13,18 @@
 // The encoding above is adapted from MIT-licensed marmot-app. The rest of
 // this crate is Unlicense, the same license as the watchdog.
 
-use serde::{Deserialize, Serialize};
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use hkdf::Hkdf;
 use nostr::event::UnsignedEvent;
+use nostr::event::{FinalizeEventAsync, FinalizeUnsignedEvent};
 use nostr::key::{Keys, PublicKey, SecretKey as NostrSecret};
 use nostr::nips::nip59::{GiftWrapBuilder, UnwrappedGift};
-use nostr::event::{FinalizeEventAsync, FinalizeUnsignedEvent};
 use nostr::prelude::{EventBuilder, FinalizeEvent, Kind, Tag, Timestamp};
-use secp256k1::{Parity, PublicKey as SecpPublicKey, Secp256k1, SecretKey, XOnlyPublicKey, ecdh};
+use secp256k1::{ecdh, Parity, PublicKey as SecpPublicKey, SecretKey, XOnlyPublicKey};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use transport_nostr_peeler::NostrTransportEvent;
 
@@ -135,7 +135,11 @@ impl PushDirectory {
         &self.records
     }
 
-    pub fn revoke(&mut self, mut tombstone: TokenRecord, leaves: &[(String, u32)]) -> Result<(), String> {
+    pub fn revoke(
+        &mut self,
+        mut tombstone: TokenRecord,
+        leaves: &[(String, u32)],
+    ) -> Result<(), String> {
         tombstone.removed = true;
         tombstone.encrypted_token.clear();
         self.admit(tombstone, leaves)
@@ -143,7 +147,11 @@ impl PushDirectory {
 
     fn insert_ordered(&mut self, record: TokenRecord) -> Result<(), String> {
         let digest = record_digest(&record)?;
-        if let Some(existing) = self.records.iter_mut().find(|item| same_slot(item, &record)) {
+        if let Some(existing) = self
+            .records
+            .iter_mut()
+            .find(|item| same_slot(item, &record))
+        {
             let existing_digest = record_digest(existing)?;
             let newer = if record.removed && !existing.removed {
                 record.owner_ts >= existing.owner_ts
@@ -186,12 +194,11 @@ pub fn encrypt_token(
         return Err("push token length is outside marmot-push-v1".into());
     }
     let server_bytes = decode_hex_32(server_pubkey_hex)?;
-    let server_xonly = XOnlyPublicKey::from_slice(&server_bytes)
+    let server_xonly = XOnlyPublicKey::from_byte_array(server_bytes)
         .map_err(|_| "server pubkey is not valid x-only secp256k1".to_owned())?;
     let server_pubkey = SecpPublicKey::from_x_only_public_key(server_xonly, Parity::Even);
     let ephemeral = random_secret()?;
-    let secp = Secp256k1::new();
-    let ephemeral_pubkey = SecpPublicKey::from_secret_key(&secp, &ephemeral);
+    let ephemeral_pubkey = SecpPublicKey::from_secret_key(&ephemeral);
     let (ephemeral_xonly, _) = ephemeral_pubkey.x_only_public_key();
     let shared = ecdh::shared_secret_point(&server_pubkey, &ephemeral);
     let mut shared_x = [0u8; 32];
@@ -205,15 +212,22 @@ pub fn encrypt_token(
     fill_random(&mut plaintext[3 + token.len()..])?;
     let mut nonce = [0u8; 12];
     fill_random(&mut nonce)?;
-    let cipher = ChaCha20Poly1305::new_from_slice(&key).map_err(|_| "push key setup failed".to_owned())?;
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(&key).map_err(|_| "push key setup failed".to_owned())?;
     let ciphertext = cipher
-        .encrypt(&Nonce::from(nonce), Payload { msg: &plaintext, aad: &[] })
+        .encrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: &plaintext,
+                aad: &[],
+            },
+        )
         .map_err(|_| "push token encryption failed".to_owned())?;
     if ciphertext.len() != CIPHERTEXT_LEN {
         return Err("push ciphertext length mismatch".into());
     }
     let mut out = Vec::with_capacity(ENCRYPTED_TOKEN_LEN);
-    out.extend_from_slice(&ephemeral_xonly.serialize());
+    out.extend_from_slice(&ephemeral_xonly.to_byte_array());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ciphertext);
     Ok(out)
@@ -223,19 +237,26 @@ pub fn decrypt_token(blob: &[u8], server_secret: &[u8; 32]) -> Result<(Platform,
     if blob.len() != ENCRYPTED_TOKEN_LEN {
         return Err("encrypted push token length mismatch".into());
     }
-    let ephemeral_xonly = XOnlyPublicKey::from_slice(&blob[..32])
+    let ephemeral_xonly = XOnlyPublicKey::from_byte_array(blob[..32].try_into().unwrap())
         .map_err(|_| "ephemeral key is not x-only".to_owned())?;
     let ephemeral = SecpPublicKey::from_x_only_public_key(ephemeral_xonly, Parity::Even);
-    let secret = SecretKey::from_slice(server_secret).map_err(|error| error.to_string())?;
+    let secret = SecretKey::from_secret_bytes(*server_secret).map_err(|error| error.to_string())?;
     let shared = ecdh::shared_secret_point(&ephemeral, &secret);
     let mut shared_x = [0u8; 32];
     shared_x.copy_from_slice(&shared[..32]);
     let key = derive_key(&shared_x)?;
     let nonce = Nonce::try_from(&blob[32..44]).map_err(|_| "push nonce is invalid".to_owned())?;
     let ciphertext = &blob[44..];
-    let cipher = ChaCha20Poly1305::new_from_slice(&key).map_err(|_| "push key setup failed".to_owned())?;
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(&key).map_err(|_| "push key setup failed".to_owned())?;
     let plaintext = cipher
-        .decrypt(&nonce, Payload { msg: ciphertext, aad: &[] })
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: ciphertext,
+                aad: &[],
+            },
+        )
         .map_err(|_| "push token decryption failed".to_owned())?;
     if plaintext.len() != PLAINTEXT_LEN {
         return Err("push plaintext length mismatch".into());
@@ -285,7 +306,10 @@ pub async fn notification_gift_wrap(
     if tokens.is_empty() || tokens.len() > 18 {
         return Err("a gift wrap holds 1 to 18 tokens plus one padding token".into());
     }
-    if tokens.iter().any(|token| token.len() != ENCRYPTED_TOKEN_LEN) {
+    if tokens
+        .iter()
+        .any(|token| token.len() != ENCRYPTED_TOKEN_LEN)
+    {
         return Err("notification tokens must be marmot-push-v1".into());
     }
     let mut padded = tokens.to_vec();
@@ -294,10 +318,7 @@ pub async fn notification_gift_wrap(
     let content = BASE64.encode(padded.concat());
     let seal_keys = random_nostr_keys()?;
     let rumor = EventBuilder::new(Kind::Custom(KIND_NOTIFICATION_RUMOR as u16), content)
-        .tags([Tag::custom(
-            "v",
-            [PUSH_VERSION.to_owned()],
-        )])
+        .tags([Tag::custom("v", [PUSH_VERSION.to_owned()])])
         .finalize_unsigned(seal_keys.public_key());
     let gift = GiftWrapBuilder::new(server, rumor)
         .finalize_async(&seal_keys)
@@ -326,7 +347,10 @@ pub fn records_from_gossip(
         449 => (true, value.get("removals")),
         _ => return Err("unsupported push token gossip kind".into()),
     };
-    let entries = entries.and_then(|item| item.as_array()).cloned().unwrap_or_default();
+    let entries = entries
+        .and_then(|item| item.as_array())
+        .cloned()
+        .unwrap_or_default();
     if entries.len() > 32 {
         return Err("push gossip array is too large".into());
     }
@@ -346,7 +370,10 @@ pub fn records_from_gossip(
             continue;
         }
         let platform = match Platform::from_name(
-            entry.get("platform").and_then(|item| item.as_str()).unwrap_or(""),
+            entry
+                .get("platform")
+                .and_then(|item| item.as_str())
+                .unwrap_or(""),
         ) {
             Ok(platform) => platform,
             Err(_) => continue,
@@ -367,7 +394,10 @@ pub fn records_from_gossip(
         records.push(TokenRecord {
             group_id_hex: group_id_hex.to_owned(),
             member_id_hex,
-            leaf_index: entry.get("leaf_index").and_then(|item| item.as_u64()).unwrap_or(0) as u32,
+            leaf_index: entry
+                .get("leaf_index")
+                .and_then(|item| item.as_u64())
+                .unwrap_or(0) as u32,
             platform,
             token_fingerprint: entry
                 .get("token_fingerprint")
@@ -379,7 +409,10 @@ pub fn records_from_gossip(
                 .get("relay_hint")
                 .and_then(|item| item.as_str())
                 .map(str::to_owned),
-            owner_ts: entry.get("owner_ts").and_then(|item| item.as_i64()).unwrap_or(0),
+            owner_ts: entry
+                .get("owner_ts")
+                .and_then(|item| item.as_i64())
+                .unwrap_or(0),
             encrypted_token,
             owner_sig: entry
                 .get("owner_sig")
@@ -392,12 +425,11 @@ pub fn records_from_gossip(
     Ok(records)
 }
 
-pub fn unwrap_notification(
-    server_keys: &Keys,
-    event_json: &[u8],
-) -> Result<String, String> {
-    let event: nostr::event::Event = serde_json::from_slice(event_json).map_err(|error| error.to_string())?;
-    let opened = UnwrappedGift::from_gift_wrap(server_keys, &event).map_err(|error| error.to_string())?;
+pub fn unwrap_notification(server_keys: &Keys, event_json: &[u8]) -> Result<String, String> {
+    let event: nostr::event::Event =
+        serde_json::from_slice(event_json).map_err(|error| error.to_string())?;
+    let opened =
+        UnwrappedGift::from_gift_wrap(server_keys, &event).map_err(|error| error.to_string())?;
     if opened.rumor.kind != Kind::Custom(KIND_NOTIFICATION_RUMOR as u16) {
         return Err("notification rumor kind mismatch".into());
     }
@@ -407,7 +439,11 @@ pub fn unwrap_notification(
 fn owner_proof_event(record: &TokenRecord, removal: bool) -> Result<UnsignedEvent, String> {
     let member = PublicKey::parse(&record.member_id_hex).map_err(|error| error.to_string())?;
     let relay = record.relay_hint.as_deref().unwrap_or("").trim();
-    let domain = if removal { REMOVAL_DOMAIN } else { RECORD_DOMAIN };
+    let domain = if removal {
+        REMOVAL_DOMAIN
+    } else {
+        RECORD_DOMAIN
+    };
     let mut tags = vec![
         Tag::custom("d", [domain.to_owned()]),
         Tag::custom("group_id", [record.group_id_hex.clone()]),
@@ -476,14 +512,19 @@ pub fn capability_identity(record: &TokenRecord) -> Result<CapabilityId, String>
 }
 
 fn signed_record_bytes(record: &TokenRecord) -> Result<Vec<u8>, String> {
-    let group_id = hex::decode(&record.group_id_hex).map_err(|_| "group id must be hex".to_owned())?;
+    let group_id =
+        hex::decode(&record.group_id_hex).map_err(|_| "group id must be hex".to_owned())?;
     let member_id = decode_hex_32(&record.member_id_hex)?;
     let server = decode_hex_32(&record.server_pubkey_hex)?;
     let fingerprint = fingerprint_bytes(&record.token_fingerprint)?;
     let group_len = u16::try_from(group_id.len()).map_err(|_| "group id too long".to_owned())?;
     let relay = record.relay_hint.as_deref().unwrap_or("").trim();
     let relay_len = u16::try_from(relay.len()).map_err(|_| "relay hint too long".to_owned())?;
-    let domain = if record.removed { REMOVAL_DOMAIN } else { RECORD_DOMAIN };
+    let domain = if record.removed {
+        REMOVAL_DOMAIN
+    } else {
+        RECORD_DOMAIN
+    };
     let mut buf = Vec::new();
     buf.extend_from_slice(domain.as_bytes());
     buf.extend_from_slice(&group_len.to_be_bytes());
@@ -522,14 +563,16 @@ fn derive_key(shared_x: &[u8; 32]) -> Result<[u8; 32], String> {
 
 fn decode_hex_32(value: &str) -> Result<[u8; 32], String> {
     let bytes = hex::decode(value).map_err(|_| "expected 32-byte hex".to_owned())?;
-    bytes.try_into().map_err(|_| "expected 32-byte hex".to_owned())
+    bytes
+        .try_into()
+        .map_err(|_| "expected 32-byte hex".to_owned())
 }
 
 fn random_secret() -> Result<SecretKey, String> {
     for _ in 0..8 {
         let mut bytes = [0u8; 32];
         fill_random(&mut bytes)?;
-        if let Ok(secret) = SecretKey::from_slice(&bytes) {
+        if let Ok(secret) = SecretKey::from_secret_bytes(bytes) {
             return Ok(secret);
         }
     }
@@ -565,23 +608,22 @@ mod tests {
     async fn a_server_decrypts_the_official_trigger_layout() {
         for parity in [Parity::Even, Parity::Odd] {
             let server_secret = secret_with_parity(parity);
-            let secp = Secp256k1::new();
-            let server_public = SecpPublicKey::from_secret_key(&secp, &server_secret);
+            let server_public = SecpPublicKey::from_secret_key(&server_secret);
             let (server_xonly, found) = server_public.x_only_public_key();
             assert_eq!(found, parity);
-            let server_hex = hex::encode(server_xonly.serialize());
+            let server_hex = hex::encode(server_xonly.to_byte_array());
             let token = b"fcm-device-token".to_vec();
             let encrypted = encrypt_token(Platform::Fcm, &token, &server_hex).unwrap();
-            let (platform, opened) = decrypt_token(&encrypted, server_secret.as_ref()).unwrap();
+            let (platform, opened) =
+                decrypt_token(&encrypted, &server_secret.to_secret_bytes()).unwrap();
             assert_eq!(platform, Platform::Fcm);
             assert_eq!(opened, token);
         }
 
         let server_secret = secret_with_parity(Parity::Even);
-        let secp = Secp256k1::new();
-        let server_public = SecpPublicKey::from_secret_key(&secp, &server_secret);
+        let server_public = SecpPublicKey::from_secret_key(&server_secret);
         let (server_xonly, _) = server_public.x_only_public_key();
-        let server_hex = hex::encode(server_xonly.serialize());
+        let server_hex = hex::encode(server_xonly.to_byte_array());
         let server_keys = random_nostr_keys_from(&server_secret);
         let owner = random_nostr_keys().unwrap();
         let token = b"fcm-device-token".to_vec();
@@ -633,21 +675,30 @@ mod tests {
         tombstone.encrypted_token.clear();
         tombstone.owner_sig = sign_owner_proof(&owner, &tombstone, true).unwrap();
         directory.revoke(tombstone, &leaves).unwrap();
-        assert!(directory.active_tokens(&[record.member_id_hex.clone()]).is_empty());
+        assert!(directory
+            .active_tokens(&[record.member_id_hex.clone()])
+            .is_empty());
         directory.admit(record.clone(), &leaves).unwrap();
-        assert!(directory.active_tokens(&[record.member_id_hex.clone()]).is_empty());
+        assert!(directory
+            .active_tokens(&[record.member_id_hex.clone()])
+            .is_empty());
 
-        let trigger = notification_gift_wrap(&server_hex, &[encrypted.clone()]).await.unwrap();
+        let trigger = notification_gift_wrap(&server_hex, &[encrypted.clone()])
+            .await
+            .unwrap();
         assert_eq!(trigger.kind, 1059);
-        let content = unwrap_notification(&server_keys, &serde_json::to_vec(&trigger).unwrap()).unwrap();
+        let content =
+            unwrap_notification(&server_keys, &serde_json::to_vec(&trigger).unwrap()).unwrap();
         let raw = BASE64.decode(content).unwrap();
-        assert!(raw.windows(encrypted.len()).any(|window| window == encrypted));
+        assert!(raw
+            .windows(encrypted.len())
+            .any(|window| window == encrypted));
     }
 
     fn secret_with_parity(want: Parity) -> SecretKey {
         for _ in 0..64 {
             let secret = random_secret().unwrap();
-            let public = SecpPublicKey::from_secret_key(&Secp256k1::new(), &secret);
+            let public = SecpPublicKey::from_secret_key(&secret);
             if public.x_only_public_key().1 == want {
                 return secret;
             }
@@ -656,7 +707,7 @@ mod tests {
     }
 
     fn random_nostr_keys_from(secret: &SecretKey) -> Keys {
-        Keys::new(NostrSecret::from_slice(&secret.secret_bytes()).unwrap())
+        Keys::new(NostrSecret::from_slice(&secret.to_secret_bytes()).unwrap())
     }
 
     #[test]
@@ -669,20 +720,23 @@ mod tests {
         assert_ne!(first, other);
 
         let server_secret = secret_with_parity(Parity::Even);
-        let secp = Secp256k1::new();
-        let server_public = SecpPublicKey::from_secret_key(&secp, &server_secret);
+        let server_public = SecpPublicKey::from_secret_key(&server_secret);
         let (server_xonly, _) = server_public.x_only_public_key();
-        let server_hex = hex::encode(server_xonly.serialize());
+        let server_hex = hex::encode(server_xonly.to_byte_array());
         let token = b"fcm-device-token".to_vec();
         let encrypted = encrypt_token(Platform::Fcm, &token, &server_hex).unwrap();
         assert_eq!(encrypted.len(), ENCRYPTED_TOKEN_LEN);
-        let (_, opened) = decrypt_token(&encrypted, server_secret.as_ref()).unwrap();
+        let (_, opened) = decrypt_token(&encrypted, &server_secret.to_secret_bytes()).unwrap();
         assert_eq!(opened, token);
         let mut tampered = encrypted.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 1;
-        assert!(decrypt_token(&tampered, server_secret.as_ref()).is_err());
-        assert!(decrypt_token(&encrypted[..encrypted.len() - 1], server_secret.as_ref()).is_err());
+        assert!(decrypt_token(&tampered, &server_secret.to_secret_bytes()).is_err());
+        assert!(decrypt_token(
+            &encrypted[..encrypted.len() - 1],
+            &server_secret.to_secret_bytes()
+        )
+        .is_err());
     }
 
     #[test]
