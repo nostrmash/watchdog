@@ -27,6 +27,30 @@ pub(super) fn require_empty_selector(session: &Session, group: &GroupId, epoch: 
     Ok(())
 }
 
+pub(super) fn set_deferred_fixture(session: &Session, group: &GroupId, input: &Map<String, Value>) -> Result<()> {
+    let count = input["count"].as_u64().filter(|count| (1..=16).contains(count))
+        .ok_or("fixture deferred count required")?;
+    let storage = session.storage();
+    for index in 0..count {
+        let id = fixture_id(0x9c, index);
+        if input["retire"] == true {
+            storage.update_message_state(&id, MessageState::Failed).map_err(|error| error.to_string())?;
+        } else {
+            storage.put_message(&MessageRecord {
+                id, group_id: group.clone(), epoch: EpochId(0), state: MessageState::PeelDeferred,
+                payload: vec![0; 257 + index as usize], deferred_peel: None,
+            }).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn deferred_usage(session: &Session, group: &GroupId) -> Result<(usize, usize)> {
+    session.storage().scoped_group_startup(&GroupId::new(Vec::new()))
+        .readonly_deferred_message_usage(group).map_err(|error| error.to_string())?
+        .ok_or_else(|| "fixture requires a read-only deferred group".into())
+}
+
 fn fixture_id(domain: u8, number: u64) -> MessageId {
     let mut bytes = [domain; 32];
     bytes[..8].copy_from_slice(&number.to_be_bytes());

@@ -731,6 +731,24 @@ new_sqlite_classes = ["MarmotSender"]
                 "message":{"action":"ingest","transport":input}}));
             assert_eq!(reply["chats"], json!([text]));
         }
+        let deferred = || json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"fixture_deferred_usage"}});
+        let mut change = json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"fixture_deferred_write","count":3}});
+        let seeded = post(change.clone());
+        assert_eq!((seeded["rows"].as_u64(), seeded["bytes"].as_u64()), (Some(3), Some(774)));
+        let persisted = post(deferred());
+        assert_eq!(persisted["bytes"], 774);
+        assert!(persisted["trace"]["readsByFamily"]["retained_live_deferred"].is_null(), "{persisted}");
+        change["message"]["retire"] = json!(true);
+        change["fault"] = json!("before_head");
+        assert_eq!(post_status(change.clone()).0, 400);
+        assert_eq!(post(deferred())["bytes"], 774);
+        change["fault"] = Value::Null;
+        let retired = post(change);
+        assert_eq!(retired["rows"], 0);
+        assert_eq!(retired["bytes"], 0);
+        assert_eq!(post(deferred())["rows"], 0);
         let before = post(inspect_request(&second_group));
         let mut interrupted = forget.clone();
         interrupted["fault"] = json!("before_head");
@@ -811,7 +829,7 @@ FIXTURE_SELECTOR_EPOCH = "{epoch}""#);
             "independent activity while holding proof").await.unwrap();
         let handled = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"ingest","transport":other_input}}));
-        assert_eq!(handled["chats"], ["independent activity while holding proof"]);
+        assert_eq!(handled["chats"], json!(["independent activity while holding proof"]));
         assert!(inspect()["revision"].as_u64().unwrap() > after_lost["revision"].as_u64().unwrap());
         stop_child(&mut worker.0);
         worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);

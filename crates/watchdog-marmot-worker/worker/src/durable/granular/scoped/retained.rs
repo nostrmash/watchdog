@@ -327,6 +327,21 @@ pub(in crate::durable) async fn retained_rehearsal(
             )?;
             Ok(json!({"markers":values,"trace":trace}))
         }
+        #[cfg(mdk_selected_queries)]
+        "fixture_deferred_usage" => {
+            let (rows, bytes) = qualification::deferred_usage(&session, &group)?;
+            reader.collect(&mut scope.store.trace);
+            Ok(json!({"rows":rows,"bytes":bytes,"trace":scope.store.trace}))
+        }
+        #[cfg(mdk_selected_queries)]
+        "fixture_deferred_write" => {
+            qualification::set_deferred_fixture(&session, &group, input)?;
+            let (rows, bytes) = qualification::deferred_usage(&session, &group)?;
+            let trace = scope.commit_protocol_change(
+                Some(&session), None, command.fault.as_deref(), Some(ProtocolWrite::Update(directories)),
+            )?;
+            Ok(json!({"rows":rows,"bytes":bytes,"trace":trace}))
+        }
         "inspect" => {
             let processed = if let Some(value) = input.get("transportId").and_then(Value::as_str) {
                 let bytes = hex::decode(value).map_err(|_| "invalid transport identity")?;
