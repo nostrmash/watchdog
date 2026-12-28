@@ -6976,6 +6976,17 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
         copy_fixture(&persist.0, &surviving.0);
         server = start_phase2a(&worker_dir, &surviving.0, false);
         guard.0 = server.id();
+        if cfg!(mdk_selected_queries) {
+            // The raw receipt fixture never runs push delivery. Advance only
+            // this isolated copy through the existing push settlement window.
+            let now = marmot_worker_runtime::clock::unix_ms() + 910_000;
+            for _ in 0..8 {
+                let settlement = post(json!({"op":"phase2a_settle_due","message":{"nowMs":now}}));
+                if settlement["moreDue"] != true && settlement["pushExpired"] == 0 {
+                    break;
+                }
+            }
+        }
         assert_eq!(post(json!({
             "op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"forget_local"}
         }))["forgotten"], true);
