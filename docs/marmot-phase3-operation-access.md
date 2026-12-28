@@ -153,3 +153,36 @@ that arrive faster than it can prove and materialize them. The existing
 D1 cycle has no continuation owner for this inactive contract. Full restore,
 terminal transitions, distinct-build rollback and hosted resource
 qualification remain separate.
+
+### Canonical buffered replay in the inactive runtime
+
+The selected-runtime bundle also applies `live-buffered-replay.patch` to the
+exact pinned MDK archive. The root identifies MWIL v4. The ordinary MWG5 build
+continues to use the unmodified pin. Patched native SQLCipher storage retains
+eager replay unless its provider explicitly takes durable ownership.
+
+| Canonical consumer | Result and ordering | Completion and remaining scope |
+| --- | --- | --- |
+| Local MLS publish confirmation and publish failure | Commit or failure, then a group-local replay wake in the same `ScopedAccount` transaction. Canonical proposals and staged Welcomes keep their exact stored-epoch queries. | The immutable publication receipt and protocol projection commit atomically. Large proposal and Welcome sets still require a separately qualified canonical execution bound. |
+| Buffered raw ingress replay | The pinned replay reducer processes authenticated raw inputs in ascending arrival order. The worker selects at most eight records, budgets 256 KiB of selected encoded records, permits one previously admitted item up to the 512 KiB record envelope, and examines at most 256 selector nodes. | The pass, selected MDK changes, and exact pending output commit together. An empty page can advance a proved prefix. An outstanding output must be acknowledged before another batch. The per-input cap does not bound arbitrary collateral lifecycle writes. |
+| Group convergence and post-Welcome replay | Branch discovery, witness/floor calculations, and replay can depend on ordered history across multiple protocol contexts. | The eager convergence and post-Welcome callers still require bounded canonical integration. |
+| Replacement and refused-raw repair | Atomic installation changes the visible copy. Supersession, descending refused-raw repair, release, and exact recovery preserve the original installation fence. | The isolated provider exercises logical supersession. The actual live replacement, consent and D1 continuation are separate gates. |
+| SelfRemove, group removal, and image operations | The current membership or restored image must be atomically visible. Complete terminal removal and image capture/restore can require an ordered historical set. | Large terminal transitions, capture and full restore still need bounded lifecycle execution. |
+| Pending output | Group-local order and exact canonical values govern acknowledgement, including same-ID upgrades. | Projection has bounded pages. The backing queue remains one bounded physical record. |
+| Deferred quota initialization | Exact encoded lengths by identity and lifecycle are needed by the pinned accounting and sweep. | Startup uses authoritative metadata without reading deferred payload bodies. A sufficiently large deferred metadata set still needs bounded initialization or a qualified aggregate. |
+
+A pass freezes its arrival high-water mark. Unrelated-group writes leave the
+pass intact. Selected-group appends are covered by a later suffix. A changed
+eligible raw record behind the cursor schedules a revisit. A new canonical
+epoch or an explicit publish wake can restart the group scan because the
+changed context can make earlier rows applicable. Completion under sustained
+same-group context changes remains unqualified. A parked pass requires an
+applicable canonical wake. The local rehearsal owns the page call, so there is
+still no D1-owned activation or recovery contract.
+
+The named `canonical_receipt_drains_large_buffered_backlog` regression uses the
+optimized selected-runtime bundle, signed SQLCipher peer events, and the actual
+loopback Durable Object. `WATCHDOG_PHASE3_REPLAY_CASES` accepts space-separated
+`row-count:content-bytes` cases. The selected runner reads patches from the
+archived revision. Optional `WATCHDOG_PHASE3_BUNDLE_OUT` saves the tested Worker
+bundle, its source revision and artifact hashes for local qualification.

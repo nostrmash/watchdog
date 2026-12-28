@@ -162,6 +162,17 @@ else
 fi
 node -e 'const p=require("./crates/watchdog-marmot-worker/worker/package-lock.json"); for (const n of ["wrangler", "workerd"]) console.log(`${n}=${p.packages[`node_modules/${n}`].version}`)'
 sh "$workspace/worker/build-release.sh"
+if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_BUNDLE_OUT:-}" ]; then
+  case "$WATCHDOG_PHASE3_BUNDLE_OUT" in
+    /*) ;;
+    *) printf 'Bundle output must be an absolute path\n' >&2; exit 2 ;;
+  esac
+  mkdir "$WATCHDOG_PHASE3_BUNDLE_OUT"
+  cp -R "$workspace/worker/build/." "$WATCHDOG_PHASE3_BUNDLE_OUT/"
+  printf '%s\n' "$baseline" > "$WATCHDOG_PHASE3_BUNDLE_OUT/source-revision"
+  (cd "$WATCHDOG_PHASE3_BUNDLE_OUT" &&
+    shasum -a 256 index.js index_bg.wasm worker/shim.mjs > SHA256SUMS)
+fi
 qualify_workerd() {
   test_name=$1
   if ! cargo test --manifest-path "$workspace/Cargo.toml" --locked --release \
