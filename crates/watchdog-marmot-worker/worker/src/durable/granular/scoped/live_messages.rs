@@ -8,7 +8,7 @@ use cgka_traits::message::{
     DeferredMessageMetadata, DeferredPeelLifecycle, MessageRecord, MessageState,
 };
 use cgka_traits::{EpochId, GroupId, MessageId, storage::StorageError};
-use identities::{IdIndex, Location};
+use identities::{IdIndex, IndexKind, Location};
 use ledger::Ledger;
 use marmot_worker_runtime::{MessageMutation, MessageRead, MessageReadResult};
 use std::cell::RefCell;
@@ -166,6 +166,7 @@ pub(super) struct MessageRoot {
     identities: IdIndex,
     groups: BTreeMap<String, Ledger>,
     deferred: BTreeMap<String, super::super::Pointer>,
+    processed: ProcessedTransport,
 }
 
 impl MessageRoot {
@@ -182,6 +183,7 @@ impl MessageRoot {
                 .deferred
                 .keys()
                 .all(|tag| self.groups.contains_key(tag))
+            || !self.processed.owners.keys().all(|tag| tags.contains(tag))
         {
             return Err(corrupt());
         }
@@ -200,6 +202,8 @@ impl MessageRoot {
 
     fn read(&self, db: &mut Store<'_>, query: MessageRead) -> Result<MessageReadResult> {
         match query {
+            MessageRead::ProcessedTransport(id) => self.processed.find(db, &id)
+                .map(MessageReadResult::ProcessedTransport),
             MessageRead::Deferred(group) => {
                 let tag = hex::encode(group.as_slice());
                 let rows: BTreeMap<u64, DeferredRow> = if let Some(pointer) =
@@ -413,6 +417,32 @@ impl MessageRoot {
         Ok(())
     }
 
+    pub(super) fn commit_processed(
+        &mut self,
+        store: &mut super::super::Store<'_>,
+        revision: u64,
+        writes: &[(MessageId, GroupId)],
+        wiped: &std::collections::HashSet<GroupId>,
+    ) -> Result<bool> {
+        let mut changed = false;
+        for group in wiped {
+            changed |= self.processed.owners.remove(&hex::encode(group.as_slice())).is_some();
+        }
+        if writes.is_empty() {
+            return Ok(changed);
+        }
+        let next = i64::try_from(revision).map_err(|_| corrupt())?;
+        let mut adapter = Store {
+            inner: store.scoped_records(), revision, remaining: None,
+            cache: None, selected_group: None,
+        };
+        for (id, group) in writes {
+            self.processed.insert(&mut adapter, next, id, group)?;
+        }
+        store.trace.merge_records(adapter.inner.trace);
+        Ok(true)
+    }
+
     pub(super) fn import(
         &mut self,
         store: &mut super::super::Store<'_>,
@@ -428,6 +458,41 @@ impl MessageRoot {
             })
             .collect::<Vec<_>>();
         self.commit(store, revision, changes.len() as u64, &changes, None)
+    }
+}
+
+/// Point evidence for an outer transport id is independent of the canonical
+/// MLS message id. The location carries the owner's live incarnation, using
+/// the first authority revision for that incarnation instead of an ordinal.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcessedTransport {
+    index: IdIndex,
+    owners: BTreeMap<String, u64>,
+}
+
+impl ProcessedTransport {
+    fn current(&self, location: &Location) -> bool {
+        self.owners.get(&hex::encode(location.group.as_slice())) == Some(&location.ordinal)
+    }
+
+    fn find(&self, db: &mut Store<'_>, id: &MessageId) -> Result<Option<GroupId>> {
+        Ok(self.index.find_in(db, IndexKind::ProcessedTransport, id)?
+            .filter(|location| self.current(location))
+            .map(|location| location.group))
+    }
+
+    fn insert(&mut self, db: &mut Store<'_>, revision: i64, id: &MessageId, group: &GroupId) -> Result<()> {
+        let previous = self.index.find_in(db, IndexKind::ProcessedTransport, id)?;
+        if let Some(prior) = previous.as_ref().filter(|location| self.current(location)) {
+            return if prior.group == *group { Ok(()) } else { Err(corrupt()) };
+        }
+        let incarnation = u64::try_from(revision).map_err(|_| corrupt())?;
+        let ordinal = *self.owners.entry(hex::encode(group.as_slice())).or_insert(incarnation);
+        self.index.edit_in(
+            db, IndexKind::ProcessedTransport, revision, id, previous.as_ref(),
+            Some(Location { group: group.clone(), ordinal }),
+        )
     }
 }
 

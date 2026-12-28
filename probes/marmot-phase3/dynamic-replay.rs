@@ -582,6 +582,7 @@ impl MessageReader {
             };
             match query {
                 MessageRead::Deferred(_) => unreachable!("archive metadata is projected from the qualified ledger"),
+                MessageRead::ProcessedTransport(_) => return Err("archive does not bind live transport evidence".into()),
                 MessageRead::Point(id) => {
                     let Some(at) = self.identities.find(&mut db, &id)? else {
                         return Ok(Vec::new());

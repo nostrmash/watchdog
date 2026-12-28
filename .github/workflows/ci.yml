@@ -793,6 +793,17 @@ jobs:
             CARGO_TARGET_DIR="$marmot_workspace/target" \
             sh probes/marmot-phase3/run.sh workerd-buffered
 
+      - name: Verify ordinary Marmot operations across selected-group history
+        run: |
+          marmot_workspace="$PWD/crates/watchdog-marmot-worker"
+          manifest=$(cargo metadata --locked --format-version 1 --manifest-path "$marmot_workspace/Cargo.toml" | \
+            jq -er '.packages[] | select(.name == "cgka-engine") | .manifest_path')
+          WATCHDOG_PHASE3_NODE_MODULES="$marmot_workspace/worker/node_modules" \
+            WATCHDOG_PHASE3_MDK_SOURCE="$(git -C "$(dirname "$manifest")" rev-parse --show-toplevel)" \
+            CARGO_TARGET_DIR="$marmot_workspace/target" \
+            MARMOT_INTEROP_LIVE_HISTORY=1 \
+            sh probes/marmot-phase3/run.sh workerd-selected
+
       - name: Install Chrome
         id: chrome
         uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0

@@ -1,6 +1,6 @@
 //! Typed OpenMLS directories under the retained authority's account root.
 use super::{super::live_messages, *};
-use cgka_traits::{GroupEvent, GroupId};
+use cgka_traits::{GroupEvent, GroupId, MessageId};
 use marmot_worker_runtime::{LiveOpenMlsRecord, LiveProtocolRecords, MessageMutation};
 use std::collections::{BTreeSet, HashSet};
 
@@ -35,6 +35,8 @@ pub(super) enum Edit {
         messages: Vec<MessageMutation>,
         openmls: Vec<LiveOpenMlsRecord>,
         outputs: Vec<GroupEvent>,
+        processed: Vec<(MessageId, GroupId)>,
+        processed_wipes: HashSet<GroupId>,
     },
 }
 
@@ -70,6 +72,10 @@ pub(super) fn check_import(
         if !groups.contains(&row.group_id) || !ids.insert(&row.id) {
             return Err(corrupt());
         }
+    }
+    let mut transport_ids = HashSet::new();
+    if records.processed.iter().any(|(id, group)| !groups.contains(group) || !transport_ids.insert(id)) {
+        return Err(corrupt());
     }
     let mut keys = HashSet::new();
     let mut counts = BTreeMap::new();
@@ -177,6 +183,7 @@ impl Edit {
             Self::Import(records) => {
                 let mut root = Root::default();
                 root.messages.import(store, revision, records.messages)?;
+                root.messages.commit_processed(store, revision, &records.processed, &HashSet::new())?;
                 root.outputs.import(store, revision, records.outputs)?;
                 (root, BTreeMap::new(), records.openmls, true, true)
             }
@@ -186,6 +193,8 @@ impl Edit {
                 messages,
                 openmls,
                 outputs,
+                processed,
+                processed_wipes,
             } => {
                 view.reader.collect(&mut store.trace);
                 if messages.len() > 128 {
@@ -201,6 +210,9 @@ impl Edit {
                         Some(&view.reader.selected_group()),
                     )?;
                 }
+                let processed_changed = view.root.messages.commit_processed(
+                    store, revision, &processed, &processed_wipes,
+                )?;
                 let output_changed =
                     view.root
                         .outputs
@@ -210,7 +222,7 @@ impl Edit {
                     view.before,
                     openmls,
                     false,
-                    changed || output_changed,
+                    changed || output_changed || processed_changed,
                 )
             }
         };

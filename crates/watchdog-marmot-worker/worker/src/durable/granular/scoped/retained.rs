@@ -639,12 +639,17 @@ impl ProtocolWrite {
                 }
                 let (last, messages) = session.storage().message_mutations()
                     .map_err(|error| error.to_string())?;
+                if commit.live_processed.iter().any(|(_, group)| !live.contains(group)) {
+                    return Err(corrupt());
+                }
                 let live = live::Edit::Update {
                     view: directories.live.take().ok_or_else(corrupt)?,
                     last,
                     messages,
                     openmls: commit.live_openmls.ok_or_else(corrupt)?,
                     outputs: commit.live_outputs,
+                    processed: commit.live_processed,
+                    processed_wipes: commit.processed_wipes,
                 };
                 (
                     commit.base,

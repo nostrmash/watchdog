@@ -1451,23 +1451,28 @@ impl MessageStorage for MemoryMdkStorage {
         group_id: &GroupId,
         transport_id: &MessageId,
     ) -> StorageResult<()> {
+        if let Some(existing) = self.processed_transport_owner(transport_id)? {
+            return if existing == *group_id {
+                Ok(())
+            } else {
+                Err(StorageError::Backend(
+                    "processed transport id is already assigned to another group".into(),
+                ))
+            };
+        }
         self.mutate(|state| {
-            if let Some(existing) = state.processed.get(transport_id) {
-                if existing != group_id {
-                    return Err(StorageError::Backend(
-                        "processed transport id is already assigned to another group".into(),
-                    ));
-                }
+            if state.processed.get(transport_id).is_some_and(|existing| existing != group_id) {
+                return Err(StorageError::Backend(
+                    "processed transport id is already assigned to another group".into(),
+                ));
             }
-            state
-                .processed
-                .insert(transport_id.clone(), group_id.clone());
+            state.processed.insert(transport_id.clone(), group_id.clone());
             Ok(())
         })
     }
 
     fn has_processed_transport_id(&self, transport_id: &MessageId) -> StorageResult<bool> {
-        Ok(self.lock()?.state.processed.contains_key(transport_id))
+        Ok(self.processed_transport_owner(transport_id)?.is_some())
     }
 
     fn create_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {

@@ -18,6 +18,7 @@ pub enum MessageRead {
     Point(MessageId),
     Select(MessageQuery),
     Deferred(GroupId),
+    ProcessedTransport(MessageId),
     Exists {
         query: MessageQuery,
         excluded: BTreeSet<u64>,
@@ -27,6 +28,7 @@ pub enum MessageRead {
 pub enum MessageReadResult {
     Records(Vec<OrderedMessage>),
     Deferred(Vec<(u64, DeferredMessageMetadata)>),
+    ProcessedTransport(Option<GroupId>),
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -222,6 +224,27 @@ impl MemoryMdkStorage {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         result
+    }
+
+    pub(super) fn processed_transport_owner(&self, id: &MessageId) -> StorageResult<Option<GroupId>> {
+        {
+            let bag = self.lock()?;
+            if let Some(owner) = bag.state.processed.get(id) {
+                return Ok(Some(owner.clone()));
+            }
+            if !bag.state.retained.as_ref().is_some_and(|view| view.has_live_transport()) {
+                return Ok(None);
+            }
+        }
+        let MessageReadResult::ProcessedTransport(owner) =
+            self.read_message_scope(MessageRead::ProcessedTransport(id.clone()))?
+        else {
+            return self.refuse_message_operation("unexpected authenticated transport result");
+        };
+        let bag = self.lock()?;
+        let overlay = bag.state.retained.as_ref().ok_or_else(||
+            StorageError::Backend("live transport scope disappeared".into()))?;
+        Ok(owner.filter(|group| !overlay.processed_wipes.contains(group)))
     }
 
     pub(super) fn scoped_deferred_metadata(

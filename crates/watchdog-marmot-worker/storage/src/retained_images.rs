@@ -151,6 +151,14 @@ pub struct LiveProtocolRecords {
     pub messages: Vec<cgka_traits::message::MessageRecord>,
     pub openmls: Vec<LiveOpenMlsRecord>,
     pub outputs: Vec<cgka_traits::engine::GroupEvent>,
+    pub processed: Vec<(cgka_traits::MessageId, GroupId)>,
+}
+
+fn take_processed(state: &mut crate::state::SavedState) -> Vec<(cgka_traits::MessageId, GroupId)> {
+    std::mem::take(&mut state.processed)
+        .into_iter()
+        .map(|row| (row.message_id, row.group_id))
+        .collect()
 }
 
 pub struct LiveProtocolView {
@@ -176,6 +184,7 @@ impl RetainedImageBase {
         LiveProtocolRecords {
             messages: std::mem::take(&mut state.messages),
             outputs: std::mem::take(&mut state.pending_events),
+            processed: take_processed(state),
             openmls: std::mem::take(&mut state.mls).into_iter().map(|row| LiveOpenMlsRecord {
                 key_hex: row.key_hex,
                 value_hex: row.value_hex,
@@ -343,6 +352,8 @@ pub struct RetainedImageCommit {
     pub base: RetainedImageBase,
     pub live_openmls: Option<Vec<LiveOpenMlsRecord>>,
     pub live_outputs: Vec<cgka_traits::engine::GroupEvent>,
+    pub live_processed: Vec<(cgka_traits::MessageId, GroupId)>,
+    pub processed_wipes: HashSet<GroupId>,
     pub edits: Vec<RetainedImageEdit>,
 }
 
@@ -353,6 +364,13 @@ pub(crate) struct Overlay {
     live_groups: Option<HashSet<GroupId>>,
     output_group: Option<GroupId>,
     edits: HashSet<RetainedImageId>,
+    pub(crate) processed_wipes: HashSet<GroupId>,
+}
+
+impl Overlay {
+    pub(crate) fn has_live_transport(&self) -> bool {
+        self.live_groups.is_some()
+    }
 }
 
 impl Document {
@@ -572,7 +590,8 @@ impl MemoryMdkStorage {
         {
             return Err(PersistError::Corrupt);
         }
-        if live.is_some() && (!document.state.messages.is_empty() || !document.state.mls.is_empty() || !document.state.pending_events.is_empty()) {
+        if live.is_some() && (!document.state.messages.is_empty() || !document.state.mls.is_empty()
+            || !document.state.pending_events.is_empty() || !document.state.processed.is_empty()) {
             return Err(PersistError::Corrupt);
         }
         document.set_publications(journal);
@@ -721,6 +740,8 @@ impl MemoryMdkStorage {
             publications,
             live_openmls,
             live_outputs,
+            live_processed: if bound { take_processed(&mut state) } else { Vec::new() },
+            processed_wipes: overlay.processed_wipes.clone(),
             base: RetainedImageBase {
                 binding: overlay.binding,
                 protocol_without_retained_images: Document {

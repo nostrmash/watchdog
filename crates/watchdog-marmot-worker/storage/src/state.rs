@@ -315,6 +315,9 @@ impl State {
             .retain(|event| event_group(event) != Some(id));
         self.authorities.retain(|item| &item.group_id != id);
         self.processed.retain(|_, group| group != id);
+        if let Some(view) = self.retained.as_mut().filter(|view| view.has_live_transport()) {
+            view.processed_wipes.insert(id.clone());
+        }
         self.obligations.retain(|item| &item.group_id != id);
         self.evolutions.retain(|item| &item.group_id != id);
         self.transport_fanouts

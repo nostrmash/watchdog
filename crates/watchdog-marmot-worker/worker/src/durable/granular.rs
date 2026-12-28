@@ -23,8 +23,8 @@ const INDEXED_MAGIC: &[u8] = b"MWG4";
 const OUTCOMES_MAGIC: &[u8] = b"MWG5";
 // The inactive workerd rehearsal has a distinct envelope. Only its explicit
 // loopback entry point accepts this marker.
-const LIVE_REHEARSAL_MAGIC: &[u8] = b"MWIL\x02";
-const LIVE_REHEARSAL_SCOPE: &str = "head_live_rehearsal_v2";
+const LIVE_REHEARSAL_MAGIC: &[u8] = b"MWIL\x03";
+const LIVE_REHEARSAL_SCOPE: &str = "head_live_rehearsal_v3";
 // Earlier MWG5 experiments never served an authoritative production account.
 // The authenticated head pins the supported attempt and expiry evidence shape.
 const OUTCOME_EVIDENCE_SCHEMA: u8 = 1;

@@ -34,18 +34,34 @@ enum Node {
     Branch(BTreeMap<u8, Pointer>),
 }
 
-fn name(prefix: &str) -> String {
-    format!("mdk-message-id/{prefix}")
+#[derive(Clone, Copy)]
+pub(super) enum IndexKind {
+    Message,
+    ProcessedTransport,
 }
 
-fn key(db: &Store<'_>, id: &MessageId) -> Fallible<String> {
-    db.cipher()?
-        .operation_key(&format!("mdk-native-id\0{}", hex::encode(id.as_slice())))
-        .map_err(display)
+impl IndexKind {
+    fn name(self, prefix: &str) -> String {
+        let family = match self {
+            Self::Message => "mdk-message-id",
+            Self::ProcessedTransport => "retained_live_processed_transport",
+        };
+        format!("{family}/{prefix}")
+    }
+
+    fn key(self, db: &Store<'_>, id: &MessageId) -> Fallible<String> {
+        let domain = match self {
+            Self::Message => "mdk-native-id",
+            Self::ProcessedTransport => "mdk-processed-transport-id",
+        };
+        db.cipher()?
+            .operation_key(&format!("{domain}\0{}", hex::encode(id.as_slice())))
+            .map_err(display)
+    }
 }
 
-fn load(db: &mut Store<'_>, prefix: &str, point: Option<&Pointer>) -> Fallible<Option<Node>> {
-    let path = name(prefix);
+fn load(db: &mut Store<'_>, kind: IndexKind, prefix: &str, point: Option<&Pointer>) -> Fallible<Option<Node>> {
+    let path = kind.name(prefix);
     let Some(point) = point else {
         if db.raw_bounded(&path, NODE_BYTES + 30)?.is_some() {
             return Err("unreferenced message identity index node".into());
@@ -66,7 +82,7 @@ fn load(db: &mut Store<'_>, prefix: &str, point: Option<&Pointer>) -> Fallible<O
             }
             for (token, entry) in entries {
                 if !token.starts_with(prefix)
-                    || *token != key(db, &entry.id)?
+                    || *token != kind.key(db, &entry.id)?
                     || entry.at.ordinal == 0
                 {
                     return Err("message identity bucket contains an invalid entry".into());
@@ -89,19 +105,23 @@ fn load(db: &mut Store<'_>, prefix: &str, point: Option<&Pointer>) -> Fallible<O
     Ok(Some(node))
 }
 
-fn save(db: &mut Store<'_>, prefix: &str, revision: i64, node: &Node) -> Fallible<Pointer> {
+fn save(db: &mut Store<'_>, kind: IndexKind, prefix: &str, revision: i64, node: &Node) -> Fallible<Pointer> {
     if serde_json::to_vec(node).map_err(display)?.len() > NODE_BYTES {
         return Err("message identity index node exceeds its envelope".into());
     }
-    db.write(&name(prefix), revision, node)
+    db.write(&kind.name(prefix), revision, node)
 }
 
 impl IdIndex {
     pub(super) fn find(&self, db: &mut Store<'_>, id: &MessageId) -> Fallible<Option<Location>> {
-        let token = key(db, id)?;
+        self.find_in(db, IndexKind::Message, id)
+    }
+
+    pub(super) fn find_in(&self, db: &mut Store<'_>, kind: IndexKind, id: &MessageId) -> Fallible<Option<Location>> {
+        let token = kind.key(db, id)?;
         let mut point = self.0.clone();
         for depth in 0..=TOKEN_DIGITS {
-            match load(db, &token[..depth], point.as_ref())? {
+            match load(db, kind, &token[..depth], point.as_ref())? {
                 Some(Node::Branch(mut children)) => {
                     point = children.remove(&token.as_bytes()[depth])
                 }
@@ -129,7 +149,7 @@ impl IdIndex {
             db.sql
                 .exec(
                     "DELETE FROM probe_record WHERE name=?",
-                    vec![name("").into()],
+                    vec![IndexKind::Message.name("").into()],
                 )
                 .map_err(display)?;
             let refusal = self
@@ -154,9 +174,22 @@ impl IdIndex {
         expected: Option<&Location>,
         target: Option<Location>,
     ) -> Fallible<()> {
-        let token = key(db, id)?;
+        self.edit_in(db, IndexKind::Message, revision, id, expected, target)
+    }
+
+    pub(super) fn edit_in(
+        &mut self,
+        db: &mut Store<'_>,
+        kind: IndexKind,
+        revision: i64,
+        id: &MessageId,
+        expected: Option<&Location>,
+        target: Option<Location>,
+    ) -> Fallible<()> {
+        let token = kind.key(db, id)?;
         self.0 = Edit {
             db,
+            kind,
             token: &token,
             id,
             revision,
@@ -170,6 +203,7 @@ impl IdIndex {
 
 struct Edit<'a, 'b> {
     db: &'a mut Store<'b>,
+    kind: IndexKind,
     token: &'a str,
     id: &'a MessageId,
     revision: i64,
@@ -180,7 +214,7 @@ struct Edit<'a, 'b> {
 impl Edit<'_, '_> {
     fn at(&mut self, depth: usize, point: Option<&Pointer>) -> Fallible<Option<Pointer>> {
         let prefix = &self.token[..depth];
-        let node = load(self.db, prefix, point)?;
+        let node = load(self.db, self.kind, prefix, point)?;
         if let Some(Node::Branch(mut children)) = node {
             let digit = self.token.as_bytes()[depth];
             if let Some(updated) = self.at(depth + 1, children.get(&digit))? {
@@ -191,7 +225,7 @@ impl Edit<'_, '_> {
             if children.is_empty() {
                 return self.remove(prefix);
             }
-            return save(self.db, prefix, self.revision, &Node::Branch(children)).map(Some);
+            return save(self.db, self.kind, prefix, self.revision, &Node::Branch(children)).map(Some);
         }
         let mut entries = match node {
             Some(Node::Bucket(entries)) => entries,
@@ -215,23 +249,24 @@ impl Edit<'_, '_> {
         if entries.is_empty() {
             return self.remove(prefix);
         }
-        write_bucket(self.db, prefix, self.revision, entries).map(Some)
+        write_bucket(self.db, self.kind, prefix, self.revision, entries).map(Some)
     }
 
     fn remove(&mut self, prefix: &str) -> Fallible<Option<Pointer>> {
-        self.db.remove_ledger_row(&name(prefix))?;
+        self.db.remove_ledger_row(&self.kind.name(prefix))?;
         Ok(None)
     }
 }
 
 fn write_bucket(
     db: &mut Store<'_>,
+    kind: IndexKind,
     prefix: &str,
     revision: i64,
     entries: BTreeMap<String, Entry>,
 ) -> Fallible<Pointer> {
     if entries.len() <= BUCKET_ENTRIES {
-        return save(db, prefix, revision, &Node::Bucket(entries));
+        return save(db, kind, prefix, revision, &Node::Bucket(entries));
     }
     if prefix.len() >= TOKEN_DIGITS {
         return Err("message identity bucket split exceeded the token".into());
@@ -246,10 +281,10 @@ fn write_bucket(
     let mut children = BTreeMap::new();
     for (digit, entries) in partitions {
         let child = format!("{prefix}{}", char::from(digit));
-        if db.raw_bounded(&name(&child), NODE_BYTES + 30)?.is_some() {
+        if db.raw_bounded(&kind.name(&child), NODE_BYTES + 30)?.is_some() {
             return Err("unreferenced message identity index child".into());
         }
-        children.insert(digit, write_bucket(db, &child, revision, entries)?);
+        children.insert(digit, write_bucket(db, kind, &child, revision, entries)?);
     }
-    save(db, prefix, revision, &Node::Branch(children))
+    save(db, kind, prefix, revision, &Node::Branch(children))
 }

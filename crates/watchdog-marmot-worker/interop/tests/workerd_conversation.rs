@@ -6861,9 +6861,13 @@ else:
         cgka_traits::storage::MessageStorage::rollback_group_to_snapshot(
             peer.storage(), &group_from_hex(group), native_branch,
         ).unwrap();
+        let mut original_selected = None;
         for index in 0..selected_history_rows {
             let text = format!("selected terminal history {index}");
             let incoming = peer.send_chat(&group_from_hex(group), &text).await.unwrap();
+            if index == 0 {
+                original_selected = Some(incoming.clone());
+            }
             assert_eq!(post(json!({"op":"ingest","message":incoming}))["chats"], json!([text]));
         }
         let unrelated_rows = history_rows.unwrap_or_default();
@@ -6908,7 +6912,7 @@ else:
             "op":"send","groupIdHex":group,"operationId":"history-cold-chat","text":comparison_text
         }));
         assert_eq!(compatible["trace"]["protocolHydrations"], 1);
-        println!("phase3_mwg5_unrelated_history {}", json!({"elapsedMs":started.elapsed().as_millis(),"trace":compatible["trace"]}));
+        println!("phase3_mwg5_history selected={selected_history_rows} unrelated={unrelated_rows} {}", json!({"elapsedMs":started.elapsed().as_millis(),"trace":compatible["trace"]}));
         stop_child(&mut server);
         server = start_phase2a(&worker_dir, &compatibility.0, false);
         guard.0 = server.id();
@@ -6940,7 +6944,12 @@ else:
         assert!(live["trace"]["readsByFamily"]["retained_live_openmls_directory"].as_u64().unwrap() <= 2);
         assert_eq!(live["trace"]["readsByFamily"]["retained_body_rehearsal"].as_u64().unwrap_or(0), 0);
         assert_eq!(live["trace"]["writesByFamily"]["retained_body_rehearsal"].as_u64().unwrap_or(0), 0);
-        println!("phase3_live_unrelated_history {}", json!({"elapsedMs":started.elapsed().as_millis(),"trace":live["trace"]}));
+        let elapsed = started.elapsed().as_millis();
+        assert_eq!(live["trace"]["readsByFamily"]["retained_live_processed_transport"].as_u64().unwrap_or(0), 0);
+        assert_eq!(live["trace"]["writesByFamily"]["retained_live_processed_transport"].as_u64().unwrap_or(0), 0);
+        println!("phase3_live_history selected={selected_history_rows} unrelated={unrelated_rows} {}", json!({
+            "elapsedMs":elapsed,"trace":live["trace"],"databaseBytes":post(inspect())["databaseBytes"]
+        }));
         assert_eq!(peer.ingest(serde_json::from_value(live["message"].clone()).unwrap()).await.unwrap(), [comparison_text]);
         stop_child(&mut server);
         server = start_phase2a(&worker_dir, &compatibility.0, false);
@@ -6949,6 +6958,43 @@ else:
         assert_eq!(retry["retry"], true);
         assert_eq!(retry["message"], live["message"]);
         assert_eq!(retry["trace"]["recordsWritten"], 0);
+        if let Some(original) = original_selected {
+            let staged_ingress = |incoming: &TransportMessage| json!({
+                "op":"phase3_retained_rehearsal","groupIdHex":group,
+                "message":{"action":"ingest","transport":incoming}
+            });
+            let duplicate = post(staged_ingress(&original));
+            assert_eq!(duplicate["chats"], json!([]));
+            assert!(duplicate["trace"]["readsByFamily"]["retained_live_processed_transport"].as_u64().unwrap_or(0) > 0);
+            assert_eq!(duplicate["trace"]["writesByFamily"]["retained_live_processed_transport"].as_u64().unwrap_or(0), 0);
+            let group_id = group_from_hex(group);
+            let incoming = peer.send_chat(&group_id, "peer after selected history").await.unwrap();
+            let mut failed = staged_ingress(&incoming);
+            failed["fault"] = json!("before_head");
+            let revision = post(inspect())["revision"].clone();
+            assert_eq!(post_status(failed).0, 400);
+            assert_eq!(post(inspect())["revision"], revision);
+            let applied = post(staged_ingress(&incoming));
+            assert_eq!(applied["chats"], json!(["peer after selected history"]));
+            assert!(applied["trace"]["writesByFamily"]["retained_live_processed_transport"].as_u64().unwrap_or(0) > 0);
+            stop_child(&mut server);
+            server = start_phase2a(&worker_dir, &compatibility.0, false);
+            guard.0 = server.id();
+            assert_eq!(post(staged_ingress(&incoming))["chats"], json!([]));
+            let update = post(json!({
+                "op":"phase3_retained_rehearsal","groupIdHex":group,
+                "operationId":"history-mls-update","message":{"action":"self_update"}
+            }));
+            let epoch = post(inspect())["epoch"].as_u64().unwrap();
+            let confirmed = post(acknowledgement("history-mls-update", &update["messageEventId"], "history-confirm"));
+            assert_eq!(confirmed["phase"], "relay_accepted");
+            peer.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
+            peer.settle(&group_id).await.unwrap();
+            assert_eq!(peer.epoch(&group_id).unwrap(), epoch + 1);
+            assert_eq!(post(inspect())["epoch"], epoch + 1);
+            println!("phase3_selected_history_peer_and_confirm selected={selected_history_rows} unrelated={unrelated_rows} {}",
+                json!({"duplicate":duplicate["trace"],"ingress":applied["trace"],"confirmation":confirmed["trace"]}));
+        }
         stop_child(&mut server);
     }
     stop_child(&mut relay.child);
