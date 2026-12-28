@@ -146,7 +146,13 @@ impl D1Store<'_> {
              WHERE project_id = ?1 AND pubkey = ?2 AND peer_pubkey = ?3
                AND EXISTS (SELECT 1 FROM scheduler_leases
                  WHERE job_name = 'marmot-sync:' || ?1 AND owner = ?5 AND lease_until > ?4)",
-            &[text(project), text(sender), text(recipient), number(now), text(owner)],
+            &[
+                text(project),
+                text(sender),
+                text(recipient),
+                number(now),
+                text(owner),
+            ],
         )
         .await?;
         Ok(())

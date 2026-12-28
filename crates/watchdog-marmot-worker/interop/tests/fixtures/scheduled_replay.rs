@@ -25,6 +25,7 @@ import production, {{ MarmotSender as Sender }} from {module};
 export class MarmotSender {{
   constructor(state, env) {{
     this.sender = new Sender(state, env);
+    this.storage = state.storage;
     this.dropRecoveryResponse = env.DROP_RECOVERY_RESPONSE === "1";
     this.dropSettlementResponse = env.DROP_RECOVERY_RESPONSE === "2";
   }}
@@ -36,13 +37,18 @@ export class MarmotSender {{
     }}
     if (body?.op === "recover_replay" && response.ok) {{
       const result = await response.clone().json();
-      if (this.dropRecoveryResponse && result.recovery?.batches === 1) {{
+      const fault = this.dropRecoveryResponse && result.recovery?.batches === 1 ? "replay"
+        : this.dropSettlementResponse && result.recovery?.settled > 0 ? "output" : null;
+      if (fault) {{
         this.dropRecoveryResponse = false;
-        return new Response(null, {{status:503}});
-      }}
-      if (this.dropSettlementResponse && result.recovery?.settled > 0) {{
         this.dropSettlementResponse = false;
-        return new Response(null, {{status:503}});
+        // A normal-cadence run lets Workerd evict the DO between ticks.
+        // Keep fault injection one-shot for this synthetic account.
+        const key = `fixture:drop-response:${{fault}}`;
+        if (!await this.storage.get(key)) {{
+          await this.storage.put(key, true);
+          return new Response(null, {{status:503}});
+        }}
       }}
     }}
     return response;
