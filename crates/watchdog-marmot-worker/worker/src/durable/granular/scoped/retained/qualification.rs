@@ -72,6 +72,12 @@ pub(super) fn stage(
         .encode()
         .map_err(|error| error.to_string())?;
     for number in start..end {
+        // Account arrival numbers can be used by unrelated groups. Sparse
+        // positions exercise many branches without raising the fixture's
+        // existing database admission budget.
+        storage
+            .reserve_fixture_arrivals(15)
+            .map_err(|error| error.to_string())?;
         storage
             .put_message(&MessageRecord {
                 id: fixture_id(0x9d, number),

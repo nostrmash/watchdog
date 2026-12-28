@@ -550,11 +550,7 @@ async fn phase3_replacement_fixture(repeat_replacement: bool, sparse_selection: 
             let mut last = first["examinedThrough"].as_u64().unwrap();
             assert!(last > 0);
             let mut token = first["selectorContinuation"].clone();
-            let appended = if include_matches {
-                let reply = post(json!({"op":"probe_dynamic_supersession_collision_append","text":synthetic_ids[0]}));
-                before = post(json!({"op":"probe_dynamic_supersession_status"}));
-                Some(reply["id"].clone())
-            } else { None };
+            let mut appended = None;
             stop_child(&mut server);
             server = start_workerd(&worker_dir, &persist.0);
             guard.0 = server.id();
@@ -576,6 +572,12 @@ async fn phase3_replacement_fixture(repeat_replacement: bool, sparse_selection: 
                 assert!(next > last, "{result}");
                 last = next;
                 token = result["selectorContinuation"].clone();
+                if include_matches && result["proofComplete"] == true && appended.is_none() {
+                    let reply = post(json!({"op":"probe_dynamic_supersession_collision_append","text":synthetic_ids[0]}));
+                    assert_eq!(reply["ordinal"], 4096);
+                    before = post(json!({"op":"probe_dynamic_supersession_status"}));
+                    appended = Some(reply["id"].clone());
+                }
             }
             assert!(finished);
             assert_eq!(post(json!({"op":"probe_dynamic_supersession_status"})), before);

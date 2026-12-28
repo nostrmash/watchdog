@@ -165,6 +165,17 @@ impl MemoryMdkStorage {
         Ok((overlay.last, overlay.changes.values().cloned().collect()))
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub fn reserve_fixture_arrivals(&self, count: u64) -> StorageResult<()> {
+        self.mutate(|state| {
+            let overlay = state.message_overlay.as_mut()
+                .ok_or_else(|| StorageError::Backend("fixture needs a bound ledger".into()))?;
+            overlay.last = overlay.last.checked_add(count)
+                .ok_or_else(|| StorageError::Capacity("fixture arrival order exhausted".into()))?;
+            Ok(())
+        })
+    }
+
     pub(super) fn remove_scoped_message(&self, id: &MessageId) -> StorageResult<()> {
         self.with_transaction(|store| {
             store.scoped_message_write(id, None)?;

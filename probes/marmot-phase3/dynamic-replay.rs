@@ -1063,7 +1063,9 @@ pub(super) async fn run(
         let mut row = control.ledger.point(db, &group, at.ordinal)?.ok_or("missing synthetic selector row")?;
         row.id = MessageId::new([0x9a_u8; 32]);
         db.sql.transaction(|| {
-            control.account.last += 1;
+            // Other groups can consume the intervening account ordinals.
+            // Cross the next radix boundary to exercise root expansion.
+            control.account.last = control.account.last.max(4095) + 1;
             let ordinal = control.account.last;
             control.ledger.edit(db, next, &group, ordinal, None, Some(&row))?;
             control.ledger.advance_to(ordinal)?;
@@ -1071,7 +1073,7 @@ pub(super) async fn run(
             write_control(db, root, next, &control)?;
             db.activate(revision, root)
         })?;
-        return Ok(json!({"revision":next,"id":hex::encode(row.id.as_slice())}));
+        return Ok(json!({"revision":next,"id":hex::encode(row.id.as_slice()),"ordinal":control.account.last}));
     }
     if action == "supersession_selector_retry" {
         let (epoch, token): (u64, Option<String>) =

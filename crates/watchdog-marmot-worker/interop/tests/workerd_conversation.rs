@@ -6912,7 +6912,10 @@ else:
             "op":"send","groupIdHex":group,"operationId":"history-cold-chat","text":comparison_text
         }));
         assert_eq!(compatible["trace"]["protocolHydrations"], 1);
-        println!("phase3_mwg5_history selected={selected_history_rows} unrelated={unrelated_rows} {}", json!({"elapsedMs":started.elapsed().as_millis(),"trace":compatible["trace"]}));
+        let elapsed = started.elapsed().as_millis();
+        println!("phase3_mwg5_history selected={selected_history_rows} unrelated={unrelated_rows} {}", json!({
+            "elapsedMs":elapsed,"trace":compatible["trace"],"databaseBytes":preflight()["sqliteDatabaseBytes"]
+        }));
         stop_child(&mut server);
         server = start_phase2a(&worker_dir, &compatibility.0, false);
         guard.0 = server.id();
@@ -6999,8 +7002,8 @@ else:
                     "op":"phase3_retained_rehearsal","groupIdHex":group,
                     "message":{"action":"fixture_selector_history","start":start,"count":count,"transport":incoming}
                 });
-                for start in (0_u64..3970).step_by(64) {
-                    post(seed(start, (3970 - start).min(64)));
+                for start in (0_u64..260).step_by(32) {
+                    post(seed(start, (260 - start).min(32)));
                 }
                 let mut preparation = json!({
                     "op":"phase3_retained_rehearsal","groupIdHex":group,
@@ -7023,6 +7026,7 @@ else:
                 let revision = post(inspect())["revision"].as_u64().unwrap();
                 let mut examined = 0;
                 let mut completed = false;
+                let mut proved_rollback = false;
                 for step in 0..8 {
                     let result = post(receipt.clone());
                     if result["selectorPending"] != true {
@@ -7039,9 +7043,19 @@ else:
                     examined = position;
                     assert!(result["selectorNodes"].as_u64().unwrap() <= 256, "{result}");
                     println!("phase3_canonical_receipt_continuation step={step} {}", json!({
-                        "through":position,"nodes":result["selectorNodes"],"proofComplete":result["proofComplete"],"trace":result["trace"]
+                        "through":position,"nodes":result["selectorNodes"],"proofComplete":result["proofComplete"],"trace":result["selectorTrace"]
                     }));
                     receipt["message"]["selectorContinuation"] = result["selectorContinuation"].clone();
+                    if result["proofComplete"] == true && !proved_rollback {
+                        let mut interrupted = receipt.clone();
+                        interrupted["fault"] = json!("before_head");
+                        let (status, error) = post_status(interrupted);
+                        assert_eq!(status, 400, "{error}");
+                        assert!(error.contains("crash_injected:before_head"), "{error}");
+                        assert_eq!(post(inspect())["revision"], revision);
+                        assert_eq!(post(inspect())["epoch"], sealing_epoch);
+                        proved_rollback = true;
+                    }
                     if step == 0 {
                         stop_child(&mut server);
                         server = start_phase2a(&worker_dir, &compatibility.0, false);
@@ -7049,7 +7063,7 @@ else:
                         assert_eq!(post(inspect())["revision"], revision);
                     }
                 }
-                assert!(completed && examined > 0);
+                assert!(completed && examined > 0 && proved_rollback);
                 peer.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
                 peer.settle(&group_id).await.unwrap();
                 let settled_epoch = post(inspect())["epoch"].as_u64().unwrap();

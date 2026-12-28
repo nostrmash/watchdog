@@ -660,7 +660,7 @@ impl Reader {
         let reader = self.0.borrow();
         let mut pending = reader.progress.pending(&reader.cipher, GENERATION)?;
         if let Some(progress) = &mut pending {
-            progress["trace"] = serde_json::to_value(&reader.trace).map_err(display)?;
+            progress["selectorTrace"] = serde_json::to_value(&reader.trace).map_err(display)?;
         }
         Ok(pending)
     }
