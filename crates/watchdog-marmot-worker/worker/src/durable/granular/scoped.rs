@@ -942,6 +942,15 @@ impl<'a> ScopedAccount<'a> {
         fault: Option<&str>,
         retained: Option<retained::ProtocolWrite>,
     ) -> Result<Trace> {
+        #[cfg(mdk_selected_queries)]
+        let accepting_custody = retained.as_ref().is_some_and(retained::ProtocolWrite::admits_custody);
+        #[cfg(mdk_selected_queries)]
+        let (custody, retained) = match retained {
+            Some(retained::ProtocolWrite::Custody(write)) if protocol.is_none() => (Some(write), None),
+            retained => (None, retained),
+        };
+        #[cfg(not(mdk_selected_queries))]
+        let accepting_custody = false;
         let admission = matches!(change, Some(PublicationChange::Admit(_)));
         let importing = matches!(&retained, Some(retained::ProtocolWrite::Import { .. }));
         let (next, update) = if let Some(session) = protocol {
@@ -1058,6 +1067,10 @@ impl<'a> ScopedAccount<'a> {
                 }
                 None => {}
             }
+            #[cfg(mdk_selected_queries)]
+            if let Some(custody) = custody {
+                self.head.live_protocol = Some(custody.persist(&mut self.store, next)?);
+            }
             let floors = if let Some((sealed, readiness, floors, image_changes)) = update {
                 let family = if let Some(images) = image_changes {
                     let (images, live) = images.persist(&mut self.store, next, self.head.live_protocol.take())?;
@@ -1086,7 +1099,7 @@ impl<'a> ScopedAccount<'a> {
                 return Err("revision_conflict".into());
             }
             self.store.set_head(self.row, next, &floors, &self.head)?;
-            if let Some(budget) = self.head.admission_budget.filter(|_| new_elective || importing) {
+            if let Some(budget) = self.head.admission_budget.filter(|_| new_elective || importing || accepting_custody) {
                 let (used, reserve) = resources(sql, &self.head)?;
                 if used.saturating_add(reserve) > budget {
                     return Err(ELECTIVE_CAPACITY.into());

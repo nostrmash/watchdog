@@ -227,6 +227,7 @@ pub(super) async fn drive_marmot_lifecycle(
             let mut steps = 0;
             let mut selector = Value::Null;
             let mut output_pages = 0;
+            let mut custody = 0;
             let mut output_read_bytes = 0;
             let mut output_written_bytes = 0;
             let mut state = "slice_exhausted";
@@ -261,6 +262,7 @@ pub(super) async fn drive_marmot_lifecycle(
                         read_bytes += count("readBytes");
                         written_bytes += count("writtenBytes");
                         output_pages += count("outputPages");
+                        custody += count("custody");
                         output_read_bytes += count("outputReadBytes");
                         output_written_bytes += count("outputWrittenBytes");
                     }
@@ -269,7 +271,7 @@ pub(super) async fn drive_marmot_lifecycle(
                         read_bytes += recovery["readBytes"].as_u64().unwrap_or(0);
                         selector = recovery["selector"].clone();
                     }
-                    Some("output_blocked" | "resource_refused") => {
+                    Some("output_blocked" | "resource_refused" | "custody_blocked") => {
                         let Some(group) = recovery["skip"].as_str() else { break; };
                         if skipped.len() >= 8 || !skipped.insert(group.to_owned()) {
                             break;
@@ -291,6 +293,7 @@ pub(super) async fn drive_marmot_lifecycle(
                 "steps":steps,"batches":batches,"settledOutputs":settled,"settledChats":chats,
                 "reads":reads,"writes":writes,"readBytes":read_bytes,"writtenBytes":written_bytes,
                 "outputPages":output_pages,"outputReadBytes":output_read_bytes,"outputWrittenBytes":output_written_bytes,
+                "custodyTransferred":custody,
                 "blockedGroups":skipped.len(),"elapsedMs":now_ms().saturating_sub(recovery_started),
             }));
             if remaining_timeout(deadline, notifier.timeout_ms) >= 1_500 {
@@ -342,6 +345,8 @@ fn marmot_sync_hold(response: &serde_json::Value) -> &'static str {
     };
     for reason in [
         "timestamp_saturated",
+        "custody_capacity",
+        "custody_pending",
         "unowned_ingress",
         "relay_page_incomplete",
         "relay_unavailable",

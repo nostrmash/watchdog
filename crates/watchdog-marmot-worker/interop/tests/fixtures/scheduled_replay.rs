@@ -298,7 +298,8 @@ new_sqlite_classes = ["MarmotSender"]
         "message":{"action":"inspect","transportId":transport_id}}));
     let held = post(json!({"op":"sync","message":{"relayOnly":true}}));
     assert!(held["pages"].as_array().unwrap().iter().any(|page| page["stream"] == "group-445"
-        && page["hold"] == "unowned_ingress" && page["ingested"] == 0), "{held}");
+        && page["hold"] == if relay_loss == "baseline" {"unowned_ingress"} else {"custody_pending"}
+        && (relay_loss == "baseline" || page["custodyAccepted"] == 2) && page["ingested"] == 0), "{held}");
     let held_view = status_for_late();
     assert_eq!(held_view["processedTransport"], false);
     let stream_cursor = |value: &Value| value.as_array().unwrap().iter()
@@ -333,6 +334,7 @@ new_sqlite_classes = ["MarmotSender"]
     let second_pending = || second_output()["events"] != json!([]);
     while inspect()["replay"].is_object() || output()["events"] != json!([])
         || inspect_second()["replay"].is_object() || second_pending()
+        || (relay_loss != "baseline" && status_for_late()["processedTransport"] != true)
     {
         assert!(cycles < 16, "autonomous replay did not drain");
         make_due();

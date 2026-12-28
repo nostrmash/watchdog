@@ -18,6 +18,9 @@ pub(super) struct Root {
     outputs: output::Root,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) replay: BTreeMap<String, replay::Pass>,
+    #[cfg(mdk_selected_queries)]
+    #[serde(default, skip_serializing_if = "custody::Directory::is_empty")]
+    pub(super) custody: custody::Directory,
 }
 
 type Records = BTreeMap<String, (Pointer, LiveOpenMlsRecord)>;
@@ -28,6 +31,8 @@ pub(super) struct View {
     before: BTreeMap<String, Records>,
     pub(super) outputs: output::View,
     pub(super) replay_dirty: bool,
+    #[cfg(mdk_selected_queries)]
+    pub(super) custody_edit: Option<custody::Queue>,
 }
 
 pub(super) enum Edit {
@@ -117,17 +122,29 @@ impl Root {
         if pointer.revision > revision {
             return Err(corrupt());
         }
-        scope.store.read(LIVE, ACCOUNT, pointer, RECORD_LIMIT)
+        let root: Self = scope.store.read(LIVE, ACCOUNT, pointer, RECORD_LIMIT)?;
+        #[cfg(mdk_selected_queries)]
+        root.custody.validate(revision)?;
+        Ok(root)
+    }
+
+    pub(super) fn persist(self, store: &mut Store<'_>, revision: u64) -> Result<Pointer> {
+        store.write(LIVE, ACCOUNT, revision, &self, RECORD_LIMIT)
     }
 
     #[cfg(mdk_selected_queries)]
-    pub(super) fn recovery_work(&self, excluded: &BTreeSet<String>) -> Option<(&str, bool)> {
-        let outputs = self.outputs.groups().map(|(group, revision)| (revision, group, true));
+    pub(super) fn recovery_work(&self, excluded: &BTreeSet<String>) -> Option<(&str, recovery::Action)> {
+        use recovery::Action;
+        let outputs = self.outputs.groups().map(|(group, revision)| (revision, group, Action::Output));
         let replay = self.replay.iter()
             .filter(|(group, pass)| !pass.parked && !self.outputs.groups().any(|(pending, _)| pending == *group))
-            .map(|(group, pass)| (pass.revision, group.as_str(), false));
-        outputs.chain(replay).filter(|(_, group, _)| !excluded.contains(*group))
-            .min().map(|(_, group, output)| (group, output))
+            .map(|(group, pass)| (pass.revision, group.as_str(), Action::Replay));
+        let custody = self.custody.work().filter(|(_, group)| {
+            !self.replay.get(*group).is_some_and(|pass| !pass.parked)
+                && !self.outputs.groups().any(|(pending, _)| pending == *group)
+        }).map(|(revision, group)| (revision, group, Action::Custody));
+        outputs.chain(replay).chain(custody).filter(|(_, group, _)| !excluded.contains(*group))
+            .min_by_key(|(revision, group, _)| (*revision, *group)).map(|(_, group, action)| (group, action))
     }
 
     #[cfg(mdk_selected_queries)]
@@ -206,6 +223,8 @@ impl View {
             before,
             outputs,
             replay_dirty: false,
+            #[cfg(mdk_selected_queries)]
+            custody_edit: None,
         })
     }
 
@@ -284,6 +303,13 @@ impl Edit {
                     view.root
                         .outputs
                         .commit(store, revision, view.outputs, outputs)?;
+                #[cfg(mdk_selected_queries)]
+                let output_changed = if let Some(queue) = view.custody_edit {
+                    view.root.custody.commit(store, revision, queue)?;
+                    true
+                } else {
+                    output_changed
+                };
                 (
                     view.root,
                     view.before,
@@ -339,11 +365,11 @@ impl Edit {
         if !changed {
             return old.ok_or_else(corrupt);
         }
-        store.write(LIVE, ACCOUNT, revision, &root, RECORD_LIMIT)
+        root.persist(store, revision)
     }
 }
 
-fn remove(store: &Store<'_>, family: &str, name: &str) -> Result<()> {
+pub(super) fn remove(store: &Store<'_>, family: &str, name: &str) -> Result<()> {
     store
         .sql
         .exec(

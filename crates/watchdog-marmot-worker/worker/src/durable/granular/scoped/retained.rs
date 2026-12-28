@@ -7,6 +7,8 @@ mod live;
 mod output;
 mod replay;
 #[cfg(mdk_selected_queries)]
+mod custody;
+#[cfg(mdk_selected_queries)]
 mod qualification;
 #[cfg(mdk_selected_queries)]
 mod recovery;
@@ -52,6 +54,19 @@ struct ImageRoot {
 pub(super) enum ProtocolWrite {
     Import { source: Pointer, sealed: Vec<u8> },
     Update(ImageDirectories),
+    #[cfg(mdk_selected_queries)]
+    Custody(CustodyWrite),
+}
+
+#[cfg(mdk_selected_queries)]
+pub(super) struct CustodyWrite(live::Root, custody::Queue);
+
+#[cfg(mdk_selected_queries)]
+impl CustodyWrite {
+    pub(super) fn persist(mut self, store: &mut Store<'_>, revision: u64) -> Result<Pointer> {
+        self.0.custody.commit(store, revision, self.1)?;
+        self.0.persist(store, revision)
+    }
 }
 
 pub(super) struct ImageDirectories {
@@ -690,6 +705,16 @@ fn open_with_images(
 }
 
 impl ProtocolWrite {
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn admits_custody(&self) -> bool {
+        match self {
+            Self::Custody(_) => true,
+            Self::Update(directories) => directories.live.as_ref().and_then(|view| view.custody_edit.as_ref())
+                .is_some_and(|queue| queue.admitting),
+            Self::Import { .. } => false,
+        }
+    }
+
     pub(super) fn prepare(
         self,
         session: &Session,
@@ -699,6 +724,8 @@ impl ProtocolWrite {
         change: Option<&PublicationChange>,
     ) -> Result<(Vec<u8>, PreparedImageWrite)> {
         let (base, writes) = match self {
+            #[cfg(mdk_selected_queries)]
+            Self::Custody(_) => return Err(corrupt()),
             Self::Import { source, sealed } => {
                 let (mut base, records) = session
                     .retained_image_import(binding)

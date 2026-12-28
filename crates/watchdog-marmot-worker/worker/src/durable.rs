@@ -1395,6 +1395,8 @@ const SYNC_PAGE_LIMIT: usize = 20;
 struct SyncPlan {
     stream: String,
     scoped_group: Option<String>,
+    #[cfg(mdk_selected_queries)]
+    scoped_route: Option<String>,
     expected: Option<marmot_worker_runtime::SyncCursor>,
     account: String,
     owner: marmot_worker_runtime::AccountBinding,
@@ -1444,12 +1446,15 @@ fn plan_sync(
     relay::validate_relays(&relays, allow_loopback)?;
     let mut filters = Vec::new();
     let mut sync_pages = Vec::new();
-    let mut add_stream = |stream: String, filter: Value, scoped_group: Option<String>| {
+    let mut add_stream = |stream: String, filter: Value, scoped_group: Option<String>, _route: Option<String>| {
         let expected = stored_cursors.iter().find(|cursor| cursor.stream == stream).cloned();
         let since = expected.as_ref().map_or(0, |cursor| cursor.since);
         let until = expected.as_ref().and_then(|cursor| cursor.until);
         filters.push(cursor_filter(filter, since, until));
-        sync_pages.push(SyncPlan { stream, scoped_group, expected, account: recipient.clone(), owner: binding.clone() });
+        sync_pages.push(SyncPlan { stream, scoped_group,
+            #[cfg(mdk_selected_queries)]
+            scoped_route: _route,
+            expected, account: recipient.clone(), owner: binding.clone() });
     };
     let mut routes = binding.nostr_group_hex.iter().map(|route| (route, binding.group_id_hex.as_ref())).collect::<Vec<_>>();
     routes.extend(binding.migrations.values().filter(|saved| saved.pending())
@@ -1467,12 +1472,12 @@ fn plan_sync(
             } else {
                 format!("{prefix}:{route}")
             };
-            add_stream(stream, json!({"kinds": kinds, "#h": [route], "limit": SYNC_PAGE_LIMIT}), scoped_group.clone());
+            add_stream(stream, json!({"kinds": kinds, "#h": [route], "limit": SYNC_PAGE_LIMIT}), scoped_group.clone(), scoped.then(|| route.clone()));
         }
     }
     if !scoped || binding.group_id_hex.is_some() {
         let inbox_group = if scoped { binding.group_id_hex.clone() } else { None };
-        add_stream("inbox-1059".into(), json!({"kinds": [1059], "#p": [recipient], "limit": SYNC_PAGE_LIMIT}), inbox_group);
+        add_stream("inbox-1059".into(), json!({"kinds": [1059], "#p": [recipient], "limit": SYNC_PAGE_LIMIT}), inbox_group, None);
     }
     Ok(Gate {
         response: json!({
@@ -1523,7 +1528,7 @@ async fn ingest_pulled(
     if !sync_matches(&session, plan)? {
         return Ok(json!({"stream":plan.stream,"failed":true,"hold":"stale_page","ingested":0}));
     }
-    let result = match apply_sync_page(&session, &relay_pages, plan, filter, fail_after_ingress, None).await {
+    let result = match apply_sync_page(&session, &relay_pages, plan, filter, fail_after_ingress, None, None).await {
         Ok(result) => result,
         Err(error) => {
             drop(session);
@@ -1543,12 +1548,19 @@ async fn ingest_pulled(
 fn sync_matches(session: &Session, plan: &SyncPlan) -> std::result::Result<bool, String> {
     let current = session.storage().sync_cursors().map_err(|error| error.to_string())?;
     let binding = session.binding().map_err(|error| error.to_string())?;
-    Ok(current.iter().find(|cursor| cursor.stream == plan.stream) == plan.expected.as_ref()
-        && session.public_key_hex() == plan.account
+    Ok(sync_window_matches(&binding, &current, &session.public_key_hex(), plan))
+}
+
+fn sync_window_matches(
+    binding: &marmot_worker_runtime::AccountBinding, current: &[marmot_worker_runtime::SyncCursor],
+    account: &str, plan: &SyncPlan,
+) -> bool {
+    current.iter().find(|cursor| cursor.stream == plan.stream) == plan.expected.as_ref()
+        && account == plan.account
         && binding.relays == plan.owner.relays
         && binding.nostr_group_hex == plan.owner.nostr_group_hex
         && binding.group_id_hex == plan.owner.group_id_hex
-        && binding.migrations == plan.owner.migrations)
+        && binding.migrations == plan.owner.migrations
 }
 
 async fn apply_sync_page(
@@ -1558,6 +1570,7 @@ async fn apply_sync_page(
     filter: &marmot_worker_runtime::RelayFilter,
     fail_after_ingress: bool,
     group: Option<&cgka_traits::GroupId>,
+    mut deferred: Option<&mut std::collections::BTreeSet<String>>,
 ) -> std::result::Result<Value, String> {
     let stream = &plan.stream;
     let mut verified = BTreeMap::new();
@@ -1588,6 +1601,7 @@ async fn apply_sync_page(
     let mut chats = Vec::new();
     let mut remaining = verified.into_values().peekable();
     while let Some(event) = remaining.next() {
+        let id = deferred.as_ref().map(|_| event.position.1.clone());
         let ingress = match group {
             Some(group) => session.ingest_verified_relay_event_in_group(group, event).await,
             None => session.ingest_verified_relay_event(event).await,
@@ -1597,6 +1611,11 @@ async fn apply_sync_page(
         }
         if ingress.needs_relay_retry {
             hold = Some("unowned_ingress");
+            if let Some(deferred) = deferred.as_deref_mut() {
+                deferred.extend(id);
+                deferred.extend(remaining.map(|event| event.position.1));
+                break;
+            }
         }
         chats.extend(ingress.chats);
         #[cfg(mdk_selected_queries)]
@@ -1608,6 +1627,9 @@ async fn apply_sync_page(
                 && session.storage().buffered_replay_wakes().map_err(|error| error.to_string())?.contains(group)
             {
                 hold = Some("unowned_ingress");
+                if let Some(deferred) = deferred.as_deref_mut() {
+                    deferred.extend(remaining.map(|event| event.position.1));
+                }
                 break;
             }
         }

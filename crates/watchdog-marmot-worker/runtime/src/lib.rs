@@ -99,6 +99,16 @@ pub struct VerifiedRelayEvent {
     message: Option<TransportMessage>,
 }
 
+impl VerifiedRelayEvent {
+    pub fn is_group_transport_for(&self, route: &[u8]) -> bool {
+        self.message.as_ref().is_some_and(|message| matches!(
+            &message.envelope,
+            cgka_traits::TransportEnvelope::GroupMessage { transport_group_id }
+                if transport_group_id == route
+        ))
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
     #[error("storage: {0}")]
