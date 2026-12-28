@@ -221,3 +221,15 @@ The normal Watchdog scheduler uses its ordinary build. The isolated test uses
 the archived selected Marmot Worker bundle described above. MWIL remains
 guarded by the selected build and test-only loopback setting. The ordinary
 MWG5 runtime does not advertise this replay work.
+
+### Exact ingress custody on the inactive provider
+
+| Runtime entry | Scope and transaction | Remaining limitation |
+| --- | --- | --- |
+| Normal group relay page or direct signed submission | Authenticate the exact canonical transport owner first. When scoped processing is blocked, one bounded encrypted record preserves each owner's outstanding signed inputs. A relay cursor never claims unowned work. | Normal group discovery follows the configured route and applicable pending migration routes. |
+| Account inbox relay page | The account-recipient filter runs independently of the current bound group. Verified inputs and applicable inbox cursor advancement share the SQLite commit. | The ordinary readiness refresh can open the currently bound primary group even before the Welcome target is known. |
+| Scheduler custody recovery | Existing D1 lease, one authoritative queue head per action. The existing revision fence covers pinned MDK ownership, protocol and output edits, and removal of the exact outstanding envelope. | Scope-bound proof resumption uses the current lease. Long-lived proof and continuation behavior across repeated source changes remains open. |
+| Pinned account-wide Welcome | Account-level KeyPackage records seed canonical processing. A rolled-back target probe selects the applicable authenticated group or confirms new-group absence. The retry commits the join, retained anchor and output with custody transfer. | Existing-group replacement and consent, additional group routing and large lifecycle transitions remain separate gates. |
+| Ordinary MWIL readiness, alert preparation, relay acknowledgement and reconciliation | Existing operation, exact prepared bytes and transport outcome. Uses the same D1 queue and scoped publication/receipt transactions as the existing pipeline. | Qualified in the optimized selected build only. |
+
+See the [ingress qualification record](../probes/marmot-phase3/evidence/exact-ingress.md).

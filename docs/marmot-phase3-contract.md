@@ -180,3 +180,15 @@ The inactive importer now has a read-only preflight that returns the authenticat
 The named workerd test also clones the pre-promotion synthetic authority. The clone has a positive budget that fits its current SQLite allocation and settlement reserve with 8,192 bytes of headroom. It refuses image conversion when the preserved source and new image rows would consume that headroom during the transaction. The old MWG5 format and committed revision stay readable. The matching original fixture uses the existing 27,500,000-byte elective policy and completes conversion. This checks transactional capacity refusal using SQLite allocation. It does not simulate physical quota exhaustion.
 
 The pinned native `MessageStorage` contract keeps a pending source-authority request after the corresponding application output is acknowledged. The runtime provider now separates those lifecycles. A source row deletion removes both dependents in the same mutation, and a valid resolved output retires the retry request. The regression checks rejection without a source, encrypted reopen after acknowledgement, same-ID authority resolution and source deletion. Actual startup paging, exact projection acknowledgement and the replay-specific release record still require integration with the live granular ledger.
+
+## Exact signed ingress custody
+
+The inactive selected-runtime MWIL account owns accepted unresolved input in an
+authenticated, bounded encrypted FIFO per applicable group or account inbox.
+D1 retains its existing scheduling lease. Acceptance occurs at the SQLite
+commit, with exact canonical transport ownership or the complete signed
+event object present. A pending queue entry disappears only in the same commit
+as its applicable canonical disposition. The remaining commit, resource and
+cursor limits, ordinary alert tests, account-wide Welcome scope, and exact
+independent qualification are recorded with the
+[ingress evidence](../probes/marmot-phase3/evidence/exact-ingress.md).
