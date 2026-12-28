@@ -24,9 +24,9 @@ const OUTCOMES_MAGIC: &[u8] = b"MWG5";
 // The inactive workerd rehearsal has a distinct envelope. Only its explicit
 // loopback entry point accepts this marker.
 #[cfg(mdk_selected_queries)]
-const LIVE_REHEARSAL_MAGIC: &[u8] = b"MWIL\x04";
+const LIVE_REHEARSAL_MAGIC: &[u8] = b"MWIL\x05";
 #[cfg(mdk_selected_queries)]
-const LIVE_REHEARSAL_SCOPE: &str = "head_live_rehearsal_v4";
+const LIVE_REHEARSAL_SCOPE: &str = "head_live_rehearsal_v5";
 #[cfg(not(mdk_selected_queries))]
 const LIVE_REHEARSAL_MAGIC: &[u8] = b"MWIL\x03";
 #[cfg(not(mdk_selected_queries))]

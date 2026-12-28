@@ -405,16 +405,17 @@ fn read<T: serde::de::DeserializeOwned>(
     if link.bytes < SEAL_OVERHEAD || link.bytes > limit + SEAL_OVERHEAD {
         return Err("message ledger byte commitment exceeds its envelope".into());
     }
+    let compact = Store::compact(name);
     let (revision, sealed) = db
-        .raw_bounded(name, link.bytes)?
+        .raw_bounded(name, link.bytes + usize::from(compact))?
         .ok_or("message ledger link is missing")?;
-    if sealed.len() != link.bytes
+    if (!compact && sealed.len() != link.bytes)
         || revision != link.point.revision
         || Sha256::digest(&sealed)[..] != link.point.digest
     {
         return Err("message ledger link conflicts with authority".into());
     }
-    db.decode(name, revision, &sealed)
+    db.decode_ledger(name, revision, &sealed, Some(link.bytes - SEAL_OVERHEAD))
 }
 
 fn write<T: Serialize>(

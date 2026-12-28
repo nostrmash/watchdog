@@ -56,8 +56,15 @@ impl Store<'_> {
         Ok(&self.inner.cipher)
     }
 
+    fn compact(name: &str) -> bool {
+        cfg!(mdk_selected_queries) && name.split_once('/').is_some_and(|(family, _)| {
+            matches!(family, "mdk-message" | "mdk-selector" | "mdk-message-id"
+                | "retained_live_processed_transport" | "retained_live_ingress_ids")
+        })
+    }
+
     fn raw(&mut self, name: &str) -> Result<Option<(i64, Vec<u8>)>> {
-        self.raw_bounded(name, LIMIT + 30)
+        self.raw_bounded(name, LIMIT + 30 + usize::from(Self::compact(name)))
     }
 
     fn raw_bounded(&mut self, name: &str, limit: usize) -> Result<Option<(i64, Vec<u8>)>> {
@@ -103,22 +110,34 @@ impl Store<'_> {
     }
 
     fn decode<T: DeserializeOwned>(&self, name: &str, revision: i64, bytes: &[u8]) -> Result<T> {
+        self.decode_ledger(name, revision, bytes, None)
+    }
+
+    fn decode_ledger<T: DeserializeOwned>(
+        &self, name: &str, revision: i64, bytes: &[u8], expected_len: Option<usize>,
+    ) -> Result<T> {
         let (family, key) = name.split_once('/').ok_or_else(corrupt)?;
         let revision = u64::try_from(revision).map_err(|_| corrupt())?;
-        self.inner
-            .cipher
-            .open(
-                super::super::Store::scope(family, key, revision),
-                bytes,
-                LIMIT,
-            )
-            .map_err(|_| corrupt())
+        let scope = super::super::Store::scope(family, key, revision);
+        let value = if Self::compact(name) {
+            self.inner.cipher.open_compact(scope, bytes, expected_len.unwrap_or(LIMIT), expected_len)
+        } else {
+            self.inner.cipher.open(scope, bytes, LIMIT)
+        };
+        value.map_err(|_| corrupt())
     }
 
     fn write<T: Serialize>(&mut self, name: &str, revision: i64, value: &T) -> Result<Pointer> {
         let (family, key) = name.split_once('/').ok_or_else(corrupt)?;
         let next = u64::try_from(revision).map_err(|_| corrupt())?;
-        let point = self.inner.write(family, key, next, value, LIMIT)?;
+        let point = if Self::compact(name) {
+            let bytes = self.inner.cipher.seal_compact(
+                super::super::Store::scope(family, key, next), value, LIMIT,
+            ).map_err(display)?;
+            self.inner.write_raw(family, key, next, bytes)?
+        } else {
+            self.inner.write(family, key, next, value, LIMIT)?
+        };
         let digest = hex::decode(point.digest)
             .map_err(|_| corrupt())?
             .try_into()

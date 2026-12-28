@@ -445,6 +445,51 @@ impl RecordCipher {
         serde_json::from_slice(&value).map_err(|_| PersistError::Corrupt)
     }
 
+    /// Seal a bounded JSON record, using compression only when it saves bytes.
+    /// The one-byte codec discriminator is inside the authenticated plaintext.
+    pub fn seal_compact<T: Serialize>(&self, scope: RecordScope<'_>, value: &T, limit: usize) -> Result<Vec<u8>, PersistError> {
+        let plain = Zeroizing::new(serde_json::to_vec(value).map_err(|_| PersistError::Corrupt)?);
+        if plain.len() > limit {
+            return Err(PersistError::Capacity);
+        }
+        let compressed = Zeroizing::new(miniz_oxide::deflate::compress_to_vec_zlib(&plain, 3));
+        let (codec, body) = if compressed.len() < plain.len() {
+            (1, compressed.as_slice())
+        } else {
+            (0, plain.as_slice())
+        };
+        let mut record = Zeroizing::new(Vec::with_capacity(body.len() + 1));
+        record.push(codec);
+        record.extend_from_slice(body);
+        self.seal_record_bytes(scope, &record, limit + 1)
+    }
+
+    /// The decoded length stays bounded even when the sealed record is small.
+    pub fn open_compact<T: serde::de::DeserializeOwned>(
+        &self,
+        scope: RecordScope<'_>,
+        bytes: &[u8],
+        limit: usize,
+        expected_len: Option<usize>,
+    ) -> Result<T, PersistError> {
+        let record = self.open_record_bytes(scope, bytes, limit + 1)?;
+        let (&codec, body) = record.split_first().ok_or(PersistError::Corrupt)?;
+        let expanded;
+        let plain = match codec {
+            0 => body,
+            1 => {
+                expanded = Zeroizing::new(miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(body, limit)
+                    .map_err(|_| PersistError::Corrupt)?);
+                expanded.as_slice()
+            }
+            _ => return Err(PersistError::Corrupt),
+        };
+        if plain.len() > limit || expected_len.is_some_and(|expected| expected != plain.len()) {
+            return Err(PersistError::Corrupt);
+        }
+        serde_json::from_slice(plain).map_err(|_| PersistError::Corrupt)
+    }
+
     fn open_record_bytes(&self, scope: RecordScope<'_>, bytes: &[u8], limit: usize) -> Result<Zeroizing<Vec<u8>>, PersistError> {
         if !(30..=limit + 30).contains(&bytes.len()) || bytes[..2] != [1, KEY_VERSION] {
             return Err(PersistError::Corrupt);
@@ -468,6 +513,23 @@ impl RecordCipher {
 #[cfg(test)]
 mod compressed_record_tests {
     use super::*;
+
+    #[test]
+    fn compact_record_preserves_bounds_and_exact_decoded_length() {
+        let binding = SealBinding { project_id: "compact", account_hex: &"a1".repeat(32) };
+        let cipher = RecordCipher::new(&[8; 32], binding).unwrap();
+        let scope = || RecordScope { generation: 1, revision: 3, family: "ledger", identity: "one" };
+        for value in ["x".to_owned(), "synthetic repeated record".repeat(256)] {
+            let plain_len = serde_json::to_vec(&value).unwrap().len();
+            let sealed = cipher.seal_compact(scope(), &value, plain_len).unwrap();
+            assert!(sealed.len() <= plain_len + 31);
+            assert_eq!(cipher.open_compact::<String>(scope(), &sealed, plain_len, Some(plain_len)).unwrap(), value);
+            assert!(cipher.open_compact::<String>(scope(), &sealed, plain_len - 1, None).is_err());
+            assert!(cipher.open_compact::<String>(scope(), &sealed, plain_len, Some(plain_len - 1)).is_err());
+            let different = RecordScope { identity: "other", ..scope() };
+            assert!(cipher.open_compact::<String>(different, &sealed, plain_len, None).is_err());
+        }
+    }
 
     #[test]
     fn retained_record_enforces_the_authenticated_decompression_limit() {
