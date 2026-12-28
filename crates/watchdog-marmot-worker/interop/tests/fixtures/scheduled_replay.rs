@@ -98,6 +98,7 @@ export class MarmotSender {{
     this.dropSettlementResponse = env.DROP_RECOVERY_RESPONSE === "2";
     this.dropRepairResponse = env.DROP_REPAIR_RESPONSE === "1";
     this.selectorEpoch = Number(env.FIXTURE_SELECTOR_EPOCH || 0);
+    this.dropTerminalResponse = env.DROP_TERMINAL_RESPONSE === "1";
     this.refuseOutputGroup = env.REFUSE_OUTPUT_GROUP;
     this.dropForegroundPrepare = env.DROP_FOREGROUND_PREPARE === "1";
   }}
@@ -149,7 +150,8 @@ export class MarmotSender {{
       }}
       const fault = this.dropRecoveryResponse && result.recovery?.batches === 1 ? "replay"
         : this.dropSettlementResponse && result.recovery?.settled > 0 ? "output"
-        : this.dropRepairResponse && result.recovery?.repair === true ? "repair" : null;
+        : this.dropRepairResponse && result.recovery?.repair === true ? "repair"
+        : this.dropTerminalResponse && result.recovery?.terminalDrain === true ? "terminal" : null;
       if (fault) {{
         this.dropRecoveryResponse = false;
         this.dropSettlementResponse = false;
@@ -763,6 +765,19 @@ new_sqlite_classes = ["MarmotSender"]
         stop_child(&mut worker.0);
         worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
         assert_eq!(post(inspect_request(&group))["terminalCleanup"], true);
+        let revision = post(inspect_request(&group))["revision"].as_u64().unwrap();
+        stop_child(&mut worker.0);
+        let flags = r#"DROP_RECOVERY_RESPONSE = "0"
+DROP_TERMINAL_RESPONSE = "1""#;
+        fs::write(&config, config_text.replace(r#"DROP_RECOVERY_RESPONSE = "1""#, flags)).unwrap();
+        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+        due();
+        tick();
+        let interrupted_cleanup = post(inspect_request(&group));
+        assert_eq!(interrupted_cleanup["terminalCleanup"], true, "{interrupted_cleanup}");
+        assert!(interrupted_cleanup["revision"].as_u64().unwrap() > revision);
+        stop_child(&mut worker.0);
+        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
         let incoming = orders.send_chat(&group_id, "continue while forgetting other conversation").await.unwrap();
         let incoming_id = marmot_worker_runtime::Session::message_id_hex(&incoming);
         publish_value(&worker_dir, &relay.url, &scratch.0,
