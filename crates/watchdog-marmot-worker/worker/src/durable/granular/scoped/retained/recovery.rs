@@ -45,6 +45,8 @@ pub(in crate::durable) async fn recover(
     if action == Action::Repair {
         let (session, mut directories) = open_with_images(&mut scope, &group, ImageSelection::Committed(live), Vec::new())?;
         let reader = directories.reader()?;
+        let selector_scope = json!({"group":tag,"target":tag,"event":"refused_repair","revision":row.revision});
+        resume_scoped_selectors(&reader, command, &selector_scope)?;
         let result = reader.run(&session, async {
             let view = directories.live.as_mut().ok_or_else(corrupt)?;
             let pass = view.root.repairs.remove(&tag).ok_or_else(corrupt)?;
@@ -52,8 +54,14 @@ pub(in crate::durable) async fn recover(
                 view.root.repairs.insert(tag.clone(), next);
             }
             view.repair_dirty = true;
+            if reader.pending_selectors()?.is_some() {
+                return Err("refused repair awaits selector proof".into());
+            }
             scope.commit_protocol_change(Some(&session), None, None, Some(ProtocolWrite::Update(directories)))
         }).await;
+        if let Some(pending) = scoped_selector_pending(&reader, selector_scope)? {
+            return Ok(pending);
+        }
         return match result {
             Ok(trace) => Ok(json!({"state":"advanced","reads":trace.record_reads,"writes":trace.records_written,
                 "readBytes":trace.payload_read,"writtenBytes":trace.payload_written})),
@@ -153,21 +161,32 @@ pub(in crate::durable) async fn rejoin(
     let images = if confirming { ImageSelection::WelcomeTarget(live) } else { ImageSelection::Committed(live) };
     let (session, directories) = open_with_images(&mut scope, &group, images, Vec::new())?;
     let reader = directories.reader()?;
-    reader.run(&session, async {
+    let input = command.message.as_ref();
+    let selector_scope = json!({"group":tag,"target":tag,
+        "event":input.and_then(|input| input.get("welcomeId")),"revision":row.revision});
+    resume_scoped_selectors(&reader, command, &selector_scope)?;
+    let result = reader.run(&session, async {
         if !confirming {
             let offers = session.pending_rejoins(&group).map_err(|error| error.to_string())?;
             return Ok(json!({"offers":offers}));
         }
-        let input = command.message.as_ref().ok_or("rejoin consent is required")?;
+        let input = input.ok_or("rejoin consent is required")?;
         let decode = |field: &str| input[field].as_str().filter(|value| value.len() == 64)
             .and_then(|value| hex::decode(value).ok()).ok_or("invalid rejoin consent");
         let welcome = cgka_traits::MessageId::new(decode("welcomeId")?);
         let token = decode("localStateToken")?;
         session.confirm_rejoin(&group, &welcome, &token).await.map_err(|error| error.to_string())?;
         let epoch = session.epoch(&group).map_err(|error| error.to_string())?;
+        if reader.pending_selectors()?.is_some() {
+            return Err("rejoin awaits selector proof".into());
+        }
         scope.commit_protocol_change(Some(&session), None, command.fault.as_deref(), Some(ProtocolWrite::Update(directories)))?;
         Ok(json!({"groupIdHex":tag,"installedEpoch":epoch,"confirmed":true}))
-    }).await
+    }).await;
+    if let Some(pending) = scoped_selector_pending(&reader, selector_scope)? {
+        return Ok(pending);
+    }
+    result
 }
 
 fn candidates(
@@ -271,7 +290,7 @@ async fn recover_inbox(
         };
         let reader = directories.reader()?;
         let selector_scope = json!({"group":ACCOUNT,"target":hex::encode(group.as_slice()),"event":event.position.1,"revision":row.revision});
-        resume_custody_selectors(&reader, command, &selector_scope)?;
+        resume_scoped_selectors(&reader, command, &selector_scope)?;
         let attempt = reader.run(&session, async {
             if session.ingest_scoped_account_event(event).await.map_err(|error| error.to_string())?.needs_relay_retry
                 || reader.pending_selectors()?.is_some()
@@ -282,7 +301,7 @@ async fn recover_inbox(
             directories.live.as_mut().ok_or_else(corrupt)?.custody_edit = Some(queue);
             scope.commit_protocol_change(Some(&session), None, None, Some(ProtocolWrite::Update(directories)))
         }).await;
-        if let Some(pending) = custody_selector_pending(&reader, selector_scope)? {
+        if let Some(pending) = scoped_selector_pending(&reader, selector_scope)? {
             return Ok(pending);
         }
         if target.is_none() {
@@ -363,7 +382,7 @@ async fn recover_custody(
         opened => opened?,
     };
     let reader = directories.reader()?;
-    resume_custody_selectors(&reader, command, &selector_scope)?;
+    resume_scoped_selectors(&reader, command, &selector_scope)?;
     let attempt = reader.run(&session, async {
         let ingress = session.ingest_verified_relay_event_in_group(group, event).await.map_err(|error| error.to_string())?;
         if ingress.needs_relay_retry || reader.pending_selectors()?.is_some() {
@@ -373,7 +392,7 @@ async fn recover_custody(
         directories.live.as_mut().ok_or_else(corrupt)?.custody_edit = Some(queue);
         scope.commit_protocol_change(Some(&session), None, None, Some(ProtocolWrite::Update(directories)))
     }).await;
-    if let Some(pending) = custody_selector_pending(&reader, selector_scope)? {
+    if let Some(pending) = scoped_selector_pending(&reader, selector_scope)? {
         return Ok(pending);
     }
     match attempt {
@@ -387,14 +406,14 @@ async fn recover_custody(
     }
 }
 
-fn resume_custody_selectors(reader: &super::super::live_messages::Reader, command: &Command, identity: &Value) -> Result<()> {
+fn resume_scoped_selectors(reader: &super::super::live_messages::Reader, command: &Command, identity: &Value) -> Result<()> {
     let hint = command.message.as_ref().and_then(|input| input.get("selector"));
     let token = hint.filter(|hint| ["group", "target", "event", "revision"].iter().all(|key| hint[*key] == identity[*key]))
         .and_then(|hint| hint["proof"].as_str());
     reader.resume_selectors(token)
 }
 
-fn custody_selector_pending(reader: &super::super::live_messages::Reader, mut identity: Value) -> Result<Option<Value>> {
+fn scoped_selector_pending(reader: &super::super::live_messages::Reader, mut identity: Value) -> Result<Option<Value>> {
     Ok(reader.pending_selectors()?.map(|proof| {
         identity["proof"] = proof["selectorContinuation"].clone();
         json!({"state":"selector_pending","selector":identity,"reads":proof["selectorTrace"]["recordReads"],

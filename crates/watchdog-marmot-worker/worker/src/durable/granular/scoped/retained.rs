@@ -502,16 +502,20 @@ async fn advance_replay(
     let tag = hex::encode(group.as_slice());
     let pass = live.root.replay.get(&tag).copied().ok_or_else(corrupt)?;
     if pass.converge {
-        let settled = session.advance_scoped_convergence(group).await.map_err(|error| error.to_string())?;
-        if settled {
-            if live.root.messages.has_buffered_replay(group) {
-                live.root.replay.get_mut(&tag).ok_or_else(corrupt)?.converge = false;
-            } else {
-                live.root.replay.remove(&tag);
-            }
-            live.replay_dirty = true;
+        use marmot_worker_runtime::ConvergenceStep;
+        let step = session.advance_scoped_convergence(group).await.map_err(|error| error.to_string())?;
+        if step == ConvergenceStep::Continue {
+            return Ok(true);
         }
-        return Ok(!settled);
+        if live.root.messages.has_buffered_replay(group) {
+            let pass = live.root.replay.get_mut(&tag).ok_or_else(corrupt)?;
+            pass.converge = false;
+            pass.parked = step == ConvergenceStep::WaitingForInput;
+        } else {
+            live.root.replay.remove(&tag);
+        }
+        live.replay_dirty = true;
+        return Ok(false);
     }
     let progress = session.advance_buffered_replay(group, cgka_traits::storage::BufferedReplayWindow {
         after: pass.after, through: pass.through, rows: 8, bytes: 256 * 1024,
@@ -621,7 +625,8 @@ pub(super) fn open_publication_view(
         let live = live::Root::open(scope)?;
         let tag = hex::encode(group.as_slice());
         let revision = u64::try_from(scope.row.revision).map_err(|_| corrupt())?;
-        if _fresh_admission && (live.replay.get(&tag).is_some_and(|pass| !pass.parked)
+        if _fresh_admission && (live.repairs.contains_key(&tag)
+            || live.replay.get(&tag).is_some_and(|pass| !pass.parked)
             || live.has_pending_output(group, revision)? || live.custody.contains(&tag))
         {
             return Err("group epoch is unsettled".into());
@@ -744,7 +749,7 @@ fn open_with_images(
         _ => live::Root::open(scope)?,
     };
     let live = live::View::open(scope, live_root, &known, group, &opened, provisional.is_some())?;
-    live.root.messages.validate(groups.values().cloned())?;
+    live.root.messages.validate(groups.values().cloned(), revision)?;
     let live_records = marmot_worker_runtime::LiveProtocolView {
         last_arrival: live.root.messages.last(),
         group_counts: live.root.messages.group_counts(),

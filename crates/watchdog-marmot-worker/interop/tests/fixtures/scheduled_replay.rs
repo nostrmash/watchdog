@@ -367,8 +367,8 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(inspect()["revision"], held["revision"]);
             assert_eq!(offers()[0], offer);
             let old_operation = "replacement-unsettled-chat";
-            let prepare = || post(json!({"op":"send","operationId":old_operation,"groupIdHex":second_group,
-                "text":"admitted before native consent"}));
+            let prepare = || post(json!({"op":"phase3_retained_rehearsal","operationId":old_operation,"groupIdHex":second_group,
+                "text":"admitted before native consent","message":{"action":"chat"}}));
             let old = prepare();
             let mut uppercase = consent(&offer["localStateToken"], None);
             uppercase["groupIdHex"] = json!(second_group.to_uppercase());

@@ -18,6 +18,14 @@ pub use mdk_do_storage::{
 pub use mdk_do_storage::{AccountBinding, SyncCursor};
 #[cfg(mdk_selected_queries)]
 pub use cgka_engine::openmls_projection::{refused_repair_allowance, retained_anchor_epoch_from_snapshot_name, replacement_superseded_source_epoch};
+#[cfg(mdk_selected_queries)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConvergenceStep {
+    Settled,
+    Continue,
+    WaitingForInput,
+}
+
 pub use watchdog_core::marmot_failure;
 pub mod inbox;
 pub mod publication;
@@ -825,11 +833,16 @@ impl Session {
     }
 
     #[cfg(mdk_selected_queries)]
-    pub async fn advance_scoped_convergence(&self, group: &GroupId) -> Result<bool, SessionError> {
+    pub async fn advance_scoped_convergence(&self, group: &GroupId) -> Result<ConvergenceStep, SessionError> {
         let prior_epoch = self.epoch(group)?;
         let mut engine = self.engine_for(group)?;
-        if engine.prepare_convergence_cutoff_delay_ms(group).map_err(map_engine)?.is_some_and(|delay| delay > 0) {
-            return Ok(false);
+        match engine.prepare_convergence_cutoff_delay_ms(group).map_err(map_engine)? {
+            Some(0) => {},
+            Some(_) => return Ok(ConvergenceStep::Continue),
+            None if engine.convergence_pass_parked(group).map_err(map_storage)? => {
+                return Ok(ConvergenceStep::WaitingForInput);
+            },
+            None => return Ok(ConvergenceStep::Settled),
         }
         let prior = engine.drain_events();
         let settled = engine.advance_convergence_inputs(group).await.map_err(map_engine)?;
@@ -838,7 +851,13 @@ impl Session {
         if self.epoch(group)? != prior_epoch {
             self.storage.stage_buffered_replay_wake(group).map_err(map_storage)?;
         }
-        Ok(settled)
+        if settled {
+            Ok(ConvergenceStep::Settled)
+        } else if engine.convergence_pass_parked(group).map_err(map_storage)? {
+            Ok(ConvergenceStep::WaitingForInput)
+        } else {
+            Ok(ConvergenceStep::Continue)
+        }
     }
 
     /// Advance the pinned MDK reducer and leave app output in durable order.

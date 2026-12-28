@@ -468,9 +468,16 @@ impl Ledger {
     }
 
     #[cfg(not(archive_ledger))]
-    pub(super) fn validate_live(&self, last: u64) -> Fallible<()> {
+    pub(super) fn validate_live(&self, last: u64, revision: u64, group: &str) -> Fallible<()> {
         if (!cfg!(mdk_selected_queries) && (self.cutover.is_some() || self.audit.is_some()))
             || self.last > last || self.root_depth >= DEPTH
+            || self.cutover.as_ref().is_some_and(|cutover| {
+                u64::try_from(cutover.source_revision).map_or(true, |source| source >= revision)
+                    || cutover.examined > cutover.through || cutover.through > self.last
+                    || cutover.intent.group.as_ref().is_none_or(|id| hex::encode(id.as_slice()) != group)
+                    || cutover.intent.welcome.as_slice().len() != 32
+                    || cutover.intent.discard_fork != (cutover.intent.before_epoch == u64::MAX)
+            })
         {
             return Err("unsupported live message ledger state".into());
         }

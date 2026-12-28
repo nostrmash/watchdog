@@ -52,7 +52,7 @@ impl Pass {
         let progress = session.advance_refused_repair(group, cgka_traits::storage::RefusedRepairWindow {
             floor: self.floor, before: self.before, through: self.through,
             source_revision: self.source_revision,
-            rows: if self.reopening() { self.remaining.min(4) } else { 4 },
+            rows: if self.reopening() { self.remaining.min(4) } else { 1 },
             bytes: RECORD_LIMIT, reopen_remaining: self.remaining,
         }).map_err(|error| error.to_string())?;
         let Some(before) = progress.before else { return Ok(None) };

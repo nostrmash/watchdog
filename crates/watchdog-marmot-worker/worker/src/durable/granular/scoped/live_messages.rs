@@ -216,7 +216,7 @@ impl MessageRoot {
         self.last
     }
 
-    pub(super) fn validate(&self, groups: impl Iterator<Item = GroupId>) -> Result<()> {
+    pub(super) fn validate(&self, groups: impl Iterator<Item = GroupId>, revision: u64) -> Result<()> {
         let tags = groups
             .map(|group| hex::encode(group.as_slice()))
             .collect::<BTreeSet<_>>();
@@ -229,8 +229,8 @@ impl MessageRoot {
         {
             return Err(corrupt());
         }
-        for ledger in self.groups.values() {
-            ledger.validate_live(self.last)?;
+        for (group, ledger) in &self.groups {
+            ledger.validate_live(self.last, revision, group)?;
         }
         Ok(())
     }
