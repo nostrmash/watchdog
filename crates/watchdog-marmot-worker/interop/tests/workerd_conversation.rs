@@ -6571,9 +6571,13 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
         let confirmed = post(inspect());
         assert_eq!(confirmed["epoch"].as_u64().unwrap(), before["epoch"].as_u64().unwrap() + 1);
         assert_eq!(confirmed["replay"]["after"], 0);
-        assert_eq!(post(prepare)["message"], update["message"]);
+        assert_eq!(post(prepare.clone())["message"], update["message"]);
         peer.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
         peer.settle(&group_id).await.unwrap();
+        let late_text = "signed ingress after receipt confirmation";
+        let late = peer.send_chat(&group_id, late_text).await.unwrap();
+        let late = json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":"ingest","transport":late}});
 
         let output = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"output_page"}}));
         let mut actual = Vec::new();
@@ -6615,6 +6619,13 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
                 for family in ["retained_live_output", "retained_body_rehearsal", "retained_live_openmls"] {
                     assert!(pending["trace"]["readsByFamily"][family].is_null(), "{pending}");
                 }
+                let early = post(inspect());
+                let (status, error) = post_status(late.clone());
+                assert_eq!(status, 400, "{error}");
+                assert!(error.contains("buffered replay pending for group"), "{error}");
+                assert_eq!(post(inspect())["revision"], early["revision"]);
+                assert_eq!(post(inspect())["replay"], early["replay"]);
+                assert_eq!(post(prepare.clone())["message"], update["message"]);
                 let other_event = other_peer.send_chat("unrelated-during-replay", &other, "unrelated group remains live").await.unwrap();
                 let other_result = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
                     "message":{"action":"ingest","transport":other_event}}));
@@ -6641,6 +6652,7 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
         }
         assert_eq!(actual, texts);
         assert_eq!(output()["events"], json!([]));
+        assert_eq!(post(late)["chats"], json!([late_text]));
         assert_eq!(post(original.unwrap())["chats"], json!([]));
         let continuation = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
             "operationId":"chat-after-replay","text":"after all canonical replay batches","message":{"action":"chat"}}));

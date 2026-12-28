@@ -188,6 +188,10 @@ pub(super) struct MessageRoot {
 }
 
 impl MessageRoot {
+    pub(super) fn has_buffered_replay(&self, group: &GroupId) -> bool {
+        self.groups.get(&hex::encode(group.as_slice())).is_some_and(Ledger::has_buffered_replay)
+    }
+
     pub(super) fn group_last(&self, group: &GroupId) -> u64 {
         self.groups.get(&hex::encode(group.as_slice())).map_or(0, Ledger::last)
     }

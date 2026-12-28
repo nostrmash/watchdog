@@ -475,6 +475,10 @@ impl Ledger {
         Ok(())
     }
 
+    pub(super) fn has_buffered_replay(&self) -> bool {
+        self.head.as_ref().is_some_and(|head| head.replay)
+    }
+
     pub(super) fn last(&self) -> u64 {
         self.last
     }

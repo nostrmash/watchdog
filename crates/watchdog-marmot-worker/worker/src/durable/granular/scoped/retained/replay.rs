@@ -95,7 +95,9 @@ pub(super) fn update(
         let last = ledger.group_last(&row.group_id);
         let pass = passes.entry(key).or_insert_with(|| {
             changed = true;
-            Pass::new(0, last, revision)
+            // MDK has not released this backlog for processing yet. The raw
+            // wrapper is durable, and fresh ingress can still be buffered.
+            Pass { parked: true, ..Pass::new(0, last, revision) }
         });
         if ordinal <= pass.after {
             let revisit = Some(
@@ -112,7 +114,7 @@ pub(super) fn update(
     for group in wakes.iter().filter(|group| !removed.contains(group)) {
         let key = hex::encode(group.as_slice());
         let last = ledger.group_last(group);
-        if last == 0 {
+        if !ledger.has_buffered_replay(group) {
             changed |= passes.remove(&key).is_some();
         } else {
             passes.insert(key, Pass::new(0, last, revision));

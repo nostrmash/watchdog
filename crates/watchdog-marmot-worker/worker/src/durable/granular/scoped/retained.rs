@@ -207,6 +207,18 @@ pub(in crate::durable) async fn retained_rehearsal(
             return Ok(json!({"parked":true,"replay":pass,"trace":scope.store.trace}));
         }
         Some(ImageSelection::ReplayAnchors(live))
+    } else if action == "ingest" || (matches!(action, "chat" | "self_update") && journal.is_empty()) {
+        let live = live::Root::open(&mut scope)?;
+        if let Some(pass) = live.replay.get(&hex::encode(group.as_slice())) {
+            let revision = u64::try_from(row.revision).map_err(|_| corrupt())?;
+            if !pass.valid(live.messages.group_last(&group), revision) {
+                return Err(corrupt());
+            }
+            if !pass.parked {
+                return Err("buffered replay pending for group".into());
+            }
+        }
+        Some(ImageSelection::Committed(live))
     } else {
         None
     };
@@ -483,6 +495,8 @@ pub(super) enum ImageSelection<'a> {
     Exact(&'a str, RetainedImageKind),
     #[cfg(mdk_selected_queries)]
     ReplayAnchors(live::Root),
+    #[cfg(mdk_selected_queries)]
+    Committed(live::Root),
 }
 
 pub(super) fn open_view(
@@ -548,6 +562,8 @@ pub(super) fn open_view(
         for member in &directory.entries {
             let needed = match &images {
                 ImageSelection::None => false,
+                #[cfg(mdk_selected_queries)]
+                ImageSelection::Committed(_) => false,
                 ImageSelection::Exact(name, kind) => {
                     member.entry.id.kind == *kind && member.entry.id.name == *name
                 }
@@ -578,7 +594,7 @@ pub(super) fn open_view(
     }
     let live_root = match images {
         #[cfg(mdk_selected_queries)]
-        ImageSelection::ReplayAnchors(root) => root,
+        ImageSelection::ReplayAnchors(root) | ImageSelection::Committed(root) => root,
         _ => live::Root::open(scope)?,
     };
     let live = live::View::open(scope, live_root, &known, group, &opened)?;
