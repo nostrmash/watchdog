@@ -61,6 +61,7 @@ export class MarmotSender {{
     this.dropRecoveryResponse = env.DROP_RECOVERY_RESPONSE === "1";
     this.dropSettlementResponse = env.DROP_RECOVERY_RESPONSE === "2";
     this.refuseOutputGroup = env.REFUSE_OUTPUT_GROUP;
+    this.dropForegroundPrepare = env.DROP_FOREGROUND_PREPARE === "1";
   }}
   async fetch(request) {{
     const body = await request.clone().json().catch(() => null);
@@ -71,7 +72,20 @@ export class MarmotSender {{
       }}
       request = new Request(request, {{body:JSON.stringify(body)}});
     }}
+    const deferPublication = this.dropForegroundPrepare && body?.op === "deliver" && body?.projectId === "orders"
+      && body?.publish === true && !await this.storage.get("fixture:ambiguous-preparation");
+    if (deferPublication) {{
+      request = new Request(request, {{body:JSON.stringify({{...body, publish:false}})}});
+    }}
     const response = await this.sender.fetch(request);
+    if (deferPublication && response.ok) {{
+      const result = await response.clone().json();
+      if (result.messageEventId) {{
+        await this.storage.put("fixture:ambiguous-preparation", result.messageEventId);
+        console.log(JSON.stringify({{fixtureAmbiguousPreparation:result.messageEventId}}));
+        return new Response(null, {{status:503}});
+      }}
+    }}
     if (body?.operationId === "scheduler-replay-update" && body?.message?.action === "ack" && response.ok) {{
       return new Response(null, {{status:503}});
     }}
@@ -148,6 +162,9 @@ class_name = "MarmotSender"
 tag = "test-v1"
 new_sqlite_classes = ["MarmotSender"]
 "#, entry = entry.display(), migrations = root.join("migrations").display(), fixture = relay.http, relay = relay.url);
+    let config_text = if scenario == Scenario::Ordinary {
+        config_text.replace("DROP_RECOVERY_RESPONSE = \"1\"", "DROP_RECOVERY_RESPONSE = \"1\"\nDROP_FOREGROUND_PREPARE = \"1\"")
+    } else { config_text };
     fs::write(&config, &config_text).unwrap();
     let recipients = json!({"orders":orders.public_key_hex(),"nostrmash":other.public_key_hex()});
     fs::write(scratch.0.join(".dev.vars"), format!(
@@ -321,6 +338,11 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(row["message_state"], "relay_accepted", "{row}");
             assert_eq!(row["push_state"], "relay_accepted", "{row}");
             assert_eq!(row["transport_disposition"], "settled", "{row}");
+            if !during_recovery {
+                let log = fs::read_to_string(scratch.0.join("watchdog-wrangler.log")).unwrap();
+                let lost = json!({"fixtureAmbiguousPreparation": row["message_event_id"]});
+                assert!(log.contains(&lost.to_string()), "retry did not publish the exact committed event");
+            }
             let events = query_relay(&worker_dir, &relay.url, &json!({"kinds":[445],"ids":[row["message_event_id"]]}));
             assert_eq!(events.len(), 1);
             assert_eq!(orders.ingest(retrieved_transport(events[0].clone())).await.unwrap(), [row["payload_text"].as_str().unwrap()]);
@@ -570,6 +592,8 @@ new_sqlite_classes = ["MarmotSender"]
     while inspect()["replay"].is_object() || output()["events"] != json!([])
         || inspect_second()["replay"].is_object() || second_pending()
         || (relay_loss != "baseline" && status_for_late()["processedTransport"] != true)
+        || additional_custody.last().is_some_and(|id| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":"inspect","transportId":id}}))["processedTransport"] != true)
     {
         assert!(cycles < 16, "autonomous replay did not drain");
         make_due();
