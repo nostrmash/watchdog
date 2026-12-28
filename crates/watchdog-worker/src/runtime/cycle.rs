@@ -225,7 +225,6 @@ pub(super) async fn drive_marmot_lifecycle(
             let mut read_bytes = 0;
             let mut written_bytes = 0;
             let mut steps = 0;
-            let mut selector = Value::Null;
             let mut output_pages = 0;
             let mut custody = 0;
             let mut output_read_bytes = 0;
@@ -238,7 +237,7 @@ pub(super) async fn drive_marmot_lifecycle(
                 }
                 steps += 1;
                 let MarmotCall::Response(200, value) = call(
-                    "recover_replay", false, serde_json::json!({"skip":skipped,"selector":selector}),
+                    "recover_replay", false, serde_json::json!({"skip":skipped}),
                 ).await else {
                     state = "retry";
                     break;
@@ -248,9 +247,6 @@ pub(super) async fn drive_marmot_lifecycle(
                     break;
                 }
                 let recovery = &value["recovery"];
-                // The DO authenticates its own proof against the current
-                // revision. Keep it only within this D1 lease.
-                selector = Value::Null;
                 match recovery["state"].as_str() {
                     Some("advanced") => {
                         let count = |key| recovery[key].as_u64().unwrap_or(0);
@@ -269,7 +265,8 @@ pub(super) async fn drive_marmot_lifecycle(
                     Some("selector_pending") => {
                         reads += recovery["reads"].as_u64().unwrap_or(0);
                         read_bytes += recovery["readBytes"].as_u64().unwrap_or(0);
-                        selector = recovery["selector"].clone();
+                        writes += recovery["writes"].as_u64().unwrap_or(0);
+                        written_bytes += recovery["writtenBytes"].as_u64().unwrap_or(0);
                     }
                     Some("output_blocked" | "resource_refused" | "custody_blocked" | "convergence_pending") => {
                         reads += recovery["reads"].as_u64().unwrap_or(0);

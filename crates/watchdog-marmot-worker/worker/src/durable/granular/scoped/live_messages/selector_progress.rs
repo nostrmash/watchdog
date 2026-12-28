@@ -29,6 +29,8 @@ pub(super) struct SelectorProgress {
     scans: BTreeMap<String, Scan>,
     #[serde(skip)]
     next: Option<ProgressReport>,
+    #[serde(skip)]
+    recheck_changed_source: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -85,6 +87,11 @@ impl SelectorProgress {
         Ok(progress)
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn recheck_changed_source(&mut self) {
+        self.recheck_changed_source = true;
+    }
+
     pub(super) fn pending(&self, cipher: &RecordCipher, generation: u64) -> Result<Option<Value>> {
         let Some(report) = &self.next else {
             return Ok(None);
@@ -121,15 +128,18 @@ impl SelectorProgress {
             let (source, nodes) = ledger.prefix_commitment(db, &query.group, previous.through)?;
             proof_nodes = nodes;
             if previous.source != source {
-                return Err("selector source changed; restart on the current group view".into());
-            }
-            if previous.complete
+                if !self.recheck_changed_source {
+                    return Err("selector source changed; restart on the current group view".into());
+                }
+                self.scans.remove(&key);
+            } else if previous.complete
                 && (previous.through == ledger.last()
                     || excluded.is_some() && !previous.matches.is_empty())
             {
                 return previous.materialize(db, ledger, query);
             }
         }
+        let previous = self.scans.get(&key);
         let after = previous.map_or(0, |previous| previous.through);
         let ready_prefix = previous.is_some_and(|previous| previous.complete);
         let page = ledger.typed_page(db, query, after, excluded)?;

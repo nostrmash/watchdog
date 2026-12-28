@@ -87,6 +87,7 @@ enum LiveChange {
     Custody(live::Root, custody::Queue),
     Supersession(live::Root, cgka_traits::GroupId),
     Drain(live::Root, cgka_traits::GroupId),
+    RecoveryProof(live::Root, String, recovery::Checkpoint),
 }
 
 #[cfg(mdk_selected_queries)]
@@ -99,6 +100,10 @@ impl LiveWrite {
             }
             LiveChange::Supersession(mut root, group) => {
                 root.messages.materialize_cutover(store, revision, &group)?;
+                root.persist(store, revision)
+            }
+            LiveChange::RecoveryProof(mut root, owner, checkpoint) => {
+                root.persist_recovery_proof(store, revision, owner, checkpoint)?;
                 root.persist(store, revision)
             }
             LiveChange::Drain(mut root, group) => {
@@ -841,7 +846,7 @@ impl ProtocolWrite {
             Self::Live(LiveWrite(LiveChange::Custody(..))) => true,
             Self::Update(directories) => directories.live.as_ref().and_then(|view| view.custody_edit.as_ref())
                 .is_some_and(|queue| queue.admitting),
-            Self::Import { .. } | Self::Live(LiveWrite(LiveChange::Supersession(..) | LiveChange::Drain(..))) => false,
+            Self::Import { .. } | Self::Live(LiveWrite(LiveChange::Supersession(..) | LiveChange::Drain(..) | LiveChange::RecoveryProof(..))) => false,
         }
     }
 

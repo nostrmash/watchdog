@@ -7,6 +7,49 @@ use std::collections::BTreeSet;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action { Output, Replay, Custody, Supersession, Repair, Drain }
 
+pub(super) const PROOF: &str = "retained_recovery_selector";
+pub(super) const PROOF_LIMIT: usize = 25 * 1024;
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(super) enum SelectorWork {
+    Replay(u64),
+    Repair(u64),
+    Custody(String),
+    Inbox { target: String, event: String },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Checkpoint {
+    pub(super) work: SelectorWork,
+    pub(super) proof: String,
+}
+
+pub(super) fn proof_key(store: &Store<'_>, owner: &str) -> Result<String> {
+    store.cipher.operation_key(&format!("recovery-selector/{owner}")).map_err(|_| corrupt())
+}
+
+fn persist_selector_progress(
+    mut scope: ScopedAccount<'_>, reader: &super::super::live_messages::Reader,
+    owner: &str, work: SelectorWork,
+) -> Result<Option<Value>> {
+    let Some(progress) = reader.pending_selectors()? else { return Ok(None) };
+    reader.collect(&mut scope.store.trace);
+    let proof = progress["selectorContinuation"].as_str().ok_or_else(corrupt)?.to_owned();
+    let live = live::Root::open(&mut scope)?;
+    let checkpoint = Checkpoint {work, proof};
+    let committed = scope.commit_protocol_change(None, None, None,
+        Some(ProtocolWrite::Live(LiveWrite(LiveChange::RecoveryProof(live, owner.to_owned(), checkpoint)))));
+    match committed {
+        Ok(trace) => Ok(Some(json!({"state":"selector_pending","reads":trace.record_reads,"writes":trace.records_written,
+            "readBytes":trace.payload_read,"writtenBytes":trace.payload_written,
+            "examinedThrough":progress["examinedThrough"],"selectorNodes":progress["selectorNodes"]}))),
+        Err(error) if recovery_refused(&error) => Ok(Some(json!({"state":"resource_refused","skip":owner}))),
+        Err(error) => Err(error),
+    }
+}
+
+
 pub(in crate::durable) async fn recover(
     sql: &AccountSql,
     key: [u8; 32],
@@ -26,12 +69,12 @@ pub(in crate::durable) async fn recover(
         return Ok(json!({"state":if parked == 0 {"idle"} else {"parked"}}));
     };
     if tag == ACCOUNT && action == Action::Custody {
-        return recover_inbox(sql, key, project, row, scope, live, command).await;
+        return recover_inbox(sql, key, project, row, scope, live).await;
     }
     let group = parse_group_hex(tag)?;
     let tag = tag.to_owned();
     if action == Action::Custody {
-        return recover_custody(scope, live, &group, &tag, command).await;
+        return recover_custody(scope, live, &group, &tag).await;
     }
     if matches!(action, Action::Supersession | Action::Drain) {
         let change = if action == Action::Drain { LiveChange::Drain(live, group) }
@@ -47,8 +90,9 @@ pub(in crate::durable) async fn recover(
     if action == Action::Repair {
         let (session, mut directories) = open_with_images(&mut scope, &group, ImageSelection::Committed(live), Vec::new())?;
         let reader = directories.reader()?;
-        let selector_scope = json!({"group":tag,"target":tag,"event":"refused_repair","revision":row.revision});
-        resume_scoped_selectors(&reader, command, &selector_scope)?;
+        let view = directories.live.as_mut().ok_or_else(corrupt)?;
+        let work = SelectorWork::Repair(view.root.repairs.get(&tag).ok_or_else(corrupt)?.revision());
+        view.resume_recovery_proof(&mut scope.store, &tag, &work)?;
         let result = reader.run(&session, async {
             let view = directories.live.as_mut().ok_or_else(corrupt)?;
             let pass = view.root.repairs.remove(&tag).ok_or_else(corrupt)?;
@@ -61,8 +105,9 @@ pub(in crate::durable) async fn recover(
             }
             scope.commit_protocol_change(Some(&session), None, None, Some(ProtocolWrite::Update(directories)))
         }).await;
-        if let Some(pending) = scoped_selector_pending(&reader, selector_scope)? {
-            return Ok(pending);
+        if reader.pending_selectors()?.is_some() {
+            let scope = open_scope(sql, key, project, row)?;
+            return persist_selector_progress(scope, &reader, &tag, work)?.ok_or_else(corrupt);
         }
         return match result {
             Ok(trace) => Ok(json!({"state":"advanced","repair":true,"reads":trace.record_reads,"writes":trace.records_written,
@@ -78,10 +123,14 @@ pub(in crate::durable) async fn recover(
     let qualify_output = command.message.as_ref().is_some_and(|input| input["qualificationOutputIds"] == true);
     let qualify_rollback = output && qualify_output && command.message.as_ref()
         .and_then(|input| input["qualificationOutputFailure"].as_str()) == Some(tag.as_str());
-    let hint = command.message.as_ref().and_then(|input| input.get("selector"));
-    let token = hint.filter(|hint| hint["group"] == tag && hint["revision"].as_i64() == Some(row.revision))
-        .and_then(|hint| hint["proof"].as_str());
-    reader.resume_selectors(token)?;
+    let work = if output {
+        None
+    } else {
+        let view = directories.live.as_mut().ok_or_else(corrupt)?;
+        let work = SelectorWork::Replay(view.root.replay.get(&tag).ok_or_else(corrupt)?.revision);
+        view.resume_recovery_proof(&mut scope.store, &tag, &work)?;
+        Some(work)
+    };
     let action = reader.run(&session, async {
         let mut output_ids = Vec::new();
         let mut convergence_pending = false;
@@ -106,13 +155,9 @@ pub(in crate::durable) async fn recover(
         )?;
         Ok::<_, String>((settled, chats, trace, output_ids, convergence_pending))
     }).await;
-    if let Some(proof) = reader.pending_selectors()? {
-        return Ok(json!({
-            "state":"selector_pending",
-            "selector":{"group":tag,"revision":row.revision,"proof":proof["selectorContinuation"]},
-            "reads":proof["selectorTrace"]["recordReads"],
-            "readBytes":proof["selectorTrace"]["payloadRead"]
-        }));
+    if reader.pending_selectors()?.is_some() {
+        let scope = open_scope(sql, key, project, row)?;
+        return persist_selector_progress(scope, &reader, &tag, work.ok_or_else(corrupt)?)?.ok_or_else(corrupt);
     }
     match action {
         Ok((settled, chats, trace, output_ids, convergence_pending)) => {
@@ -257,7 +302,6 @@ async fn capture_inbox(
 
 async fn recover_inbox(
     sql: &AccountSql, key: [u8; 32], project: &str, row: &Row, initial: ScopedAccount<'_>, root: live::Root,
-    command: &Command,
 ) -> Result<Value> {
     const WAITING: &str = "canonical inbox has not taken custody";
     let mut view = Some((initial, root));
@@ -292,8 +336,8 @@ async fn recover_inbox(
             opened => opened?,
         };
         let reader = directories.reader()?;
-        let selector_scope = json!({"group":ACCOUNT,"target":hex::encode(group.as_slice()),"event":event.position.1,"revision":row.revision});
-        resume_scoped_selectors(&reader, command, &selector_scope)?;
+        let work = SelectorWork::Inbox {target:hex::encode(group.as_slice()), event:event.position.1.clone()};
+        directories.live.as_mut().ok_or_else(corrupt)?.resume_recovery_proof(&mut scope.store, ACCOUNT, &work)?;
         let attempt = reader.run(&session, async {
             if session.ingest_scoped_account_event(event).await.map_err(|error| error.to_string())?.needs_relay_retry
                 || reader.pending_selectors()?.is_some()
@@ -304,8 +348,9 @@ async fn recover_inbox(
             directories.live.as_mut().ok_or_else(corrupt)?.custody_edit = Some(queue);
             scope.commit_protocol_change(Some(&session), None, None, Some(ProtocolWrite::Update(directories)))
         }).await;
-        if let Some(pending) = scoped_selector_pending(&reader, selector_scope)? {
-            return Ok(pending);
+        if reader.pending_selectors()?.is_some() {
+            let scope = open_scope(sql, key, project, row)?;
+            return persist_selector_progress(scope, &reader, ACCOUNT, work)?.ok_or_else(corrupt);
         }
         if target.is_none() {
             if let Some(discovered) = session.storage().requested_welcome_target().map_err(|error| error.to_string())? {
@@ -372,20 +417,20 @@ fn unprocessed_group_events(
 
 async fn recover_custody(
     mut scope: ScopedAccount<'_>, live: live::Root, group: &cgka_traits::GroupId, tag: &str,
-    command: &Command,
 ) -> Result<Value> {
     const WAITING: &str = "canonical ingress has not taken custody";
     let mut queue = live.custody.open(&mut scope.store, tag)?;
     let event = Session::verify_relay_event(queue.first()?, &marmot_worker_runtime::RelayFilter::new())
         .ok_or_else(corrupt)?;
-    let selector_scope = json!({"group":tag,"target":tag,"event":event.position.1,"revision":scope.row.revision});
+    let work = SelectorWork::Custody(event.position.1.clone());
+    let (sql, key, project, row) = (scope.store.sql, scope.key, scope.project, scope.row);
     let opened = open_with_images(&mut scope, group, ImageSelection::ReplayAnchors(live), Vec::new());
     let (session, mut directories) = match opened {
         Err(error) if recovery_refused(&error) => return Ok(json!({"state":"custody_blocked","skip":tag})),
         opened => opened?,
     };
     let reader = directories.reader()?;
-    resume_scoped_selectors(&reader, command, &selector_scope)?;
+    directories.live.as_mut().ok_or_else(corrupt)?.resume_recovery_proof(&mut scope.store, tag, &work)?;
     let attempt = reader.run(&session, async {
         let ordinal = queue.original_arrival(&event.position.1);
         let ingress = session.ingest_owned_relay_event(group, event, ordinal).await.map_err(|error| error.to_string())?;
@@ -396,8 +441,9 @@ async fn recover_custody(
         directories.live.as_mut().ok_or_else(corrupt)?.custody_edit = Some(queue);
         scope.commit_protocol_change(Some(&session), None, None, Some(ProtocolWrite::Update(directories)))
     }).await;
-    if let Some(pending) = scoped_selector_pending(&reader, selector_scope)? {
-        return Ok(pending);
+    if reader.pending_selectors()?.is_some() {
+        let scope = open_scope(sql, key, project, row)?;
+        return persist_selector_progress(scope, &reader, tag, work)?.ok_or_else(corrupt);
     }
     match attempt {
         Ok(trace) => Ok(json!({"state":"advanced","custody":1,

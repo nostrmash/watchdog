@@ -840,6 +840,13 @@ impl Reader {
         Ok(())
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn resume_recovery_selectors(&self, token: &str) -> Result<()> {
+        self.resume_selectors(Some(token))?;
+        self.0.borrow_mut().progress.recheck_changed_source();
+        Ok(())
+    }
+
     pub(super) fn pending_selectors(&self) -> Result<Option<Value>> {
         let reader = self.0.borrow();
         let mut pending = reader.progress.pending(&reader.cipher, GENERATION)?;

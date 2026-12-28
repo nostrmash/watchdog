@@ -24,6 +24,9 @@ pub(super) struct Root {
     #[cfg(mdk_selected_queries)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) repairs: BTreeMap<String, repair::Pass>,
+    #[cfg(mdk_selected_queries)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    recovery_proofs: BTreeMap<String, Pointer>,
 }
 
 type Records = BTreeMap<String, (Pointer, LiveOpenMlsRecord)>;
@@ -38,6 +41,8 @@ pub(super) struct View {
     pub(super) repair_dirty: bool,
     #[cfg(mdk_selected_queries)]
     pub(super) custody_edit: Option<custody::Queue>,
+    #[cfg(mdk_selected_queries)]
+    settled_proof_owner: Option<String>,
 }
 
 pub(super) enum Edit {
@@ -138,7 +143,9 @@ impl Root {
         #[cfg(mdk_selected_queries)]
         {
             root.custody.validate(revision)?;
-            if root.repairs.len() > MAX_GROUPS {
+            if root.repairs.len() > MAX_GROUPS || root.recovery_proofs.len() > MAX_GROUPS + 1
+                || root.recovery_proofs.values().any(|pointer| pointer.revision > revision)
+            {
                 return Err(corrupt());
             }
             for (tag, pass) in &root.repairs {
@@ -149,6 +156,28 @@ impl Root {
             }
         }
         Ok(root)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn persist_recovery_proof(&mut self, store: &mut Store<'_>, revision: u64,
+        owner: String, checkpoint: recovery::Checkpoint,
+    ) -> Result<()> {
+        if self.recovery_proofs.len() == MAX_GROUPS + 1 && !self.recovery_proofs.contains_key(&owner) {
+            return Err(corrupt());
+        }
+        let key = recovery::proof_key(store, &owner)?;
+        let pointer = store.write(recovery::PROOF, &key, revision, &checkpoint, recovery::PROOF_LIMIT)?;
+        self.recovery_proofs.insert(owner, pointer);
+        Ok(())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn remove_recovery_proof(&mut self, store: &Store<'_>, owner: &str) -> Result<bool> {
+        if self.recovery_proofs.remove(owner).is_none() {
+            return Ok(false);
+        }
+        remove(store, recovery::PROOF, &recovery::proof_key(store, owner)?)?;
+        Ok(true)
     }
 
     pub(super) fn persist(self, store: &mut Store<'_>, revision: u64) -> Result<Pointer> {
@@ -304,7 +333,24 @@ impl View {
             repair_dirty: false,
             #[cfg(mdk_selected_queries)]
             custody_edit: None,
+            #[cfg(mdk_selected_queries)]
+            settled_proof_owner: None,
         })
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn resume_recovery_proof(&mut self, store: &mut Store<'_>, owner: &str,
+        identity: &recovery::SelectorWork,
+    ) -> Result<()> {
+        if let Some(pointer) = self.root.recovery_proofs.get(owner) {
+            let key = recovery::proof_key(store, owner)?;
+            let checkpoint: recovery::Checkpoint = store.read(recovery::PROOF, &key, pointer, recovery::PROOF_LIMIT)?;
+            if &checkpoint.work == identity {
+                self.reader.resume_recovery_selectors(&checkpoint.proof)?;
+            }
+            self.settled_proof_owner = Some(owner.to_owned());
+        }
+        Ok(())
     }
 
     pub(super) fn openmls(&self) -> Vec<LiveOpenMlsRecord> {
@@ -394,6 +440,7 @@ impl Edit {
                         return Err("terminal transition has unresolved recovery ownership".into());
                     }
                     view.root.messages.detach_group(store, revision, group)?;
+                    view.root.remove_recovery_proof(store, &tag)?;
                 }
                 let processed_changed = view.root.messages.commit_processed(
                     store, revision, &processed, &processed_wipes,
@@ -425,6 +472,12 @@ impl Edit {
                     true
                 } else {
                     output_changed
+                };
+                #[cfg(mdk_selected_queries)]
+                let replay_changed = if let Some(owner) = view.settled_proof_owner {
+                    view.root.remove_recovery_proof(store, &owner)? || replay_changed
+                } else {
+                    replay_changed
                 };
                 (
                     view.root,
