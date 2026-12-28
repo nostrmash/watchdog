@@ -392,7 +392,7 @@ impl Session {
             .cloned()
             .unwrap_or_default();
         self.storage.put_publication(stored).map_err(map_storage)?;
-        Ok(message)
+        Ok(message.message)
     }
 
     /// Makes the qualified target the active conversation. The source group stays.

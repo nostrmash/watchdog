@@ -2598,6 +2598,12 @@ new_sqlite_classes = ["MarmotSender"]
             .unwrap(),
         [later["payload_text"].as_str().unwrap()]
     );
+    let earlier_test = worker_json(
+        &format!("{worker_url}/v1/diagnostics/test-alert"),
+        Some(&json!({"projectId": "orders", "transport": "marmot", "dispatch": "scheduled"})),
+    );
+    assert_eq!(earlier_test["queueStatus"], "queued", "{earlier_test}");
+    let earlier_id = earlier_test["alertId"].as_str().unwrap();
     let test_alert = worker_json(
         &format!("{worker_url}/v1/diagnostics/test-alert"),
         Some(&json!({
@@ -2605,6 +2611,15 @@ new_sqlite_classes = ["MarmotSender"]
         })),
     );
     assert_eq!(test_alert["queueStatus"], "queued", "{test_alert}");
+    let waiting_id = test_alert["alertId"].as_str().unwrap();
+    // Both rows are due. The older alert has already lost a turn to a
+    // temporary refusal. Reproduce its reschedule without a relay outage.
+    query(&format!(
+        "UPDATE alert_outbox SET state = 'retrying', message_state = 'completion_unknown',
+         created_at = created_at - 60000,
+         next_attempt_at = (SELECT next_attempt_at FROM alert_outbox WHERE id = '{waiting_id}') + 1
+         WHERE id = '{earlier_id}'"
+    ));
     tick();
     let test_delivery = query(
         "SELECT id, message_state, push_state, auth_message_submissions FROM alert_outbox
@@ -2614,6 +2629,14 @@ new_sqlite_classes = ["MarmotSender"]
     assert_eq!(test_delivery[0]["message_state"], "relay_accepted", "{test_delivery}");
     assert_eq!(test_delivery[0]["push_state"], "relay_accepted", "{test_delivery}");
     assert_eq!(test_delivery[0]["auth_message_submissions"], 1);
+    let earlier = || query(&format!(
+        "SELECT message_state, message_event_id, auth_message_submissions FROM alert_outbox WHERE id = '{earlier_id}'"
+    ));
+    assert_eq!(earlier()[0]["message_state"], "completion_unknown");
+    assert!(earlier()[0]["message_event_id"].is_null());
+    tick();
+    assert_eq!(earlier()[0]["message_state"], "relay_accepted");
+    assert_eq!(earlier()[0]["auth_message_submissions"], 1);
     let direct = hex::encode(other_group.as_slice());
     let original_config = fs::read_to_string(operational).unwrap();
     let restart = |worker: &mut WatchdogWorkerd| {
@@ -6048,6 +6071,97 @@ fn copy_fixture(source: &Path, target: &Path) {
             fs::copy(entry.path(), destination).unwrap();
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "runs the isolated Worker and a loopback relay"]
+async fn mwg5_delivery_recovers_from_a_pending_optional_notification_output() {
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    let persist = TestDirectory::new();
+    write_dev_vars(&worker_dir);
+    let mut server = start_phase2a(&worker_dir, &persist.0, false);
+    let mut guard = KillProcess(server.id());
+    let mut relay = start_relay(&worker_dir);
+    let _relay_guard = KillProcess(relay.child.id());
+    let peer = OfficialRecipient::generate().unwrap();
+    let package = peer.fresh_key_package().await.unwrap();
+    assert_eq!(post(json!({"op":"onboard","generateTestIdentity":true,"operationId":"admission-onboard",
+        "recipient":peer.public_key_hex(),"relays":[relay.url]}))["ok"], true);
+    let created = post(json!({"op":"create_group","operationId":"admission-welcome","relays":[relay.url],
+        "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"27".repeat(32)}]}));
+    let group = created["groupIdHex"].as_str().unwrap();
+    let welcome: TransportMessage = serde_json::from_value(created["welcomes"][0].clone()).unwrap();
+    let welcome_id = marmot_worker_runtime::Session::message_id_hex(&welcome);
+    let peer_group = peer.join_welcome(welcome).await.unwrap();
+    let receipt = |operation: &str, event: &str| post(json!({"op":"phase2a_receipt","operationId":operation,
+        "message":{"eventId":event,"role":"message","outcome":"relay_accepted","attemptId":operation,"relay":relay.url}}));
+    assert_eq!(receipt("admission-welcome", &welcome_id)["phase"], "relay_accepted");
+
+    // Prepare the same synthetic authority format that the deployed application uses.
+    assert_eq!(post(json!({"op":"phase2a_migration","text":"stage"}))["staged"], true);
+    assert_eq!(post(json!({"op":"phase2a_migration","text":"promote"}))["format"], "granular");
+    for step in 0..96 {
+        let progress = post(json!({"op":"phase2a_history","text":"stage"}));
+        if progress["ready"] == true { break; }
+        assert!(step < 95, "{progress}");
+    }
+    assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
+        "indexedAttempts":true,"indexedOutcomes":true,"segmentedAttempts":true}}))["active"], true);
+    let ready = || post(json!({"op":"readiness"}));
+    assert_eq!(ready()["storageFormat"], "granular_publications_v5_outcomes");
+
+    let update = post(json!({"op":"self_update","operationId":"admission-update","groupIdHex":group}));
+    let update_message: TransportMessage = serde_json::from_value(update["message"].clone()).unwrap();
+    let update_id = marmot_worker_runtime::Session::message_id_hex(&update_message);
+    let input = peer.send_app(&peer_group, 447, "invalid optional content").await.unwrap();
+    assert_eq!(post(json!({"op":"ingest","message":input}))["chats"], json!([]));
+    assert_eq!(receipt("admission-update", &update_id)["phase"], "relay_accepted");
+    stop_child(&mut server);
+    server = start_phase2a(&worker_dir, &persist.0, false);
+    guard.0 = server.id();
+    assert_eq!(ready()["canonicalMembership"], true);
+    let status = || post(json!({"op":"status"}));
+    let inspect = || post(json!({"op":"inspect_operation","operationId":"admission-chat"}));
+    let revision = status()["revision"].clone();
+    let mut delivery = json!({"op":"deliver","operationId":"admission-chat","text":"normal alert"});
+    delivery["fault"] = json!("before_store");
+    let aborted = post_raw(standalone_port(), SENDER, &serde_json::to_vec(&delivery).unwrap(), true);
+    assert_eq!(aborted.0, 400);
+    assert!(aborted.1.contains("crash_injected:before_store"), "{aborted:?}");
+    assert_eq!(status()["revision"], revision);
+    assert_eq!(inspect()["admission"], "absent");
+
+    delivery.as_object_mut().unwrap().remove("fault");
+    let prepared = post(delivery.clone());
+    assert_eq!(prepared["messageEventId"].is_string(), true, "{prepared}");
+    let committed = inspect();
+    assert_eq!(committed["admission"], "admitted");
+    let retry = post(delivery);
+    assert_eq!(retry["messageEventId"], committed["messageEventId"]);
+    peer.ingest(update_message).await.unwrap();
+    peer.settle(&peer_group).await.unwrap();
+    let publication = post(json!({"op":"publication","operationId":"admission-chat"}));
+    let message: TransportMessage = serde_json::from_value(publication["message"].clone()).unwrap();
+    assert_eq!(peer.ingest(message).await.unwrap(), ["normal alert"]);
+
+    stop_child(&mut server);
+    server = start_phase2a(&worker_dir, &persist.0, true);
+    guard.0 = server.id();
+    let (http, refused) = phase2a_https(json!({
+        "op":"deliver","operationId":"admission-chat","text":"different fixture payload",
+    }));
+    assert_eq!(http, 400);
+    assert_eq!(refused["failure"]["stage"], "admit");
+    assert_eq!(refused["admissionObservation"], json!({
+        "check":"operation_binding","reason":"operation_conflict",
+    }));
+    assert!(!refused.to_string().contains("different fixture payload"));
+    let (http, after) = phase2a_https(json!({"op":"inspect_operation","operationId":"admission-chat"}));
+    assert_eq!(http, 200);
+    assert_eq!(after["messageEventId"], committed["messageEventId"]);
+    stop_child(&mut server);
+    stop_child(&mut relay.child);
 }
 
 #[tokio::test]
