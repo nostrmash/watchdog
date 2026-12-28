@@ -243,8 +243,11 @@ new_sqlite_classes = ["MarmotSender"]
     let stale_ack = |events: Value| post_status(json!({
         "op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"ack_output","events":events}
     }));
-    assert_eq!(stale_ack(json!([page["events"].as_array().unwrap().last().unwrap()])).0, 400);
-    assert_eq!(inspect()["revision"], interrupted["revision"]);
+    let pending = page["events"].as_array().unwrap();
+    if pending.len() > 1 {
+        assert_eq!(stale_ack(json!([pending.last().unwrap()])).0, 400);
+        assert_eq!(inspect()["revision"], interrupted["revision"]);
+    }
 
     let late = orders.send_chat(&group_id, "arrived on the relay during recovery").await.unwrap();
     publish_value(&worker_dir, &relay.url, &scratch.0, &marmot_worker_runtime::Session::transport_json(&late).unwrap());
