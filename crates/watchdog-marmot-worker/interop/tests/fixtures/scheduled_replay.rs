@@ -304,7 +304,7 @@ new_sqlite_classes = ["MarmotSender"]
         assert_eq!(after_sync["processedTransport"], true, "{after_sync}");
         assert!(after_sync["syncCursors"].as_array().unwrap().iter().any(|cursor| {
             cursor["stream"].as_str().is_some_and(|stream| stream.starts_with(&format!("joined:{second_group}:445:")))
-                && cursor["caughtUp"] == true
+                && cursor["caught_up"] == true
         }), "{after_sync}");
         if scenario == Scenario::Replacement {
             use cgka_traits::{MemberId, SendIntent};
