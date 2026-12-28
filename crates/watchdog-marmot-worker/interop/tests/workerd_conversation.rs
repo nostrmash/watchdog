@@ -6353,13 +6353,10 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     let history_rows = std::env::var("MARMOT_INTEROP_LIVE_HISTORY").ok().map(|value| {
         if value == "1" { 65 } else { value.parse::<usize>().unwrap() }
     });
-    let scale_history = history_rows.is_some();
+    let selected_history_rows = std::env::var("MARMOT_INTEROP_SELECTED_HISTORY")
+        .map_or(0, |value| value.parse::<usize>().unwrap());
+    let scale_history = history_rows.is_some() || selected_history_rows != 0;
     let native_branch = "selective-history-native-branch";
-    if scale_history {
-        cgka_traits::storage::MessageStorage::create_group_snapshot(
-            peer.storage(), &group_from_hex(group), native_branch,
-        ).unwrap();
-    }
     let account_package = post(json!({"op":"key_package"}));
     for (operation, event_id) in [
         ("retained-welcome", welcome_event_id.as_str()),
@@ -6434,6 +6431,11 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     guard.0 = server.id();
     let source_change = peer.send_chat(&group_from_hex(group), "source changes after preflight").await.unwrap();
     assert_eq!(post(json!({"op":"ingest","message":source_change}))["chats"], json!(["source changes after preflight"]));
+    if scale_history {
+        cgka_traits::storage::MessageStorage::create_group_snapshot(
+            peer.storage(), &group_from_hex(group), native_branch,
+        ).unwrap();
+    }
     let (status, error) = post_status(import(&stale));
     assert_eq!(status, 400);
     assert!(error.contains("retained image source revision or generation changed"), "{error}");
@@ -6853,11 +6855,19 @@ else:
         retry["trace"]["payloadRead"], restored["trace"]["payloadRead"]);
     stop_child(&mut server);
     if scale_history {
-        // This fork is the same MWG5 source as the small measurement. Build
-        // real terminal history in the unrelated group before live import.
+        // This fork is the same MWG5 source as the small measurement.
         server = start_phase2a(&worker_dir, &compatibility.0, false);
         guard.0 = server.id();
-        for index in 0..history_rows.unwrap() {
+        cgka_traits::storage::MessageStorage::rollback_group_to_snapshot(
+            peer.storage(), &group_from_hex(group), native_branch,
+        ).unwrap();
+        for index in 0..selected_history_rows {
+            let text = format!("selected terminal history {index}");
+            let incoming = peer.send_chat(&group_from_hex(group), &text).await.unwrap();
+            assert_eq!(post(json!({"op":"ingest","message":incoming}))["chats"], json!([text]));
+        }
+        let unrelated_rows = history_rows.unwrap_or_default();
+        for index in 0..unrelated_rows {
             let text = format!("terminal history {index}");
             let operation = format!("live-history-{index}");
             let incoming = other_peer.send_chat(&operation, &other, &text).await.unwrap();
@@ -6865,7 +6875,7 @@ else:
             other_peer.note_publication(&operation, true).await.unwrap();
             other_peer.note_push(&operation, "not_required", None).unwrap();
         }
-        let comparison_text = "cold chat with unrelated history";
+        let comparison_text = "cold chat after peer history";
         let history_source = preflight();
         let history_compatibility = TestDirectory::new();
         stop_child(&mut server);
@@ -6886,7 +6896,7 @@ else:
             assert_eq!(status, 400);
             assert!(error.contains("message ledger scope failed"), "{error}");
             assert_eq!(post(inspect())["revision"], revision);
-            println!("phase3_eager_history_refused rows={} {error}", history_rows.unwrap());
+            println!("phase3_eager_history_refused selected={selected_history_rows} unrelated={unrelated_rows} {error}");
             stop_child(&mut server);
         }
 
@@ -6910,6 +6920,17 @@ else:
             "op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":"history-cold-chat",
             "text":comparison_text,"message":{"action":"chat"}
         });
+        if std::env::var_os("MARMOT_INTEROP_EXPECT_SELECTED_REFUSAL").is_some() {
+            let revision = post(inspect())["revision"].clone();
+            let (status, error) = post_status(live_chat());
+            assert_eq!(status, 400);
+            assert!(error.contains("engine: unknown group"), "{error}");
+            assert_eq!(post(inspect())["revision"], revision);
+            println!("phase3_selected_history_refused selected={selected_history_rows} unrelated={unrelated_rows} {error}");
+            stop_child(&mut server);
+            stop_child(&mut relay.child);
+            return;
+        }
         let started = Instant::now();
         let live = post(live_chat());
         assert_granular(&live["trace"]);
@@ -6920,10 +6941,6 @@ else:
         assert_eq!(live["trace"]["readsByFamily"]["retained_body_rehearsal"].as_u64().unwrap_or(0), 0);
         assert_eq!(live["trace"]["writesByFamily"]["retained_body_rehearsal"].as_u64().unwrap_or(0), 0);
         println!("phase3_live_unrelated_history {}", json!({"elapsedMs":started.elapsed().as_millis(),"trace":live["trace"]}));
-        // Reopen the synthetic native peer at the matching source branch.
-        cgka_traits::storage::MessageStorage::rollback_group_to_snapshot(
-            peer.storage(), &group_from_hex(group), native_branch,
-        ).unwrap();
         assert_eq!(peer.ingest(serde_json::from_value(live["message"].clone()).unwrap()).await.unwrap(), [comparison_text]);
         stop_child(&mut server);
         server = start_phase2a(&worker_dir, &compatibility.0, false);

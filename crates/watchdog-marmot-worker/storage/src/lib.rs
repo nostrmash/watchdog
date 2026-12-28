@@ -1287,6 +1287,31 @@ impl MessageStorage for MemoryMdkStorage {
         Ok(self.list_messages(group, from)?.into_iter().filter(|row| states.contains(&row.state)).collect())
     }
 
+    #[cfg(mdk_selected_queries)]
+    fn list_messages_in_states_at_epoch(
+        &self,
+        group: &GroupId,
+        states: &[MessageState],
+        epoch: EpochId,
+    ) -> StorageResult<Vec<MessageRecord>> {
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.message_ledger_bound()? {
+            return self.scoped_message_select(MessageQuery {
+                group: group.clone(),
+                states: states.to_vec(),
+                after_epoch: epoch,
+                through_epoch: Some(epoch),
+                content: None,
+            });
+        }
+        Ok(self.list_messages_in_states(group, states, epoch)?
+            .into_iter()
+            .filter(|row| row.epoch == epoch)
+            .collect())
+    }
+
     fn has_messages_in_states(&self, group: &GroupId, states: &[MessageState], from: EpochId) -> StorageResult<bool> {
         if states.is_empty() {
             return Ok(false);

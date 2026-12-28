@@ -3,7 +3,11 @@
 set -eu
 fixtures=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$fixtures" rev-parse --show-toplevel)
+mode=${1:-workerd}
 baseline=09cb6818f57367d7902c38e929687cafaeb6b5b0
+if [ "$mode" = workerd-selected ]; then
+  baseline=$(git -C "$repo" rev-parse HEAD)
+fi
 if ! git -C "$repo" cat-file -e "$baseline^{commit}" 2>/dev/null; then
   git -C "$repo" fetch --no-tags --depth=1 https://github.com/nostrmash/watchdog.git "$baseline"
 fi
@@ -21,11 +25,10 @@ node --version
 python3 --version
 worker-build --version
 rustc -Vv
-python3 "$fixtures/install.py"
+if [ "$mode" != workerd-selected ]; then python3 "$fixtures/install.py"; fi
 workspace=crates/watchdog-marmot-worker
-mode=${1:-workerd}
 case "$mode" in
-  native-query-experiment|native-upstream|native-upstream-patched|workerd-buffered)
+  native-query-experiment|native-upstream|native-upstream-patched|workerd-buffered|workerd-selected)
   mdk_pin=ca52a04718628f08ed76b777df9c444594074182
   mdk_source=${WATCHDOG_PHASE3_MDK_SOURCE:?Point to a local checkout of the exact pinned MDK revision}
   test "$(git -C "$mdk_source" rev-parse HEAD)" = "$mdk_pin"
@@ -38,7 +41,13 @@ case "$mode" in
     python3 "$fixtures/verify-experiment-lock.py" "$workspace/Cargo.lock.release" "$workspace/Cargo.lock" --upstream-tests
   fi
   if [ "$mode" != native-upstream ]; then
-    git -C ../.phase3-mdk apply "$fixtures/cold-hydration.patch" "$fixtures/semantic-queries.patch"
+    if [ "$mode" = workerd-selected ]; then
+      git -C ../.phase3-mdk apply "$fixtures/cold-hydration.patch"
+      git -C ../.phase3-mdk apply "$fixtures/selected-runtime.patch"
+      export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg mdk_selected_queries"
+    else
+      git -C ../.phase3-mdk apply "$fixtures/cold-hydration.patch" "$fixtures/semantic-queries.patch"
+    fi
     if [ "${WATCHDOG_PHASE3_BUFFERED:-0}" = 1 ] || [ "$mode" = workerd-buffered ]; then
       git -C ../.phase3-mdk apply "$fixtures/buffered-replay.patch"
     fi
@@ -130,6 +139,10 @@ case "$mode" in
       -- --exact --nocapture --test-threads=1
     exit
     ;;
+  workerd-selected)
+    qualified_test=scoped_retained_images_and_prepared_chat_share_authority_commit
+    export MARMOT_INTEROP_SELECTED_HISTORY="${MARMOT_INTEROP_SELECTED_HISTORY:-65}"
+    ;;
   workerd) qualified_test=granular_records_in_workerd_survive_restart_and_reject_corruption ;;
   workerd-buffered)
     python3 "$fixtures/install-buffered.py"
@@ -138,7 +151,7 @@ case "$mode" in
     qualified_test="canonical_mdk_buffered_replay_restarts_through_authenticated_pages typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer replacement_welcome_commits_a_bounded_refused_repair_wake sparse_supersession_exact_epoch_completes_without_matching_rows sparse_single_state_hole_completes_exact_epoch_proof authoritative_replay_completes_previously_admitted_large_record authoritative_two_group_replay_isolates_pending_pages authoritative_replay_leaves_native_output_in_its_own_group authoritative_consent_cutover_replaces_newer_copy_and_accepts_fresh_commit authoritative_exact_raw_recovery_transfers_to_replay_atomically authoritative_ordinary_watchdog_sync_wins_exact_recovery_race authoritative_prior_repair_progresses_after_a_second_real_removal"
     ;;
 
-  *) printf 'usage: %s [native|native-query-experiment|native-upstream|native-upstream-patched|workerd|workerd-buffered]\n' "$0" >&2; exit 2 ;;
+  *) printf 'usage: %s [native|native-query-experiment|native-upstream|native-upstream-patched|workerd|workerd-buffered|workerd-selected]\n' "$0" >&2; exit 2 ;;
 esac
 if [ -n "${WATCHDOG_PHASE3_NODE_MODULES:-}" ]; then
   ln -s "$WATCHDOG_PHASE3_NODE_MODULES" "$workspace/worker/node_modules"
