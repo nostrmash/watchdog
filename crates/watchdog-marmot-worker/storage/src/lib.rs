@@ -818,6 +818,14 @@ impl MemoryMdkStorage {
 
     pub fn put_sync_cursor(&self, cursor: state::SyncCursor) -> StorageResult<()> {
         self.mutate(|state| {
+            if let Some((owner, _)) = cursor.stream.strip_prefix("joined:").and_then(|stream| stream.rsplit_once(':')) {
+                // A new installation or routing ID starts a fresh window in
+                // the same group-local slot. Only cursor bookkeeping retires.
+                state.sync_cursors.retain(|known| {
+                    let prior = known.stream.strip_prefix("joined:").and_then(|stream| stream.rsplit_once(':'));
+                    prior.is_none_or(|(prefix, _)| prefix != owner) || known.stream == cursor.stream
+                });
+            }
             if let Some(existing) = state
                 .sync_cursors
                 .iter_mut()

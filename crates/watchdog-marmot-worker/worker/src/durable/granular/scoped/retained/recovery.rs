@@ -17,7 +17,7 @@ pub(in crate::durable) async fn recover(
     let mut scope = open_scope(sql, key, project, row)?;
     let live = live::Root::open(&mut scope)?;
     let excluded = recovery_exclusions(command)?;
-    let binding = sync_metadata(&mut scope, command)?.0;
+    let binding = sync_metadata(&mut scope, command)?.binding;
     if binding.project_id != project {
         return Err("project identity mismatch".into());
     }
@@ -35,7 +35,7 @@ pub(in crate::durable) async fn recover(
     }
     if action == Action::Supersession {
         let trace = scope.commit_protocol_change(None, None, None,
-            Some(ProtocolWrite::Live(LiveWrite::Supersession(live, group))))?;
+            Some(ProtocolWrite::Live(LiveWrite(LiveChange::Supersession(live, group)))))?;
         return Ok(json!({"state":"advanced","reads":trace.record_reads,"writes":trace.records_written,
             "readBytes":trace.payload_read,"writtenBytes":trace.payload_written}));
     }
@@ -166,8 +166,8 @@ async fn capture_inbox(
     mut scope: ScopedAccount<'_>, live: live::Root, plan: &SyncPlan,
     pages: &[std::result::Result<Vec<Value>, String>], filter: &marmot_worker_runtime::RelayFilter,
 ) -> Result<Value> {
-    let (binding, cursors) = scope.store.retained_sync_state(scope.row, &scope.head)?;
-    if !sync_window_matches(&binding, &cursors, &scope.row.account_hex, plan) {
+    let state = scope.store.retained_sync_state(scope.row, &scope.head)?;
+    if !sync_window_matches(&state.binding, &state.cursors, &scope.row.account_hex, plan) {
         return Ok(json!({"stream":plan.stream,"failed":true,"hold":"stale_page","ingested":0}));
     }
     let window = verify_sync_page(pages, filter);
@@ -284,7 +284,7 @@ fn capture_page(
     let mut trace = Value::Null;
     let mut pending = live.custody.contains(tag);
     if accepted != 0 {
-        match scope.commit_protocol_change(None, None, None, Some(ProtocolWrite::Live(LiveWrite::Custody(live, queue)))) {
+        match scope.commit_protocol_change(None, None, None, Some(ProtocolWrite::Live(LiveWrite(LiveChange::Custody(live, queue))))) {
             Ok(committed) => {
                 trace = json!(committed);
                 pending = true;
@@ -405,24 +405,24 @@ pub(super) fn open_scope<'a>(
 
 pub(in crate::durable) fn retained_sync_metadata(
     sql: &AccountSql, key: [u8; 32], project: &str, row: &Row, command: &Command,
-) -> Result<(marmot_worker_runtime::AccountBinding, Vec<marmot_worker_runtime::SyncCursor>, bool)> {
+) -> Result<(RetainedSyncState, bool)> {
     let mut scope = open_scope(sql, key, project, row)?;
-    let (binding, cursors) = sync_metadata(&mut scope, command)?;
+    let state = sync_metadata(&mut scope, command)?;
     let live = live::Root::open(&mut scope)?;
-    Ok((binding, cursors, live.recovery_work(&BTreeSet::new()).is_some()))
+    Ok((state, live.recovery_work(&BTreeSet::new()).is_some()))
 }
 
 fn sync_metadata(
     scope: &mut ScopedAccount<'_>, command: &Command,
-) -> Result<(marmot_worker_runtime::AccountBinding, Vec<marmot_worker_runtime::SyncCursor>)> {
-    let (binding, cursors) = scope.store.retained_sync_state(scope.row, &scope.head)?;
+) -> Result<RetainedSyncState> {
+    let state = scope.store.retained_sync_state(scope.row, &scope.head)?;
     if command.sender_pubkey.as_ref().is_some_and(|sender| sender != &scope.row.account_hex) {
         return Err("sender identity mismatch".into());
     }
-    if command.recipient.as_ref().is_some_and(|recipient| recipient != &binding.recipient_hex) {
+    if command.recipient.as_ref().is_some_and(|recipient| recipient != &state.binding.recipient_hex) {
         return Err("recipient identity mismatch".into());
     }
-    Ok((binding, cursors))
+    Ok(state)
 }
 
 pub(in crate::durable) async fn ingest_sync(
@@ -441,14 +441,16 @@ pub(in crate::durable) async fn ingest_sync(
     let mut anchors = false;
     loop {
         let mut scope = open_scope(sql, key, project, row)?;
+        let state = scope.store.retained_sync_state(row, &scope.head)?;
+        if plan.joined.as_ref().is_some_and(|route| !state.joined.contains(route))
+            || !sync_window_matches(&state.binding, &state.cursors, &row.account_hex, plan)
+        {
+            return Ok(json!({"stream":plan.stream,"failed":true,"hold":"stale_page","ingested":0}));
+        }
         let live = live::Root::open(&mut scope)?;
         if live.custody.contains(&tag) || live.replay.get(&tag).is_some_and(|pass| !pass.parked)
             || live.has_pending_output(&group, u64::try_from(row.revision).map_err(|_| corrupt())?)?
         {
-            let (binding, cursors) = scope.store.retained_sync_state(row, &scope.head)?;
-            if !sync_window_matches(&binding, &cursors, &row.account_hex, plan) {
-                return Ok(json!({"stream":plan.stream,"failed":true,"hold":"stale_page","ingested":0}));
-            }
             return capture_page(scope, live, &tag, plan, &pages, filter);
         }
         let images = if anchors { ImageSelection::ReplayAnchors(live) } else { ImageSelection::Committed(live) };
@@ -502,7 +504,8 @@ pub(in crate::durable) fn ingest_direct(
         return Err("transport identity does not match signed event".into());
     }
     let mut scope = open_scope(sql, key, project, row)?;
-    let (binding, _) = sync_metadata(&mut scope, command)?;
+    let state = sync_metadata(&mut scope, command)?;
+    let binding = state.binding;
     let live = live::Root::open(&mut scope)?;
     let revision = u64::try_from(row.revision).map_err(|_| corrupt())?;
     let owner = if verified.is_account_transport_for(&hex::decode(&row.account_hex).map_err(|_| corrupt())?) {
@@ -512,7 +515,8 @@ pub(in crate::durable) fn ingest_direct(
         ACCOUNT.to_owned()
     } else {
         let routes = binding.nostr_group_hex.zip(binding.group_id_hex).into_iter().chain(binding.migrations.into_values()
-            .filter(|migration| migration.pending()).map(|migration| (migration.target_route,migration.target_group)));
+            .filter(|migration| migration.pending()).map(|migration| (migration.target_route,migration.target_group)))
+            .chain(state.joined.into_iter().map(|route| (route.route, route.group)));
         let group = routes.filter_map(|(route, group)| hex::decode(route).ok().filter(|route| verified.is_group_transport_for(route)).map(|_| group))
             .next().ok_or("transport is outside the configured conversation")?;
         if let Some(owner) = live.messages.processed_transport_owner(&mut scope.store, revision, &message.id)? {
@@ -525,7 +529,7 @@ pub(in crate::durable) fn ingest_direct(
     let (accepted, refused) = queue.accept([event])?;
     if refused != 0 { return Err(ELECTIVE_CAPACITY.into()); }
     if accepted != 0 {
-        scope.commit_protocol_change(None, None, command.fault.as_deref(), Some(ProtocolWrite::Live(LiveWrite::Custody(live, queue))))?;
+        scope.commit_protocol_change(None, None, command.fault.as_deref(), Some(ProtocolWrite::Live(LiveWrite(LiveChange::Custody(live, queue)))))?;
     }
     Ok(json!({"chats":[],"custody":"retained"}))
 }

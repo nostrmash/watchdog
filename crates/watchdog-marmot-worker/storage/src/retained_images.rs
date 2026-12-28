@@ -5,7 +5,7 @@
 //! directories are execution errors. A loaded directory can prove absence.
 use std::collections::{HashMap, HashSet};
 
-use cgka_traits::{EpochId, GroupId};
+use cgka_traits::{EpochId, GroupId, MessageId};
 use serde::{Deserialize, Serialize};
 
 use super::{Document, MemoryMdkStorage, PersistError, StorageError, StorageResult};
@@ -124,6 +124,25 @@ impl<'a> VerifiedRetainedImageBase<'a> {
 
     pub fn sync_cursors(&self) -> &[crate::SyncCursor] {
         &self.base.protocol_without_retained_images.state.sync_cursors
+    }
+
+    pub fn installed_welcome_routes(&self) -> impl Iterator<Item = (&GroupId, &MessageId, &[u8])> {
+        let state = &self.base.protocol_without_retained_images.state;
+        state.groups.iter().filter_map(|group| {
+            if group.removed || group.unrecoverable || group.disbanded.is_some() {
+                return None;
+            }
+            let welcome = state.admissions.iter().find(|admission| admission.group_id == group.id)?
+                .via_welcome.as_ref()?;
+            let mut matching = state.routes.iter().filter(|route| {
+                route.group_id == group.id && route.source_epoch == group.epoch
+            });
+            let route = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
+            Some((&group.id, welcome, route.transport_group_id.as_slice()))
+        })
     }
 
     pub fn readiness_groups(&self) -> impl Iterator<Item = &str> {

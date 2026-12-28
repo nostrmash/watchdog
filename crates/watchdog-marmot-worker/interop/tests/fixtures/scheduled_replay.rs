@@ -286,6 +286,20 @@ new_sqlite_classes = ["MarmotSender"]
         assert_eq!(inbox_duplicate["custodyAccepted"], 0, "{duplicate}");
         assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"inspect"}}))["epoch"], joined["epoch"]);
+        let follow_up = second.send_chat("joined-route-follow-up", &second_group_id,
+            "ordinary sync after an account-wide Welcome").await.unwrap();
+        let follow_up_id = marmot_worker_runtime::Session::message_id_hex(&follow_up);
+        publish_value(&worker_dir, &relay.url, &scratch.0,
+            &marmot_worker_runtime::Session::transport_json(&follow_up).unwrap());
+        query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+        tick();
+        let after_sync = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"inspect","transportId":follow_up_id}}));
+        assert_eq!(after_sync["processedTransport"], true, "{after_sync}");
+        assert!(after_sync["syncCursors"].as_array().unwrap().iter().any(|cursor| {
+            cursor["stream"].as_str().is_some_and(|stream| stream.starts_with(&format!("joined:{second_group}:445:")))
+                && cursor["caughtUp"] == true
+        }), "{after_sync}");
         println!("phase3_mwil_inbox_welcome {}", json!({"relayAvailableAtProcessing":false,"epoch":joined["epoch"],
             "imageCount":joined["snapshots"].as_array().unwrap().len(),"custodyTrace":inbox["custodyTrace"],"duplicateAccepted":0}));
         stop_child(&mut worker.0);

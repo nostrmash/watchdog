@@ -493,7 +493,7 @@ impl Ledger {
         Ok(())
     }
 
-#[cfg(any(archive_ledger, mdk_selected_queries))]
+#[cfg(archive_ledger)]
     pub(super) fn cutover_pending(&self) -> bool {
         self.cutover.is_some()
     }

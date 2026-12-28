@@ -97,7 +97,7 @@ impl<'a> TransitionEvidence<'a> {
     fn binding(&self, store: &mut Store<'_>, head: &Head) -> Result<marmot_worker_runtime::AccountBinding> {
         #[cfg(mdk_selected_queries)]
         if head.retained_images.is_some() {
-            return Ok(store.retained_sync_state(self.row, head)?.0);
+            return Ok(store.retained_sync_state(self.row, head)?.binding);
         }
         let session = store.open_protocol(self.row, head, self.key, self.project, Vec::new())?;
         session.binding().map_err(|error| error.to_string())

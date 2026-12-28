@@ -1408,10 +1408,19 @@ fn migration_target_ready_with_onboarding(session: &Session, saved: &Conversatio
 
 const SYNC_PAGE_LIMIT: usize = 20;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::durable) struct JoinedRoute {
+    group: String,
+    welcome: String,
+    route: String,
+}
+
 #[derive(Clone)]
 struct SyncPlan {
     stream: String,
     scoped_group: Option<String>,
+    #[cfg(mdk_selected_queries)]
+    joined: Option<JoinedRoute>,
     #[cfg(mdk_selected_queries)]
     scoped_route: Option<String>,
     expected: Option<marmot_worker_runtime::SyncCursor>,
@@ -1431,11 +1440,11 @@ fn sync_plan(
     let row = load(sql)?.ok_or("account is not initialized")?;
     #[cfg(mdk_selected_queries)]
     if allow_loopback && granular::is_retained_rehearsal(&row) {
-        let (binding, cursors, runnable) = granular::retained_sync_metadata(sql, storage_key, project, &row, command)?;
+        let (state, runnable) = granular::retained_sync_metadata(sql, storage_key, project, &row, command)?;
         if runnable && command.message.as_ref().is_none_or(|value| value["relayOnly"] != true) {
             return Ok(response_gate(json!({"projectId":project,"recoveryRequired":true})));
         }
-        return plan_sync(binding, cursors, row.account_hex, allow_loopback, command, true);
+        return plan_sync(state.binding, state.cursors, row.account_hex, allow_loopback, command, true, &state.joined);
     }
     let session = match granular::ScopedAccount::open(sql, storage_key, project, &row)? {
         Some(mut scope) => scope.protocol()?,
@@ -1444,7 +1453,7 @@ fn sync_plan(
     verify_configured_identity(&session, command)?;
     let binding = session.binding().map_err(|error| error.to_string())?;
     let cursors = session.storage().sync_cursors().map_err(|error| error.to_string())?;
-    plan_sync(binding, cursors, session.public_key_hex(), allow_loopback, command, false)
+    plan_sync(binding, cursors, session.public_key_hex(), allow_loopback, command, false, &[])
 }
 
 fn plan_sync(
@@ -1454,6 +1463,7 @@ fn plan_sync(
     allow_loopback: bool,
     command: &Command,
     scoped: bool,
+    joined: &[JoinedRoute],
 ) -> std::result::Result<Gate, String> {
     let relays = if allow_loopback && !command.relays.is_empty() {
         command.relays.clone()
@@ -1463,12 +1473,14 @@ fn plan_sync(
     relay::validate_relays(&relays, allow_loopback)?;
     let mut filters = Vec::new();
     let mut sync_pages = Vec::new();
-    let mut add_stream = |stream: String, filter: Value, scoped_group: Option<String>, _route: Option<String>| {
+    let mut add_stream = |stream: String, filter: Value, scoped_group: Option<String>, _route: Option<String>, _joined: Option<JoinedRoute>| {
         let expected = stored_cursors.iter().find(|cursor| cursor.stream == stream).cloned();
         let since = expected.as_ref().map_or(0, |cursor| cursor.since);
         let until = expected.as_ref().and_then(|cursor| cursor.until);
         filters.push(cursor_filter(filter, since, until));
         sync_pages.push(SyncPlan { stream, scoped_group,
+            #[cfg(mdk_selected_queries)]
+            joined: _joined,
             #[cfg(mdk_selected_queries)]
             scoped_route: _route,
             expected, account: recipient.clone(), owner: binding.clone() });
@@ -1476,7 +1488,7 @@ fn plan_sync(
     let mut routes = binding.nostr_group_hex.iter().map(|route| (route, binding.group_id_hex.as_ref())).collect::<Vec<_>>();
     routes.extend(binding.migrations.values().filter(|saved| saved.pending())
         .map(|saved| (&saved.target_route, Some(&saved.target_group))));
-    for (route, group) in routes {
+    for &(route, group) in &routes {
         let scoped_group = if scoped {
             Some(group.cloned().ok_or("scoped sync group is unavailable")?)
         } else {
@@ -1489,10 +1501,17 @@ fn plan_sync(
             } else {
                 format!("{prefix}:{route}")
             };
-            add_stream(stream, json!({"kinds": kinds, "#h": [route], "limit": SYNC_PAGE_LIMIT}), scoped_group.clone(), scoped.then(|| route.clone()));
+            add_stream(stream, json!({"kinds": kinds, "#h": [route], "limit": SYNC_PAGE_LIMIT}), scoped_group.clone(), scoped.then(|| route.clone()), None);
         }
     }
-    add_stream("inbox-1059".into(), json!({"kinds": [1059], "#p": [recipient], "limit": SYNC_PAGE_LIMIT}), None, None);
+    for route in joined.iter().filter(|joined| routes.iter().all(|(route, _)| route.as_str() != joined.route.as_str())) {
+        for (prefix, kinds) in [("445", &[445][..]), ("gossip", &[447, 448, 449][..])] {
+            let stream = format!("joined:{}:{prefix}:{}-{}", route.group, route.welcome, route.route);
+            add_stream(stream, json!({"kinds":kinds,"#h":[route.route],"limit":SYNC_PAGE_LIMIT}),
+                Some(route.group.clone()), Some(route.route.clone()), Some(route.clone()));
+        }
+    }
+    add_stream("inbox-1059".into(), json!({"kinds": [1059], "#p": [recipient], "limit": SYNC_PAGE_LIMIT}), None, None, None);
     Ok(Gate {
         response: json!({
             "syncCursors": stored_cursors.iter().map(|cursor| json!({

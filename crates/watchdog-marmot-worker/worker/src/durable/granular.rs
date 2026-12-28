@@ -1652,7 +1652,7 @@ pub(super) fn reconcile_operation(
         let mut response = commands::reconciliation_outcome(id, evidence);
         let publish = publish_job(|| {
             if retained {
-                return store.retained_sync_state(row, &head).map(|(binding, _)| binding.relays);
+                return store.retained_sync_state(row, &head).map(|state| state.binding.relays);
             }
             let session = store.open_protocol(row, &head, &key, project, Vec::new())?;
             session.binding().map_err(|error| error.to_string()).map(|binding| binding.relays)

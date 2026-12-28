@@ -443,7 +443,7 @@ impl<'a> ScopedAccount<'a> {
                 {
                     Some(group) => group,
                     None => {
-                        let (binding, _) = self.store.retained_sync_state(self.row, &self.head)?;
+                        let binding = self.store.retained_sync_state(self.row, &self.head)?.binding;
                         decode_group(binding.group_id_hex)?
                     }
                 }
@@ -786,7 +786,7 @@ impl<'a> ScopedAccount<'a> {
     }
 
     pub(in crate::durable) async fn recover_bound_welcome(mut self, command: &Command) -> Result<Value> {
-        let (binding, _) = self.store.retained_sync_state(self.row, &self.head)?;
+        let binding = self.store.retained_sync_state(self.row, &self.head)?.binding;
         let tag = binding.group_id_hex.ok_or("scoped conversation establishment is unavailable")?;
         let group = decode_group(Some(tag.clone()))?;
         let relays = if binding.welcome_relays.is_empty() { binding.relays } else { binding.welcome_relays };

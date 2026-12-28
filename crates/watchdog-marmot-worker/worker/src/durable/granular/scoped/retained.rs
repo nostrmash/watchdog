@@ -31,15 +31,35 @@ const IMAGE_BYTES: usize = 512 * 1024;
 const MAX_GROUPS: usize = 8;
 const MAX_IMAGE_EDITS: usize = 16;
 
+pub(in crate::durable) struct RetainedSyncState {
+    pub binding: marmot_worker_runtime::AccountBinding,
+    #[cfg(mdk_selected_queries)]
+    pub cursors: Vec<marmot_worker_runtime::SyncCursor>,
+    #[cfg(mdk_selected_queries)]
+    pub joined: Vec<JoinedRoute>,
+}
+
 impl Store<'_> {
     pub(in crate::durable) fn retained_sync_state(
         &mut self, row: &Row, head: &Head,
-    ) -> Result<(marmot_worker_runtime::AccountBinding, Vec<marmot_worker_runtime::SyncCursor>)> {
+    ) -> Result<RetainedSyncState> {
         let revision = u64::try_from(row.revision).map_err(|_| corrupt())?;
         let bytes = self.bytes(METADATA, ACCOUNT, &head.protocol, PROTOCOL_LIMIT)?;
         let authority = RetainedImageAuthority::new(&self.cipher, head.generation, revision);
         let base = RetainedImageBase::open(authority, &head.protocol, &bytes).map_err(|_| corrupt())?;
-        Ok((base.account_binding().clone(), base.sync_cursors().to_vec()))
+        #[cfg(mdk_selected_queries)]
+        let joined = base.installed_welcome_routes().map(|(group, welcome, route)| JoinedRoute {
+            group: hex::encode(group.as_slice()),
+            welcome: hex::encode(welcome.as_slice()),
+            route: hex::encode(route),
+        }).collect();
+        Ok(RetainedSyncState {
+            binding: base.account_binding().clone(),
+            #[cfg(mdk_selected_queries)]
+            cursors: base.sync_cursors().to_vec(),
+            #[cfg(mdk_selected_queries)]
+            joined,
+        })
     }
 }
 
@@ -58,7 +78,10 @@ pub(super) enum ProtocolWrite {
 }
 
 #[cfg(mdk_selected_queries)]
-pub(super) enum LiveWrite {
+pub(super) struct LiveWrite(LiveChange);
+
+#[cfg(mdk_selected_queries)]
+enum LiveChange {
     Custody(live::Root, custody::Queue),
     Supersession(live::Root, cgka_traits::GroupId),
 }
@@ -66,12 +89,12 @@ pub(super) enum LiveWrite {
 #[cfg(mdk_selected_queries)]
 impl LiveWrite {
     pub(super) fn persist(self, store: &mut Store<'_>, revision: u64) -> Result<Pointer> {
-        match self {
-            Self::Custody(mut root, queue) => {
+        match self.0 {
+            LiveChange::Custody(mut root, queue) => {
                 root.custody.commit(store, revision, queue)?;
                 root.persist(store, revision)
             }
-            Self::Supersession(mut root, group) => {
+            LiveChange::Supersession(mut root, group) => {
                 root.messages.materialize_cutover(store, revision, &group)?;
                 root.persist(store, revision)
             }
@@ -756,10 +779,10 @@ impl ProtocolWrite {
     #[cfg(mdk_selected_queries)]
     pub(super) fn admits_custody(&self) -> bool {
         match self {
-            Self::Live(LiveWrite::Custody(..)) => true,
+            Self::Live(LiveWrite(LiveChange::Custody(..))) => true,
             Self::Update(directories) => directories.live.as_ref().and_then(|view| view.custody_edit.as_ref())
                 .is_some_and(|queue| queue.admitting),
-            Self::Import { .. } | Self::Live(LiveWrite::Supersession(..)) => false,
+            Self::Import { .. } | Self::Live(LiveWrite(LiveChange::Supersession(..))) => false,
         }
     }
 
@@ -906,8 +929,6 @@ impl ProtocolWrite {
                     },
                 )
             }
-            #[cfg(mdk_selected_queries)]
-            Self::Live(_) => return Err("live-only change cannot prepare protocol state".into()),
         };
         check_envelope(writes.directories.loaded.len(), writes.edits.len())?;
         let bytes = base
