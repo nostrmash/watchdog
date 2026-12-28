@@ -16,6 +16,7 @@ pub(super) struct Root {
     pub(super) messages: live_messages::MessageRoot,
     openmls_scopes: BTreeMap<String, Pointer>,
     outputs: output::Root,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) replay: BTreeMap<String, replay::Pass>,
 }
 
@@ -204,7 +205,17 @@ impl Edit {
         let (mut root, mut before, openmls, importing, mut changed) = match self {
             Self::Import(records) => {
                 let mut root = Root::default();
+                let replay_groups = if cfg!(mdk_selected_queries) {
+                    records.messages.iter().filter(|row| replay::raw(row))
+                        .map(|row| row.group_id.clone()).collect::<BTreeSet<_>>()
+                } else {
+                    BTreeSet::new()
+                };
                 root.messages.import(store, revision, records.messages)?;
+                root.replay.extend(replay_groups.into_iter().map(|group| {
+                    let through = root.messages.group_last(&group);
+                    (hex::encode(group.as_slice()), replay::Pass::new(0, through, revision))
+                }));
                 root.messages.commit_processed(store, revision, &records.processed, &HashSet::new())?;
                 root.messages.commit_ingress(store, revision, &records.ingress)?;
                 root.outputs.import(store, revision, records.outputs)?;

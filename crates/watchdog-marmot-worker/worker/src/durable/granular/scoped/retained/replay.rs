@@ -17,7 +17,7 @@ pub(super) struct Pass {
 }
 
 impl Pass {
-    fn new(after: u64, through: u64, revision: u64) -> Self {
+    pub(super) fn new(after: u64, through: u64, revision: u64) -> Self {
         Self {
             after,
             through,
@@ -62,7 +62,7 @@ impl Pass {
     }
 }
 
-fn raw(row: &MessageRecord) -> bool {
+pub(super) fn raw(row: &MessageRecord) -> bool {
     matches!(
         row.state,
         MessageState::Created | MessageState::Retryable | MessageState::PeelDeferred
@@ -111,8 +111,13 @@ pub(super) fn update(
     }
     for group in wakes.iter().filter(|group| !removed.contains(group)) {
         let key = hex::encode(group.as_slice());
-        passes.insert(key, Pass::new(0, ledger.group_last(group), revision));
-        changed = true;
+        let last = ledger.group_last(group);
+        if last == 0 {
+            changed |= passes.remove(&key).is_some();
+        } else {
+            passes.insert(key, Pass::new(0, last, revision));
+            changed = true;
+        }
     }
     for group in removed {
         changed |= passes.remove(&hex::encode(group.as_slice())).is_some();
