@@ -1381,19 +1381,20 @@ new_sqlite_classes = ["MarmotSender"]
         use cgka_traits::app_components::{AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, encode_nostr_routing_v1};
         use cgka_traits::engine::{CgkaEngine, CreateGroupRequest};
         use cgka_traits::message::MessageState;
-        use cgka_traits::SendResult;
+        use cgka_traits::{SendIntent, SendResult};
         let count = std::env::var("MARMOT_INTEROP_REFERENCE_REMOVALS")
             .map_or(1, |value| value.parse::<usize>().unwrap());
         let author = OfficialRecipient::generate().unwrap();
         let native_package = |event: &Value, owner: &str| {
             marmot_worker_runtime::Session::key_package_from_relay_event(event, owner).unwrap()
         };
-        let mut packages = vec![native_package(&account_package["event"], account_identity),
+        let packages = vec![native_package(&account_package["event"], account_identity),
             native_package(&signed_qualification_package(&orders).await, &orders.public_key_hex())];
         let mut removed = Vec::new();
+        let mut added = Vec::new();
         for _ in 0..count {
             let peer = OfficialRecipient::generate().unwrap();
-            packages.push(native_package(&signed_qualification_package(&peer).await, &peer.public_key_hex()));
+            added.push(native_package(&signed_qualification_package(&peer).await, &peer.public_key_hex()));
             removed.push(peer.keys().public_key().to_bytes().to_vec());
         }
         let (id, created) = author.qualification_engine().unwrap().create_group(CreateGroupRequest {
@@ -1426,6 +1427,30 @@ new_sqlite_classes = ["MarmotSender"]
             tick();
             if post_status(inspect_body.clone()).0 == 200 { break; }
         }
+        // Establish the observers with a normal two-device Welcome. Add the
+        // proposal targets in genuine native generations independently of the
+        // eventual same-epoch proposal cohort.
+        let mut founder = author.qualification_engine().unwrap();
+        for batch in added.chunks(16) {
+            let result = founder.send(SendIntent::Invite {
+                group_id: id.clone(), key_packages: batch.to_vec(), initial_admins: Vec::new(),
+            }).await.unwrap();
+            let SendResult::GroupEvolution { msg, pending, .. } = result else { panic!("expected a native Add commit") };
+            founder.confirm_published(pending).await.unwrap();
+            orders.ingest(msg.clone()).await.unwrap();
+            orders.settle(&id).await.unwrap();
+            publish_value(&worker_dir, &relay.url, &scratch.0,
+                &marmot_worker_runtime::Session::transport_json(&msg).unwrap());
+            let target = orders.epoch(&id).unwrap();
+            for _ in 0..10 {
+                due();
+                tick();
+                if inspect()["epoch"] == target { break; }
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+            assert_eq!(inspect()["epoch"], target, "native add did not prepare the proposal cohort");
+        }
+        drop(founder);
         let source = orders.epoch(&id).unwrap();
         assert_eq!(inspect()["epoch"], source);
         let (proposals, commit) = native_removals_by_reference(&author, &id, &removed).await;
