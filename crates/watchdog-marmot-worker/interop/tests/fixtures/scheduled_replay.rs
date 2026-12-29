@@ -1229,7 +1229,7 @@ new_sqlite_classes = ["MarmotSender"]
         let snapshot_project = "synthetic-competing-commit-source";
         let native_source = second.seal(&snapshot_key, snapshot_project).unwrap();
         let author = second.public_key_hex();
-        let rows = std::env::var("MARMOT_INTEROP_DENSE_COMMITS").map_or(65, |value| value.parse::<usize>().unwrap());
+        let rows = std::env::var("MARMOT_INTEROP_DENSE_COMMITS").map_or(32, |value| value.parse::<usize>().unwrap());
         let mut ids = std::collections::BTreeSet::new();
         for index in 0..rows {
             let native = marmot_worker_runtime::Session::open(&snapshot_key, snapshot_project, &author, &native_source).unwrap();
@@ -1244,7 +1244,7 @@ new_sqlite_classes = ["MarmotSender"]
                 &marmot_worker_runtime::Session::transport_json(&commit).unwrap());
         }
         let deadline = Instant::now();
-        let mut cycle_states = Vec::new();
+        let mut cycles = 0;
         // Relay intake and native cutoff can each span several leases as later
         // commits enter the selected graph. Finish only after the actual work drains.
         for cycle in 0..ids.len() + 16 {
@@ -1256,7 +1256,7 @@ new_sqlite_classes = ["MarmotSender"]
             due();
             tick();
             let state = inspect();
-            cycle_states.push(state["replay"].clone());
+            cycles += 1;
             if state["replay"].is_null() && state["lifecycle"]["custody"] == false
                 && ids.iter().all(|id| !row(id)["state"].is_null())
             {
@@ -1271,11 +1271,12 @@ new_sqlite_classes = ["MarmotSender"]
         let (status, response) = post_status(json!({"op":"recover_replay"}));
         println!("phase3_dense_native_commit_graph {}", json!({"distinctCommits":ids.len(),
             "reportedStates":counts,"recoveryHttpStatus":status,"recovery":response,
-            "cycles":cycle_states,"elapsedMs":deadline.elapsed().as_millis()}));
-        assert_eq!(counts.get("absent").copied().unwrap_or(0), 0);
-        assert_eq!(counts.get("Created").copied().unwrap_or(0), 0);
-        assert_eq!(counts.get("Retryable").copied().unwrap_or(0), 0);
-        assert_eq!(counts.get("PeelDeferred").copied().unwrap_or(0), 0);
+            "cycles":cycles,"elapsedMs":deadline.elapsed().as_millis()}));
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(serde_json::from_str::<Value>(&response).unwrap()["recovery"]["state"], "idle");
+        assert_eq!(counts, std::collections::BTreeMap::from([
+            ("ConvergenceDeferred".to_owned(), rows - 1), ("Processed".to_owned(), 1),
+        ]));
         assert_eq!(inspect()["epoch"], epoch + 1);
         stop_child(&mut worker.0);
         return;

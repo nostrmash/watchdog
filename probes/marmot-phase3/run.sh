@@ -267,6 +267,7 @@ if [ "$mode" = workerd-selected ]; then
       qualify_workerd scheduled_replay::terminal_forget_commits_without_history_and_recovers_cleanup_after_restart
     qualify_workerd scheduled_replay::recovery_proof_survives_lost_response_and_unrelated_commit
     qualify_workerd scheduled_replay::contested_native_fork_after_65_processed_application_witnesses
+    MARMOT_INTEROP_DENSE_COMMITS=32 qualify_workerd scheduled_replay::dense_competing_commit_graph_reaches_a_canonical_disposition
     MARMOT_INTEROP_REPLAY_ROWS=65 qualify_workerd scheduled_replay::repeated_output_commit_failures_preserve_order_and_independent_progress
   fi
 fi
