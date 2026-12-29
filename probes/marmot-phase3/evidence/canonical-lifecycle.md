@@ -926,3 +926,14 @@ On the exact `5e8e5e71cb0b1e446eddd51ad45820447f60af3a` selected build, the
 lease timing. Eight cycles settled the complete ordered sequence of 1,031
 outputs. Measured recovery took 457,391 ms, and SQLite allocated 4,988,928 bytes.
 This was a local Workerd and test-relay sample.
+
+Independent optimized Workerd/D1 reproduction at `1af7a9b` passed the 32-commit
+case in 25.44 seconds. The five scheduled cycles ended idle after cold restart,
+with one `Processed` and 31 `ConvergenceDeferred` dispositions. The integrated
+`fb48555faa6850370f39d580dff95911553ad4e1` build asserts those exact counts and
+an idle recovery response. Locally it passed the dense case in 19.19 seconds,
+the separate 65-witness competing fork in 16.43 seconds, and the deferred-image
+fence and authority switch in 21.61 seconds. Its selected WASM SHA-256 was
+`87e5f4a624317a5c434df1e724b9986eb8c8ea32660fd2bc0d65d2b513667a6e`.
+The reviewer approved the no-op deletion filter and the 32-commit inactive
+scope. The reproduced 65-commit selector refusal remains a Phase 3A blocker.
