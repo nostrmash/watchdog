@@ -866,6 +866,46 @@ new_sqlite_classes = ["MarmotSender"]
                     if after_rejoin["processedTransport"] == true { break; }
                 }
                 assert_eq!(after_rejoin["processedTransport"], true, "{after_rejoin}");
+                let old_route_record = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                    "message":{"action":"fixture_message_arrival","id":old_route_id,"transport":old_route_input}}));
+                let before_peer_commit = old_route_record();
+                let (advance, _) = second.qualification_evolve_membership(SendIntent::SelfUpdate {
+                    group_id: second_group_id.clone(),
+                }).await.unwrap();
+                let advance_id = marmot_worker_runtime::Session::message_id_hex(&advance);
+                publish(&advance);
+                assert_eq!(query_relay(&worker_dir, &relay.url, &json!({"ids":[advance_id]})).len(), 1);
+                let native_epoch = second.epoch(&second_group_id).unwrap();
+                for _ in 0..8 {
+                    due();
+                    tick();
+                    if inspect()["epoch"] == native_epoch { break; }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                assert_eq!(inspect()["epoch"], native_epoch, "a genuine signed new-route commit must settle");
+                assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[old_route_id]})).is_empty());
+
+                stop_child(&mut worker.0);
+                worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+                let chat = second.send_chat("after-new-route-peer-commit", &second_group_id,
+                    "native peer traffic after the new route advanced").await.unwrap();
+                let chat_projection = native_output_id(second.storage(), &chat);
+                publish(&chat);
+                let chat_state = || arrival(&chat_projection)["state"].clone();
+                for _ in 0..5 {
+                    due();
+                    tick();
+                    if chat_state() == "Processed" { break; }
+                }
+                assert_eq!(chat_state(), "Processed");
+                assert_eq!(inspect()["epoch"], native_epoch);
+                let deferred = old_route_record();
+                assert_eq!(deferred["state"], "PeelDeferred");
+                assert_eq!(deferred["exactTransport"], true);
+                assert_eq!(deferred["ordinal"], before_peer_commit["ordinal"]);
+                println!("phase3_post_rotation_peer_commit {}", json!({"previousEpoch":later_epoch,
+                    "nativeEpoch":native_epoch,"reopenedEpoch":inspect()["epoch"],
+                    "laterChatProcessed":true,"oldRouteState":deferred["state"],"oldRouteOrdinal":deferred["ordinal"]}));
                 println!("phase3_serial_installations {}", json!({"firstEpoch":started["epoch"],"nextEpoch":later_epoch,
                     "welcomeAvailableFromRelay":false,"repairRemainingWhenQueued":remaining,
                     "oldRouteCanonicalOwnership":true,"oldRouteProcessedAtHandoff":old_route_processed,"newRouteIngress":true}));

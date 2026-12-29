@@ -55,6 +55,7 @@ case "$mode" in
       git -C ../.phase3-mdk apply "$fixtures/removed-ring.patch"
       git -C ../.phase3-mdk apply "$fixtures/active-deferred-accounting.patch"
       git -C ../.phase3-mdk apply "$fixtures/staged-welcome-selection.patch"
+      git -C ../.phase3-mdk apply "$fixtures/candidate-peel-commit-selection.patch"
       export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg mdk_selected_queries"
     else
       git -C ../.phase3-mdk apply "$fixtures/cold-hydration.patch" "$fixtures/semantic-queries.patch"
