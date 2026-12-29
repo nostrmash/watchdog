@@ -121,8 +121,14 @@ async fn full_images_capture_and_restore_distinct_large_histories() {
     scheduled_fixture(Scenario::FullImages).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn scheduler_recovers_matching_origin_welcomes_after_lost_receipt() {
+    scheduled_fixture(Scenario::MatchingWelcomesAuto).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, RepeatedRemoval, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, FullImages }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, RepeatedRemoval, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, MatchingWelcomesAuto, FullImages }
 
 async fn signed_qualification_package(peer: &OfficialRecipient) -> Value {
     use base64::Engine as _;
@@ -1192,7 +1198,8 @@ new_sqlite_classes = ["MarmotSender"]
         stop_child(&mut worker.0);
         return;
     }
-    if scenario == Scenario::MatchingWelcomes {
+    if matches!(scenario, Scenario::MatchingWelcomes | Scenario::MatchingWelcomesAuto) {
+        let autonomous = scenario == Scenario::MatchingWelcomesAuto;
         let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
         let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"inspect"}}));
         let artifact = |id: &Value, transport| post(json!({
@@ -1228,45 +1235,77 @@ new_sqlite_classes = ["MarmotSender"]
             assert!(!row["welcome"]["deliveryDeadline"].is_null());
         }
         publish_value(&worker_dir, &relay.url, &scratch.0, &preparation["message"]);
-        let mut receipt = json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":operation,
-            "message":{"action":"ack","eventId":preparation["messageEventId"],"attemptId":operation,"relay":relay.url}});
         let started = Instant::now();
-        let first = post(receipt.clone());
-        assert_eq!(first["selectorPending"], true);
-        receipt["message"]["selectorContinuation"] = first["selectorContinuation"].clone();
-        stop_child(&mut worker.0);
-        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
-        let retry = post(json!({"op":"self_update","groupIdHex":group,"operationId":operation}));
-        assert_eq!(retry["message"], preparation["message"]);
-        let independent = "independent chat while matching Welcomes await confirmation";
-        let other_chat = second.send_chat("independent-during-matching-welcomes", &second_group_id, independent).await.unwrap();
-        assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
-            "message":{"action":"ingest","transport":other_chat}}))["chats"], json!([independent]));
-        let mut pages = 1;
-        let mut rollback = false;
-        let mut peak_validation_bytes = first["selectorTrace"]["payloadRead"].as_u64().unwrap();
-        for _ in 0..96 {
-            let mut abort = receipt.clone();
-            abort["fault"] = json!("before_head");
-            let (status, reply) = post_status(abort);
-            if status == 400 && reply.contains("crash_injected:before_head") {
-                assert_eq!(inspect()["epoch"], epoch);
-                assert_eq!(artifact(&ids[0], false), staged[0]);
-                rollback = true;
-                break;
+        let (receipt_cycles, pages, peak_validation_bytes, commit_trace) = if autonomous {
+            let (status, reply) = post_status(json!({"op":"phase2a_receipt","operationId":operation,
+                "fixtureDropStagedReceipt":true,"message":{"role":"message","outcome":"relay_accepted",
+                "eventId":preparation["messageEventId"],"attemptId":operation,"relay":relay.url}}));
+            assert_eq!(status, 503, "{reply}");
+            assert_eq!(inspect()["epoch"], epoch);
+            assert_eq!(artifact(&ids[0], false), staged[0]);
+            worker_json(&format!("{}/control", relay.http), Some(&json!({"forgetIds":[preparation["messageEventId"]]})));
+            assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[preparation["messageEventId"]]})).is_empty());
+            stop_child(&mut worker.0);
+            worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+            let retry = post(json!({"op":"self_update","groupIdHex":group,"operationId":operation}));
+            assert_eq!(retry["message"], preparation["message"]);
+            let independent = "independent chat while the matching receipt awaits recovery";
+            let other_chat = second.send_chat("independent-during-owned-matching-receipt", &second_group_id, independent).await.unwrap();
+            assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                "message":{"action":"ingest","transport":other_chat}}))["chats"], json!([independent]));
+            let mut cycles = 0;
+            for _ in 0..10 {
+                due();
+                tick();
+                cycles += 1;
+                if inspect()["epoch"] == epoch + 1 { break; }
             }
-            assert_eq!(status, 200, "{reply}");
-            let progress: Value = serde_json::from_str(&reply).unwrap();
-            assert_eq!(progress["selectorPending"], true, "{progress}");
-            receipt["message"]["selectorContinuation"] = progress["selectorContinuation"].clone();
-            peak_validation_bytes = peak_validation_bytes.max(progress["selectorTrace"]["payloadRead"].as_u64().unwrap());
-            pages += 1;
-        }
-        assert!(rollback);
-        let confirmed = post(receipt);
-        assert_eq!(confirmed["phase"], "relay_accepted", "{confirmed}");
-        assert_eq!(inspect()["epoch"], epoch + 1);
-        assert_eq!(inspect()["lifecycle"]["supersession"], true);
+            assert_eq!(inspect()["epoch"], epoch + 1);
+            let attempt = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":operation,
+                "message":{"action":"fixture_publication_attempt","attemptId":operation}}));
+            assert_eq!(attempt, json!({"event":preparation["messageEventId"],"destination":relay.url,"phase":"relay_accepted"}));
+            (cycles, Value::Null, Value::Null, Value::Null)
+        } else {
+            let mut receipt = json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":operation,
+                "message":{"action":"ack","eventId":preparation["messageEventId"],"attemptId":operation,"relay":relay.url}});
+            let first = post(receipt.clone());
+            assert_eq!(first["selectorPending"], true);
+            receipt["message"]["selectorContinuation"] = first["selectorContinuation"].clone();
+            stop_child(&mut worker.0);
+            worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+            let retry = post(json!({"op":"self_update","groupIdHex":group,"operationId":operation}));
+            assert_eq!(retry["message"], preparation["message"]);
+            let independent = "independent chat while matching Welcomes await confirmation";
+            let other_chat = second.send_chat("independent-during-matching-welcomes", &second_group_id, independent).await.unwrap();
+            assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                "message":{"action":"ingest","transport":other_chat}}))["chats"], json!([independent]));
+            let mut pages = 1;
+            let mut rollback = false;
+            let mut peak_validation_bytes = first["selectorTrace"]["payloadRead"].as_u64().unwrap();
+            for _ in 0..96 {
+                let mut abort = receipt.clone();
+                abort["fault"] = json!("before_head");
+                let (status, reply) = post_status(abort);
+                if status == 400 && reply.contains("crash_injected:before_head") {
+                    assert_eq!(inspect()["epoch"], epoch);
+                    assert_eq!(artifact(&ids[0], false), staged[0]);
+                    rollback = true;
+                    break;
+                }
+                assert_eq!(status, 200, "{reply}");
+                let progress: Value = serde_json::from_str(&reply).unwrap();
+                assert_eq!(progress["selectorPending"], true, "{progress}");
+                receipt["message"]["selectorContinuation"] = progress["selectorContinuation"].clone();
+                peak_validation_bytes = peak_validation_bytes.max(progress["selectorTrace"]["payloadRead"].as_u64().unwrap());
+                pages += 1;
+            }
+            assert!(rollback);
+            let confirmed = post(receipt);
+            assert_eq!(confirmed["phase"], "relay_accepted", "{confirmed}");
+            assert_eq!(inspect()["epoch"], epoch + 1);
+            assert_eq!(inspect()["lifecycle"]["supersession"], true);
+            (0, json!(pages), json!(peak_validation_bytes), confirmed["trace"].clone())
+        };
         let assert_promoted = |id: &Value, original: &Value| {
             let promoted = artifact(id, false);
             assert_eq!(promoted["ordinal"], original["ordinal"]);
@@ -1298,9 +1337,9 @@ new_sqlite_classes = ["MarmotSender"]
         }
         println!("phase3_matching_origin_welcomes {}", json!({"welcomes":ids.len(),"encodedBytes":encoded_bytes,
             "validationPages":pages,"maximumValidationReadBytes":peak_validation_bytes,
-            "commitTrace":confirmed["trace"],"cycles":cycles,"elapsedWithTestRestartsMs":started.elapsed().as_millis(),
+            "commitTrace":commit_trace,"receiptCycles":receipt_cycles,"cycles":cycles,"elapsedWithTestRestartsMs":started.elapsed().as_millis(),
             "databaseBytes":inspect()["databaseBytes"],"nativeJoin":true,"exactArtifactFields":true,
-            "independentIngress":true}));
+            "independentIngress":true,"autonomousAfterLostReceipt":autonomous}));
         stop_child(&mut worker.0);
         return;
     }
