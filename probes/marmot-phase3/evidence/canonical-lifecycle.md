@@ -851,9 +851,10 @@ fork. A separate fresh run returned `resource_refused` with its competing commit
 still `Created` and the successor absent. The combined build reopened that
 exact copied state. Under native cutoff pacing (400 ms between local recovery
 requests) it returned three waiting responses and four advancing responses,
-then remained idle. The first advancing pass opened 79 records and 170,340
-sealed bytes. This is a local sample from the stopped fixture, separate from
-fresh scheduler runs.
+then remained idle. The first waiting response opened 79 records and 170,344
+sealed bytes. The first advancing response opened 57 records and 149,788
+sealed bytes. These local copied-state samples are separate from fresh
+scheduler runs.
 
 The combined fresh regression passed locally in 16.91 seconds with the
 competing record `Processed`. Independent optimized Workerd/D1 reproduction
