@@ -123,7 +123,9 @@ manifest = archive / 'interop' / 'Cargo.toml'
 content = manifest.read_text().replace('edition.workspace = true', 'edition = "2024"')
 content = content.replace('cgka-engine = { workspace = true }',
                           'cgka-engine = { workspace = true, features = ["test-policy-overrides"] }')
-manifest.write_text(content + '''
+lints = '\n[lints.rust]\n'
+dependencies, lint_rules = content.split(lints, 1)
+manifest.write_text(dependencies + '''
 async-trait = "0.1"
 futures = "0.3"
 chacha20poly1305 = "0.10"
@@ -143,7 +145,7 @@ tls_codec = "=0.5.0"
 test-policy-overrides = []
 test-conformance-snapshot = []
 phase3-query-patch = []
-''')
+''' + lints + lint_rules)
 
 # The pin exposes its legacy-compatibility fixture only with debug assertions.
 with (archive / 'Cargo.toml').open('a') as workspace_manifest:
