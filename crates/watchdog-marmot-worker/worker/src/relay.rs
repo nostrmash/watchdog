@@ -175,7 +175,8 @@ pub async fn fetch_sync_pages(
 
 async fn query_sync_socket(relay: &str, filter: &Value, verified_filter: &RelayFilter) -> Result<Vec<Value>, String> {
     let deadline = js_sys::Date::now() + TIMEOUT.as_millis() as f64;
-    let first = query_socket_until(relay, filter, deadline).await?;
+    let mut budget = QueryBudget::default();
+    let first = query_socket_until(relay, filter, deadline, &mut budget).await?;
     let Some(until) = filter["until"].as_u64() else { return Ok(first) };
     let limit = filter["limit"].as_u64().unwrap_or_default() as usize;
     if limit == 0 || first.len() != limit || !first.iter().all(|event| event["created_at"].as_u64() == Some(until)) {
@@ -187,7 +188,7 @@ async fn query_sync_socket(relay: &str, filter: &Value, verified_filter: &RelayF
     // it returns, or exceeds the existing frame and byte budgets.
     let mut expanded_filter = filter.clone();
     expanded_filter["limit"] = json!(SYNC_BOUNDARY_LIMIT);
-    let Ok(expanded) = query_socket_until(relay, &expanded_filter, deadline).await else { return Ok(first) };
+    let Ok(expanded) = query_socket_until(relay, &expanded_filter, deadline, &mut budget).await else { return Ok(first) };
     if expanded.len() <= first.len() || expanded.len() > SYNC_BOUNDARY_LIMIT
         || !first.iter().all(|event| expanded.contains(event))
     {
@@ -216,12 +217,18 @@ async fn publish_socket(
 
 async fn query_socket(relay: &str, filter: &Value) -> Result<Vec<Value>, String> {
     let deadline = js_sys::Date::now() + TIMEOUT.as_millis() as f64;
-    query_socket_until(relay, filter, deadline).await
+    query_socket_until(relay, filter, deadline, &mut QueryBudget::default()).await
 }
 
-async fn query_socket_until(relay: &str, filter: &Value, deadline: f64) -> Result<Vec<Value>, String> {
+#[derive(Default)]
+struct QueryBudget {
+    bytes: usize,
+    frames: usize,
+}
+
+async fn query_socket_until(relay: &str, filter: &Value, deadline: f64, budget: &mut QueryBudget) -> Result<Vec<Value>, String> {
     let ws = connect_bounded(relay, deadline).await?;
-    let result = read_query(&ws, filter, deadline).await;
+    let result = read_query(&ws, filter, deadline, budget).await;
     let _ = ws.close(Some(1000), Some("done"));
     result
 }
@@ -287,14 +294,12 @@ async fn read_publish(
     }
 }
 
-async fn read_query(ws: &WebSocket, filter: &Value, deadline: f64) -> Result<Vec<Value>, String> {
+async fn read_query(ws: &WebSocket, filter: &Value, deadline: f64, budget: &mut QueryBudget) -> Result<Vec<Value>, String> {
     let mut incoming = ws.events().map_err(|error| error.to_string())?;
     ws.accept().map_err(|error| error.to_string())?;
     ws.send(&json!(["REQ", SUBSCRIPTION, filter]))
         .map_err(|error| error.to_string())?;
     let mut events = Vec::new();
-    let mut total = 0usize;
-    let mut frames = 0usize;
     loop {
         let remaining = remaining_ms(deadline)?;
         let mut next = pin!(incoming.next());
@@ -310,9 +315,9 @@ async fn read_query(ws: &WebSocket, filter: &Value, deadline: f64) -> Result<Vec
                         let Some(text) = message.text() else {
                             continue;
                         };
-                        total = total.saturating_add(text.len());
-                        frames += 1;
-                        if text.len() > MAX_EVENT_BYTES || total > MAX_TOTAL_BYTES || frames > MAX_FRAMES {
+                        budget.bytes = budget.bytes.saturating_add(text.len());
+                        budget.frames += 1;
+                        if text.len() > MAX_EVENT_BYTES || budget.bytes > MAX_TOTAL_BYTES || budget.frames > MAX_FRAMES {
                             return Err("relay frame exceeds the size limit".into());
                         }
                         let frame: Value =
