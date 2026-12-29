@@ -127,8 +127,14 @@ async fn scheduler_recovers_matching_origin_welcomes_after_lost_receipt() {
     scheduled_fixture(Scenario::MatchingWelcomesAuto).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn full_image_preserves_owned_deferred_inputs_until_protocol_progress() {
+    scheduled_fixture(Scenario::FullDeferred).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, RepeatedRemoval, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, MatchingWelcomesAuto, FullImages }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, RepeatedRemoval, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, FullDeferred, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, MatchingWelcomesAuto, FullImages }
 
 async fn signed_qualification_package(peer: &OfficialRecipient) -> Value {
     use base64::Engine as _;
@@ -1589,7 +1595,7 @@ new_sqlite_classes = ["MarmotSender"]
         stop_child(&mut worker.0);
         return;
     }
-    if matches!(scenario, Scenario::DeferredQuota | Scenario::DeferredRemoval) {
+    if matches!(scenario, Scenario::DeferredQuota | Scenario::DeferredRemoval | Scenario::FullDeferred) {
         use cgka_traits::{MemberId, SendIntent, message::StoredMessagePayload};
         let usage = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"fixture_deferred_usage"}}));
@@ -1611,6 +1617,17 @@ new_sqlite_classes = ["MarmotSender"]
             "message":{"action":action,"image":"deferred-quota-source-state"}});
         if !removing {
             assert_eq!(post(state_image("capture_state"))["captured"], true);
+        }
+        let full_image = |action, partitioned| json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":action,"image":if partitioned {"watchdog-full-before-deferred"} else {"inline-before-deferred"},"partitioned":partitioned}});
+        if scenario == Scenario::FullDeferred {
+            query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+            tick();
+            assert_eq!(post(full_image("capture_full", false))["captured"], true);
+            assert_eq!(post(full_image("capture_full", true))["capturePending"], true);
+            query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+            tick();
+            assert!(inspect()["snapshots"].as_array().unwrap().iter().any(|name| name == "watchdog-full-before-deferred"));
         }
         let mut original_ordinals = Vec::new();
         let rows = std::env::var("MARMOT_INTEROP_DEFERRED_ROWS")
@@ -1665,6 +1682,16 @@ new_sqlite_classes = ["MarmotSender"]
         }
         post(last_request.unwrap());
         assert_eq!(usage()["bytes"], bytes);
+        if scenario == Scenario::FullDeferred {
+            let before = inspect()["revision"].clone();
+            for partitioned in [false, true] {
+                let (code, response) = post_status(full_image("restore_full", partitioned));
+                assert_eq!(code, 400, "partitioned={partitioned}: {response}");
+                assert!(response.contains("settled group ownership"), "{response}");
+                assert_eq!(inspect()["revision"], before);
+                assert_eq!(usage()["bytes"], bytes);
+            }
+        }
         if !removing {
             let before = inspect();
             let mut abort = state_image("restore");
@@ -1718,6 +1745,35 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(inspect()["lifecycle"]["supersession"], true);
         }
         assert_eq!(usage()["bytes"], 0, "native transition did not release deferred bytes");
+        if scenario == Scenario::FullDeferred {
+            let cycle = || {
+                query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+                tick();
+            };
+            cycle();
+            let epoch = inspect()["epoch"].clone();
+            let before = inspect()["revision"].clone();
+            let (code, response) = post_status(full_image("restore_full", true));
+            assert_eq!(code, 400, "{response}");
+            assert!(response.contains("predates the committed epoch floor"), "{response}");
+            assert_eq!(inspect()["revision"], before);
+            let settled = |action| json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                "message":{"action":action,"image":"watchdog-full-after-deferred","partitioned":true}});
+            assert_eq!(post(settled("capture_full"))["capturePending"], true);
+            cycle();
+            assert_eq!(inspect()["lifecycle"]["imageCapture"], false);
+            assert_eq!(post(settled("restore_full"))["restorePending"], true);
+            cycle();
+            assert_eq!(inspect()["lifecycle"]["imageRestore"], false);
+            assert_eq!(inspect()["epoch"], epoch);
+            assert_eq!(usage()["rows"], 0);
+            let text = "native traffic after settled full image restoration";
+            let input = second.send_chat("after-full-deferred", &second_group_id, text).await.unwrap();
+            assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                "message":{"action":"ingest","transport":input}}))["chats"], json!([text]));
+            println!("phase3_full_image_deferred_fence {}", json!({"rows":rows,"encodedBytes":bytes,
+                "belowFloorRefused":true,"settledRestore":true,"nativePeer":true}));
+        }
         if removing {
             assert_eq!(inspect()["lifecycle"]["removed"], true);
             let assert_retired_rows = || {
