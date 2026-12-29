@@ -130,6 +130,7 @@ case "$mode" in
     native_test invite_leave the_reopen_bound_is_not_spent_on_rows_it_cannot_reopen
     native_test invite_leave rows_beyond_the_reopen_bound_are_released_for_redelivery
     native_test deferred_peel_lifecycle terminal_group_releases_its_account_byte_budget_across_restart
+    native_test deferred_peel_lifecycle removal_retires_deferred_peel_rows_without_refusal
     native_test deferred_peel_lifecycle quarantined_group_does_not_charge_the_account_byte_budget
     native_test deferred_peel_lifecycle deferred_peel_restart_resumes_first_uncompleted_row_not_numeric_offset
     case "$selected_test" in

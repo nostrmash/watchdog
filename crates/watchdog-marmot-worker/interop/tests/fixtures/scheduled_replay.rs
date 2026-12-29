@@ -1114,8 +1114,17 @@ new_sqlite_classes = ["MarmotSender"]
         let mut maximum_deferred_metadata_bytes = 0;
         for index in 0..rows {
             let operation = format!("deferred-quota-{index}");
-            let input = second.send_chat(&operation, &second_group_id,
-                &format!("signed before receiving epoch update {index}")).await.unwrap();
+            let input = if removing {
+                // The native reducer can send a new commit after the bound
+                // recipient leaves. The Watchdog chat helper requires that recipient.
+                let (commit, _) = second.qualification_evolve_membership(SendIntent::SelfUpdate {
+                    group_id: second_group_id.clone(),
+                }).await.unwrap();
+                commit
+            } else {
+                second.send_chat(&operation, &second_group_id,
+                    &format!("signed before receiving epoch update {index}")).await.unwrap()
+            };
             let id = marmot_worker_runtime::Session::message_id_hex(&input);
             let incoming_bytes = StoredMessagePayload::raw_transport(input.clone()).encode().unwrap().len();
             let request = json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
@@ -1144,8 +1153,10 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(retained["rows"], index + 1, "{retained}");
             assert!(retained["trace"]["readsByFamily"]["retained_live_deferred"].is_null(), "{retained}");
             last_request = Some(request);
-            second.note_message_outcome(&operation, "relay_accepted", &id, &relay.url, &operation, "").await.unwrap();
-            second.storage().expire_operation_push(&operation, marmot_worker_runtime::clock::unix_ms()).unwrap();
+            if !removing {
+                second.note_message_outcome(&operation, "relay_accepted", &id, &relay.url, &operation, "").await.unwrap();
+                second.storage().expire_operation_push(&operation, marmot_worker_runtime::clock::unix_ms()).unwrap();
+            }
         }
         post(last_request.unwrap());
         assert_eq!(usage()["bytes"], bytes);
