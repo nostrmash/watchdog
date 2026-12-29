@@ -1203,6 +1203,18 @@ new_sqlite_classes = ["MarmotSender"]
         let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
         let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"inspect"}}));
+        let progress = std::cell::RefCell::new(Vec::new());
+        let cycle = || {
+            let log = scratch.0.join("watchdog-wrangler.log");
+            let offset = fs::metadata(&log).unwrap().len() as usize;
+            due();
+            tick();
+            let recorded = fs::read_to_string(log).unwrap();
+            progress.borrow_mut().extend(recorded[offset..].lines().filter_map(|line| {
+                let value: Value = serde_json::from_str(line.get(line.find('{')?..)?).ok()?;
+                (value["event"] == "marmot_recovery_cycle" && value["projectId"] == "orders").then_some(value)
+            }));
+        };
         let image = |action, name, partitioned| json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":action,"image":name,"partitioned":partitioned}});
         let arrival = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
@@ -1210,8 +1222,7 @@ new_sqlite_classes = ["MarmotSender"]
         let visible = |name| inspect()["snapshots"].as_array().unwrap().iter().any(|entry| entry == name);
         let ingress = |transport| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"ingest","transport":transport}}));
-        due();
-        tick();
+        cycle();
         let before_rejected = inspect();
         for reserved in ["openmls-retained-anchor-1", "openmls-retained-probe-1", "peel-restore-example"] {
             let (code, reply) = post_status(image("capture_full", reserved, true));
@@ -1244,6 +1255,7 @@ new_sqlite_classes = ["MarmotSender"]
                 second.note_message_outcome(&operation, "relay_accepted", &transport_id, &relay.url, &operation, "").await.unwrap();
                 second.storage().expire_operation_push(&operation, marmot_worker_runtime::clock::unix_ms()).unwrap();
             }
+            if start != 0 { profile_phase3_sqlite(&persist, "full-image-before-second-capture", false); }
             assert_eq!(post(image("capture_full", name, true))["capturePending"], true);
             assert!(!visible(name));
             if start == 0 {
@@ -1255,8 +1267,7 @@ new_sqlite_classes = ["MarmotSender"]
                 post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"ingest","transport":active}}));
             }
             for _ in 0..8 {
-                due();
-                tick();
+                cycle();
                 if visible(name) { break; }
             }
             assert!(visible(name), "scheduler did not commit the image: {}", inspect());
@@ -1264,6 +1275,7 @@ new_sqlite_classes = ["MarmotSender"]
         }
         assert!(sealed_large_bytes > 512 * 1024);
         let with_two_images = inspect()["databaseBytes"].clone();
+        profile_phase3_sqlite(&persist, "full-image-two-committed", false);
         for (name, expected) in [("watchdog-full-large-earlier", 44), ("watchdog-full-large-later", 173), ("before-extra-history", 0), ("watchdog-full-large-later", 173)] {
             assert_eq!(post(image("restore_full", name, true))["restorePending"], true);
             if expected == 44 {
@@ -1282,6 +1294,7 @@ new_sqlite_classes = ["MarmotSender"]
                     assert_eq!(post(json!({"op":"recover_replay"}))["recovery"]["imageStep"], true);
                 }
                 let ready = inspect();
+                profile_phase3_sqlite(&persist, "full-image-restore-prepared", false);
                 assert_eq!(ready["lifecycle"]["imageReady"], true);
                 let attempt = post(json!({"op":"recover_replay","message":{"qualificationImageFailure":true}}));
                 assert_eq!(attempt["recovery"]["state"], "image_commit_rolled_back", "{attempt}");
@@ -1293,8 +1306,7 @@ new_sqlite_classes = ["MarmotSender"]
                 worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
             }
             for _ in 0..12 {
-                due();
-                tick();
+                cycle();
                 let status = inspect();
                 if status["lifecycle"]["imageRestore"] == false && status["lifecycle"]["restoreCleanup"] == false {
                     break;
@@ -1308,15 +1320,21 @@ new_sqlite_classes = ["MarmotSender"]
             }
         }
         let after_restore = inspect()["databaseBytes"].clone();
+        profile_phase3_sqlite(&persist, "full-image-restored-cleanup-complete", false);
         assert_eq!(post(image("capture_full", "watchdog-full-source-changed", true))["capturePending"], true);
         assert_eq!(post(json!({"op":"recover_replay"}))["recovery"]["imageStep"], true);
         let fresh = second.send_chat("partitioned-after-restore", &second_group_id, "native after staged restore").await.unwrap();
         assert_eq!(ingress(fresh)["chats"], json!(["native after staged restore"]));
-        due();
-        tick();
+        cycle();
         assert_eq!(inspect()["lifecycle"]["imageCapture"], false);
         assert!(!visible("watchdog-full-source-changed"), "an abandoned source may not publish an image");
+        let measured = progress.borrow();
+        let sum = |field: &str| measured.iter().filter_map(|row| row[field].as_u64()).sum::<u64>();
+        assert!(!measured.is_empty(), "the D1 scheduler must advance staged work");
         println!("phase3_partitioned_images {}", json!({"largeSignedInputs":44,"laterSignedInputs":129,
+            "measuredCycles":measured.len(),"schedulerSteps":sum("steps"),"schedulerRecordReads":sum("reads"),
+            "schedulerRecordWrites":sum("writes"),"schedulerSealedBytesRead":sum("readBytes"),
+            "schedulerSealedBytesWritten":sum("writtenBytes"),"schedulerElapsedMs":sum("elapsedMs"),
             "sealedLargeMessageBytes":sealed_large_bytes,"withTwoImagesSQLiteBytes":with_two_images,
             "afterRestoreSQLiteBytes":after_restore,"arrivalOrdinals":true,"nativeIngress":true,"restarted":true,
             "finalCommitRolledBack":true,"sourceDriftDiscarded":true}));
