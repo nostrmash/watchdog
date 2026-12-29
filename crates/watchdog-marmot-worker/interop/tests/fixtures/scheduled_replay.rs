@@ -1543,7 +1543,12 @@ new_sqlite_classes = ["MarmotSender"]
             let canonical_id = native_output_id(second.storage(), &input);
             let transport_id = marmot_worker_runtime::Session::message_id_hex(&input);
             let bytes = StoredMessagePayload::raw_transport(input.clone()).encode().unwrap().len();
-            ingress(input);
+            assert_eq!(post(json!({"op":"ingest","message":input}))["custody"], "retained");
+            for _ in 0..8 {
+                due();
+                tick();
+                if arrival(&transport_id)["state"] == "PeelDeferred" { break; }
+            }
             let raw = arrival(&transport_id);
             assert_eq!(raw["state"], "PeelDeferred", "{raw}");
             assert!(raw["ordinal"].is_u64(), "{raw}");

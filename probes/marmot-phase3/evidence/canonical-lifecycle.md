@@ -1024,6 +1024,17 @@ record envelope. There is no separate staged ledger or asynchronous coordinator.
 See [NIP-01 relay filtering](https://github.com/nostr-protocol/nips/blob/master/01.md#communication-between-clients-and-relays)
 for the relay contract.
 
+At `440235e`, set `MARMOT_INTEROP_PRE_SEGMENT_BUNDLE` to the verified
+`bda02e2a8672720308db8ea9cc63595784f3df47` selected bundle and
+`MARMOT_INTEROP_SQLITE_PROFILE=1` for the same founding test. The older v5 reader
+refused readiness with HTTP 400. The new reader inspected the same committed
+revision before resuming the exact retry. The full fixture passed in 19.91
+seconds. SQLite allocated 10,600,448 bytes, with 4,096 reusable bytes. Twenty
+`prepared_welcome` pages held 7,418,888 sealed bytes. The authenticated
+preparation header held 188,282 bytes including the primary message, and the
+retained receipt row held 3,836 sealed bytes. These measurements describe the
+same local post-settlement file. They do not measure hosted peak resource use.
+
 ### Native replay yield reference and remaining selected limitation
 
 `WATCHDOG_PHASE3_UPSTREAM_TEST=resumable_slices_kill_with_live_state_restored_and_restart_from_durable_inputs`
