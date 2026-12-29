@@ -139,8 +139,14 @@ async fn contested_native_fork_after_65_processed_application_witnesses() {
     scheduled_fixture(Scenario::ContestedWitnesses).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn dense_competing_commit_graph_reaches_a_canonical_disposition() {
+    scheduled_fixture(Scenario::DenseCommitGraph).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, RepeatedRemoval, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, FullDeferred, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, MatchingWelcomesAuto, ContestedWitnesses, FullImages }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, RepeatedRemoval, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, FullDeferred, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, MatchingWelcomesAuto, ContestedWitnesses, DenseCommitGraph, FullImages }
 
 async fn signed_qualification_package(peer: &OfficialRecipient) -> Value {
     use base64::Engine as _;
@@ -1207,6 +1213,59 @@ new_sqlite_classes = ["MarmotSender"]
                 assert_eq!(output()["events"], json!([]));
             }
         }
+        stop_child(&mut worker.0);
+        return;
+    }
+    if scenario == Scenario::DenseCommitGraph {
+        let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+        let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"inspect"}}));
+        let row = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"fixture_message_arrival","id":id}}));
+        due();
+        tick();
+        let epoch = inspect()["epoch"].as_u64().unwrap();
+        let snapshot_key = [0x73; 32];
+        let snapshot_project = "synthetic-competing-commit-source";
+        let native_source = second.seal(&snapshot_key, snapshot_project).unwrap();
+        let author = second.public_key_hex();
+        let mut ids = std::collections::BTreeSet::new();
+        for index in 0..65 {
+            let native = marmot_worker_runtime::Session::open(&snapshot_key, snapshot_project, &author, &native_source).unwrap();
+            assert_eq!(native.epoch(&second_group_id).unwrap(), epoch);
+            let (commit, _) = native.qualification_evolve_membership(cgka_traits::SendIntent::SelfUpdate {
+                group_id: second_group_id.clone(),
+            }).await.unwrap();
+            assert_eq!(native.epoch(&second_group_id).unwrap(), epoch + 1);
+            let id = native_output_id(native.storage(), &commit);
+            assert!(ids.insert(id.clone()), "duplicate native commit at {index}");
+            publish_value(&worker_dir, &relay.url, &scratch.0,
+                &marmot_worker_runtime::Session::transport_json(&commit).unwrap());
+        }
+        let deadline = Instant::now();
+        let mut cycle_states = Vec::new();
+        for cycle in 0..8 {
+            if cycle == 1 {
+                stop_child(&mut worker.0);
+                worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+            }
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            due();
+            tick();
+            cycle_states.push(inspect()["replay"].clone());
+        }
+        let mut counts = std::collections::BTreeMap::new();
+        for id in &ids {
+            let current = row(id);
+            *counts.entry(current["state"].as_str().unwrap_or("absent").to_owned()).or_insert(0) += 1;
+        }
+        let (status, response) = post_status(json!({"op":"recover_replay"}));
+        println!("phase3_dense_native_commit_graph {}", json!({"distinctCommits":ids.len(),
+            "reportedStates":counts,"recoveryHttpStatus":status,"recovery":response,
+            "cycles":cycle_states,"elapsedMs":deadline.elapsed().as_millis()}));
+        assert_eq!(counts.get("absent").copied().unwrap_or(0), 0);
+        assert_eq!(counts.get("Created").copied().unwrap_or(0), 0);
+        assert_eq!(inspect()["epoch"], epoch + 1);
         stop_child(&mut worker.0);
         return;
     }
