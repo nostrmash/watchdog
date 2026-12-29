@@ -3305,7 +3305,9 @@ mod tests {
         let SendResult::ApplicationMessage { msg: old_chat, .. } = removed.engine().unwrap().send(SendIntent::AppMessage {
             group_id: group.clone(), payload: old_chat.encode().unwrap(), expected_epoch: None, only_to_members: None,
         }).await.unwrap() else { panic!("expected a canonical application message") };
-        let staged = observer.ingest_with_engine(observer.engine().unwrap(), old_chat, true).await.unwrap();
+        let staged = observer.ingest_with_engine(
+            observer.engine().unwrap(), old_chat, IngressProjection::Deferred,
+        ).await.unwrap();
         assert_eq!(staged.outcome, Some(IngestOutcome::Processed));
         assert!(staged.chats.is_empty());
         let (old_page, more) = observer.pending_output_page(&group).unwrap();
