@@ -6473,10 +6473,15 @@ async fn scoped_founding_preserves_the_full_admitted_welcome_fanout() {
         let partial = establish(None);
         assert_eq!(partial["welcomes"].as_array(), Some(original));
         assert_eq!(partial["messagePhase"], "completion_unknown");
+        let mut published = std::collections::BTreeSet::new();
         for relay in &relays {
-            let published = query_relay(&worker_dir, &relay.url, &json!({"kinds":[1059]}));
-            assert_eq!(published.len(), 35);
+            let blocked = query_relay(&worker_dir, &relay.url, &json!({"kinds":[1059],"#p":[interrupted]}));
+            assert!(blocked.is_empty());
+            for event in query_relay(&worker_dir, &relay.url, &json!({"kinds":[1059]})) {
+                published.insert(event["id"].as_str().unwrap().to_owned());
+            }
         }
+        assert_eq!(published.len(), 35);
         stop_child(&mut server);
         for relay in &relays {
             worker_json(&format!("{}/control", relay.http), Some(&json!({"interruptedRecipient":""})));
