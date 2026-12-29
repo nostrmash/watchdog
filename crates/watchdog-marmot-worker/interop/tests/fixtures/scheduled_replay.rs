@@ -572,6 +572,7 @@ new_sqlite_classes = ["MarmotSender"]
                     let processed = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
                         "message":{"action":"inspect","transportId":id}}))["processedTransport"] == true;
                     let mut inputs: Vec<(String, Value, TransportMessage)> = Vec::new();
+                    let mut expected_outputs = Vec::new();
                     let mut maximum_message_reads = 0;
                     for index in 0..259 {
                         let operation = format!("native-ring-{index}");
@@ -599,6 +600,7 @@ new_sqlite_classes = ["MarmotSender"]
                         }
                         let position = arrival(&id)["ordinal"].clone();
                         assert!(position.is_u64(), "input {} has no native owner", index + 1);
+                        expected_outputs.push(native_output_id(second.storage(), &input));
                         inputs.push((id.clone(), position, input));
                         if index >= 256 {
                             let (old_id, old_ordinal, _) = &inputs[index - 256];
@@ -642,9 +644,25 @@ new_sqlite_classes = ["MarmotSender"]
                     let installed = inspect();
                     assert_eq!(installed["epoch"], second.epoch(&second_group_id).unwrap(), "{installed}");
                     assert_eq!(installed["lifecycle"]["custody"], false, "{installed}");
-                    for (id, _, _) in &inputs {
+                    for (id, ordinal, _) in &inputs {
                         assert!(processed(id), "signed ring input has no completed canonical disposition");
+                        let final_row = arrival(id);
+                        assert!(final_row["custodyOrdinal"].is_null(), "{final_row}");
+                        if !final_row["state"].is_null() {
+                            assert_eq!(final_row["ordinal"], *ordinal, "{final_row}");
+                            assert_eq!(final_row["state"], "Processed", "{final_row}");
+                        }
                     }
+                    let recovery_log = fs::read_to_string(scratch.0.join("watchdog-wrangler.log")).unwrap();
+                    let mut settled = recovery_log.lines().filter_map(|line| {
+                        let (_, json) = line.split_once("{\"fixtureOutput\":")?;
+                        let row: Value = serde_json::from_str(json.strip_suffix('}')?).ok()?;
+                        (row["group"] == second_group).then(|| row["ids"].as_array().unwrap().clone())
+                    }).flatten().filter_map(|value| value.as_str().map(str::to_owned))
+                        .filter(|id| expected_outputs.contains(id)).collect::<Vec<_>>();
+                    settled.sort();
+                    expected_outputs.sort();
+                    assert_eq!(settled, expected_outputs, "native application outputs were missing or duplicated");
                     let fresh = second.send_chat("after-native-ring", &second_group_id, "peer progress after native ring").await.unwrap();
                     let id = marmot_worker_runtime::Session::message_id_hex(&fresh);
                     publish(&fresh);
@@ -653,7 +671,7 @@ new_sqlite_classes = ["MarmotSender"]
                     assert!(processed(&id));
                     println!("phase3_native_removed_ring_completed {}", json!({"signedInputs":inputs.len(),
                         "maximumMessageReads":maximum_message_reads,"cycles":cycles,"evictedAfterSaturation":3,
-                        "oldestOrdinalPreserved":true,"independentIngress":true}));
+                        "oldestOrdinalPreserved":true,"independentIngress":true,"exactApplicationOutputs":settled.len()}));
                     stop_child(&mut worker.0);
                     return;
                 }
