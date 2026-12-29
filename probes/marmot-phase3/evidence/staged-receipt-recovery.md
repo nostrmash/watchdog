@@ -47,3 +47,34 @@ export MARMOT_INTEROP_INGRESS_FIFO=1
 export WATCHDOG_PHASE3_WORKERD_TEST=scoped_retained_images_and_prepared_chat_share_authority_commit
 sh probes/marmot-phase3/run.sh workerd-selected
 ```
+
+### Matching-origin promotion above the byte envelope
+
+`scheduled_replay::confirmation_promotes_matching_origin_native_welcomes_over_byte_limit`
+uses the loopback-only inactive-provider fixture to stage a real native Invite.
+The host journals the exact signed commit and the pinned engine stores its
+existing `DurableGroupEvolution` restart descriptor in the same account commit.
+On reopen the native engine recognizes the preparation and its original pending
+reference. The existing bounded Welcome validation and logical cutover do the
+promotion. The same scheduler materializes the affected records after confirmation.
+
+At `cfb762a3881c04506c144bbb05f0df6d2c87d42a`, an independent optimized
+Workerd/D1 run passed in 19.09 seconds with 32 matching Welcomes and 1,770,368
+encoded payload bytes. Fifteen validation pages read at most 174,058 sealed
+bytes on one page. Final confirmation read 699,799 bytes and wrote 329,830
+over 46 and 28 records respectively. The fixture compared original ordinals,
+origin, exact signed artifact bytes, KeyPackage identities and deadline across
+rollback, cold restart and materialization. A native recipient joined from the
+promoted artifact. The follow-up at `b608529` also exercised independent peer
+ingress while confirmation was pending and retained the pinned failure cleanup.
+
+Set `WATCHDOG_PHASE3_SCHEDULER_CASES=' '` and set `WATCHDOG_PHASE3_WORKERD_TEST`
+to the named test above when running `sh probes/marmot-phase3/run.sh workerd-selected`.
+The normal case uses 32 recipients. `MARMOT_INTEROP_MATCHING_WELCOMES=65` is a
+separate capacity reproduction. That larger synthetic Invite refused during
+preparation, with a largest serialized message row of about 370 KB, before the
+confirmation selector ran. The prepared-artifact proof covers the former byte
+envelope. The distinct 64-match and 128-mutation boundaries for matching-origin
+promotion remain open. The fixture does not establish a public Invite endpoint
+or per-recipient relay fanout. The pinned 129-artifact native comparator has a
+separate workload totaling 28,272,672 encoded bytes.
