@@ -6920,6 +6920,35 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
         println!("phase3_full_image {}", json!({"signedHistoryRows":65,"originalOrdinals":true,"rollback":true,"nativeIngress":true,
             "captureFirst":first_image["trace"],"captureSecond":second_image["trace"],
             "restoreFirst":earlier["trace"],"restoreSecond":later["trace"]}));
+        if std::env::var("MARMOT_INTEROP_REPRO_LARGE_IMAGE_CAPTURE").as_deref() == Ok("1") {
+            let mut selected_message_bytes = 0;
+            for index in 0..44 {
+                let operation = format!("full-image-capture-bytes-{index}");
+                let text = format!("{operation} {}", "signed application content ".repeat(550));
+                let message = other_peer.send_chat(&operation, &other, &text).await.unwrap();
+                let message_id = marmot_worker_runtime::Session::message_id_hex(&message);
+                let received = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
+                    "message":{"action":"ingest","transport":message}}));
+                assert_eq!(received["chats"], json!([text]));
+                selected_message_bytes += received["trace"]["writeBytesByFamily"]["mdk-message"].as_u64().unwrap();
+                other_peer.note_message_outcome(&operation, "relay_accepted", &message_id, &relay.url,
+                    &operation, "").await.unwrap();
+                other_peer.storage().expire_operation_push(&operation, marmot_worker_runtime::clock::unix_ms()).unwrap();
+            }
+            assert!(selected_message_bytes > 512 * 1024);
+            let inspect_other = || post(image_command("inspect", "unused"));
+            let before = inspect_other();
+            let (status, error) = post_status(image_command("capture_full", "retained-oversized-capture"));
+            assert_eq!(status, 400, "{error}");
+            assert!(error.contains("full image requires bounded staging"), "{error}");
+            assert_eq!(inspect_other()["revision"], before["revision"]);
+            assert_eq!(inspect_other()["snapshots"], before["snapshots"]);
+            assert_eq!(arrival(&second), second_arrival);
+            assert_eq!(post(chat())["message"], committed["message"]);
+            println!("phase3_large_image_capture_boundary {}", json!({"additionalSignedMessages":44,
+                "addedSealedMessageBytes":selected_message_bytes,"authorityUnchanged":true,
+                "snapshotDirectoryUnchanged":true,"exactPublicationRetry":true}));
+        }
         if std::env::var("MARMOT_INTEROP_REPRO_LARGE_IMAGE").as_deref() == Ok("1") {
             for index in 0..129 {
                 let operation = format!("full-image-divergence-{index}");

@@ -514,3 +514,49 @@ WATCHDOG_PHASE3_WORKERD_TEST='scheduled_replay::active_deferred_quota_tracks_sig
 WATCHDOG_PHASE3_UPSTREAM_TEST=terminal_group_releases_its_account_byte_budget_across_restart \
   sh probes/marmot-phase3/run.sh native-upstream
 ```
+
+## Stored branch peel and retained-image byte limits
+
+The second serialized installation fixture uses 66 genuine signed inputs with
+modeled prior refusal dispositions. Extending it at
+`74ee312250b07a7c1693cb473af4b24cb9ac5733` produced a genuine peer commit on
+the rotated route. Native advanced from epoch 9 to 10. Watchdog fetched the
+matching relay event and recorded its exact transport owner, then remained at
+epoch 9 across eight eligible scheduler cycles and a restart. Independent
+reproduction verified the actual routed relay filter and exact transport
+ownership. The native peel planner requested all `Processed` records from epoch
+5 before checking for competing commit edges. Its proof matched 64 rows in
+eight nodes, then the scheduler repeatedly hit the complete-result envelope.
+
+At `424b28988f0f9d03a2f37e612c72dc3a819f781c`, both native peel entry points
+start with the existing typed commit filter and the original graph seed's
+retained floors and commit rules. Unclassifiable records still reach the
+native classifier. A contested result reloads and rechecks the full seed.
+Canonical adjudication and exact admitted-ID loads use their existing paths.
+The optimized Workerd and D1 regression advanced to epoch 10 and canonically
+processed a later signed chat after cold restart. The old row stayed
+`PeelDeferred` at its original ordinal 154 with its exact signed envelope.
+This resolves new-route progression in this case. It establishes no final
+verdict for the older input or for genuinely oversized contested graphs.
+
+Independent reproduction approved the focused `424b289` change. The
+manifest-verified optimized Workerd and D1 test passed in 29.13 seconds. The
+reviewer compared the retained-floor, unclassified-row, exact admitted-ID
+and contested graph paths. Overall Phase 3A remains **NOT APPROVED**.
+
+```sh
+export WATCHDOG_PHASE3_MDK_SOURCE=/path/to/pinned/mdk
+export WATCHDOG_PHASE3_SCHEDULER_CASES='65:0'
+WATCHDOG_PHASE3_WORKERD_TEST='scheduled_replay::removed_copy_releases_previously_accepted_inputs_to_autonomous_custody' \
+  sh probes/marmot-phase3/run.sh workerd-selected
+```
+
+A separate exact `74ee312` runtime fixture added 44 selected signed chats and
+976,936 sealed message-record bytes after the two ordinary image captures.
+The full-image capture refused with `full image requires bounded staging`.
+The authority revision, snapshot directory, existing ordinal and exact
+prepared publication were unchanged. This tests the capture materialization
+bound independently of the 129-row restore mutation refusal. Run the existing
+retained-image fixture with `MARMOT_INTEROP_REPRO_LARGE_IMAGE_CAPTURE=1` to
+reproduce capture, or with `MARMOT_INTEROP_REPRO_LARGE_IMAGE=1` for the separate
+restore reproduction.
