@@ -1380,6 +1380,9 @@ impl MessageStorage for MemoryMdkStorage {
         if self.message_ledger_bound()? {
             let mut row = self.get_message(id)?;
             row.state = new_state;
+            if new_state != MessageState::PeelDeferred {
+                row.deferred_peel = None;
+            }
             return self.scoped_message_write(id, Some(&row));
         }
         self.mutate(|state| {
@@ -1478,6 +1481,13 @@ impl MessageStorage for MemoryMdkStorage {
     #[cfg(mdk_selected_queries)]
     fn stage_welcome_transition(&self, transition: &cgka_traits::storage::StagedWelcomeTransition) -> StorageResult<bool> {
         self.stage_live_welcome_transition(transition)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn stage_terminal_deferred_retirement(
+        &self, group: &GroupId, retired: &[cgka_traits::message::DeferredMessageMetadata],
+    ) -> StorageResult<bool> {
+        self.stage_live_deferred_retirement(group, retired)
     }
 
     fn list_openmls_messages_in_states(

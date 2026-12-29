@@ -418,6 +418,24 @@ impl MessageRoot {
     }
 
     #[cfg(mdk_selected_queries)]
+    fn begin_deferred_retirement(&mut self, revision: i64, group: &GroupId) -> Result<u64> {
+        let tag = hex::encode(group.as_slice());
+        let ledger = self.groups.get_mut(&tag).ok_or_else(corrupt)?;
+        ledger.begin_deferred_retirement(revision, group.clone())?;
+        self.deferred.remove(&tag).ok_or_else(corrupt)?;
+        Ok(ledger.namespace())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn commit_deferred_retirement(&mut self, store: &mut super::super::Store<'_>, source_revision: i64, group: &GroupId) -> Result<()> {
+        let namespace = self.begin_deferred_retirement(source_revision, group)?;
+        let key = Self::deferred_key(&store.cipher, &hex::encode(group.as_slice()), namespace)?;
+        let revision = u64::try_from(source_revision).map_err(|_| corrupt())?;
+        Store { inner: store.scoped_records(), revision, remaining: None, cache: None, selected_group: None }
+            .remove_ledger_row(&format!("{DEFERRED}/{key}"))
+    }
+
+    #[cfg(mdk_selected_queries)]
     pub(super) fn materialize_cutover(
         &mut self, store: &mut super::super::Store<'_>, revision: u64, group: &GroupId,
     ) -> Result<()> {
@@ -450,6 +468,14 @@ impl MessageRoot {
             }
             #[cfg(mdk_selected_queries)]
             MessageRead::WithWelcomeProjection(_, _) => Err(corrupt()),
+            #[cfg(mdk_selected_queries)]
+            MessageRead::CanRetireDeferred(group) => {
+                let available = self.groups.get(&hex::encode(group.as_slice()))
+                    .is_some_and(|ledger| !ledger.projection_pending());
+                Ok(MessageReadResult::DeferredRetirementAvailable(available))
+            }
+            #[cfg(mdk_selected_queries)]
+            MessageRead::WithDeferredRetirement(_, _) => Err(corrupt()),
             #[cfg(mdk_selected_queries)]
             MessageRead::RemovedRing {group, minimum, excluded} => {
                 let Some(ledger) = self.groups.get(&hex::encode(group.as_slice())) else {
@@ -1043,9 +1069,10 @@ impl Reader {
 impl ReadScope {
     fn read(&mut self, query: MessageRead, draft: Option<marmot_worker_runtime::SupersessionDraft>) -> Result<MessageReadResult> {
         #[cfg(mdk_selected_queries)]
-        let (query, welcome) = match query {
-            MessageRead::WithWelcomeProjection(query, welcome) => (*query, Some(welcome)),
-            query => (query, None),
+        let (query, welcome, retirement) = match query {
+            MessageRead::WithWelcomeProjection(query, welcome) => (*query, Some(welcome), None),
+            MessageRead::WithDeferredRetirement(query, group) => (*query, None, Some(group)),
+            query => (query, None, None),
         };
         #[cfg(mdk_selected_queries)]
         let view = if let Some(draft) = draft {
@@ -1062,12 +1089,21 @@ impl ReadScope {
             let mut view = self.root.clone();
             view.begin_welcome_transition(self.revision, welcome)?;
             Some(view)
+        } else if let Some(group) = retirement {
+            if group != self.group {
+                return Err("terminal retirement outside the selected message scope".into());
+            }
+            let mut view = self.root.clone();
+            view.begin_deferred_retirement(self.revision, &group)?;
+            Some(view)
         } else {
             None
         };
         #[cfg(mdk_selected_queries)]
-        if matches!(&query, MessageRead::ValidateWelcome(transition) if transition.group != self.group) {
-            return Err("staged Welcome outside the selected message scope".into());
+        if matches!(&query, MessageRead::ValidateWelcome(transition) if transition.group != self.group)
+            || matches!(&query, MessageRead::CanRetireDeferred(group) if group != &self.group)
+        {
+            return Err("message transition outside the selected message scope".into());
         }
         #[cfg(not(mdk_selected_queries))]
         let view: Option<MessageRoot> = if draft.is_some() {

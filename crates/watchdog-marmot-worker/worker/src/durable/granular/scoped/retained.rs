@@ -579,6 +579,7 @@ pub(in crate::durable) async fn retained_rehearsal(
             };
             Ok(json!({"ordinal":record.as_ref().map(|(ordinal, _)| ordinal),
                 "state":record.as_ref().map(|(_, row)| row.state),
+                "hasDeferredPeel":record.as_ref().map(|(_, row)| row.deferred_peel.is_some()),
                 "custodyOrdinal":queue.original_arrival(id),"exactTransport":exact,
                 "welcome":welcome,
                 "payloadDigest":input.get("payloadDigest").and_then(|_| record.as_ref().map(|(_, row)| digest(&row.payload)))}))
@@ -1215,6 +1216,16 @@ impl ProtocolWrite {
                 #[cfg(mdk_selected_queries)]
                 let cutover = session.storage().live_supersession().map_err(|error| error.to_string())?;
                 #[cfg(mdk_selected_queries)]
+                let retire_deferred = session.storage().live_deferred_retirement().map_err(|error| error.to_string())?;
+                #[cfg(mdk_selected_queries)]
+                if let Some(group) = &retire_deferred {
+                    use cgka_traits::storage::GroupStorage;
+                    let state = session.storage().get_group(group).map_err(|error| error.to_string())?;
+                    if !live.contains(group) || !state.is_terminal() {
+                        return Err("deferred retirement requires a terminal group".into());
+                    }
+                }
+                #[cfg(mdk_selected_queries)]
                 if let Some(draft) = cutover.as_ref() {
                     use cgka_traits::storage::GroupStorage;
                     let group = draft.group.as_ref().ok_or_else(corrupt)?;
@@ -1255,6 +1266,8 @@ impl ProtocolWrite {
                     cutover,
                     #[cfg(mdk_selected_queries)]
                     welcome_transition: session.storage().live_welcome_transition().map_err(|error| error.to_string())?,
+                    #[cfg(mdk_selected_queries)]
+                    retire_deferred,
                     #[cfg(mdk_selected_queries)]
                     repair,
                     #[cfg(mdk_selected_queries)]

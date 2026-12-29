@@ -98,6 +98,8 @@ enum CutoverIntent {
     Replacement(SupersessionDraft),
     #[cfg(mdk_selected_queries)]
     Welcome(StagedWelcomeTransition),
+    #[cfg(mdk_selected_queries)]
+    TerminalDeferred { terminal_group: GroupId },
 }
 
 impl CutoverIntent {
@@ -105,7 +107,7 @@ impl CutoverIntent {
         match self {
             Self::Replacement(draft) => Some(draft),
             #[cfg(mdk_selected_queries)]
-            Self::Welcome(_) => None,
+            Self::Welcome(_) | Self::TerminalDeferred { .. } => None,
         }
     }
 
@@ -119,6 +121,8 @@ impl CutoverIntent {
             Self::Welcome(draft) => hex::encode(draft.group.as_slice()) == group
                 && matches!(draft.state, MessageState::Sent | MessageState::Failed)
                 && draft.origin_commit_id.as_ref().is_none_or(|id| id.as_slice().len() == 32),
+            #[cfg(mdk_selected_queries)]
+            Self::TerminalDeferred { terminal_group } => hex::encode(terminal_group.as_slice()) == group,
         }
     }
 }
@@ -157,8 +161,19 @@ impl Cutover {
 
     fn project(&self, ordinal: u64, revision: i64, row: &mut MessageRecord) -> Fallible<bool> {
         #[cfg(mdk_selected_queries)]
-        if let CutoverIntent::Welcome(draft) = &self.intent {
-            return if self.includes(ordinal, revision) { draft.apply(row).map_err(display) } else { Ok(false) };
+        match &self.intent {
+            CutoverIntent::Welcome(draft) => {
+                return if self.includes(ordinal, revision) { draft.apply(row).map_err(display) } else { Ok(false) };
+            }
+            CutoverIntent::TerminalDeferred { terminal_group } => {
+                if self.includes(ordinal, revision) && &row.group_id == terminal_group && row.state == MessageState::PeelDeferred {
+                    row.state = MessageState::Failed;
+                    row.deferred_peel = None;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            CutoverIntent::Replacement(_) => {}
         }
         if self.source_epoch(ordinal, revision, row).is_some() {
             row.state = MessageState::EpochInvalidated;
@@ -173,16 +188,31 @@ impl Cutover {
             CutoverIntent::Replacement(draft) => summary.may_be_superseded(draft.before_epoch),
             #[cfg(mdk_selected_queries)]
             CutoverIntent::Welcome(draft) => summary.could_match(&welcome_query(draft), None, false),
+            #[cfg(mdk_selected_queries)]
+            CutoverIntent::TerminalDeferred { .. } => summary.state_epochs[MessageState::PeelDeferred as usize].is_some(),
         }
     }
 
     #[cfg(mdk_selected_queries)]
-    fn might_project_welcome(&self, query: &MessageQuery) -> bool {
-        let CutoverIntent::Welcome(draft) = &self.intent else { return false };
-        let epoch = draft.source_epoch.0;
-        [MessageState::Failed, draft.state].into_iter().any(|state| {
-            query.could_match(state, epoch, epoch, MessageContent::Other, 0, 0)
-        })
+    fn might_project(&self, summary: &Summary, query: &MessageQuery) -> bool {
+        match &self.intent {
+            CutoverIntent::Welcome(draft) => {
+                let epoch = draft.source_epoch.0;
+                [MessageState::Failed, draft.state].into_iter().any(|state| {
+                    query.could_match(state, epoch, epoch, MessageContent::Other, 0, 0)
+                })
+            }
+            CutoverIntent::TerminalDeferred { .. } => {
+                let index = MessageState::PeelDeferred as usize;
+                summary.state_epochs[index].is_some_and(|(from, through)| {
+                    CONTENTS.into_iter().any(|content| {
+                        summary.state_content[index] & (1 << (content as u8)) != 0
+                            && query.could_match(MessageState::Failed, through, from, content, 0, u64::MAX)
+                    })
+                })
+            }
+            CutoverIntent::Replacement(_) => false,
+        }
     }
 }
 
@@ -694,6 +724,11 @@ impl Ledger {
     #[cfg(mdk_selected_queries)]
     pub(super) fn begin_welcome_transition(&mut self, source_revision: i64, draft: StagedWelcomeTransition) -> Fallible<()> {
         self.begin_projection(source_revision, CutoverIntent::Welcome(draft))
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn begin_deferred_retirement(&mut self, source_revision: i64, terminal_group: GroupId) -> Fallible<()> {
+        self.begin_projection(source_revision, CutoverIntent::TerminalDeferred { terminal_group })
     }
 
     #[cfg(mdk_selected_queries)]
@@ -1593,10 +1628,10 @@ impl<'a> Query<'a> {
                 .filter(|_| maybe_superseded)
                 .and_then(|row| row.intent.replacement()).map(|draft| draft.before_epoch);
             #[cfg(mdk_selected_queries)]
-            let welcome = maybe_superseded && self.cutover.is_some_and(|cutover| cutover.might_project_welcome(query));
+            let projected = maybe_superseded && self.cutover.is_some_and(|cutover| cutover.might_project(&link.summary, query));
             #[cfg(not(mdk_selected_queries))]
-            let welcome = false;
-            welcome || link.summary.could_match(query, epoch, fully_covered)
+            let projected = false;
+            projected || link.summary.could_match(query, epoch, fully_covered)
         } else if let Some(floor) = self.bounds.refused_floor {
             link.refused_epoch.is_some_and(|epoch| epoch >= floor)
                 && (depth != DEPTH

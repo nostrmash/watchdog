@@ -1,0 +1,37 @@
+diff --git a/crates/cgka-engine/src/message_processor/store.rs b/crates/cgka-engine/src/message_processor/store.rs
+index 5eec2cb..0348d26 100644
+--- a/crates/cgka-engine/src/message_processor/store.rs
++++ b/crates/cgka-engine/src/message_processor/store.rs
+@@ -64,8 +64,10 @@ pub(crate) fn fail_deferred_peel_rows_in_terminal_group<S: StorageProvider>(
+     group_id: &GroupId,
+ ) -> Result<Vec<DeferredMessageMetadata>, EngineError> {
+     let retired = storage.list_deferred_message_metadata(group_id)?;
+-    for row in &retired {
+-        storage.update_message_state(&row.id, MessageState::Failed)?;
++    if !storage.stage_terminal_deferred_retirement(group_id, &retired)? {
++        for row in &retired {
++            storage.update_message_state(&row.id, MessageState::Failed)?;
++        }
+     }
+     Ok(retired)
+ }
+diff --git a/crates/traits/src/storage.rs b/crates/traits/src/storage.rs
+index 9c76dbd..cee4a45 100644
+--- a/crates/traits/src/storage.rs
++++ b/crates/traits/src/storage.rs
+@@ -770,6 +770,15 @@ pub trait MessageStorage {
+         Ok(false)
+     }
+ 
++    /// Atomically retire the supplied complete deferred set. Backends returning
++    /// true must expose the same Failed rows and preserve their identities and
++    /// payloads. The caller still owns the native per-record accounting.
++    fn stage_terminal_deferred_retirement(
++        &self, _group: &GroupId, _retired: &[DeferredMessageMetadata],
++    ) -> StorageResult<bool> {
++        Ok(false)
++    }
++
+     /// Deferred rows in the same stable order as `list_messages_in_states`,
+     /// without copying payload bytes when the backend supports separate metadata.
+     /// This is a complete metadata enumeration: callers must still discover work

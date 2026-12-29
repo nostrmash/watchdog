@@ -27,6 +27,10 @@ pub enum MessageRead {
     #[cfg(mdk_selected_queries)]
     WithWelcomeProjection(Box<MessageRead>, StagedWelcomeTransition),
     #[cfg(mdk_selected_queries)]
+    CanRetireDeferred(GroupId),
+    #[cfg(mdk_selected_queries)]
+    WithDeferredRetirement(Box<MessageRead>, GroupId),
+    #[cfg(mdk_selected_queries)]
     FullImage(GroupId),
     #[cfg(mdk_selected_queries)]
     Replay(GroupId, cgka_traits::storage::BufferedReplayWindow),
@@ -53,6 +57,8 @@ pub enum MessageReadResult {
     DeferredUsage(usize, usize),
     #[cfg(mdk_selected_queries)]
     ValidatedWelcome(bool),
+    #[cfg(mdk_selected_queries)]
+    DeferredRetirementAvailable(bool),
     ProcessedTransport(Option<GroupId>),
     Ingress { last: u64, ordinal: Option<u64> },
 }
@@ -148,6 +154,8 @@ pub(super) struct MessageOverlay {
     cutover: Option<SupersessionDraft>,
     #[cfg(mdk_selected_queries)]
     welcome: Option<StagedWelcomeTransition>,
+    #[cfg(mdk_selected_queries)]
+    retire_deferred: Option<GroupId>,
 }
 
 #[cfg(mdk_selected_queries)]
@@ -225,6 +233,8 @@ impl MemoryMdkStorage {
                 cutover: None,
                 #[cfg(mdk_selected_queries)]
                 welcome: None,
+                #[cfg(mdk_selected_queries)]
+                retire_deferred: None,
             });
             Ok(())
         })
@@ -296,12 +306,59 @@ impl MemoryMdkStorage {
     }
 
     #[cfg(mdk_selected_queries)]
+    pub fn live_deferred_retirement(&self) -> StorageResult<Option<GroupId>> {
+        Ok(self.lock()?.state.message_overlay.as_ref().and_then(|overlay| overlay.retire_deferred.clone()))
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn stage_live_deferred_retirement(&self, group: &GroupId, retired: &[DeferredMessageMetadata]) -> StorageResult<bool> {
+        if retired.len() <= 64 {
+            return Ok(false);
+        }
+        {
+            let bag = self.lock()?;
+            let Some(overlay) = bag.state.message_overlay.as_ref() else { return Ok(false) };
+            if bag.state.message_read_depth > 0 || !overlay.groups.contains_key(group.as_slice())
+                || overlay.cutover.is_some() || overlay.welcome.is_some() || overlay.retire_deferred.is_some()
+                || overlay.changes.values().any(|change| {
+                    change.previous.iter().chain(&change.current).any(|(_, row)| {
+                        &row.group_id == group && row.state == MessageState::PeelDeferred
+                    })
+                })
+            {
+                return Ok(false);
+            }
+        }
+        let MessageReadResult::DeferredRetirementAvailable(available) =
+            self.read_message_scope(MessageRead::CanRetireDeferred(group.clone()))?
+        else {
+            return self.refuse_message_operation("unexpected terminal deferred retirement result");
+        };
+        if !available {
+            return Ok(false);
+        }
+        let bytes = retired.iter().try_fold(0usize, |total, row| {
+            (&row.group_id == group).then_some(()).and_then(|()| total.checked_add(row.payload_len))
+        }).ok_or_else(|| StorageError::Backend("invalid deferred retirement scope".into()))?;
+        if self.scoped_deferred_usage(group)? != (retired.len(), bytes) {
+            return self.refuse_message_operation("terminal deferred retirement does not match the complete source");
+        }
+        self.mutate(|state| {
+            let overlay = state.message_overlay.as_mut().ok_or(StorageError::NotFound)?;
+            overlay.points.clear();
+            overlay.retire_deferred = Some(group.clone());
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    #[cfg(mdk_selected_queries)]
     pub(super) fn stage_live_welcome_transition(&self, transition: &StagedWelcomeTransition) -> StorageResult<bool> {
         {
             let bag = self.lock()?;
             let Some(overlay) = bag.state.message_overlay.as_ref() else { return Ok(false) };
             if !overlay.groups.contains_key(transition.group.as_slice()) || overlay.cutover.is_some()
-                || overlay.welcome.is_some() || bag.state.message_read_depth > 0
+                || overlay.welcome.is_some() || overlay.retire_deferred.is_some() || bag.state.message_read_depth > 0
                 || overlay.changes.values().any(|change| {
                     change.previous.iter().chain(&change.current).any(|(_, row)| {
                         row.group_id == transition.group && row.epoch == transition.source_epoch
@@ -567,9 +624,11 @@ impl MemoryMdkStorage {
 
     fn read_message_scope(&self, query: MessageRead) -> StorageResult<MessageReadResult> {
         #[cfg(mdk_selected_queries)]
-        let query = match self.live_welcome_transition()? {
-            Some(transition) => MessageRead::WithWelcomeProjection(Box::new(query), transition),
-            None => query,
+        let query = match (self.live_welcome_transition()?, self.live_deferred_retirement()?) {
+            (Some(transition), None) => MessageRead::WithWelcomeProjection(Box::new(query), transition),
+            (None, Some(group)) => MessageRead::WithDeferredRetirement(Box::new(query), group),
+            (None, None) => query,
+            (Some(_), Some(_)) => return self.refuse_message_operation("conflicting logical message transitions"),
         };
         let reader = READER.with(|slot| {
             slot.borrow()

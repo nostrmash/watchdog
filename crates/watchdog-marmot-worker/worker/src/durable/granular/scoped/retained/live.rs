@@ -79,6 +79,8 @@ pub(super) enum Edit {
         #[cfg(mdk_selected_queries)]
         welcome_transition: Option<cgka_traits::storage::StagedWelcomeTransition>,
         #[cfg(mdk_selected_queries)]
+        retire_deferred: Option<GroupId>,
+        #[cfg(mdk_selected_queries)]
         repair: Option<(GroupId, repair::Pass)>,
         #[cfg(mdk_selected_queries)]
         releases: Vec<marmot_worker_runtime::OrderedMessage>,
@@ -471,6 +473,8 @@ impl Edit {
                 #[cfg(mdk_selected_queries)]
                 welcome_transition,
                 #[cfg(mdk_selected_queries)]
+                retire_deferred,
+                #[cfg(mdk_selected_queries)]
                 repair,
                 #[cfg(mdk_selected_queries)]
                 releases,
@@ -519,6 +523,18 @@ impl Edit {
                         Some(&view.reader.selected_group()),
                     )?;
                 }
+                #[cfg(mdk_selected_queries)]
+                let changed = if let Some(group) = retire_deferred {
+                    if messages.iter().any(|change| change.current.as_ref().is_some_and(|(_, row)| {
+                        row.group_id == group && row.state == cgka_traits::message::MessageState::PeelDeferred
+                    })) {
+                        return Err("terminal group acquired new deferred ownership".into());
+                    }
+                    view.root.messages.commit_deferred_retirement(store, view.reader.revision(), &group)?;
+                    true
+                } else {
+                    changed
+                };
                 if processed.len() > 128 || ingress.len() > 128 {
                     return Err("transport evidence delta exceeds its transaction envelope".into());
                 }
