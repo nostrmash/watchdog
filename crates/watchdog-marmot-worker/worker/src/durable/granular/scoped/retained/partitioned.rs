@@ -97,7 +97,7 @@ fn state_digest(record: &RetainedImageRecord) -> Result<String> {
     Ok(digest(&serde_json::to_vec(record).map_err(|error| error.to_string())?))
 }
 
-fn settled(scope: &mut ScopedAccount<'_>, root: &live::Root, group: &GroupId, revision: u64) -> Result<bool> {
+pub(super) fn settled(scope: &mut ScopedAccount<'_>, root: &live::Root, group: &GroupId, revision: u64) -> Result<bool> {
     let tag = hex::encode(group.as_slice());
     Ok(!root.messages.is_detached(group) && !root.custody.contains(&tag)
         && !root.repairs.contains_key(&tag) && !root.replay.contains_key(&tag)

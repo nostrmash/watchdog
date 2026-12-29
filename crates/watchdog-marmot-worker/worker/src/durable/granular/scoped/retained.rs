@@ -603,13 +603,9 @@ pub(in crate::durable) async fn retained_rehearsal(
             let storage = session.storage();
             #[cfg(mdk_selected_queries)]
             if matches!(action, "capture_full" | "restore_full") {
-                let tag = hex::encode(group.as_slice());
                 let view = directories.live.as_ref().ok_or_else(corrupt)?;
-                if view.root.custody.contains(&tag) || view.root.repairs.contains_key(&tag)
-                    || view.root.replay.contains_key(&tag)
-                    || view.root.messages.cutovers().any(|(_, group)| group == tag)
-                    || scope.has_unsettled_group_publication(&tag)?
-                {
+                let revision = u64::try_from(row.revision).map_err(|_| corrupt())?;
+                if !partitioned::settled(&mut scope, &view.root, &group, revision)? {
                     return Err("full-image operation requires settled group ownership".into());
                 }
             }

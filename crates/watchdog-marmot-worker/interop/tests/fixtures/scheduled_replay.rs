@@ -1352,6 +1352,11 @@ new_sqlite_classes = ["MarmotSender"]
         let (future_commit, _) = second.qualification_evolve_membership(intent).await.unwrap();
         let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"inspect"}}));
+        let state_image = |action| json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":action,"image":"deferred-quota-source-state"}});
+        if !removing {
+            assert_eq!(post(state_image("capture_state"))["captured"], true);
+        }
         let mut original_ordinals = Vec::new();
         let rows = std::env::var("MARMOT_INTEROP_DEFERRED_ROWS")
             .map_or(12, |value| value.parse::<usize>().unwrap());
@@ -1390,9 +1395,7 @@ new_sqlite_classes = ["MarmotSender"]
                 result["trace"]["readBytesByFamily"]["retained_live_deferred"].as_u64().unwrap_or(0));
             let stored = arrival(&id);
             assert_eq!(stored["state"], "PeelDeferred");
-            if removing {
-                original_ordinals.push((id.clone(), stored["ordinal"].as_u64().unwrap()));
-            }
+            original_ordinals.push((id.clone(), stored["ordinal"].as_u64().unwrap()));
             bytes += incoming_bytes;
             let retained = usage();
             assert_eq!(retained["bytes"], bytes, "{retained}");
@@ -1406,6 +1409,30 @@ new_sqlite_classes = ["MarmotSender"]
         }
         post(last_request.unwrap());
         assert_eq!(usage()["bytes"], bytes);
+        if !removing {
+            let before = inspect();
+            let mut abort = state_image("restore");
+            abort["fault"] = json!("before_head");
+            let (code, reply) = post_status(abort);
+            assert_eq!(code, 400, "{reply}");
+            assert!(reply.contains("crash_injected:before_head"), "{reply}");
+            assert_eq!(inspect()["revision"], before["revision"]);
+            assert_eq!(usage()["rows"], rows);
+            assert_eq!(usage()["bytes"], bytes);
+            assert_eq!(post(state_image("restore"))["restored"], true);
+            assert_eq!(inspect()["epoch"], before["epoch"]);
+            stop_child(&mut worker.0);
+            worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+            assert_eq!(usage()["rows"], rows);
+            assert_eq!(usage()["bytes"], bytes);
+            for (id, ordinal) in &original_ordinals {
+                let retained = arrival(id);
+                assert_eq!(retained["state"], "PeelDeferred");
+                assert_eq!(retained["ordinal"], *ordinal);
+            }
+            println!("phase3_state_image_preserved_deferred_quota {}", json!({"rows":rows,"encodedBytes":bytes,
+                "epoch":before["epoch"],"rollback":true,"originalOrdinals":true,"coldRestart":true}));
+        }
         if removing {
             let before = inspect()["revision"].clone();
             let fault = json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
@@ -1567,6 +1594,43 @@ new_sqlite_classes = ["MarmotSender"]
         }
         let after_restore = inspect()["databaseBytes"].clone();
         profile_phase3_sqlite(&persist, "full-image-restored-cleanup-complete", false);
+        let event = second.send_chat("image-waits-for-output", &second_group_id,
+            "settle the authenticated output before restoring the image").await.unwrap();
+        let expected = native_output_id(second.storage(), &event);
+        post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"ingest","deferProjection":true,"transport":event}}));
+        let output = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"output_page"}}))["events"].clone();
+        let pending = output();
+        assert_eq!(pending.as_array().unwrap().len(), 1);
+        let before_output_fence = inspect();
+        for (name, partitioned) in [("before-extra-history", false), ("watchdog-full-large-later", true)] {
+            let (code, reply) = post_status(image("restore_full", name, partitioned));
+            assert_eq!(code, 400, "{reply}");
+            assert!(reply.contains("requires settled group ownership"), "{reply}");
+        }
+        assert_eq!(output(), pending);
+        assert_eq!(inspect()["revision"], before_output_fence["revision"]);
+        stop_child(&mut worker.0);
+        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+        assert_eq!(output(), pending);
+        due();
+        tick();
+        assert_eq!(output(), json!([]));
+        let scheduler_log = fs::read_to_string(scratch.0.join("watchdog-wrangler.log")).unwrap();
+        assert!(scheduler_log.lines().any(|line| line.contains("fixtureOutput") && line.contains(&expected)));
+        assert_eq!(post(image("restore_full", "watchdog-full-large-later", true))["restorePending"], true);
+        for _ in 0..8 {
+            due();
+            tick();
+            let lifecycle = inspect()["lifecycle"].clone();
+            if lifecycle["imageRestore"] == false && lifecycle["restoreCleanup"] == false { break; }
+        }
+        assert_eq!(inspect()["lifecycle"]["imageRestore"], false);
+        assert_eq!(inspect()["lifecycle"]["restoreCleanup"], false);
+        assert_eq!(arrival(&expected), Value::Null);
+        println!("phase3_full_image_output_fence {}", json!({"inlineFenced":true,"partitionedFenced":true,
+            "exactOutputSettledAfterRestart":true,"restoredAfterSettlement":true}));
         assert_eq!(post(image("capture_full", "watchdog-full-source-changed", true))["capturePending"], true);
         assert_eq!(post(json!({"op":"recover_replay"}))["recovery"]["imageStep"], true);
         let fresh = second.send_chat("partitioned-after-restore", &second_group_id, "native after staged restore").await.unwrap();
