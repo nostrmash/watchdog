@@ -1214,7 +1214,11 @@ impl ProtocolWrite {
                 let mut edits = Vec::new();
                 for edit in commit.edits {
                     match edit {
-                        RetainedImageEdit::Delete(id) if removed.contains(&id.group) => {}
+                        // Native branch evaluation can create and delete a trial image in one
+                        // operation. A complete authenticated directory proves no durable delete.
+                        RetainedImageEdit::Delete(id) if removed.contains(&id.group)
+                            || directories.loaded.get(&id.group).is_some_and(|directory|
+                                directory.entries.iter().all(|member| member.entry.id != id)) => {}
                         RetainedImageEdit::Put(ref record) if removed.contains(&record.entry.id.group) => {
                             return Err("retained image edit recreates a forgotten group".into());
                         }
