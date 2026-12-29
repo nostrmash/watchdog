@@ -1035,6 +1035,16 @@ preparation header held 188,282 bytes including the primary message, and the
 retained receipt row held 3,836 sealed bytes. These measurements describe the
 same local post-settlement file. They do not measure hosted peak resource use.
 
+With `MARMOT_INTEROP_FOUNDING_PARTIAL=1`, exact `e4f1418` used both relay
+fixtures to interrupt one account's pending five Welcomes. The relay set held
+35 distinct accepted events and returned an ambiguous completion for the
+remaining account. After a second cold restart, normal establishment returned
+the original ordered 40-event vector, all native devices joined, and the final
+phase was `relay_accepted`. The full local fixture passed in 32.63 seconds. An
+earlier test incorrectly expected the accepted events on both relays. The
+publication policy stops once a relay accepts, so the positive test checks the
+union of exact relay event identities.
+
 `MARMOT_INTEROP_REWIND_DEFERRED=1` extends
 `scheduled_replay::contested_native_fork_after_65_processed_application_witnesses`.
 At `33683df` a genuine signed application from the rival branch entered through
@@ -1079,6 +1089,19 @@ failed its epoch assertion in 59.40 seconds. An earlier attempt presented one
 large initial Welcome and failed before admitting the proposal workload. That
 earlier setup failure did not establish the proposal limit.
 
+At `70e0b86`, the selected input-driven host stopped restoring local
+SelfRemove auto-commit timers during cold hydration. The native default
+still restores them. Native proposal evidence, pending publication recovery,
+and the receiving reducer are unchanged. The 65-proposal fixture completed
+ordinary signed application ingress in the same group after cold reopen.
+The actual by-reference Commit still blocked in custody at epoch 6 with the
+native SQLite reference at epoch 7 and all 65 proposals `Processed`. The
+fixture took 65.48 seconds. The frozen native input seed still needs the real
+proposal dependencies and the consuming Commit. That complete read remains
+subject to the 64-row selected envelope. The separate positive
+`cold_application_ingress_with_65_admitted_native_proposals` regression tests
+the cold fix without treating it as confirmation of the blocked Commit.
+
 The exact pinned native `large_lifecycle_native::qualification_native_true_large_staged_artifacts`
 suite also passed again locally using the ordinary native interop library. It
 qualified 129 matching native Welcome artifacts totaling 28,272,672 encoded
@@ -1094,6 +1117,23 @@ settled all 1,031 expected outputs in exact order. It took eight cycles and
 allocated SQLite bytes. Ordinary chat, push trigger and receipt handling passed
 in separate selected Workerd runs. The normal-cadence evidence cited earlier
 continues to apply to its own fixture revision.
+
+### Selected conversation migration
+
+Run `scheduled_incident_reaches_official_recipient_via_combined_worker` with
+`MARMOT_INTEROP_RETAINED_MIGRATION=1` in the selected Workerd harness. The fixture
+imports the existing account into the inactive representation through a
+separate loopback test route. The ordinary `/marmot` route stays private.
+Exact `57c08db` passed in 35.87 seconds with D1 and native peer communication.
+The host prepared a new target, recovered its exact Welcome after interrupted
+relay publication and cold reopen, published the target test chat and push,
+and cut over through the existing migration reducer. A later migration reused
+the prior conversation without issuing another Welcome. The independent review
+approved this scope after inspecting the implementation and recorded result.
+The additional `883bd01` run passed in 36.71 seconds and also exercised
+cancellation blocked by a pending exact test, idempotent cancellation after
+settlement, and refusal of a changed target profile. This is separate from MWG5
+storage migration in the intended release build.
 
 ### Native replay yield reference and remaining selected limitation
 

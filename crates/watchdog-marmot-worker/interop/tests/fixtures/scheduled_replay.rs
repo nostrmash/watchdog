@@ -159,12 +159,18 @@ async fn peer_admin_commit_consumes_authenticated_remove_proposals_by_reference(
 
 #[tokio::test]
 #[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn cold_application_ingress_with_65_admitted_native_proposals() {
+    scheduled_fixture(Scenario::ProposalHydration).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
 async fn full_image_preserves_the_typed_state_of_a_large_native_invite() {
     scheduled_fixture(Scenario::LargeTypedImages).await;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, RepeatedRemoval, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, FullDeferred, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, MatchingWelcomesAuto, LargeTypedImages, ContestedWitnesses, DenseCommitGraph, FullImages, IncomingProposals, IncomingRemovals }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, RepeatedRemoval, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, FullDeferred, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, MatchingWelcomesAuto, LargeTypedImages, ContestedWitnesses, DenseCommitGraph, FullImages, IncomingProposals, IncomingRemovals, ProposalHydration }
 
 async fn signed_qualification_package(peer: &OfficialRecipient) -> Value {
     use base64::Engine as _;
@@ -1377,13 +1383,16 @@ new_sqlite_classes = ["MarmotSender"]
         stop_child(&mut worker.0);
         return;
     }
-    if scenario == Scenario::IncomingRemovals {
+    if matches!(scenario, Scenario::IncomingRemovals | Scenario::ProposalHydration) {
         use cgka_traits::app_components::{AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, encode_nostr_routing_v1};
         use cgka_traits::engine::{CgkaEngine, CreateGroupRequest};
         use cgka_traits::message::MessageState;
         use cgka_traits::{SendIntent, SendResult};
-        let count = std::env::var("MARMOT_INTEROP_REFERENCE_REMOVALS")
-            .map_or(1, |value| value.parse::<usize>().unwrap());
+        let count = if scenario == Scenario::ProposalHydration {
+            65
+        } else {
+            std::env::var("MARMOT_INTEROP_REFERENCE_REMOVALS").map_or(1, |value| value.parse::<usize>().unwrap())
+        };
         let author = OfficialRecipient::generate().unwrap();
         let native_package = |event: &Value, owner: &str| {
             marmot_worker_runtime::Session::key_package_from_relay_event(event, owner).unwrap()
@@ -1490,6 +1499,14 @@ new_sqlite_classes = ["MarmotSender"]
         let blocked = (cold_row["state"] != "Processed").then(|| post_status(json!({"op":"recover_replay"})));
         assert_eq!(cold_row["state"], "Processed", "application could not advance after cold proposal hydration: {blocked:?}");
         println!("phase3_cold_hydrated_proposal_group {}", json!({"proposals":count,"epoch":source,"signedApplicationProcessed":true}));
+        if scenario == Scenario::ProposalHydration {
+            for (id, previous) in &before {
+                let current = row(id);
+                for field in ["state", "ordinal", "payloadDigest"] { assert_eq!(current[field], previous[field]); }
+            }
+            stop_child(&mut worker.0);
+            return;
+        }
         orders.ingest(commit.clone()).await.unwrap();
         orders.settle(&id).await.unwrap();
         assert_eq!(orders.epoch(&id).unwrap(), source + 1);

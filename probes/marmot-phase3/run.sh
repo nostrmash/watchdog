@@ -251,17 +251,20 @@ if [ "$mode" = workerd-selected ]; then
   done
   if [ "${WATCHDOG_PHASE3_ORDINARY_MWIL:-0}" = 1 ]; then
     qualify_workerd scheduled_replay::ordinary_mwil_alert_publishes_chat_and_push_through_d1
+    MARMOT_INTEROP_RETAINED_MIGRATION=1 \
+      qualify_workerd scheduled_incident_reaches_official_recipient_via_combined_worker
     qualify_workerd scheduled_replay::account_inbox_welcome_survives_relay_loss_and_restart
     MARMOT_INTEROP_REPLACEMENT_IMAGE_FENCE=1 qualify_workerd scheduled_replay::replacement_consent_reopens_the_installed_epoch_on_the_scheduler_route
     qualify_workerd scheduled_replay::replacement_refuses_a_group_with_an_unsettled_publication
     qualify_workerd scheduled_replay::ordinary_mwil_establishment_reuses_the_committed_welcome_after_restart
-    qualify_workerd scoped_founding_preserves_the_full_admitted_welcome_fanout
+    MARMOT_INTEROP_FOUNDING_PARTIAL=1 qualify_workerd scoped_founding_preserves_the_full_admitted_welcome_fanout
     qualify_workerd sync_cursor_ignores_invalid_relay_timestamp_after_restart
     qualify_workerd scheduled_replay::removed_copy_releases_previously_accepted_inputs_to_autonomous_custody
     MARMOT_INTEROP_RING_REPEAT_REMOVAL=1 qualify_workerd scheduled_replay::native_removed_ring_evicts_oldest_and_resumes_released_inputs_after_rejoin
     qualify_workerd scheduled_replay::confirmation_skips_sent_chats_when_selecting_staged_welcomes
     qualify_workerd scheduled_replay::stock_leaf_capabilities_preserve_an_inbound_self_remove_without_authoring
     qualify_workerd scheduled_replay::peer_admin_commit_consumes_authenticated_remove_proposals_by_reference
+    qualify_workerd scheduled_replay::cold_application_ingress_with_65_admitted_native_proposals
     qualify_workerd scheduled_replay::confirmation_retires_more_than_128_native_staged_welcomes
     MARMOT_INTEROP_MATCHING_WELCOMES=65 qualify_workerd scheduled_replay::confirmation_promotes_matching_origin_native_welcomes_over_byte_limit
     MARMOT_INTEROP_MATCHING_WELCOMES=65 qualify_workerd scheduled_replay::scheduler_recovers_matching_origin_welcomes_after_lost_receipt
