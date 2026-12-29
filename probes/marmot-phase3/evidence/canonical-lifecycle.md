@@ -700,3 +700,36 @@ bytes. Canonical forget freed 3,829,760 occupied bytes. SQLite allocated
 5,185,536 bytes, including 4,943,872 reusable free bytes after cleanup. The
 review approved these tested inactive operations and kept the consolidated
 Phase 3A decision withheld.
+
+### Exact output fences and state-only deferred accounting
+
+The inline full-image path omitted the pending-output check applied by the
+partitioned path. The correction at `147eca4491e91e87f636e3c71cf21380a205ccc5`
+reuses the settled-ownership check for both representations. Both paths refused
+while a genuine native chat output was owned by the group. The refusal kept the
+head revision unchanged. A cold restart exposed the same exact output, then the
+ordinary D1 scheduler settled its ID and restoration succeeded. The existing
+multi-record fixture still compared original arrival order and retained peers.
+
+A state-only restore also kept all 65 genuine `PeelDeferred` rows, their arrival
+ordinals and 69,380 encoded quota bytes. The injected commit failure left the
+previous revision, a cold reopen kept the same tally, and native replay released
+it. This agrees with pinned native `RestoreScope::GroupState`, which does not
+replace the message ledger. The case uses a same-epoch state-only image.
+
+With the normal selected-runtime build prerequisites, set
+`WATCHDOG_PHASE3_SCHEDULER_CASES=' '` to build the monitoring Worker and run
+`probes/marmot-phase3/run.sh workerd-selected` with `WATCHDOG_PHASE3_WORKERD_TEST`
+set to the following names. Leave the 65-row setting on the deferred test.
+
+```text
+scheduled_replay::active_deferred_quota_tracks_signed_input_across_rollback_and_restart
+scheduled_replay::full_images_capture_and_restore_distinct_large_histories
+```
+
+The local runs took 26.24 and 64.50 seconds. An independent reviewer reproduced
+both on fresh Workerd/D1 state in 22.85 and 52.63 seconds and approved this scope
+at `147eca4491e91e87f636e3c71cf21380a205ccc5`. The selected WASM used for that
+review has SHA-256 `edab9d7a8344655d3dbf293cb7c81cb990d8ff3143b65fd6b1d325c534096db2`.
+The focused proof leaves cross-installation restore, later-epoch rewind, full
+restoration with differing deferred state and larger typed-state bounds open.
