@@ -1453,6 +1453,8 @@ new_sqlite_classes = ["MarmotSender"]
         drop(founder);
         let source = orders.epoch(&id).unwrap();
         assert_eq!(inspect()["epoch"], source);
+        let cold_chat = orders.send_chat(&id, "native application after proposal hydration").await.unwrap();
+        let cold_chat_id = native_output_id(orders.storage(), &cold_chat);
         let (proposals, commit) = native_removals_by_reference(&author, &id, &removed).await;
         let started = Instant::now();
         let mut before = std::collections::BTreeMap::new();
@@ -1478,6 +1480,16 @@ new_sqlite_classes = ["MarmotSender"]
         assert_eq!(inspect()["epoch"], source);
         stop_child(&mut worker.0);
         worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+        assert_eq!(post(json!({"op":"ingest","message":cold_chat}))["custody"], "retained");
+        for _ in 0..8 {
+            due();
+            tick();
+            if row(&cold_chat_id)["state"] == "Processed" { break; }
+        }
+        let cold_row = row(&cold_chat_id);
+        let blocked = (cold_row["state"] != "Processed").then(|| post_status(json!({"op":"recover_replay"})));
+        assert_eq!(cold_row["state"], "Processed", "application could not advance after cold proposal hydration: {blocked:?}");
+        println!("phase3_cold_hydrated_proposal_group {}", json!({"proposals":count,"epoch":source,"signedApplicationProcessed":true}));
         orders.ingest(commit.clone()).await.unwrap();
         orders.settle(&id).await.unwrap();
         assert_eq!(orders.epoch(&id).unwrap(), source + 1);

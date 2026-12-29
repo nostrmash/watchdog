@@ -2231,6 +2231,9 @@ impl Session {
             .map_err(|error| SessionError::protocol("seed_groups", error))?;
         // Forget can address a stored group whose native state was already
         // quarantined. Preserve the eager opener's handling of that result.
+        #[cfg(mdk_selected_queries)]
+        let _ = engine.ensure_hydrated_for_inputs(group);
+        #[cfg(not(mdk_selected_queries))]
         let _ = engine.ensure_hydrated(group);
         Ok(engine)
     }

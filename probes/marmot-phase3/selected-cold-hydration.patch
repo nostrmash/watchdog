@@ -1,8 +1,16 @@
 diff --git a/crates/cgka-engine/src/engine.rs b/crates/cgka-engine/src/engine.rs
-index c2b96087..4cc58512 100644
+index c2b96087..73e01239 100644
 --- a/crates/cgka-engine/src/engine.rs
 +++ b/crates/cgka-engine/src/engine.rs
-@@ -2846,22 +2846,25 @@ impl<S: StorageProvider> Engine<S> {
+@@ -2484,6 +2484,7 @@ impl<S: StorageProvider> Engine<S> {
+     fn hydrate_one_stored_group(
+         &mut self,
+         group_id: &GroupId,
++        restore_auto_commit_schedules: bool,
+     ) -> Result<EpochId, GroupHydrationQuarantineReason> {
+         // Hydration and repair replace the live OpenMLS projection. Any
+         // exporter-bearing candidate contexts from the prior projection are
+@@ -2846,38 +2847,70 @@ impl<S: StorageProvider> Engine<S> {
                  });
          }
 
@@ -34,20 +42,31 @@ index c2b96087..4cc58512 100644
 +                    OpenMlsContentFilter::Proposals,
                  )?;
 -                records.extend(storage.list_openmls_messages_in_states(
-+                let proposals = storage.list_openmls_messages_in_states(
-                     group_id,
-                     &[
-                         MessageState::Created,
-@@ -2869,15 +2872,40 @@ impl<S: StorageProvider> Engine<S> {
-                         MessageState::ConvergenceDeferred,
-                         MessageState::Processed,
-                     ],
+-                    group_id,
+-                    &[
+-                        MessageState::Created,
+-                        MessageState::Retryable,
+-                        MessageState::ConvergenceDeferred,
+-                        MessageState::Processed,
+-                    ],
 -                    EpochId(0),
 -                    OpenMlsContentFilter::WithoutProcessedApplications,
 -                )?);
-+                    group.epoch,
-+                    OpenMlsContentFilter::Proposals,
-+                )?;
++                let proposals = if restore_auto_commit_schedules {
++                    storage.list_openmls_messages_in_states(
++                        group_id,
++                        &[
++                            MessageState::Created,
++                            MessageState::Retryable,
++                            MessageState::ConvergenceDeferred,
++                            MessageState::Processed,
++                        ],
++                        group.epoch,
++                        OpenMlsContentFilter::Proposals,
++                    )?
++                } else {
++                    Vec::new()
++                };
 +                let has_applications = !group.is_terminal()
 +                    && !group.unrecoverable
 +                    && storage
@@ -83,7 +102,7 @@ index c2b96087..4cc58512 100644
              })
              .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
 
-@@ -2891,7 +2919,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -2891,7 +2924,7 @@ impl<S: StorageProvider> Engine<S> {
                  &mut mls_group,
                  &group,
                  &provider,
@@ -92,7 +111,7 @@ index c2b96087..4cc58512 100644
              )
              .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
 
-@@ -2904,14 +2932,6 @@ impl<S: StorageProvider> Engine<S> {
+@@ -2904,14 +2937,6 @@ impl<S: StorageProvider> Engine<S> {
              .list_queued_outbound_intents(group_id)
              .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
          let has_queued_intents = !queued_intents.is_empty();
@@ -107,7 +126,7 @@ index c2b96087..4cc58512 100644
          // The MLS state is final here, and nothing below changes its
          // membership; the roster can still fail closed before any recovered
          // state is exposed. A Disbanded group that has not settled takes its
-@@ -3035,7 +3055,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -3035,7 +3060,7 @@ impl<S: StorageProvider> Engine<S> {
                  group_id,
                  group.epoch,
                  self.convergence_now_ms(),
@@ -116,6 +135,46 @@ index c2b96087..4cc58512 100644
              )
              .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
          // An accepted disband may have no commit or ordinary queued intent
+@@ -3863,6 +3888,21 @@ impl<S: StorageProvider> Engine<S> {
+     /// caller observes `UnknownGroup` — the same view a quarantined group
+     /// has always presented.
+     pub fn ensure_hydrated(&mut self, group_id: &GroupId) -> Result<(), EngineError> {
++        self.ensure_hydrated_with_auto_commit_schedules(group_id, true)
++    }
++
++    /// Hydrate for a host that advances received canonical inputs without
++    /// driving local SelfRemove auto-commit timers. Keep proposal evidence and
++    /// all normal input, leave-request and pending-publication recovery.
++    pub fn ensure_hydrated_for_inputs(&mut self, group_id: &GroupId) -> Result<(), EngineError> {
++        self.ensure_hydrated_with_auto_commit_schedules(group_id, false)
++    }
++
++    fn ensure_hydrated_with_auto_commit_schedules(
++        &mut self,
++        group_id: &GroupId,
++        restore_auto_commit_schedules: bool,
++    ) -> Result<(), EngineError> {
+         // Settle any failed rewind restore first, so a path that starts here
+         // sees the group quarantined with the side effects that brings, even
+         // after a panic unwound past the call that would have (mdk#3272).
+@@ -3877,7 +3917,7 @@ impl<S: StorageProvider> Engine<S> {
+         // over a pending evolution, so leaving the seed in place would hand
+         // `restore_pending` a wrong `begin_pending` base.
+         self.epoch_manager.clear_group_state(group_id);
+-        match self.hydrate_one_stored_group(group_id) {
++        match self.hydrate_one_stored_group(group_id, restore_auto_commit_schedules) {
+             Ok(_epoch) => {
+                 self.route_backfill_pending.remove(group_id);
+                 Ok(())
+@@ -3958,7 +3998,7 @@ impl<S: StorageProvider> Engine<S> {
+             }
+             Some(_) => {}
+         }
+-        match self.hydrate_one_stored_group(group_id) {
++        match self.hydrate_one_stored_group(group_id, true) {
+             Ok(recovered_epoch) => {
+                 self.leave_hydration_quarantine(group_id);
+                 let reason_tag = "recovered";
 diff --git a/crates/cgka-engine/src/message_processor/mod.rs b/crates/cgka-engine/src/message_processor/mod.rs
 index fd2ea394..a740ad72 100644
 --- a/crates/cgka-engine/src/message_processor/mod.rs
