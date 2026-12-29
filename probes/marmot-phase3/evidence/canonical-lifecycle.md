@@ -888,3 +888,10 @@ case in 16.99 seconds. The ordinary pinned native suites passed 47 runtime,
 19 storage and eight peer tests. The explicitly selected native 129-artifact
 and 129-proposal comparator passed in 11.74 seconds. These are isolated local
 results with synthetic accounts.
+
+On the same exact optimized build, the 1,024-primary-input scheduler regression
+settled the complete ordered sequence of 1,031 outputs across eight cycles.
+Recovery took 12,615 ms with accelerated lease eligibility. The isolated relay
+observed the foreground alert in 635 ms and SQLite allocated 4,968,448 bytes.
+This sample uses the local relay and Workerd fixture. The repository retains
+the separate normal-cadence qualification.
