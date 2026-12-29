@@ -30,8 +30,8 @@
          }
 --- a/crates/traits/src/storage.rs
 +++ b/crates/traits/src/storage.rs
-@@ -458,6 +458,20 @@ pub struct RefusedRepairProgress {
-     pub reopen_remaining: usize,
+@@ -466,6 +466,20 @@ pub fn removed_ring_candidate(record: &MessageRecord) -> bool {
+             .is_ok_and(|payload| payload.as_raw_transport().is_some())
  }
  
 +/// Retain malformed encodings for the native reducer to report. Ordinary
@@ -51,7 +51,7 @@
  /// Messages + epoch-scoped snapshot/rollback hooks.
  ///
  /// Snapshots are name-keyed per-group: the engine's `EpochManager` creates
-@@ -646,6 +660,15 @@ pub trait MessageStorage {
+@@ -662,6 +676,15 @@ pub trait MessageStorage {
          Ok(None)
      }
  
