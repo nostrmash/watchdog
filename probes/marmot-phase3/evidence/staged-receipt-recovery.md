@@ -99,3 +99,24 @@ delta exceeds its transaction envelope`. It never reached confirmation. The
 fixture covers the loopback Invite and a native join from an exact artifact. An ordinary Invite command and relay fanout
 remain outside the result. The pinned 129-artifact native reference has a
 separate workload totaling 28,272,672 encoded bytes.
+
+### Autonomous exact receipt recovery with matching artifacts
+
+The fixture at `c7c540163717a6d8c245cb5ab67ae9575050d34f` also staged and
+journaled 65 genuine matching artifacts, then used the ordinary
+`phase2a_receipt` to persist acceptance for the exact event, attempt and relay.
+The wrapper lost the response after `completion_unknown`. The test removed the
+relay copy, restarted Workerd and verified that retry returned the original
+signed commit. Two D1 recovery cycles settled the original receipt and one
+further cycle materialized the promotion. All 65 exact artifact fields and
+ordinals were compared, an independent conversation received a native chat,
+and one native recipient joined from a promoted artifact.
+
+The local run passed in 19.97 seconds. The independent optimized Workerd/D1 run
+passed in 23.62 seconds with a selected WASM SHA-256 of
+`d49f28a31b782155550c5ee68e4642499dd7923497c3ff1d3249645d517fb73f`.
+The reviewer approved this fixture-only scope. The required suite runs
+`scheduled_replay::scheduler_recovers_matching_origin_welcomes_after_lost_receipt`
+with `MARMOT_INTEROP_MATCHING_WELCOMES=65`. This covers recovery for the
+already-journaled matching Invite. Ordinary Invite generation and recipient
+fanout remain outside the proof.
