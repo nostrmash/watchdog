@@ -98,92 +98,105 @@ index c2b96087..728bebc5 100644
              .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
          // An accepted disband may have no commit or ordinary queued intent
 diff --git a/crates/cgka-engine/src/message_processor/mod.rs b/crates/cgka-engine/src/message_processor/mod.rs
-index fd2ea394..dab248f1 100644
+index fd2ea394..048018e3 100644
 --- a/crates/cgka-engine/src/message_processor/mod.rs
 +++ b/crates/cgka-engine/src/message_processor/mod.rs
-@@ -2203,7 +2203,18 @@ impl<S: StorageProvider> Engine<S> {
+@@ -2203,48 +2203,69 @@ impl<S: StorageProvider> Engine<S> {
              }
              Err(e) => return Err(e),
          };
 -        let (anchor, ceiling) = self.convergence_gate_horizon(group_id, &group)?;
-+        self.has_unresolved_record_convergence_inputs(group_id, &group)
-+    }
-+
-+    pub(crate) fn has_unresolved_record_convergence_inputs(
-+        &self,
-+        group_id: &GroupId,
-+        group: &cgka_traits::group::Group,
-+    ) -> Result<bool, EngineError> {
-+        use crate::convergence_input::OUTBOUND_GATING_STATES;
-+        use crate::openmls_projection::OpenMlsContentKind;
-+
-+        let (anchor, ceiling) = self.convergence_gate_horizon(group_id, group)?;
-         // Indexed fast path: `any_gating_convergence_input` can only report a
-         // gate when some retained row is in an outbound-gating state
-         // (`ClassifiedConvergenceInput::can_gate_outbound`). This runs on
-@@ -2212,39 +2223,47 @@ impl<S: StorageProvider> Engine<S> {
-         // retained window.
-         if !self.storage.has_messages_in_states(
-             group_id,
+-        // Indexed fast path: `any_gating_convergence_input` can only report a
+-        // gate when some retained row is in an outbound-gating state
+-        // (`ClassifiedConvergenceInput::can_gate_outbound`). This runs on
+-        // every send, so answer the common no-gating-work case with one
+-        // existence probe instead of listing and decoding the group's whole
+-        // retained window.
+-        if !self.storage.has_messages_in_states(
+-            group_id,
 -            &crate::convergence_input::OUTBOUND_GATING_STATES,
-+            &OUTBOUND_GATING_STATES,
-             EpochId(anchor),
-         )? {
-             return Ok(false);
-         }
+-            EpochId(anchor),
+-        )? {
+-            return Ok(false);
+-        }
 -        // A delivered application neither gates nor adds a commit edge, so
 -        // storage need not hand back the group's delivered history.
 -        let records = self.storage.list_openmls_messages_in_states(
-+        // A runnable commit already proves the gate. Only an unresolved
-+        // application can make settled commits relevant to this decision.
-+        let commits = self.storage.list_openmls_messages_in_states(
-             group_id,
+-            group_id,
 -            &GATE_CLASSIFIER_STATES,
-+            &OUTBOUND_GATING_STATES,
-             EpochId(anchor),
+-            EpochId(anchor),
 -            OpenMlsContentFilter::WithoutProcessedApplications,
-+            OpenMlsContentFilter::Commits,
-         )?;
+-        )?;
 -        Ok(self.any_gating_convergence_input(anchor, ceiling, &records))
--    }
--
++        self.has_unresolved_record_convergence_inputs(group_id, &group)
+     }
+
 -    /// [`Self::has_unresolved_convergence_inputs`] over an already-fetched
 -    /// full record list, so session-open hydration can share one
 -    /// `list_messages` scan across every work-detection pass (mdk#1161).
 -    pub(crate) fn has_unresolved_convergence_inputs_in_records(
--        &self,
--        group_id: &GroupId,
--        group: &cgka_traits::group::Group,
++    pub(crate) fn has_unresolved_record_convergence_inputs(
+         &self,
+         group_id: &GroupId,
+         group: &cgka_traits::group::Group,
 -        records: &[MessageRecord],
--    ) -> Result<bool, EngineError> {
+     ) -> Result<bool, EngineError> {
 -        if self.has_unresolved_non_record_convergence_state(group_id)? {
-+        if self.any_gating_convergence_input(anchor, ceiling, &commits) {
-             return Ok(true);
-         }
--        let (anchor, ceiling) = self.convergence_gate_horizon(group_id, group)?;
+-            return Ok(true);
+-        }
++        use crate::convergence_input::OUTBOUND_GATING_STATES;
++        use crate::openmls_projection::OpenMlsContentKind;
++
+         let (anchor, ceiling) = self.convergence_gate_horizon(group_id, group)?;
 -        Ok(self.any_gating_convergence_input(anchor, ceiling, records))
-+        let mut witnesses = self.storage.list_openmls_messages_in_states(
-+            group_id,
-+            &OUTBOUND_GATING_STATES,
-+            EpochId(anchor),
-+            OpenMlsContentFilter::ApplicationsThrough(EpochId(ceiling)),
-+        )?;
-+        witnesses.retain(|record| {
-+            decode_openmls_wire_projection(&record.payload).is_some_and(|(_, projection)| {
-+                projection.kind == OpenMlsContentKind::Application
-+                    && projection.source_epoch.is_some_and(|epoch| epoch <= ceiling)
-+            })
-+        });
-+        if witnesses.is_empty() {
-+            return Ok(false);
-+        }
-+        witnesses.extend(self.storage.list_openmls_messages_in_states(
-+            group_id,
-+            &GATE_CLASSIFIER_STATES,
-+            EpochId(anchor),
-+            OpenMlsContentFilter::Commits,
-+        )?);
-+        Ok(self.any_gating_convergence_input(anchor, ceiling, &witnesses))
++        self.storage.with_read_snapshot(|storage| {
++            // Indexed fast path: `any_gating_convergence_input` can only report a
++            // gate when some retained row is in an outbound-gating state
++            // (`ClassifiedConvergenceInput::can_gate_outbound`). This runs on
++            // every send, so answer the common no-gating-work case with one
++            // existence probe instead of listing and decoding the group's whole
++            // retained window.
++            if !storage.has_messages_in_states(
++                group_id,
++                &OUTBOUND_GATING_STATES,
++                EpochId(anchor),
++            )? {
++                return Ok(false);
++            }
++            // A runnable commit already proves the gate. Only an unresolved
++            // application can make settled commits relevant to this decision.
++            let commits = storage.list_openmls_messages_in_states(
++                group_id,
++                &OUTBOUND_GATING_STATES,
++                EpochId(anchor),
++                OpenMlsContentFilter::Commits,
++            )?;
++            if self.any_gating_convergence_input(anchor, ceiling, &commits) {
++                return Ok(true);
++            }
++            let mut witnesses = storage.list_openmls_messages_in_states(
++                group_id,
++                &OUTBOUND_GATING_STATES,
++                EpochId(anchor),
++                OpenMlsContentFilter::ApplicationsThrough(EpochId(ceiling)),
++            )?;
++            witnesses.retain(|record| {
++                decode_openmls_wire_projection(&record.payload).is_some_and(|(_, projection)| {
++                    projection.kind == OpenMlsContentKind::Application
++                        && projection.source_epoch.is_some_and(|epoch| epoch <= ceiling)
++                })
++            });
++            if witnesses.is_empty() {
++                return Ok(false);
++            }
++            witnesses.extend(storage.list_openmls_messages_in_states(
++                group_id,
++                &GATE_CLASSIFIER_STATES,
++                EpochId(anchor),
++                OpenMlsContentFilter::Commits,
++            )?);
++            Ok(self.any_gating_convergence_input(anchor, ceiling, &witnesses))
++        })
      }
 
 -    fn has_unresolved_non_record_convergence_state(
