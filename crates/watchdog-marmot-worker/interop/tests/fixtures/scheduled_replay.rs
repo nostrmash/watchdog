@@ -922,6 +922,39 @@ new_sqlite_classes = ["MarmotSender"]
                 println!("phase3_post_rotation_peer_commit {}", json!({"previousEpoch":later_epoch,
                     "nativeEpoch":native_epoch,"reopenedEpoch":inspect()["epoch"],
                     "laterChatProcessed":true,"oldRouteState":deferred["state"],"oldRouteOrdinal":deferred["ordinal"]}));
+
+                // A genuine removal changes the obligation for the original
+                // envelope. MDK fails a terminal copy's deferred rows and
+                // releases their quota without changing their identities.
+                let deferred_usage = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                    "message":{"action":"fixture_deferred_usage"}}));
+                assert_eq!(deferred_usage()["rows"], 1);
+                let (removal, _) = second.qualification_evolve_membership(SendIntent::RemoveMembers {
+                    group_id: second_group_id.clone(),
+                    members: vec![MemberId::new(hex::decode(account_identity).unwrap())],
+                }).await.unwrap();
+                publish(&removal);
+                stop_child(&mut worker.0);
+                worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+                for _ in 0..8 {
+                    due();
+                    tick();
+                    if inspect()["lifecycle"]["removed"] == true { break; }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                assert_eq!(inspect()["lifecycle"]["removed"], true);
+                assert_eq!(inspect()["epoch"], second.epoch(&second_group_id).unwrap());
+                let retired = old_route_record();
+                assert_eq!(retired["state"], "Failed");
+                assert_eq!(retired["ordinal"], deferred["ordinal"]);
+                assert_eq!(retired["exactTransport"], true);
+                assert_eq!(deferred_usage()["rows"], 0);
+                assert_eq!(deferred_usage()["bytes"], 0);
+                assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[old_route_id]})).is_empty());
+                println!("phase3_old_route_native_retirement {}", json!({
+                    "epoch":inspect()["epoch"],"ordinal":retired["ordinal"],"disposition":retired["state"],
+                    "exactTransport":true,"relayInputAvailable":false,"deferredRows":0,"deferredBytes":0
+                }));
                 println!("phase3_serial_installations {}", json!({"firstEpoch":started["epoch"],"nextEpoch":later_epoch,
                     "welcomeAvailableFromRelay":false,"repairRemainingWhenQueued":remaining,
                     "oldRouteCanonicalOwnership":true,"oldRouteProcessedAtHandoff":old_route_processed,"newRouteIngress":true}));
