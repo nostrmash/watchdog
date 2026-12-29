@@ -7329,9 +7329,16 @@ else:
             println!("phase3_selected_history_peer_and_confirm selected={selected_history_rows} unrelated={unrelated_rows} {}",
                 json!({"duplicate":duplicate["trace"],"ingress":applied["trace"],"confirmation":confirmed["trace"]}));
             if std::env::var_os("MARMOT_INTEROP_SELECTOR_COLLISION").is_some() {
+                // The native receipt now filters ordinary Sent transports.
+                // Use legacy Welcome candidates at the two nonmatching
+                // epochs so this still exercises proof and restart.
+                let mut candidate = incoming.clone();
+                candidate.envelope = cgka_traits::TransportEnvelope::Welcome {
+                    recipient: cgka_traits::MemberId::new(hex::decode(identity).unwrap()),
+                };
                 let seed = |start, count| json!({
                     "op":"phase3_retained_rehearsal","groupIdHex":group,
-                    "message":{"action":"fixture_selector_history","start":start,"count":count,"transport":incoming}
+                    "message":{"action":"fixture_selector_history","start":start,"count":count,"transport":candidate}
                 });
                 for start in (0_u64..192).step_by(32) {
                     post(seed(start, 32));
