@@ -234,7 +234,7 @@ async fn native_removals_by_reference(
         let PeeledContent::MlsMessage { bytes } = peeled.content else { panic!("expected a native SelfRemove") };
         let MlsMessageBodyIn::PublicMessage(protocol) = MlsMessageIn::tls_deserialize_exact(&bytes).unwrap().extract()
             else { panic!("expected a public SelfRemove") };
-        let processed = group.process_message(&provider, protocol.into()).unwrap();
+        let processed = group.process_message(&provider, protocol).unwrap();
         let ProcessedMessageContent::ProposalMessage(proposal) = processed.into_content()
             else { panic!("expected an authenticated proposal") };
         group.store_pending_proposal(provider.storage(), *proposal).unwrap();
