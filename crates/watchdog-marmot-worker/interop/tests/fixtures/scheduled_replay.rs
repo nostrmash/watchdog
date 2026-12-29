@@ -926,9 +926,12 @@ new_sqlite_classes = ["MarmotSender"]
         let (future_commit, _) = second.qualification_evolve_membership(SendIntent::SelfUpdate {
             group_id: second_group_id.clone(),
         }).await.unwrap();
+        let rows = std::env::var("MARMOT_INTEROP_DEFERRED_ROWS")
+            .map_or(12, |value| value.parse::<usize>().unwrap());
         let mut bytes = 0usize;
-        let mut previous = None;
-        for index in 0..12 {
+        let mut last_request = None;
+        let mut maximum_deferred_metadata_bytes = 0;
+        for index in 0..rows {
             let operation = format!("deferred-quota-{index}");
             let input = second.send_chat(&operation, &second_group_id,
                 &format!("signed before receiving epoch update {index}")).await.unwrap();
@@ -936,7 +939,7 @@ new_sqlite_classes = ["MarmotSender"]
             let incoming_bytes = StoredMessagePayload::raw_transport(input.clone()).encode().unwrap().len();
             let request = json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
                 "message":{"action":"ingest","transport":input,"deferProjection":true,"verifyReplayInput":true}});
-            if index == 11 {
+            if index + 1 == rows {
                 let mut interrupted = request.clone();
                 interrupted["fault"] = json!("before_head");
                 assert_eq!(post_status(interrupted).0, 400);
@@ -945,19 +948,21 @@ new_sqlite_classes = ["MarmotSender"]
                 stop_child(&mut worker.0);
                 worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
             }
-            assert_eq!(post(request.clone())["retainedRaw"], true);
+            let result = post(request.clone());
+            assert_eq!(result["retainedRaw"], true);
+            maximum_deferred_metadata_bytes = maximum_deferred_metadata_bytes.max(
+                result["trace"]["readBytesByFamily"]["retained_live_deferred"].as_u64().unwrap_or(0));
             assert_eq!(arrival(&id)["state"], "PeelDeferred");
             bytes += incoming_bytes;
             let retained = usage();
             assert_eq!(retained["bytes"], bytes, "{retained}");
             assert_eq!(retained["rows"], index + 1, "{retained}");
             assert!(retained["trace"]["readsByFamily"]["retained_live_deferred"].is_null(), "{retained}");
-            previous = Some((id.clone(), request));
+            last_request = Some(request);
             second.note_message_outcome(&operation, "relay_accepted", &id, &relay.url, &operation, "").await.unwrap();
             second.storage().expire_operation_push(&operation, marmot_worker_runtime::clock::unix_ms()).unwrap();
         }
-        let (_, duplicate) = previous.unwrap();
-        post(duplicate);
+        post(last_request.unwrap());
         assert_eq!(usage()["bytes"], bytes);
         publish_value(&worker_dir, &relay.url, &scratch.0,
             &marmot_worker_runtime::Session::transport_json(&future_commit).unwrap());
@@ -967,8 +972,9 @@ new_sqlite_classes = ["MarmotSender"]
             if usage()["rows"] == 0 { break; }
         }
         assert_eq!(usage()["bytes"], 0, "native replay did not release deferred bytes");
-        println!("phase3_active_deferred_quota {}", json!({"signedInputs":12,"encodedBytes":bytes,
-            "rollback":true,"restarted":true,"duplicateExact":true,"retiredBytes":bytes}));
+        println!("phase3_active_deferred_quota {}", json!({"signedInputs":rows,"encodedBytes":bytes,
+            "rollback":true,"restarted":true,"duplicateExact":true,"retiredBytes":bytes,
+            "maximumDeferredMetadataBytesDuringWrite":maximum_deferred_metadata_bytes}));
         stop_child(&mut worker.0);
         return;
     }
@@ -1088,15 +1094,14 @@ DROP_TERMINAL_RESPONSE = "1""#;
                 "shared-key-package-welcome", "independent invitation using the same KeyPackage",
                 vec![package], vec![relay.url.clone()],
             ).await.unwrap();
-            let competing_group = hex::encode(competing_group.as_slice());
             let competing = competing.pop().unwrap();
             let competing_id = marmot_worker_runtime::Session::message_id_hex(&competing);
             assert_eq!(post(json!({"op":"ingest","message":competing}))["custody"], "retained");
             assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[id,competing_id]})).is_empty());
             assert_eq!(post(inspect_request(&group))["terminalCleanup"], true);
             assert_eq!(post_status(inspect_request(&second_group)).0, 400);
-            assert_eq!(post_status(inspect_request(&competing_group)).0, 400);
-            Some((second.epoch(&second_group_id).unwrap(), competing_group, competing))
+            assert_eq!(post_status(inspect_request(&hex::encode(competing_group.as_slice()))).0, 400);
+            Some((second.epoch(&second_group_id).unwrap(), other_inviter, competing_group, competing))
         } else {
             None
         };
@@ -1123,8 +1128,9 @@ DROP_TERMINAL_RESPONSE = "1""#;
         assert_eq!(final_state["processedTransport"], true, "{final_state}");
         let cleanup_ms = started.elapsed().as_millis();
         let reinstalled = reinstall.is_some();
-        if let Some((epoch, competing_group, competing)) = reinstall {
+        if let Some((epoch, other_inviter, competing_id, competing)) = reinstall {
             use cgka_traits::{MemberId, SendIntent};
+            let competing_group = hex::encode(competing_id.as_slice());
             let mut installed = None;
             for _ in 0..5 {
                 due();
@@ -1136,22 +1142,34 @@ DROP_TERMINAL_RESPONSE = "1""#;
                 }
             }
             assert_eq!(installed.expect("retained Welcome must install after cleanup")["epoch"], epoch);
-            // The initially blocked head consumes this one-time KeyPackage.
-            // The later genuine Welcome must settle without installing a
-            // second conversation with the consumed private bundle.
+            // Pinned MDK's public delivery keeps the matching KeyPackage.
+            // Both Welcomes can settle in the original custody order.
             let mut settled_competing = false;
             for _ in 0..5 {
                 due();
                 tick();
-                assert_eq!(post_status(inspect_request(&competing_group)).0, 400);
                 if post(json!({"op":"ingest","message":competing}))["custody"] == "canonical" {
                     settled_competing = true;
                     break;
                 }
             }
             assert!(settled_competing, "shared-KeyPackage Welcome still owns inbox custody");
+            assert_eq!(post(inspect_request(&competing_group))["epoch"], other_inviter.epoch(&competing_id).unwrap());
+            let log = fs::read_to_string(scratch.0.join("watchdog-wrangler.log")).unwrap();
+            let order = |tag: &str| log.lines().position(|line| line.contains("fixtureOutput") && line.contains(tag));
+            assert!(order(&second_group).zip(order(&competing_group)).is_some_and(|(first, second)| first < second));
+            let competing_chat = other_inviter.send_chat("shared-key-package-ingress", &competing_id,
+                "ordinary traffic after the shared-KeyPackage Welcome").await.unwrap();
+            let competing_chat_id = marmot_worker_runtime::Session::message_id_hex(&competing_chat);
+            publish_value(&worker_dir, &relay.url, &scratch.0,
+                &marmot_worker_runtime::Session::transport_json(&competing_chat).unwrap());
+            let mut competing_inspection = inspect_request(&competing_group);
+            competing_inspection["message"]["transportId"] = json!(competing_chat_id);
+            due();
+            tick();
+            assert_eq!(post(competing_inspection)["processedTransport"], true);
             println!("phase3_shared_key_package_inbox {}", json!({"blockedHeadInstalledFirst":true,
-                "dependentWelcomeSettled":true,"duplicateGroupInstalled":false,"relayCopies":0}));
+                "secondConversationInstalled":true,"ordinaryPeerIngress":true,"relayCopies":0}));
             let fresh = second.send_chat("after-same-id-reinstall", &second_group_id,
                 "same group ID after terminal cleanup").await.unwrap();
             let id = marmot_worker_runtime::Session::message_id_hex(&fresh);
