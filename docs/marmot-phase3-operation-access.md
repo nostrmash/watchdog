@@ -264,3 +264,39 @@ records the remaining atomic and boundedness gates.
 | Existing-group native Invite | The ordinary host establishes a new bound conversation via `Session::create_conversation` or reuses the authorized group. The matching staged-Welcome fixture exercises an opt-in native Invite through the loopback rehearsal route. | Persisted admitted artifacts still require canonical handling. Complete matching confirmation above 64 rows remains unqualified. The fixture establishes promotion and a native join using the stored artifact. Per-recipient relay publication is outside the proof. |
 | Local SelfRemove auto-publication | The ordinary engine uses an empty `FeatureRegistry`. The pinned synthetic peer accepted a standalone SelfRemove proposal, but a stock local leaf refused to author its commit with `UnsupportedProposalType`, before and after reopen. The Watchdog scheduler's inputs-only convergence call also leaves the native timer outside its scope. | In a capable native reference the 129 proposals are genuine. A separate capable native reproduction retained the exact signed auto-commit and projected epoch, then reopened without a recoverable pending publication. A reachable host capable of this transition needs restart-safe exact journal ownership, plus bounded matching and disposition against the pre-transition group. No new capability is enabled by this increment. Required incoming cases still need qualification. |
 | Candidate peeling and contested scoring | Ordinary peer ingress may receive competing commits. Candidate peeling discovers readable branch contexts. The canonical scorer separately uses admitted application witnesses to select and reconcile branches. | The preserved candidate patch passed adjacent history qualification in isolation. The pinned native fork with 65 processed application witnesses completed. Integrated oversized canonical scoring and recovery remain open. |
+
+### Inactive build maintenance inventory
+
+The integrated candidate at `e21bddb` adds about 13,035 lines in 29 runtime or
+provider source paths against merge base `5c32d7353d3858c232e59a9f1b7a1eea22fcad60`.
+This path-based upper bound includes inline tests and excludes separate
+integration fixtures, patch files and historical evidence. The selected build
+applies the following MDK patches to the exact pin in the order encoded by
+`probes/marmot-phase3/run.sh`. The ordinary MWG5 build still uses the unpatched
+pins. Experimental query, buffered replay and OpenMLS epoch tuple patches in
+the harness's other modes are separate qualification tools.
+
+| Selected patch | Native surface and maintenance impact |
+| --- | --- |
+| `cold-hydration.patch` | Defers work when a host has opened one selected group. Follow pinned startup and pending-state invariants. |
+| `selected-runtime.patch` | Exposes selected canonical hydration and narrower semantic selectors. Provider defaults retain the native complete-result methods. Recheck when native consumers or selectors change. |
+| `readonly-deferred-accounting.patch` | Uses scoped read-only deferred usage while preserving native charging. Recheck quota selection and account/group scope. |
+| `live-buffered-replay.patch` | Allows the host to own bounded canonical replay and confirmation wakeups. Maintain the native reduction and receipt boundary. |
+| `account-welcome-scope.patch` | Opens the applicable inbox and conversation scope for canonical Welcome processing. Maintain routing and native lookup requirements. |
+| `replacement-supersession.patch` | Exposes the pinned supersession classifier for an atomic installed-state change with bounded host materialization. Maintain installation identity and retained-floor rules. |
+| `live-refused-repair.patch` | Lets the host own bounded replacement repair and exact released-input transfer using the native allowance and ordering. Follow native repair eligibility. |
+| `scoped-group-create.patch` | Lets a host use a provisional group ID for the first native creation transaction. Preserve exact identity and normal engine creation. |
+| `owned-ingress.patch` | Uses exact already-owned transport in the scoped canonical engine. Maintain signed identity and duplicate behavior. |
+| `removed-ring.patch` | Exposes an exact count and oldest-row access for the native removed-copy ring. Preserve the native capacity and release transition. |
+| `active-deferred-accounting.patch` | Uses the authoritative scoped aggregate for active startup. Maintain exact native charging and per-record retirement access. |
+| `staged-welcome-selection.patch` | Reuses the native staged-artifact reducer behind bounded host validation. The loopback Invite fixture also uses the existing native restart descriptor to keep preparation with its exact journaled commit. Follow native classification and publication recovery. |
+| `terminal-deferred-retirement.patch` | Lets the host carry a complete terminal deferred retirement in the existing cutover. Native providers retain eager behavior. Recheck lifecycle metadata and the transition that removes quota. |
+| `candidate-peel-commit-selection.patch` | Narrows uncontested branch discovery to relevant commit evidence. Full contested scoring remains a distinct native consumer. |
+
+This increment adds no record family or scheduler. It extends an existing
+ledger cutover with a terminal deferred disposition, journals the native Invite
+fixture with the existing evolution record, and shares the existing image
+settlement check across both representations. Qualification-only fixture
+commands remain loopback-scoped. The isolated candidate peel and typed-record
+experiments are excluded from this candidate. Intended-build integration and
+retirement of historical compatibility modes require separate qualification.

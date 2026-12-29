@@ -748,7 +748,9 @@ cutover. The same D1 recovery action sweeps the physical records in arrival
 order, using at most four records or 256 KiB of selected bodies per step.
 
 Against `6919742`, the optimized integrated regression passed in 20.20 seconds.
-The ordinary scheduler committed removal after an injected pre-head rollback.
+Injected pre-head failure of direct removal ingress left the old revision
+and full deferred tally intact. Ordinary relay synchronization and scheduler
+recovery subsequently committed the terminal transition.
 The fixture lost the reply to its first physical sweep step and cold-reopened
 with the cutover still active. The scheduler finished in four cycles total.
 All 129 IDs, original ordinals and exact payload digests were checked before and
