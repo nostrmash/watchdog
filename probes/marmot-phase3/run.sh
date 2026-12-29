@@ -261,6 +261,7 @@ if [ "$mode" = workerd-selected ]; then
     MARMOT_INTEROP_RING_REPEAT_REMOVAL=1 qualify_workerd scheduled_replay::native_removed_ring_evicts_oldest_and_resumes_released_inputs_after_rejoin
     qualify_workerd scheduled_replay::confirmation_skips_sent_chats_when_selecting_staged_welcomes
     qualify_workerd scheduled_replay::stock_leaf_capabilities_preserve_an_inbound_self_remove_without_authoring
+    qualify_workerd scheduled_replay::peer_admin_commit_consumes_authenticated_remove_proposals_by_reference
     qualify_workerd scheduled_replay::confirmation_retires_more_than_128_native_staged_welcomes
     MARMOT_INTEROP_MATCHING_WELCOMES=65 qualify_workerd scheduled_replay::confirmation_promotes_matching_origin_native_welcomes_over_byte_limit
     MARMOT_INTEROP_MATCHING_WELCOMES=65 qualify_workerd scheduled_replay::scheduler_recovers_matching_origin_welcomes_after_lost_receipt

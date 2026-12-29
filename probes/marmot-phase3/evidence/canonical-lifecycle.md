@@ -1057,6 +1057,17 @@ preserved the exact proposal across restart while another group processed a
 signed application. This fixture establishes the capability boundary. It does
 not exercise a supported administrator's by-reference Remove transition.
 
+`scheduled_replay::peer_admin_commit_consumes_authenticated_remove_proposals_by_reference`
+passed at `2b5c454` with one genuine Remove proposal. The fixture used the pinned
+OpenMLS proposal and commit APIs and native transport wrapper. The Worker
+received a signed native administrator's proposal before cold restart. Native
+SQLite and selected Workerd then both marked that exact proposal `Processed`
+and advanced by one epoch when the administrator's by-reference Commit arrived.
+The Worker preserved the original ordinal and payload and processed a later
+native chat. The full local fixture passed in 15.24 seconds. Native mixed
+commits may remove an unsupported leaf and consume a SelfRemove in the same
+transition. The stock-leaf check above does not exclude that case.
+
 At `7d6e277`, the ordinary selected-group history test again proved the
 229-node incomplete selector and transaction rollback at step 1 and revision
 155. The local 1,024-primary-input regression used accelerated leases and
