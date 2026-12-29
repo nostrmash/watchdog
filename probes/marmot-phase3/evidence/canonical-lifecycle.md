@@ -733,3 +733,41 @@ at `147eca4491e91e87f636e3c71cf21380a205ccc5`. The selected WASM used for that
 review has SHA-256 `edab9d7a8344655d3dbf293cb7c81cb990d8ff3143b65fd6b1d325c534096db2`.
 The focused proof leaves cross-installation restore, later-epoch rewind, full
 restoration with differing deferred state and larger typed-state bounds open.
+
+### Native terminal retirement beyond 128 mutations
+
+The exact selected baseline at `09d30a6` retained all 154,800 deferred bytes
+across eight scheduler cycles with 129 genuine signed inputs. The pinned
+reducer eagerly changed every applicable `PeelDeferred` message to `Failed`
+and exceeded the live mutation envelope. The native storage hook in
+`terminal-deferred-retirement.patch` preserves eager behavior for native
+providers. MWIL validates the complete deferred tally, clears deferred
+lifecycle metadata according to native SQLite behavior, and commits the
+inactive group and effective `Failed` dispositions in its existing ledger
+cutover. The same D1 recovery action sweeps the physical records in arrival
+order, using at most four records or 256 KiB of selected bodies per step.
+
+Against `6919742`, the optimized integrated regression passed in 20.20 seconds.
+The ordinary scheduler committed removal after an injected pre-head rollback.
+The fixture lost the reply to its first physical sweep step and cold-reopened
+with the cutover still active. The scheduler finished in four cycles total.
+All 129 IDs, original ordinals and exact payload digests were checked before and
+after materialization. Quota reached zero. Independent peer traffic continued.
+The fixture reported 589,824 bytes of allocated local SQLite storage and
+55,001 bytes for its largest deferred-metadata read during a write. Neither
+value is a hosted resource estimate.
+
+In `scheduled_replay::second_native_removal_remains_owned_during_incomplete_refused_repair`,
+the second genuine removal entered verified custody with 60 of 66 earlier
+repair rows pending, survived relay absence and restart, and advanced through
+removed epoch 7 and reinstalled epoch 8. The earlier workflow uses modeled
+legacy refusal dispositions for genuine signed inputs. Native and independent
+peer traffic continued. An independent reproduction of `e468e0c` passed in
+44.33 seconds. This covers serial ownership and bounded scheduler progress.
+Cases with an already-active competing ledger cutover or the maximum native
+per-group deferred metadata envelope remain separate.
+
+`sh probes/marmot-phase3/run.sh workerd-selected` with
+`WATCHDOG_PHASE3_ORDINARY_MWIL=1` executes both named regressions in the usual
+selected-runtime harness. `MARMOT_INTEROP_DEFERRED_ROWS=129` selects the larger
+`scheduled_replay::incoming_native_removal_retires_deferred_rows_atomically` variant.

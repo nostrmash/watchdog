@@ -73,7 +73,9 @@ to the named test above when running `sh probes/marmot-phase3/run.sh workerd-sel
 The normal case uses 32 recipients. `MARMOT_INTEROP_MATCHING_WELCOMES=65` is a
 separate capacity reproduction. That larger synthetic Invite refused during
 preparation, with a largest serialized message row of about 370 KB, before the
-confirmation selector ran. The prepared-artifact proof covers the former byte
+confirmation selector ran. A separate local capacity diagnostic at `96c0a76`
+identified a typed `retained_live_openmls` body of 605,649 serialized bytes
+against the existing 524,288-byte record envelope. The positive proof covers the former byte
 envelope. The distinct 64-match and 128-mutation boundaries for matching-origin
 promotion remain open. The fixture does not establish a public Invite endpoint
 or per-recipient relay fanout. The pinned 129-artifact native comparator has a
