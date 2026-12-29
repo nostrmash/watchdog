@@ -2711,6 +2711,14 @@ MARMOT_BOOTSTRAP_RELAYS =",
     assert_eq!(resumed["groupIdHex"], named);
     assert_eq!(resumed["messageEventId"], prepared["messageEventId"]);
     assert_eq!(resumed["messageState"], "relay_accepted", "{resumed}");
+    let migration_fixture_endpoint = format!("{worker_url}/phase3-fixture-marmot?sender=nostrmash");
+    if qualify_retained_migration {
+        let stale = worker_request(&migration_fixture_endpoint, Some(&json!({"op":"migrate_prepare",
+            "operationId":"nm-named-v1","conversation":{"mode":"group","name":"Changed target"}})));
+        assert!(!stale.status.success());
+        assert!(String::from_utf8_lossy(&stale.stdout).contains("migration target differs from current conversation configuration"));
+        assert_eq!(diagnostics()["conversationId"], direct);
+    }
     let named_group = other_recipient.join_welcome(retrieve_welcome(&other_recipient, Some(&package))).await.unwrap();
     let named_chat = other_recipient.project_chat(&named_group).unwrap();
     assert_eq!(named_chat.conversation_kind, ChatConversationKind::Group);
@@ -2727,9 +2735,17 @@ MARMOT_BOOTSTRAP_RELAYS =",
     sync();
     assert_eq!(diagnostics()["pendingMigration"]["testReady"], true, "{}", diagnostics());
     assert_eq!(migration("nm-named-v1", "commit")["blockedBy"], "migration_test_pending");
+    let pending_test = qualify_retained_migration.then(|| {
+        let pending = worker_json(&migration_fixture_endpoint, Some(&json!({"op":"migrate_test",
+            "operationId":"nm-named-v1","publish":false,"conversation":{"mode":"group","name":"NostrMash Alerts"}})));
+        assert_eq!(pending["messagePhase"], "accepted_pending");
+        assert_eq!(migration("nm-named-v1", "cancel")["blockedBy"], "migration_test_pending");
+        pending["messageEventId"].clone()
+    });
     let named_test = migration("nm-named-v1", "test");
     assert_eq!(named_test["messageState"], "relay_accepted", "{named_test}");
     assert_eq!(named_test["pushState"], "relay_accepted", "{named_test}");
+    if let Some(pending_id) = pending_test { assert_eq!(named_test["messageEventId"], pending_id); }
     assert_eq!(migration("nm-named-v1", "test")["messageEventId"], named_test["messageEventId"]);
     assert_eq!(diagnostics()["conversationId"], direct);
     for _ in 0..2 {
@@ -2763,6 +2779,14 @@ MARMOT_BOOTSTRAP_RELAYS =",
     assert_eq!(diagnostics()["activeConversationMode"], "group");
     assert_eq!(diagnostics()["configuredConversationMode"], "direct");
     assert_eq!(diagnostics()["migrationRequired"], true);
+    if qualify_retained_migration {
+        assert_eq!(migration("nm-direct-cancel", "prepare")["groupIdHex"], direct);
+        sync();
+        assert_eq!(migration("nm-direct-cancel", "test")["pushState"], "relay_accepted");
+        assert_eq!(migration("nm-direct-cancel", "cancel")["migrationStatus"], "cancelled");
+        assert_eq!(migration("nm-direct-cancel", "cancel")["migrationStatus"], "cancelled");
+        assert_eq!(diagnostics()["conversationId"], named);
+    }
     assert_eq!(migration("nm-direct-v2", "prepare")["groupIdHex"], direct);
     assert_eq!(migration("nm-direct-v2", "test")["blockedBy"], "migration_target_not_ready");
     sync();
@@ -2782,7 +2806,8 @@ MARMOT_BOOTSTRAP_RELAYS =",
     assert_eq!(assert_delivered(&test_alert["alertId"]).0.envelope, direct_route);
     if qualify_retained_migration {
         println!("phase3_retained_conversation_migration {}", json!({"exactWelcomeRetry":true,
-            "authoredTarget":true,"reusedPriorTarget":true,"testChatAndPush":true,"coldReopen":true}));
+            "authoredTarget":true,"reusedPriorTarget":true,"testChatAndPush":true,"coldReopen":true,
+            "pendingCancellationFenced":true,"settledCancellation":true,"changedTargetRefused":true}));
     }
 
     let health = || worker_json(&format!("{worker_url}/v1/status/transports"), None);
