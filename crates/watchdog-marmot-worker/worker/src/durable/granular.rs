@@ -1549,7 +1549,7 @@ pub(super) fn reconcile_operation(
         return Err("sender identity mismatch".into());
     }
     let id = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
-    let history_error = |detail| GateFailure { stage: Stage::VerifyHistory, detail };
+    let history_error = GateFailure::at(Stage::VerifyHistory);
     let mut store = Store::new(sql, &key, project, row).map_err(history_error)?;
     let head = store.head(row).map_err(history_error)?;
     let (active, retired) = find_operation(&mut store, row, &head, project, &key, id).map_err(history_error)?;

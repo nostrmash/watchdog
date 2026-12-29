@@ -14,7 +14,7 @@ use marmot_worker_runtime::{
     CapacityReading, ConversationConfig, ConversationMigration, HistoryManifest, MAX_DOCUMENT_BYTES, OperationTombstone, ServerRelays, Session, StoredWake,
     stamp_tombstone, verify_tombstone,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use worker::wasm_bindgen::{closure::ScopedClosure, JsCast, JsValue};
@@ -58,11 +58,31 @@ struct Gate {
 struct GateFailure {
     stage: Stage,
     detail: String,
+    admission_observation: Option<AdmissionObservation>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct AdmissionObservation {
+    check: &'static str,
+    reason: &'static str,
 }
 
 impl GateFailure {
-    fn at(stage: Stage) -> impl FnOnce(String) -> Self {
-        move |detail| Self { stage, detail }
+    fn at(stage: Stage) -> impl Fn(String) -> Self + Copy {
+        move |detail| {
+            let admission_observation = match (stage, detail.as_str()) {
+                (Stage::PersistAdmission, granular::ELECTIVE_CAPACITY) =>
+                    Some(AdmissionObservation { check: "persist_admission", reason: "elective_capacity" }),
+                (Stage::PersistAdmission, granular::KEY_PACKAGE_SLOT_CAPACITY) =>
+                    Some(AdmissionObservation { check: "persist_admission", reason: "reserved_key_package_slot" }),
+                _ => None,
+            };
+            Self { stage, detail, admission_observation }
+        }
+    }
+
+    fn observed(detail: String, check: &'static str, reason: &'static str) -> Self {
+        Self { stage: Stage::Admit, detail, admission_observation: Some(AdmissionObservation { check, reason }) }
     }
 
     fn classified(&self) -> Failure {
@@ -112,7 +132,7 @@ impl GateFailure {
 
 impl From<String> for GateFailure {
     fn from(detail: String) -> Self {
-        Self { stage: Stage::Admit, detail }
+        Self { stage: Stage::Admit, detail, admission_observation: None }
     }
 }
 
@@ -123,11 +143,23 @@ impl From<&str> for GateFailure {
 }
 
 fn failure_response(project: &str, operation: Option<&str>, status: u16, failure: Failure) -> Result<Response> {
-    let response = json!({"ok": false, "projectId": project, "operationId": operation, "failure": failure});
-    console_log!("{}", json!({
+    observed_failure_response(project, operation, status, failure, None)
+}
+
+fn observed_failure_response(
+    project: &str, operation: Option<&str>, status: u16, failure: Failure,
+    admission: Option<AdmissionObservation>,
+) -> Result<Response> {
+    let mut response = json!({"ok": false, "projectId": project, "operationId": operation, "failure": failure});
+    let mut log = json!({
         "event": "marmot_authority_failure", "projectId": project, "operationId": operation,
         "failure": failure.with_status(status), "observedAt": marmot_worker_runtime::clock::unix_ms()
-    }));
+    });
+    if let Some(admission) = admission {
+        response["admissionObservation"] = json!(admission);
+        log["admissionObservation"] = json!(admission);
+    }
+    console_log!("{}", log);
     Ok(Response::from_json(&response)?.with_status(status))
 }
 
