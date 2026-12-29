@@ -1287,6 +1287,31 @@ impl Session {
         Ok(before)
     }
 
+    /// Stage a native invite for the inactive Worker qualification route.
+    /// The fixture journals the commit and reads Welcome delivery artifacts
+    /// from MDK after settlement.
+    #[cfg(mdk_selected_queries)]
+    pub async fn qualification_stage_invite(
+        &self, operation: &str, group: &GroupId, packages: Vec<KeyPackage>,
+    ) -> Result<(TransportMessage, Vec<cgka_traits::MessageId>), SessionError> {
+        if self.storage.publication(operation).map_err(map_storage)?.is_some() {
+            return Err(SessionError::OperationConflict { operation_id: operation.to_owned() });
+        }
+        let mut engine = self.engine_for(group)?;
+        let SendResult::GroupEvolution { msg, welcomes, pending } = engine.send(SendIntent::Invite {
+            group_id: group.clone(), key_packages: packages, initial_admins: Vec::new(),
+        }).await.map_err(map_engine)? else {
+            return Err(SessionError::Engine("qualification expected a staged invitation".into()));
+        };
+        engine.retain_journaled_invite(pending, &msg).map_err(map_engine)?;
+        let ids = welcomes.into_iter().map(|message| message.id).collect();
+        self.storage.put_publication(blank_publication(
+            operation, "self_update", hash_text(operation), group.clone(), msg.clone(),
+            Some(pending.as_u64()), true, Vec::new(), "not_required",
+        )).map_err(map_storage)?;
+        Ok((msg, ids))
+    }
+
     pub async fn self_update(
         &self,
         operation_id: &str,

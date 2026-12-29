@@ -1,8 +1,64 @@
 diff --git a/crates/cgka-engine/src/engine.rs b/crates/cgka-engine/src/engine.rs
-index a54379e..4be4b9f 100644
+index a54379e..bcae838 100644
 --- a/crates/cgka-engine/src/engine.rs
 +++ b/crates/cgka-engine/src/engine.rs
-@@ -3333,11 +3333,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -3135,6 +3135,55 @@ impl<S: StorageProvider> Engine<S> {
+         }
+     }
+ 
++    /// Record the native restart descriptor for an Invite whose exact commit
++    /// is being kept by the host publication journal in the same transaction.
++    /// A native host that does not own the publication retains orphan rollback.
++    pub fn retain_journaled_invite(
++        &self, pending: PendingStateRef, message: &TransportMessage,
++    ) -> Result<(), EngineError> {
++        use cgka_traits::maintenance::{DurableGroupEvolution, GroupEvolutionPhase, GroupEvolutionSemantic};
++        let group = self.epoch_manager.group_for_pending(pending).ok_or(EngineError::UnknownPending)?;
++        if self.peek_pending_origin_commit(pending).as_ref() != Some(&message.id) {
++            return Err(EngineError::UnknownPending);
++        }
++        let intent = self.storage.own_commit_intent(&message.id)?.ok_or(EngineError::UnknownPending)?;
++        if intent.group_id != group || !matches!(intent.intent, SendIntent::Invite { .. }) {
++            return Err(EngineError::UnknownPending);
++        }
++        let record = self.storage.get_message(&message.id)?;
++        let payload = StoredMessagePayload::decode(&record.payload)
++            .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
++        if record.group_id != group || record.state != MessageState::Sent
++            || payload.as_exact_transport() != Some(message)
++        {
++            return Err(EngineError::UnknownPending);
++        }
++        let mls = self.load_mls_group(&group)?;
++        let source_epoch = EpochId(mls.epoch().as_u64());
++        if mls.pending_commit().is_none() || record.epoch != source_epoch {
++            return Err(EngineError::UnknownPending);
++        }
++        let leaf = mls.own_leaf_node().ok_or(EngineError::UnknownPending)?
++            .tls_serialize_detached().map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
++        let evolution = DurableGroupEvolution {
++            id: message.id.clone(), group_id: group, source_epoch,
++            target_epoch: EpochId(source_epoch.0.checked_add(1).ok_or(EngineError::UnknownPending)?),
++            phase: GroupEvolutionPhase::Prepared, semantic: GroupEvolutionSemantic::Invite,
++            own_leaf_before_hash: Some(Sha256::digest(leaf).to_vec()), removal_members: Vec::new(),
++            signed_message_id: Some(message.id.clone()), pending_ref: Some(pending),
++        };
++        let maintenance = self.storage.maintenance_storage().ok_or_else(||
++            EngineError::Backend("journaled invite requires maintenance storage".into()))?;
++        if let Some(existing) = maintenance.group_evolution(&evolution.id)? {
++            if existing != evolution {
++                return Err(EngineError::UnknownPending);
++            }
++            return Ok(());
++        }
++        maintenance.put_group_evolution(&evolution)?;
++        Ok(())
++    }
++
+     /// Restore a prepared/attempted evolution from its exact signed transport
+     /// record instead of clearing the surviving OpenMLS pending commit.
+     ///
+@@ -3333,11 +3382,7 @@ impl<S: StorageProvider> Engine<S> {
          origin_commit_id: &MessageId,
      ) -> Result<Vec<TransportMessage>, EngineError> {
          let mut welcomes = Vec::new();
@@ -16,9 +72,18 @@ index a54379e..4be4b9f 100644
                  continue;
              }
 diff --git a/crates/cgka-engine/src/message_processor/store.rs b/crates/cgka-engine/src/message_processor/store.rs
-index e934f2c..5eec2cb 100644
+index e934f2c..0cf4ad6 100644
 --- a/crates/cgka-engine/src/message_processor/store.rs
 +++ b/crates/cgka-engine/src/message_processor/store.rs
+@@ -11,7 +11,7 @@ use cgka_traits::message::{
+     OwnApplicationConvergenceStamp, StoredMessagePayload,
+ };
+ use cgka_traits::storage::{LeaveRequest, StorageError, StorageProvider};
+-use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage};
++use cgka_traits::transport::{Timestamp, TransportMessage};
+ use cgka_traits::types::{EpochId, GroupId, MessageId};
+ 
+ fn fresh_deferred_peel_lifecycle(
 @@ -86,73 +86,19 @@ pub(crate) fn transition_staged_invite_welcomes<S: StorageProvider>(
      origin_commit_id: Option<&MessageId>,
      state: MessageState,

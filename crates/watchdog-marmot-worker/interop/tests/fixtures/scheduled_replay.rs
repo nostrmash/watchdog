@@ -105,12 +105,28 @@ async fn scheduler_recovers_large_staged_welcome_receipt_after_lost_reply() {
 
 #[tokio::test]
 #[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn confirmation_promotes_matching_origin_native_welcomes_over_byte_limit() {
+    scheduled_fixture(Scenario::MatchingWelcomes).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
 async fn full_images_capture_and_restore_distinct_large_histories() {
     scheduled_fixture(Scenario::FullImages).await;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, FullImages }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, FullImages }
+
+async fn signed_qualification_package(peer: &OfficialRecipient) -> Value {
+    use base64::Engine as _;
+    use nostr::event::FinalizeEvent;
+    let package = peer.fresh_key_package().await.unwrap();
+    let event = nostr::prelude::EventBuilder::new(
+        Kind::Custom(30443), base64::engine::general_purpose::STANDARD.encode(package.bytes),
+    ).finalize(peer.keys()).unwrap();
+    serde_json::to_value(event).unwrap()
+}
 
 async fn scheduled_fixture(scenario: Scenario) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
@@ -1083,6 +1099,118 @@ new_sqlite_classes = ["MarmotSender"]
         stop_child(&mut worker.0);
         return;
     }
+    if scenario == Scenario::MatchingWelcomes {
+        let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+        let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"inspect"}}));
+        let artifact = |id: &Value, transport| post(json!({
+            "op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":"fixture_message_arrival","id":id,"inspectWelcome":true,"includeWelcomeTransport":transport}
+        }));
+        due();
+        tick();
+        let epoch = inspect()["epoch"].as_u64().unwrap();
+        let mut recipients = Vec::new();
+        let mut packages = Vec::new();
+        let count = std::env::var("MARMOT_INTEROP_MATCHING_WELCOMES").map_or(32, |value| value.parse::<usize>().unwrap());
+        for _ in 0..count {
+            let recipient = OfficialRecipient::generate().unwrap();
+            packages.push(signed_qualification_package(&recipient).await);
+            recipients.push(recipient);
+        }
+        let operation = "qualification-promote-matching-welcomes";
+        let preparation = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":operation,
+            "message":{"action":"fixture_stage_native_invite","packages":packages}}));
+        let ids = preparation["welcomes"].as_array().unwrap();
+        assert_eq!(ids.len(), count);
+        assert_eq!(inspect()["epoch"], epoch);
+        let staged = ids.iter().map(|id| artifact(id, false)).collect::<Vec<_>>();
+        let encoded_bytes = staged.iter().map(|row| row["welcome"]["encodedBytes"].as_u64().unwrap()).sum::<u64>();
+        assert!(encoded_bytes > 512 * 1024);
+        for (row, package) in staged.iter().zip(&packages) {
+            assert_eq!(row["state"], "Sent");
+            assert_eq!(row["welcome"]["staged"], true);
+            assert_eq!(row["welcome"]["origin"], preparation["messageEventId"]);
+            assert_eq!(row["welcome"]["packageEvent"], package["id"]);
+            assert!(row["welcome"]["devicePackage"].is_string());
+            assert!(!row["welcome"]["deliveryDeadline"].is_null());
+        }
+        publish_value(&worker_dir, &relay.url, &scratch.0, &preparation["message"]);
+        let mut receipt = json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"operationId":operation,
+            "message":{"action":"ack","eventId":preparation["messageEventId"],"attemptId":operation,"relay":relay.url}});
+        let started = Instant::now();
+        let first = post(receipt.clone());
+        assert_eq!(first["selectorPending"], true);
+        receipt["message"]["selectorContinuation"] = first["selectorContinuation"].clone();
+        stop_child(&mut worker.0);
+        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+        let retry = post(json!({"op":"self_update","groupIdHex":group,"operationId":operation}));
+        assert_eq!(retry["message"], preparation["message"]);
+        let independent = "independent chat while matching Welcomes await confirmation";
+        let other_chat = second.send_chat("independent-during-matching-welcomes", &second_group_id, independent).await.unwrap();
+        assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"ingest","transport":other_chat}}))["chats"], json!([independent]));
+        let mut pages = 1;
+        let mut rollback = false;
+        let mut peak_validation_bytes = first["selectorTrace"]["payloadRead"].as_u64().unwrap();
+        for _ in 0..96 {
+            let mut abort = receipt.clone();
+            abort["fault"] = json!("before_head");
+            let (status, reply) = post_status(abort);
+            if status == 400 && reply.contains("crash_injected:before_head") {
+                assert_eq!(inspect()["epoch"], epoch);
+                assert_eq!(artifact(&ids[0], false), staged[0]);
+                rollback = true;
+                break;
+            }
+            assert_eq!(status, 200, "{reply}");
+            let progress: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(progress["selectorPending"], true, "{progress}");
+            receipt["message"]["selectorContinuation"] = progress["selectorContinuation"].clone();
+            peak_validation_bytes = peak_validation_bytes.max(progress["selectorTrace"]["payloadRead"].as_u64().unwrap());
+            pages += 1;
+        }
+        assert!(rollback);
+        let confirmed = post(receipt);
+        assert_eq!(confirmed["phase"], "relay_accepted", "{confirmed}");
+        assert_eq!(inspect()["epoch"], epoch + 1);
+        assert_eq!(inspect()["lifecycle"]["supersession"], true);
+        let assert_promoted = |id: &Value, original: &Value| {
+            let promoted = artifact(id, false);
+            assert_eq!(promoted["ordinal"], original["ordinal"]);
+            assert_eq!(promoted["state"], "Sent");
+            assert_eq!(promoted["welcome"]["staged"], false);
+            for key in ["event", "origin", "signedDigest", "devicePackage", "packageEvent", "deliveryDeadline"] {
+                assert_eq!(promoted["welcome"][key], original["welcome"][key], "{key}");
+            }
+        };
+        for (id, original) in ids.iter().zip(&staged) {
+            assert_promoted(id, original);
+        }
+        let received = artifact(&ids[0], true);
+        let native_welcome = serde_json::from_value(received["welcome"]["transport"].clone()).unwrap();
+        assert_eq!(recipients[0].join_welcome(native_welcome).await.unwrap(), group_id);
+        assert_eq!(recipients[0].epoch(&group_id).unwrap(), epoch + 1);
+        stop_child(&mut worker.0);
+        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+        let mut cycles = 0;
+        for _ in 0..10 {
+            if inspect()["lifecycle"]["supersession"] == false { break; }
+            due();
+            tick();
+            cycles += 1;
+        }
+        assert_eq!(inspect()["lifecycle"]["supersession"], false);
+        for (id, original) in ids.iter().zip(&staged) {
+            assert_promoted(id, original);
+        }
+        println!("phase3_matching_origin_welcomes {}", json!({"welcomes":ids.len(),"encodedBytes":encoded_bytes,
+            "validationPages":pages,"maximumValidationReadBytes":peak_validation_bytes,
+            "commitTrace":confirmed["trace"],"cycles":cycles,"elapsedWithTestRestartsMs":started.elapsed().as_millis(),
+            "databaseBytes":inspect()["databaseBytes"],"nativeJoin":true,"exactArtifactFields":true,
+            "independentIngress":true}));
+        stop_child(&mut worker.0);
+        return;
+    }
     if matches!(scenario, Scenario::StagedWelcomeTransition | Scenario::StagedWelcomeAutonomous) {
         let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
         let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
@@ -1100,18 +1228,13 @@ new_sqlite_classes = ["MarmotSender"]
         let mut encoded_bytes = 0;
         // Model legacy artifacts left at the same source epoch, using
         // exact signed rows produced by genuine native Add operations.
-        use base64::Engine as _;
-        use nostr::event::FinalizeEvent;
         for start in (0..129).step_by(8) {
             let mut packages = Vec::new();
             for _ in start..(start + 8).min(129) {
                 let peer = OfficialRecipient::generate().unwrap();
-                let package = peer.fresh_key_package().await.unwrap();
-                let event = nostr::prelude::EventBuilder::new(
-                    Kind::Custom(30443), base64::engine::general_purpose::STANDARD.encode(package.bytes),
-                ).finalize(peer.keys()).unwrap();
+                let event = signed_qualification_package(&peer).await;
                 packages.push(marmot_worker_runtime::Session::key_package_from_relay_event(
-                    &serde_json::to_value(event).unwrap(), &peer.public_key_hex(),
+                    &event, &peer.public_key_hex(),
                 ).unwrap());
             }
             for row in second.qualification_cancelled_invite(&second_group_id, packages).await.unwrap() {

@@ -453,6 +453,33 @@ pub(in crate::durable) async fn retained_rehearsal(
             Ok(json!({"inserted":true,"trace":trace}))
         }
         #[cfg(mdk_selected_queries)]
+        "fixture_stage_native_invite" => {
+            let operation = operation.ok_or("operationId required")?;
+            if retired.is_some() {
+                return Err("qualification invite operation was already retired".into());
+            }
+            session.storage().consult_history(operation, None).map_err(|error| error.to_string())?;
+            let events = input["packages"].as_array().filter(|events| matches!(events.len(), 32 | 65))
+                .ok_or("expected qualification KeyPackages")?;
+            let packages = events.iter().map(|event| {
+                let author = event["pubkey"].as_str().ok_or("qualification KeyPackage author is required")?;
+                Session::key_package_from_relay_event(event, author).map_err(|error| error.to_string())
+            }).collect::<Result<Vec<_>>>()?;
+            let (message, welcomes) = session.qualification_stage_invite(operation, &group, packages)
+                .await.map_err(|error| error.to_string())?;
+            let (_, mutations) = session.storage().message_mutations().map_err(|error| error.to_string())?;
+            let largest_row = mutations.iter().filter_map(|change| change.current.as_ref()).try_fold(0, |largest, (_, row)| {
+                serde_json::to_vec(row).map(|encoded| largest.max(encoded.len()))
+            }).map_err(|error| error.to_string())?;
+            let prepared = session.storage().publication(operation).map_err(|error| error.to_string())?.ok_or_else(corrupt)?;
+            let trace = scope.commit_protocol_change(
+                Some(&session), Some(PublicationChange::Admit(prepared)), command.fault.as_deref(),
+                Some(ProtocolWrite::Update(directories)),
+            ).map_err(|error| format!("native Invite preparation failed with largest serialized message {largest_row} bytes: {error}"))?;
+            Ok(json!({"message":message,"messageEventId":Session::message_id_hex(&message),
+                "welcomes":welcomes.iter().map(|id| hex::encode(id.as_slice())).collect::<Vec<_>>(),"trace":trace}))
+        }
+        #[cfg(mdk_selected_queries)]
         "fixture_deferred_write" => {
             qualification::set_deferred_fixture(&session, &group, input)?;
             let (rows, bytes) = qualification::deferred_usage(&session, &group)?;
@@ -529,9 +556,31 @@ pub(in crate::durable) async fn retained_rehearsal(
                         .is_ok_and(|payload| payload.as_raw_transport() == Some(&supplied))
                 }))
             }).transpose()?;
+            let welcome = if input["inspectWelcome"] == true {
+                use cgka_traits::message::StoredMessagePayload;
+                let (_, row) = record.as_ref().ok_or("qualification Welcome is missing")?;
+                let decoded = StoredMessagePayload::decode(&row.payload).map_err(|error| error.to_string())?;
+                let (message, origin, staged) = match &decoded {
+                    StoredMessagePayload::StagedInviteWelcome { message, origin_commit_id, .. } => (message, Some(origin_commit_id), true),
+                    StoredMessagePayload::OutboundWelcome { message, origin_commit_id, .. } => (message, origin_commit_id.as_ref(), false),
+                    _ => return Err("qualification expected a public Welcome artifact".into()),
+                };
+                let signed = Session::transport_json(message).map_err(|error| error.to_string())?;
+                let serialized = serde_json::to_vec(&signed).map_err(|error| error.to_string())?;
+                Some(json!({
+                    "event":signed["id"],"origin":origin.map(|id| hex::encode(id.as_slice())),
+                    "signedDigest":digest(&serialized),"staged":staged,"devicePackage":decoded.welcome_key_package_ref().map(hex::encode),
+                    "packageEvent":decoded.welcome_key_package_event_id().map(|id| hex::encode(id.as_slice())),
+                    "deliveryDeadline":decoded.welcome_deliver_until(),"encodedBytes":row.payload.len(),
+                    "transport":if input["includeWelcomeTransport"] == true { json!(message) } else { Value::Null },
+                }))
+            } else {
+                None
+            };
             Ok(json!({"ordinal":record.as_ref().map(|(ordinal, _)| ordinal),
                 "state":record.as_ref().map(|(_, row)| row.state),
                 "custodyOrdinal":queue.original_arrival(id),"exactTransport":exact,
+                "welcome":welcome,
                 "payloadDigest":input.get("payloadDigest").and_then(|_| record.as_ref().map(|(_, row)| digest(&row.payload)))}))
         }
         "verify_source" => {
