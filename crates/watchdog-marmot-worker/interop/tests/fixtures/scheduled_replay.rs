@@ -1400,7 +1400,10 @@ new_sqlite_classes = ["MarmotSender"]
         let forgotten = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"forget_local"}}));
         assert_eq!(forgotten["forgotten"], true);
-        assert_eq!(forgotten["trace"]["selectedMessageReads"], 0);
+        // The latest native epoch can contribute one commit dependency. The
+        // retained images and historical application rows stay unopened.
+        assert!(forgotten["trace"]["selectedMessageReads"].as_u64().unwrap() <= 1, "{forgotten}");
+        assert_eq!(forgotten["trace"]["unrelatedMessageReads"], 0, "{forgotten}");
         assert_eq!(post_status(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"inspect"}})).0, 400);
         let mut after_forget = before_forget;
