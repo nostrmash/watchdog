@@ -148,6 +148,7 @@ tls_codec = "=0.5.0"
 [features]
 test-policy-overrides = []
 test-conformance-snapshot = []
+test-crash-hooks = []
 phase3-query-patch = []
 ''' + lints + lint_rules)
 

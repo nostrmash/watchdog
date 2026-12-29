@@ -141,6 +141,7 @@ case "$mode" in
         native_test distributed_convergence "$selected_test"
         ;;
       resumable_slices_kill_with_live_state_restored_and_restart_from_durable_inputs)
+        test_features=$test_features,test-crash-hooks
         native_test crash_recovery_sqlite "$selected_test"
         ;;
     esac
