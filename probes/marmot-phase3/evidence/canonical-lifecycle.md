@@ -895,3 +895,34 @@ Recovery took 12,615 ms with accelerated lease eligibility. The isolated relay
 observed the foreground alert in 635 ms and SQLite allocated 4,968,448 bytes.
 This sample uses the local relay and Workerd fixture. The repository retains
 the separate normal-cadence qualification.
+
+### Dense competing commits and effective retained-image mutations
+
+The isolated `201da82` fixture generated 65 different signed native SelfUpdates
+from the same source epoch. At the published checkpoint, 20 remained `Created`
+and the other 45 had not entered the selected ledger after eight cycles. Reopening
+that saved synthetic account exposed `retained image rehearsal envelope exceeded`.
+The native reducer had created and deleted trial images within one operation.
+The original authenticated directory proves whether a durable image existed.
+The correction skips only deletions of names absent from that directory. The
+16-edit bound, real deletes, partitioned cleanup and head transaction are unchanged.
+
+The 32-commit variant at `1af7a9b` completed in 19.83 seconds. Nine scheduler
+cycles and a restart brought it to idle with one native winner `Processed`
+and 31 alternatives `ConvergenceDeferred`. The required selected suite names
+`scheduled_replay::dense_competing_commit_graph_reaches_a_canonical_disposition`
+and selects 32 with `MARMOT_INTEROP_DENSE_COMMITS=32`.
+
+The separate 65-commit run at `477874b` reached exact ledger ownership for all
+65 but retained 13 as `Created` after 81 cycles. The other dispositions were
+one `Processed` and 51 `ConvergenceDeferred`. Reopening its exact saved synthetic
+state with diagnostic `71c962f` identified `complete MDK selector exceeds its
+operation envelope`. The no-op deletion correction addresses the earlier image
+mutation refusal. Completing dense frozen graphs still requires a source-bound
+way to supply genuine matching rows and preserve native progress across yields.
+
+On the exact `5e8e5e71cb0b1e446eddd51ad45820447f60af3a` selected build, the
+1,024-primary-input scheduler regression also passed with normal 60-second
+lease timing. Eight cycles settled the complete ordered sequence of 1,031
+outputs. Measured recovery took 457,391 ms, and SQLite allocated 4,988,928 bytes.
+This was a local Workerd and test-relay sample.
