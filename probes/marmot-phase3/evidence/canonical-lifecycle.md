@@ -674,3 +674,18 @@ discard. Consolidated Phase 3A approval and activation were withheld. The
 remaining blockers include large genuine canonical proposal and Welcome
 transitions including notification delivery, an oversized contested graph,
 released old-route disposition and broader restore and terminal cases.
+
+At `42f3054`, the image test also captured a settled image of the configured
+outbound conversation. A prepared chat fenced image restoration without an
+authority change. Cold reopen returned the exact signed message, a native
+peer decrypted it, and receipt-only acknowledgement advanced the publication
+with zero protocol hydrations, serializations or writes. The scheduler then
+completed restoration and old-ledger cleanup. This adds a test of the existing
+publication fence. It leaves restoration of outstanding output and custody
+outside the qualified boundary.
+
+The pinned native `deferred_peel_residence_survives_restart_and_backward_clock`
+case passed in 0.40 seconds. It distinguishes deferral before the eligibility
+boundary from retirement at the native deadline. It also checks that a
+backward wall-clock movement preserves the remaining residence window and
+that a younger input stays eligible for a later wake.
