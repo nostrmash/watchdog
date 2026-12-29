@@ -50,7 +50,7 @@ function limited(filters, found) {
     (bound, filter) => (typeof filter.limit === "number" ? Math.min(bound, filter.limit) : bound),
     found.length,
   );
-  return found.slice(0, limit);
+  return found.slice(0, fault === "sync-cap-20" ? Math.min(limit, 20) : limit);
 }
 
 const server = createServer();

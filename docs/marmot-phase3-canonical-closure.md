@@ -1,5 +1,26 @@
 # Marmot Phase 3A canonical closure register
 
+## Supported-operation boundary
+
+The independent boundary review started from `c5e8a113`. The required
+surface comprises existing Watchdog commands, native lifecycle transitions
+they can reach, and legitimate obligations already admitted by the provider.
+Fixture entry points independently test native behavior. Their existence does
+not expand Watchdog's public command surface.
+
+| Area | Required acceptance | Scope boundary |
+| --- | --- | --- |
+| Welcome and publication | Founding and authorized roster changes must preserve exact staged events and recover publication, receipt and cancel transitions. Previously admitted native artifacts must complete or be explicitly cancelled through the pinned reducer. | Ordinary roster authorization caps accounts at eight. Founding can use several packages per account, so this is not an eight-Welcome storage bound. Large existing-group Invite authoring is currently a loopback qualification path. Establish the reachable package envelope before excluding a synthetic cohort. |
+| Proposals and native commits | Required inbound removals, legitimate consumed proposals and any pending effects the supported host admits must keep native pre-merge classification and exact ownership. | Arbitrary local SelfRemove auto-authoring is not exposed with the stock host's feature registry and inputs-only scheduler. A host path that enables or can restore this publication requires restart-safe journal ownership before qualification. |
+| Convergence | Converge genuine matching forks with the supplied 65-commit workload, with current native dispositions, exact identities, source changes and later peer traffic. Qualify restart at an actual native execution yield. | The provider needs the applicable graph and scheduling evidence. Unrelated terminal histories and unevaluated optional native activity do not justify broad hydration. |
+| Terminal, deferred, and images | Custody, quota and publication obligations survive exact source transitions, restart and cleanup. Younger same-group work completes through serialized native transitions. Rewind and permitted restores preserve exact count, bytes and ordinals. | Simultaneous conflicting installations and arbitrary unsettled restore are outside the surface. Existing fences must permit later eligible work and drain abandoned namespaces. |
+| Relay synchronization | Accepted inputs retain exact ownership. A recovered timestamp boundary makes forward progress, and unproven history remains visible as synchronization debt. | NIP-01 supplies inclusive time filters. A capped relay that declines to reveal an older witness cannot attest completion of a saturated second. |
+| Current-format migration | The public host migration entry remains part of Watchdog compatibility. It must remain covered by the final intended build and migration qualification. | Production build selection, activation and live migration remain subsequent gates. |
+
+The reviewer accepted a finite surface bounded by the current host and admitted
+native obligations. Maximum ordinary Welcome fanout, required incoming proposal
+consumption and rooted fork progress remain explicit qualification requirements.
+
 Starting draft #192 at `d066b17ed1dd7b9b6e1fd9e37a4152a7d53bd0b1`, main
 `5c32d7353d3858c232e59a9f1b7a1eea22fcad60`, MDK
 `ca52a04718628f08ed76b777df9c444594074182`, and OpenMLS

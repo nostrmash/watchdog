@@ -6257,7 +6257,7 @@ async fn sync_cursor_ignores_invalid_relay_timestamp_after_restart() {
 
     // Distinct relay cuts, duplicate IDs and reversed response order all use
     // the same real Worker cursor. Each relay applies the filter's limit.
-    let mut lower = start_relay(&worker_dir);
+    let mut lower = start_relay_with(&worker_dir, Some("sync-cap-20"));
     let mut upper = start_relay_with(&worker_dir, Some("sync-reverse"));
     let _lower_guard = KillProcess(lower.child.id());
     let _upper_guard = KillProcess(upper.child.id());
@@ -6323,12 +6323,35 @@ async fn sync_cursor_ignores_invalid_relay_timestamp_after_restart() {
     assert_eq!(saturated["until"], 200);
     assert_eq!(held["chats"], json!(["independent chat while gossip is saturated"]));
 
+    // An older event proves that the uncapped relay crossed the saturated
+    // second in its larger page. A short same-second reply alone cannot.
+    publish_page(&upper.url, vec![gossip(199, 199)]);
+    stop_child(&mut server);
+    server = start_phase2a(&worker_dir, &persist.0, false);
+    guard.0 = server.id();
+    let wider = page_for(&multi_sync(), "group-gossip");
+    assert_eq!(wider["until"], 199, "{wider}");
+    assert_eq!(wider["since"], 140, "{wider}");
+    let finished = page_for(&multi_sync(), "group-gossip");
+    assert_eq!(finished["since"], 200, "{finished}");
+    assert_eq!(finished["caughtUp"], true, "{finished}");
+
+    // A hard-capped relay still owes its saturated second even when an older
+    // event exists on that relay and a separate relay has finished its page.
+    publish_page(&lower.url, (0..21).map(|sequence| gossip(260, sequence)).collect());
+    publish_page(&lower.url, vec![gossip(259, 259)]);
+    assert_eq!(page_for(&multi_sync(), "group-gossip")["until"], 260);
+    let capped = page_for(&multi_sync(), "group-gossip");
+    assert_eq!(capped["hold"], "timestamp_saturated", "{capped}");
+    assert_eq!(capped["since"], 200, "{capped}");
+    assert_eq!(capped["until"], 260, "{capped}");
+
     // An unavailable relay cannot attest the window, while the other
     // streams still execute and expose their own health independently.
     stop_child(&mut upper.child);
     let partial = multi_sync();
     assert_eq!(page_for(&partial, "group-gossip")["hold"], "relay_unavailable");
-    assert_eq!(page_for(&partial, "group-gossip")["until"], 200);
+    assert_eq!(page_for(&partial, "group-gossip")["until"], 260);
     stop_child(&mut lower.child);
     stop_child(&mut server);
     stop_child(&mut relay.child);
