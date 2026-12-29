@@ -1276,31 +1276,6 @@ new_sqlite_classes = ["MarmotSender"]
         assert!(sealed_large_bytes > 512 * 1024);
         let with_two_images = inspect()["databaseBytes"].clone();
         profile_phase3_sqlite(&persist, "full-image-two-committed", false);
-        let operation = "partitioned-image-unsettled-chat";
-        let outbound = "publication held before the image switch";
-        let prepare = json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
-            "operationId":operation,"text":outbound,"message":{"action":"chat"}});
-        let prepared = post(prepare.clone());
-        let before_fence = inspect()["revision"].clone();
-        let (code, reply) = post_status(image("restore_full", "watchdog-full-large-earlier", true));
-        assert_eq!(code, 400, "{reply}");
-        assert!(reply.contains("requires settled group ownership"), "{reply}");
-        assert_eq!(inspect()["revision"], before_fence);
-        stop_child(&mut worker.0);
-        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
-        let retry = post(prepare);
-        assert_eq!(retry["retry"], true);
-        assert_eq!(retry["messageEventId"], prepared["messageEventId"]);
-        assert_eq!(retry["message"], prepared["message"]);
-        assert_eq!(second.ingest(serde_json::from_value(retry["message"].clone()).unwrap()).await.unwrap(), [outbound]);
-        let receipt = post(json!({"op":"phase2a_receipt","operationId":operation,"message":{
-            "role":"message","outcome":"relay_accepted","eventId":retry["messageEventId"],
-            "attemptId":operation,"relay":relay.url}}));
-        assert_eq!(receipt["phase"], "relay_accepted");
-        for field in ["protocolHydrations", "protocolSerializations", "protocolWrites"] {
-            assert_eq!(receipt["trace"][field], 0, "{receipt}");
-        }
-        post(json!({"op":"phase2a_settle_due","message":{"nowMs":marmot_worker_runtime::clock::unix_ms() + 910_000}}));
         for (name, expected) in [("watchdog-full-large-earlier", 44), ("watchdog-full-large-later", 173), ("before-extra-history", 0), ("watchdog-full-large-later", 173)] {
             assert_eq!(post(image("restore_full", name, true))["restorePending"], true);
             if expected == 44 {
@@ -1353,7 +1328,45 @@ new_sqlite_classes = ["MarmotSender"]
         cycle();
         assert_eq!(inspect()["lifecycle"]["imageCapture"], false);
         assert!(!visible("watchdog-full-source-changed"), "an abandoned source may not publish an image");
-        let measured = progress.borrow();
+        let measured = progress.borrow().clone();
+        // The account routes alerts to its configured primary group. Use that
+        // group to exercise the exact host publication obligation.
+        let primary_image = |action| json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":action,"image":"watchdog-full-publication-fence","partitioned":true}});
+        assert_eq!(post(primary_image("capture_full"))["capturePending"], true);
+        due();
+        tick();
+        let operation = "partitioned-image-unsettled-chat";
+        let outbound = "publication held before the image switch";
+        let prepare = json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "operationId":operation,"text":outbound,"message":{"action":"chat"}});
+        let prepared = post(prepare.clone());
+        let before_fence = inspect()["revision"].clone();
+        let (code, reply) = post_status(primary_image("restore_full"));
+        assert_eq!(code, 400, "{reply}");
+        assert!(reply.contains("requires settled group ownership"), "{reply}");
+        assert_eq!(inspect()["revision"], before_fence);
+        stop_child(&mut worker.0);
+        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+        let retry = post(prepare);
+        assert_eq!(retry["retry"], true);
+        assert_eq!(retry["messageEventId"], prepared["messageEventId"]);
+        assert_eq!(retry["message"], prepared["message"]);
+        assert_eq!(orders.ingest(serde_json::from_value(retry["message"].clone()).unwrap()).await.unwrap(), [outbound]);
+        let receipt = post(json!({"op":"phase2a_receipt","operationId":operation,"message":{
+            "role":"message","outcome":"relay_accepted","eventId":retry["messageEventId"],
+            "attemptId":operation,"relay":relay.url}}));
+        assert_eq!(receipt["phase"], "relay_accepted");
+        for field in ["protocolHydrations", "protocolSerializations", "protocolWrites"] {
+            assert_eq!(receipt["trace"][field], 0, "{receipt}");
+        }
+        post(json!({"op":"phase2a_settle_due","message":{"nowMs":marmot_worker_runtime::clock::unix_ms() + 910_000}}));
+        assert_eq!(post(primary_image("restore_full"))["restorePending"], true);
+        due();
+        tick();
+        let primary = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"inspect"}}));
+        assert_eq!(primary["lifecycle"]["imageRestore"], false, "{primary}");
+        assert_eq!(primary["lifecycle"]["restoreCleanup"], false, "{primary}");
         let sum = |field: &str| measured.iter().filter_map(|row| row[field].as_u64()).sum::<u64>();
         assert!(!measured.is_empty(), "the D1 scheduler must advance staged work");
         println!("phase3_partitioned_images {}", json!({"largeSignedInputs":44,"laterSignedInputs":129,
