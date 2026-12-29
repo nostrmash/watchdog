@@ -11,7 +11,7 @@ not expand Watchdog's public command surface.
 | Area | Required acceptance | Scope boundary |
 | --- | --- | --- |
 | Welcome and publication | Founding and authorized roster changes must preserve exact staged events and recover publication, receipt and cancel transitions. Previously admitted native artifacts must complete or be explicitly cancelled through the pinned reducer. | Ordinary roster authorization caps accounts at eight. Founding can use several packages per account, so this is not an eight-Welcome storage bound. Large existing-group Invite authoring is currently a loopback qualification path. Establish the reachable package envelope before excluding a synthetic cohort. |
-| Proposals and native commits | Required inbound removals, legitimate consumed proposals and any pending effects the supported host admits must keep native pre-merge classification and exact ownership. | Stock Watchdog leaves do not advertise SelfRemove. Native group creation requiring it refuses the actual Watchdog KeyPackage. A genuine proposal can still enter custody in an optional-feature group. A SelfRemove-only peer auto-commit cannot consume it while that stock leaf stays in the group. A mixed commit containing a standard removal of the stock leaf requires separate qualification. One standard authorized peer Remove consumed by reference is qualified through ordinary sync. |
+| Proposals and native commits | Required inbound removals, legitimate consumed proposals and any pending effects the supported host admits must keep native pre-merge classification and exact ownership. | Stock Watchdog leaves do not advertise SelfRemove. Native group creation requiring it refuses the actual Watchdog KeyPackage. A genuine proposal can enter custody in an optional-feature group. A SelfRemove-only peer auto-commit cannot consume it while the stock leaf stays in the group. A mixed administrator Commit removing the stock leaf and consuming a SelfRemove by reference passed separately. The large 65-proposal Commit still blocks. |
 | Convergence | Converge genuine matching forks with the supplied 65-commit workload, with current native dispositions, exact identities, source changes and later peer traffic. Qualify restart at an actual native execution yield. | The provider needs the applicable graph and scheduling evidence. Unrelated terminal histories and unevaluated optional native activity do not justify broad hydration. |
 | Terminal, deferred, and images | Custody, quota and publication obligations survive exact source transitions, restart and cleanup. Younger same-group work completes through serialized native transitions. Rewind and permitted restores preserve exact count, bytes and ordinals. | Simultaneous conflicting installations and arbitrary unsettled restore are outside the surface. Existing fences must permit later eligible work and drain abandoned namespaces. |
 | Relay synchronization | Accepted inputs retain exact ownership. A recovered timestamp boundary makes forward progress, and unproven history remains visible as synchronization debt. | NIP-01 supplies inclusive time filters. A capped relay that declines to reveal an older witness cannot attest completion of a saturated second. |
@@ -105,7 +105,8 @@ An interruption inside a transient selected rewind remains part of the unqualifi
 native yield boundary.
 
 Material blockers are the complete bounded seed and apply path for the real
-administrator Commit consuming 65 native proposals, native algorithmic yield
-and recovery in the selected provider, and an eligible mixed administrator
-commit that consumes SelfRemove while removing the unsupported stock leaf.
-The SQLite Durable Object remains the canonical owner throughout these paths.
+administrator Commit consuming 65 native proposals, and native algorithmic yield
+and recovery in the selected provider. A subsequent local `f5905fc` fixture
+qualified the previously open mixed administrator removal and SelfRemove case.
+It adds qualification code only. The SQLite Durable Object remains the
+canonical owner throughout these paths.

@@ -1078,6 +1078,15 @@ native chat. The full local fixture passed in 15.24 seconds. Native mixed
 commits may remove an unsupported leaf and consume a SelfRemove in the same
 transition. The stock-leaf check above does not exclude that case.
 
+At `f5905fc`, `MARMOT_INTEROP_MIXED_SELF_REMOVE=1` runs the same regression
+with one genuine SelfRemove and one ordinary administrator Remove targeting
+the stock Watchdog leaf. Both proposals survive cold reopen with exact
+identities and original ordinals. The pinned OpenMLS Commit consumes both by
+reference. Native SQLite and the selected Worker agree on `Processed` and on
+the epoch advance. The Worker enters the removed state, and independent chat
+continues. The optimized local case passed in 14.49 seconds and used three
+scheduler cycles for confirmation.
+
 At `b7f4460`, set `MARMOT_INTEROP_REFERENCE_REMOVALS=65` for the same
 administrator regression. The native author added 65 distinct targets in
 ordinary signed roster generations after both observers joined. The selected
