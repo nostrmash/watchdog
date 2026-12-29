@@ -824,3 +824,43 @@ and observed `fixtureImageAuthoritySwitched`. The test now asserts that marker
 directly. The reviewer approved this fixture-level evidence. The test does not
 establish delivery of all 65 applications to consumers or general rewind and
 cross-installation restoration.
+
+### Competing native commits with 65 application witnesses
+
+`scheduled_replay::contested_native_fork_after_65_processed_application_witnesses`
+creates 65 genuine, processed application witnesses and two native commits
+from the same source epoch. The provider receives the competing commit through
+ordinary relay synchronization, reopens cold and compares all original arrival
+ordinals and payload digests. The fixture requires an evaluated competing
+commit and successful delivery of the native successor. It also checks
+independent conversation ingress.
+
+The first isolated run at `6ea2431` left the rival `Created` while the group
+still had a live convergence pass. Reopening its exact saved Workerd/D1 state
+returned `converge inputs: snapshot failed: Backend("retained image dependency was not loaded")`.
+The selected convergence window previously opened native anchor snapshots
+without the own-commit checkpoint. The correction at `7b8d435` opens the
+applicable authenticated checkpoints of the selected group from the retained
+anchor floor. Native restore checks still verify the selected commit state.
+The associated candidate-peel change preserves commit and proposal dependencies
+and avoids reading processed applications for candidate discovery. The native
+canonical scorer still sees the applicable application witnesses.
+
+The checkpoint-only comparison at `e6768f2` passed one independently created
+fork. A separate fresh run returned `resource_refused` with its competing commit
+still `Created` and the successor absent. The combined build reopened that
+exact copied state. Under native cutoff pacing (400 ms between local recovery
+requests) it returned three waiting responses and four advancing responses,
+then remained idle. The first advancing pass opened 79 records and 170,340
+sealed bytes. This is a local sample from the stopped fixture, separate from
+fresh scheduler runs.
+
+The combined fresh regression passed locally in 16.91 seconds with the
+competing record `Processed`. Independent optimized Workerd/D1 reproduction
+passed in 19.70 seconds with `ConvergenceDeferred` and its native successor
+`Processed`. Native `ConvergenceDeferred` means evaluated for the completed
+pass and retained for possible later evidence. Independent review approved
+both changes at `7b8d435` for this inactive workload. The record leaves
+larger commit/proposal graphs, costs across many checkpoint bodies and durable
+progress after an actual algorithmic yield open. The ordinary selected test
+suite runs the named case directly.
