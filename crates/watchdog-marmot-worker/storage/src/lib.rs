@@ -1504,10 +1504,8 @@ impl MessageStorage for MemoryMdkStorage {
     }
 
     #[cfg(mdk_selected_queries)]
-    fn readonly_deferred_message_usage(&self, group: &GroupId) -> StorageResult<Option<(usize, usize)>> {
-        if self.startup_group.as_ref().is_some_and(|selected| selected != group)
-            && self.message_ledger_bound()?
-        {
+    fn projected_deferred_message_usage(&self, group: &GroupId) -> StorageResult<Option<(usize, usize)>> {
+        if self.message_ledger_bound()? {
             return self.scoped_deferred_usage(group).map(Some);
         }
         Ok(None)

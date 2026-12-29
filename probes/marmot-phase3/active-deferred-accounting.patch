@@ -1,0 +1,419 @@
+--- a/crates/cgka-engine/src/disband.rs
++++ b/crates/cgka-engine/src/disband.rs
+@@ -548,7 +548,7 @@ impl<S: StorageProvider> Engine<S> {
+                 Ok(retired_deferred_rows)
+             },
+         )?;
+-        self.release_retired_deferred_peel_rows(&retired_deferred_rows);
++        self.release_retired_deferred_peel_rows(&retired_deferred_rows)?;
+ 
+         self.transport_group_id_index
+             .retain(|_, mapped_group| mapped_group != group_id);
+--- a/crates/cgka-engine/src/distributed_convergence.rs
++++ b/crates/cgka-engine/src/distributed_convergence.rs
+@@ -2613,7 +2613,7 @@ impl<S: StorageProvider> Engine<S> {
+         }
+ 
+         self.emit_applied_group_changes(group_id, group_changes);
+-        self.finish_canonical_membership_effects(group_id, membership_effects);
++        self.finish_canonical_membership_effects(group_id, membership_effects)?;
+         if self
+             .with_mls_group(group_id, |group| {
+                 Ok(crate::identity::local_leaf_is_active(
+--- a/crates/cgka-engine/src/membership_effects.rs
++++ b/crates/cgka-engine/src/membership_effects.rs
+@@ -212,7 +212,7 @@ impl<S: StorageProvider> Engine<S> {
+         let effects = self.storage.with_transaction(|storage| {
+             self.prepare_canonical_membership_effects_on_storage(storage, group_id, before, &after)
+         })?;
+-        self.finish_canonical_membership_effects(group_id, effects);
++        self.finish_canonical_membership_effects(group_id, effects)?;
+         Ok(())
+     }
+ 
+@@ -258,20 +258,21 @@ impl<S: StorageProvider> Engine<S> {
+         })
+     }
+ 
+-    /// Publish a successfully committed membership plan without reading storage.
++    /// Publish a successfully committed membership plan and reconcile deferred usage.
+     pub(crate) fn finish_canonical_membership_effects(
+         &mut self,
+         group_id: &GroupId,
+         prepared: CanonicalMembershipEffects,
+-    ) {
++    ) -> Result<(), EngineError> {
+         self.events_buf.extend(prepared.events);
+         if let Some(termination) = prepared.termination {
+             self.finish_local_group_termination(
+                 group_id,
+                 termination,
+                 prepared.announce_termination,
+-            );
++            )?;
+         }
++        Ok(())
+     }
+ }
+ 
+--- a/crates/cgka-engine/src/message_processor/ingest.rs
++++ b/crates/cgka-engine/src/message_processor/ingest.rs
+@@ -730,7 +730,7 @@ impl<S: StorageProvider> Engine<S> {
+                     MessageState::PeelDeferred,
+                     prepared.encoded_payload,
+                 )?;
+-                self.note_peel_deferred_row_persisted(&group_id, &msg.id, deferred_payload_bytes);
++                self.note_peel_deferred_row_persisted(&group_id, &msg.id, deferred_payload_bytes)?;
+                 self.audit_group(
+                     &group_id,
+                     crate::audit_helpers::message_state_changed_event(
+@@ -1031,7 +1031,7 @@ impl<S: StorageProvider> Engine<S> {
+                         &group_id,
+                         &msg.id,
+                         deferred_payload_bytes,
+-                    );
++                    )?;
+                     // A stable peel context may never change again. Keep
+                     // the group scheduled so the durable residence
+                     // deadline can retire this row without unrelated
+@@ -2451,7 +2451,7 @@ impl<S: StorageProvider> Engine<S> {
+         if account_departed {
+             self.push_group_state_change(group_id, epoch, actor, change, None);
+         }
+-        self.finish_local_group_termination(group_id, prepared, true);
++        self.finish_local_group_termination(group_id, prepared, true)?;
+         Ok(())
+     }
+ 
+--- a/crates/cgka-engine/src/message_processor/mod.rs
++++ b/crates/cgka-engine/src/message_processor/mod.rs
+@@ -541,6 +541,7 @@ pub(crate) struct DeferredPeelAccountState {
+     /// charged, so the retire path is deliberately ungated.
+     bytes: usize,
+     counted: bool,
++    projected: bool,
+ }
+ 
+ impl DeferredPeelAccountState {
+@@ -3550,7 +3551,7 @@ impl<S: StorageProvider> Engine<S> {
+                 // caller retire the wrapper". Read the row once: its state says
+                 // both whether the slot came back and whether this made progress.
+                 let current = self.stored_message_state(&record.id)?;
+-                self.release_cap_slot_if_row_left_peel_deferred(record, current);
++                self.release_cap_slot_if_row_left_peel_deferred(record, current)?;
+                 Ok(!store::row_state_is_awaiting_retry(current))
+             }
+             Ok(Outcome(IngestOutcome::GroupRecovery { .. })) => Err(EngineError::Peeler(
+@@ -3571,7 +3572,7 @@ impl<S: StorageProvider> Engine<S> {
+                 // Release the flood-cap slot whenever the row leaves the retry
+                 // lifecycle, whether this arm retired it or ingest already
+                 // terminalized it.
+-                self.note_peel_deferred_row_retired(record);
++                self.note_peel_deferred_row_retired(record)?;
+                 Ok(true)
+             }
+             Ok(Outcome(IngestOutcome::LocalState {
+@@ -3606,7 +3607,7 @@ impl<S: StorageProvider> Engine<S> {
+                 }
+                 // The cap-slot release stays outside the guard: the row has left
+                 // the retry lifecycle regardless of who terminalized it.
+-                self.note_peel_deferred_row_retired(record);
++                self.note_peel_deferred_row_retired(record)?;
+                 Ok(true)
+             }
+             Err(EngineError::ForkedEpoch {
+@@ -3615,7 +3616,7 @@ impl<S: StorageProvider> Engine<S> {
+                 conflicting_epoch,
+             }) => {
+                 self.update_stored_message_state(&record.id, MessageState::EpochInvalidated)?;
+-                self.note_peel_deferred_row_retired(record);
++                self.note_peel_deferred_row_retired(record)?;
+                 Err(EngineError::ForkedEpoch {
+                     group_id: forked_group_id,
+                     last_stable,
+@@ -3624,7 +3625,7 @@ impl<S: StorageProvider> Engine<S> {
+             }
+             Err(e) => {
+                 self.update_stored_message_state(&record.id, MessageState::Retryable)?;
+-                self.note_peel_deferred_row_retired(record);
++                self.note_peel_deferred_row_retired(record)?;
+                 Err(e)
+             }
+         }
+@@ -3813,16 +3814,18 @@ impl<S: StorageProvider> Engine<S> {
+     /// history, and the result is maintained incrementally for the rest of the
+     /// engine incarnation.
+     fn ensure_peel_deferred_usage_initialized(&mut self) -> Result<(), EngineError> {
+-        if self.deferred_peel_account.counted {
++        if self.deferred_peel_account.counted && !self.deferred_peel_account.projected {
+             return Ok(());
+         }
+ 
++        let mut projected = false;
+         let mut account_bytes = 0_usize;
+         let mut peak_group_rows = 0_usize;
+         let mut peak_group_bytes = 0_usize;
+         for group_id in self.storage.list_groups()? {
+             let (rows, bytes, records) =
+-                if let Some((rows, bytes)) = self.storage.readonly_deferred_message_usage(&group_id)? {
++                if let Some((rows, bytes)) = self.storage.projected_deferred_message_usage(&group_id)? {
++                    projected = true;
+                     (rows, bytes, Vec::new())
+                 } else {
+                     let records = self.storage.list_deferred_message_metadata(&group_id)?;
+@@ -3853,8 +3856,21 @@ impl<S: StorageProvider> Engine<S> {
+             peak_group_rows = peak_group_rows.max(rows);
+             peak_group_bytes = peak_group_bytes.max(bytes);
+         }
++        if projected && account_bytes < self.deferred_peel_account_byte_limit {
++            let account_reopened = self.deferred_peel_account.counted
++                && self.deferred_peel_account.bytes >= self.deferred_peel_account_byte_limit;
++            for state in self.deferred_peel.values_mut() {
++                if account_reopened
++                    || (state.deferred_rows < self.deferred_peel_row_limit
++                        && state.deferred_bytes < self.deferred_peel_group_byte_limit)
++                {
++                    state.cap_rejection_audited = false;
++                }
++            }
++        }
+         self.deferred_peel_account.bytes = account_bytes;
+         self.deferred_peel_account.counted = true;
++        self.deferred_peel_account.projected = projected;
+         self.engine_metrics.note_deferred_peel_usage(
+             peak_group_rows,
+             peak_group_bytes,
+@@ -4053,7 +4069,10 @@ impl<S: StorageProvider> Engine<S> {
+         group_id: &GroupId,
+         message_id: &MessageId,
+         payload_bytes: usize,
+-    ) {
++    ) -> Result<(), EngineError> {
++        if self.deferred_peel_account.projected {
++            return self.ensure_peel_deferred_usage_initialized();
++        }
+         // The account total sums only sweepable groups, so this add has to skip
+         // exactly the groups `ensure_peel_deferred_usage_initialized` skips —
+         // ingest keeps retaining rows for a quarantined group, and charging
+@@ -4089,6 +4108,7 @@ impl<S: StorageProvider> Engine<S> {
+             group_bytes,
+             self.deferred_peel_account.bytes,
+         );
++        Ok(())
+     }
+ 
+     /// Drop exporter-bearing candidate contexts for one group. The aggregate
+@@ -4155,8 +4175,8 @@ impl<S: StorageProvider> Engine<S> {
+     /// attempt-tracking entry. Once the backlog drops back below the cap, the
+     /// cap-rejection audit re-arms so a fresh cap-full episode is recorded
+     /// once more.
+-    pub(crate) fn note_peel_deferred_row_retired(&mut self, record: &MessageRecord) {
+-        self.note_peel_deferred_row_retired_by_id(&record.group_id, &record.id);
++    pub(crate) fn note_peel_deferred_row_retired(&mut self, record: &MessageRecord) -> Result<(), EngineError> {
++        self.note_peel_deferred_row_retired_by_id(&record.group_id, &record.id)
+     }
+ 
+     /// Release the flood-cap slot of a row that has left `PeelDeferred`, given
+@@ -4171,11 +4191,12 @@ impl<S: StorageProvider> Engine<S> {
+         &mut self,
+         record: &MessageRecord,
+         current: Option<MessageState>,
+-    ) {
++    ) -> Result<(), EngineError> {
+         if record.state == MessageState::PeelDeferred && current != Some(MessageState::PeelDeferred)
+         {
+-            self.note_peel_deferred_row_retired(record);
++            self.note_peel_deferred_row_retired(record)?;
+         }
++        Ok(())
+     }
+ 
+     /// [`Self::note_peel_deferred_row_retired`] keyed by the only two fields
+@@ -4185,12 +4206,15 @@ impl<S: StorageProvider> Engine<S> {
+         &mut self,
+         group_id: &GroupId,
+         id: &MessageId,
+-    ) {
++    ) -> Result<(), EngineError> {
++        if self.deferred_peel_account.projected {
++            return self.ensure_peel_deferred_usage_initialized();
++        }
+         let account_was_full = self.deferred_peel_account.counted
+             && self.deferred_peel_account.bytes >= self.deferred_peel_account_byte_limit;
+         let local_reopened = if let Some(state) = self.deferred_peel.get_mut(group_id) {
+             let Some(payload_bytes) = state.deferred_payload_bytes_by_id.remove(id) else {
+-                return;
++                return Ok(());
+             };
+             state.deferred_rows = state.deferred_rows.saturating_sub(1);
+             state.deferred_bytes = state.deferred_bytes.saturating_sub(payload_bytes);
+@@ -4218,6 +4242,7 @@ impl<S: StorageProvider> Engine<S> {
+         } else if local_reopened && let Some(state) = self.deferred_peel.get_mut(group_id) {
+             state.cap_rejection_audited = false;
+         }
++        Ok(())
+     }
+ 
+     /// Whether a cap-exceeded `Rejection` should be audited now: `true` only
+@@ -4262,7 +4287,7 @@ impl<S: StorageProvider> Engine<S> {
+         let prepared = self
+             .storage
+             .with_transaction(|storage| prepare_local_group_termination(storage, group_id))?;
+-        Ok(self.finish_local_group_termination(group_id, prepared, announce_transition))
++        self.finish_local_group_termination(group_id, prepared, announce_transition)
+     }
+ 
+     /// Publish terminal effects and reconcile derived state after durable commit.
+@@ -4271,7 +4296,7 @@ impl<S: StorageProvider> Engine<S> {
+         group_id: &GroupId,
+         prepared: LocalGroupTermination,
+         announce_transition: bool,
+-    ) -> usize {
++    ) -> Result<usize, EngineError> {
+         let LocalGroupTermination {
+             queued,
+             retired,
+@@ -4284,7 +4309,7 @@ impl<S: StorageProvider> Engine<S> {
+         self.leave_requests.remove(group_id);
+         self.leaving_groups.remove(group_id);
+         self.pending_confirmation_replays.remove(group_id);
+-        self.release_retired_deferred_peel_rows(&retired);
++        self.release_retired_deferred_peel_rows(&retired)?;
+         if !disbanded && (announce_transition || newly_removed || !queued.is_empty()) {
+             self.events_buf
+                 .push_back(cgka_traits::engine::GroupEvent::LocalGroupCopyTerminated {
+@@ -4293,7 +4318,7 @@ impl<S: StorageProvider> Engine<S> {
+                 });
+         }
+         if queued.is_empty() {
+-            return 0;
++            return Ok(0);
+         }
+         for record in &queued {
+             self.audit_group(
+@@ -4312,7 +4337,7 @@ impl<S: StorageProvider> Engine<S> {
+             discarded = queued.len(),
+             "discarded queued outbound intents for a removed group copy"
+         );
+-        queued.len()
++        Ok(queued.len())
+     }
+ 
+     pub(crate) fn queue_outbound_intent(
+@@ -4653,7 +4678,7 @@ impl<S: StorageProvider> Engine<S> {
+                 // `retire_raw_wrapper` (the direct path, where wrapper and
+                 // content share an id) has no other release site.
+                 let current = self.stored_message_state(&record.id)?;
+-                self.release_cap_slot_if_row_left_peel_deferred(record, current);
++                self.release_cap_slot_if_row_left_peel_deferred(record, current)?;
+             }
+             Ok(Outcome(IngestOutcome::LocalState {
+                 state: LocalIngestState::Removed,
+@@ -4727,7 +4752,7 @@ impl<S: StorageProvider> Engine<S> {
+                 // the slot whenever the row leaves the retry lifecycle — whether
+                 // this arm retired it or ingest already terminalized it.
+                 if was_peel_deferred {
+-                    self.note_peel_deferred_row_retired(record);
++                    self.note_peel_deferred_row_retired(record)?;
+                 }
+             }
+             Err(EngineError::ForkedEpoch {
+@@ -4737,7 +4762,7 @@ impl<S: StorageProvider> Engine<S> {
+             }) => {
+                 self.update_stored_message_state(&record.id, MessageState::EpochInvalidated)?;
+                 if was_peel_deferred {
+-                    self.note_peel_deferred_row_retired(record);
++                    self.note_peel_deferred_row_retired(record)?;
+                 }
+                 return Err(EngineError::ForkedEpoch {
+                     group_id: forked_group_id,
+@@ -4748,7 +4773,7 @@ impl<S: StorageProvider> Engine<S> {
+             Err(e) => {
+                 self.update_stored_message_state(&record.id, MessageState::Retryable)?;
+                 if was_peel_deferred {
+-                    self.note_peel_deferred_row_retired(record);
++                    self.note_peel_deferred_row_retired(record)?;
+                 }
+                 return Err(e);
+             }
+--- a/crates/cgka-engine/src/message_processor/store.rs
++++ b/crates/cgka-engine/src/message_processor/store.rs
+@@ -1127,7 +1127,7 @@ impl<S: StorageProvider> Engine<S> {
+                     resource,
+                 });
+         }
+-        self.note_peel_deferred_row_retired(record);
++        self.note_peel_deferred_row_retired(record)?;
+         Ok(())
+     }
+ 
+@@ -1167,7 +1167,7 @@ impl<S: StorageProvider> Engine<S> {
+     pub(crate) fn release_retired_deferred_peel_rows(
+         &mut self,
+         retired: &[DeferredMessageMetadata],
+-    ) {
++    ) -> Result<(), EngineError> {
+         for row in retired {
+             self.audit_group(
+                 &row.group_id,
+@@ -1179,8 +1179,14 @@ impl<S: StorageProvider> Engine<S> {
+                     "terminal_group",
+                 ),
+             );
+-            self.note_peel_deferred_row_retired_by_id(&row.group_id, &row.id);
+         }
++        if self.deferred_peel_account.projected && !retired.is_empty() {
++            return self.ensure_peel_deferred_usage_initialized();
++        }
++        for row in retired {
++            self.note_peel_deferred_row_retired_by_id(&row.group_id, &row.id)?;
++        }
++        Ok(())
+     }
+ 
+     pub(crate) fn mark_raw_transport_message_failed_if_awaiting_retry(
+@@ -1211,7 +1217,7 @@ impl<S: StorageProvider> Engine<S> {
+                 // a `Retryable` row — input buffered pre-peel while the group
+                 // could not ingest — sits outside the cap.
+                 if record.state == MessageState::PeelDeferred {
+-                    self.note_peel_deferred_row_retired(&record);
++                    self.note_peel_deferred_row_retired(&record)?;
+                 }
+                 Ok(())
+             }
+@@ -1279,7 +1285,7 @@ impl<S: StorageProvider> Engine<S> {
+                 );
+                 // Only a `PeelDeferred` row holds a flood-cap slot (mdk#339).
+                 if record.state == MessageState::PeelDeferred {
+-                    self.note_peel_deferred_row_retired(&record);
++                    self.note_peel_deferred_row_retired(&record)?;
+                 }
+                 Ok(())
+             }
+--- a/crates/cgka-engine/src/publish.rs
++++ b/crates/cgka-engine/src/publish.rs
+@@ -501,7 +501,7 @@ impl<S: StorageProvider> Engine<S> {
+             }
+         }
+         if let Some(prepared) = membership_effects {
+-            self.finish_canonical_membership_effects(&replay_group_id, prepared);
++            self.finish_canonical_membership_effects(&replay_group_id, prepared)?;
+         }
+         if !host_owns_replay && let Err(error) = self.replay_buffered_messages(&replay_group_id).await {
+             // The pending slot is consumed and confirmation is durable. A
+--- a/crates/traits/src/storage.rs
++++ b/crates/traits/src/storage.rs
+@@ -640,10 +640,9 @@ pub trait MessageStorage {
+         Ok(())
+     }
+ 
+-    /// Exact deferred quota for a group the current engine can only read.
+-    /// A provider may omit the per-message accounting map only where this
+-    /// engine cannot persist or retire that group's deferred records.
+-    fn readonly_deferred_message_usage(&self, _group_id: &GroupId) -> StorageResult<Option<(usize, usize)>> {
++    /// Exact retained count and encoded bytes in the current transaction,
++    /// including its own writes. Providers without an aggregate use metadata.
++    fn projected_deferred_message_usage(&self, _group_id: &GroupId) -> StorageResult<Option<(usize, usize)>> {
+         Ok(None)
+     }
+ 
