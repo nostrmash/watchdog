@@ -442,6 +442,17 @@ remains **Phase 3A not approved** due to the remaining large atomic
 proposal and staged-Welcome paths, terminal reducers, multi-record image
 lifecycle and unresolved recovery pressure across successive removal.
 
+The final custody regression at `1471c0e` replayed 1,024 primary signed
+inputs with relay loss, delivering 1,030 application outputs and one
+membership output in exact order. The total includes four independent
+conversation chats and two relay-captured custody chats. It took eight
+scheduler cycles and 15,645 milliseconds with accelerated local lease
+eligibility. The isolated SQLite allocation was 4,984,832 bytes. The
+independent 65-input and repeated-failure cases passed at the same head.
+They settled 72 and 86 total outputs, respectively. The repeated test
+preserved all 16 accepted custody inputs and refused six without acquiring
+ownership.
+
 The extended image fixture at `ce89372c8457071efbab1ad2ccfcef69f3492225`
 captured a qualified single-body image, accepted 129 later genuine signed
 messages, then reproduced the restore's transaction mutation refusal.
@@ -453,6 +464,43 @@ reproduces this distinct limit. Bounded restoration must stage both the
 desired group ledger and exact identity ownership before the authoritative
 MLS state switches. Splitting only the capture body's SQL representation
 does not address the restore mutation limit.
+
+## Staged-Welcome candidate selection
+
+The `1471c0e` runtime refused an ordinary native self-update confirmation
+after 65 genuine, settled outbound chats at the same epoch. The isolated
+`2f36774` fixture used the exact optimized runtime artifacts and reproduced
+`complete MDK selector exceeds its operation envelope` at receipt commit.
+The relevant native lookup at the source epoch included every `Sent` row.
+
+The narrowed query keeps staged sibling Welcomes, staged invites, legacy
+raw Welcomes and undecodable rows in the original order. The pinned
+promotion, foreign-origin retirement and rollback logic still consumes
+those candidates. Merely adding the leaf predicate allowed confirmation
+but opened 69 message bodies, including 65 raw own-echo markers. One
+conservative exclusion in the existing authenticated summary avoids those
+payload reads for new nodes. Older summaries remain readable and require
+the wider proof. The physical selector node limit remains 16 KiB.
+
+At `f6561a0`, the optimized positive case crossed the old boundary,
+preserved authority on an injected rollback, advanced the Watchdog and
+native peer to epoch 2, and opened two selected message bodies. It read
+163,737 sealed bytes and took 19.48 seconds, including fixture setup. This
+qualifies confirmation behind ordinary history. Oversized sets of genuinely
+matching proposal and staged-Welcome records still need an atomic,
+source-consistent transition.
+
+The independent review reproduced `f6561a0005970a99e239f7d53ad66e018b546a68`
+on isolated Workerd and D1 in 16.53 seconds. It observed the same two
+selected body reads and 164,383 sealed bytes read. The reviewer approved
+candidate filtering, legacy-summary compatibility and original canonical
+ordering within this scope. The 16 KiB encoding-bound correction at
+`40d6cab` keeps the same physical limit.
+
+Run the named case in the selected Workerd suite with
+`WATCHDOG_PHASE3_WORKERD_TEST=scheduled_replay::confirmation_skips_sent_chats_when_selecting_staged_welcomes`
+and `WATCHDOG_PHASE3_SCHEDULER_CASES=65:0`. To reproduce the refusal, apply
+only that fixture to `1471c0e` and set `MARMOT_INTEROP_REPRO_STAGED_SEARCH=1`.
 
 ```sh
 export WATCHDOG_PHASE3_MDK_SOURCE=/path/to/pinned/mdk

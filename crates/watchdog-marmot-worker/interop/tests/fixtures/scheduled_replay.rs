@@ -1005,10 +1005,6 @@ new_sqlite_classes = ["MarmotSender"]
             "role":"message","outcome":"relay_accepted","eventId":update["messageEventId"],
             "attemptId":operation,"relay":relay.url}});
         let before = inspect();
-        let mut fault = receipt.clone();
-        fault["fault"] = json!("before_head");
-        assert_eq!(post_status(fault).0, 400);
-        assert_eq!(inspect()["revision"], before["revision"]);
         if std::env::var("MARMOT_INTEROP_REPRO_STAGED_SEARCH").as_deref() == Ok("1") {
             let (status, error) = post_status(receipt);
             assert_eq!(status, 400, "{error}");
@@ -1017,6 +1013,12 @@ new_sqlite_classes = ["MarmotSender"]
             stop_child(&mut worker.0);
             return;
         }
+        let mut fault = receipt.clone();
+        fault["fault"] = json!("before_head");
+        let (status, error) = post_status(fault);
+        assert_eq!(status, 400, "{error}");
+        assert!(error.contains("crash_injected:before_head"), "{error}");
+        assert_eq!(inspect()["revision"], before["revision"]);
         let committed = post(receipt);
         assert_eq!(committed["phase"], "relay_accepted");
         assert_eq!(inspect()["epoch"], epoch + 1);
