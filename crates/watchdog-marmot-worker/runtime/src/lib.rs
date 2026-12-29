@@ -83,6 +83,14 @@ pub struct RelayIngress {
     pub needs_relay_retry: bool,
 }
 
+#[derive(Clone, Copy)]
+enum IngressProjection {
+    Immediate,
+    Deferred,
+    #[cfg(mdk_selected_queries)]
+    Custody,
+}
+
 pub struct PreparedChat {
     pub message: TransportMessage,
     pub skipped_notification_outputs: usize,
@@ -778,12 +786,15 @@ impl Session {
     pub async fn ingest_owned_relay_event(
         &self, group: &GroupId, event: VerifiedRelayEvent, ordinal: Option<u64>,
     ) -> Result<RelayIngress, SessionError> {
-        let message = event.message.as_ref().ok_or_else(|| SessionError::Engine("owned transport envelope is missing".into()))?;
+        let VerifiedRelayEvent { position, message } = event;
+        let message = message.ok_or_else(|| SessionError::Engine("owned transport envelope is missing".into()))?;
         if !matches!(&message.envelope, cgka_traits::TransportEnvelope::GroupMessage { .. }) {
             return Err(SessionError::Engine("owned transport is outside the group scope".into()));
         }
         self.storage.scope_owned_ingress(message.id.clone(), group.clone(), ordinal).map_err(map_storage)?;
-        self.ingest_verified_relay_event_in_group(group, event, false).await
+        let mut ingress = self.ingest_group_with_projection(group, message, IngressProjection::Custody).await?;
+        ingress.position = Some(position);
+        Ok(ingress)
     }
 
     #[cfg(mdk_selected_queries)]
@@ -797,7 +808,7 @@ impl Session {
         }
         let mut engine = self.build_engine(self.storage.scoped_startup(None))?;
         engine.hydrate_stable_groups_from_storage().map_err(|error| SessionError::protocol("seed_groups", error))?;
-        let mut outcome = self.ingest_with_engine(engine, message, true).await?;
+        let mut outcome = self.ingest_with_engine(engine, message, IngressProjection::Deferred).await?;
         outcome.position = Some(position);
         Ok(outcome)
     }
@@ -842,10 +853,17 @@ impl Session {
     pub async fn ingest_in_group(
         &self, group: &GroupId, message: TransportMessage, defer_projection: bool,
     ) -> Result<RelayIngress, SessionError> {
+        let projection = if defer_projection { IngressProjection::Deferred } else { IngressProjection::Immediate };
+        self.ingest_group_with_projection(group, message, projection).await
+    }
+
+    async fn ingest_group_with_projection(
+        &self, group: &GroupId, message: TransportMessage, projection: IngressProjection,
+    ) -> Result<RelayIngress, SessionError> {
         #[cfg(mdk_selected_queries)]
         let prior_epoch = self.epoch(group)?;
         let engine = self.engine_for(group)?;
-        let ingested = self.ingest_with_engine(engine, message, defer_projection).await?;
+        let ingested = self.ingest_with_engine(engine, message, projection).await?;
         #[cfg(mdk_selected_queries)]
         if self.epoch(group)? != prior_epoch {
             self.storage.stage_buffered_replay_wake(group).map_err(map_storage)?;
@@ -854,11 +872,11 @@ impl Session {
     }
 
     async fn ingest_observed(&self, message: TransportMessage) -> Result<RelayIngress, SessionError> {
-        self.ingest_with_engine(self.engine()?, message, false).await
+        self.ingest_with_engine(self.engine()?, message, IngressProjection::Immediate).await
     }
 
     async fn ingest_with_engine(
-        &self, mut engine: Engine<MemoryMdkStorage>, message: TransportMessage, defer_projection: bool,
+        &self, mut engine: Engine<MemoryMdkStorage>, message: TransportMessage, projection: IngressProjection,
     ) -> Result<RelayIngress, SessionError> {
         let prior = engine.drain_events();
         #[cfg(mdk_selected_queries)]
@@ -872,13 +890,13 @@ impl Session {
             }
         }
         #[cfg(mdk_selected_queries)]
-        if !defer_projection {
+        if !matches!(projection, IngressProjection::Deferred) {
             self.storage.stage_live_convergence(engine.drain_pending_convergence_groups()).map_err(map_storage)?;
         }
         let needs_relay_retry = engine.last_ingest_left_object_unpersisted();
         let events = engine.drain_events();
         drop(engine);
-        let chats = if defer_projection {
+        let chats = if !matches!(projection, IngressProjection::Immediate) {
             self.record_unqueued_group_events(prior.into_iter().chain(events))?.chats
         } else {
             self.record_group_events(prior)?;
