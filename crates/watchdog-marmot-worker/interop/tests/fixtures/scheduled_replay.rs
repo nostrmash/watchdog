@@ -1146,7 +1146,7 @@ new_sqlite_classes = ["MarmotSender"]
             "message":{"action":"inspect"}}));
         let image = |action, name, partitioned| json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":action,"image":name,"partitioned":partitioned}});
-        let arrival = |id| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+        let arrival = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"fixture_message_arrival","id":id}}))["ordinal"].clone();
         let visible = |name| inspect()["snapshots"].as_array().unwrap().iter().any(|entry| entry == name);
         let ingress = |transport| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
