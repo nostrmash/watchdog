@@ -1321,7 +1321,7 @@ new_sqlite_classes = ["MarmotSender"]
     if scenario == Scenario::IncomingProposals {
         use cgka_traits::app_components::{AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, encode_nostr_routing_v1};
         use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
-        use cgka_traits::engine::CreateGroupRequest;
+        use cgka_traits::engine::{CgkaEngine, CreateGroupRequest};
         use cgka_traits::message::MessageState;
         use cgka_traits::{SendIntent, SendResult};
         let count = std::env::var("MARMOT_INTEROP_INCOMING_PROPOSALS")
@@ -1359,7 +1359,7 @@ new_sqlite_classes = ["MarmotSender"]
         }).await.unwrap();
         let SendResult::FoundingGroupCreated { welcomes } = created else { panic!("expected native founding") };
         let welcome_for = |account: &[u8]| welcomes.iter().find(|welcome| {
-            matches!(&welcome.envelope, TransportEnvelope::Welcome { recipient } if recipient == account)
+            matches!(&welcome.envelope, TransportEnvelope::Welcome { recipient } if recipient.as_slice() == account)
         }).unwrap().clone();
         let group = hex::encode(id.as_slice());
         let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
@@ -1416,7 +1416,7 @@ new_sqlite_classes = ["MarmotSender"]
         native.confirm_published(auto.pending).await.unwrap();
         assert_eq!(native.group_record(&id).unwrap().epoch.0, epoch.0 + 1);
         for id in identities.keys() {
-            let id = MessageId::from_bytes(hex::decode(id).unwrap());
+            let id = MessageId::new(hex::decode(id).unwrap());
             assert_eq!(author.storage().get_message(&id).unwrap().state, MessageState::Processed);
         }
         let signed = marmot_worker_runtime::Session::transport_json(&auto.msg).unwrap();
