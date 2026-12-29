@@ -186,18 +186,20 @@ async fn native_removals_by_reference(
     author: &OfficialRecipient,
     group: &cgka_traits::GroupId,
     removed_accounts: &[Vec<u8>],
+    self_remove: Option<TransportMessage>,
 ) -> (Vec<(String, TransportMessage)>, TransportMessage) {
     use cgka_engine::provider::EngineOpenMlsProvider;
     use cgka_traits::group_context::GroupContextSnapshot;
+    use cgka_traits::ingest::PeeledContent;
     use cgka_traits::peeler::TransportPeeler;
     use cgka_traits::storage::StorageProvider;
     use cgka_traits::transport::EncryptedPayload;
     use cgka_traits::CgkaEngine;
-    use openmls::prelude::{MlsGroup, MlsMessageOut};
+    use openmls::prelude::{MlsGroup, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut, ProcessedMessageContent};
     use openmls_basic_credential::SignatureKeyPair;
     use openmls_rust_crypto::RustCrypto;
     use openmls_traits::OpenMlsProvider;
-    use tls_codec::Serialize;
+    use tls_codec::{Deserialize, Serialize};
     use transport_nostr_peeler::{DEFAULT_EXPORTER_LABEL, NostrMlsPeeler};
 
     let engine = author.qualification_engine().unwrap();
@@ -226,6 +228,18 @@ async fn native_removals_by_reference(
         async move { (id, peeler.wrap_group_message(&payload, context).await.unwrap()) }
     };
     let mut proposals = Vec::new();
+    if let Some(message) = self_remove {
+        let prepared = peeler.prepare_group_message(&message).unwrap();
+        let peeled = peeler.peel_group_message(&prepared, &context).await.unwrap();
+        let PeeledContent::MlsMessage { bytes } = peeled.content else { panic!("expected a native SelfRemove") };
+        let MlsMessageBodyIn::PublicMessage(protocol) = MlsMessageIn::tls_deserialize_exact(&bytes).unwrap().extract()
+            else { panic!("expected a public SelfRemove") };
+        let processed = group.process_message(&provider, protocol.into()).unwrap();
+        let ProcessedMessageContent::ProposalMessage(proposal) = processed.into_content()
+            else { panic!("expected an authenticated proposal") };
+        group.store_pending_proposal(provider.storage(), *proposal).unwrap();
+        proposals.push((hex::encode(sha2::Sha256::digest(&bytes)), message));
+    }
     for (index, leaf) in leaves.into_iter().enumerate() {
         if index != 0 && index % 8 == 0 { tokio::time::sleep(Duration::from_millis(1100)).await; }
         let (proposal, _) = group.propose_remove_member(&provider, &signer, leaf).unwrap();
@@ -1385,26 +1399,44 @@ new_sqlite_classes = ["MarmotSender"]
     }
     if matches!(scenario, Scenario::IncomingRemovals | Scenario::ProposalHydration) {
         use cgka_traits::app_components::{AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, encode_nostr_routing_v1};
+        use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
         use cgka_traits::engine::{CgkaEngine, CreateGroupRequest};
         use cgka_traits::message::MessageState;
         use cgka_traits::{SendIntent, SendResult};
-        let count = if scenario == Scenario::ProposalHydration {
+        let mixed = scenario == Scenario::IncomingRemovals
+            && std::env::var("MARMOT_INTEROP_MIXED_SELF_REMOVE").as_deref() == Ok("1");
+        let count = if mixed { 2 } else if scenario == Scenario::ProposalHydration {
             65
         } else {
             std::env::var("MARMOT_INTEROP_REFERENCE_REMOVALS").map_or(1, |value| value.parse::<usize>().unwrap())
         };
-        let author = OfficialRecipient::generate().unwrap();
+        let mut features = cgka_engine::FeatureRegistry::new();
+        if mixed {
+            features.register(Feature("self-remove"), CapabilityRequirement {
+                requires: Capability::Proposal(10), level: RequirementLevel::Optional, description: "MIP-03",
+            });
+        }
+        let client = || OfficialRecipient::generate().unwrap().with_app_capabilities(features.clone(), vec![]);
+        let author = client();
+        let alternate_observer = mixed.then(client);
+        let observer = alternate_observer.as_ref().unwrap_or(&orders);
+        let leaver = mixed.then(client);
         let native_package = |event: &Value, owner: &str| {
             marmot_worker_runtime::Session::key_package_from_relay_event(event, owner).unwrap()
         };
-        let packages = vec![native_package(&account_package["event"], account_identity),
-            native_package(&signed_qualification_package(&orders).await, &orders.public_key_hex())];
+        let mut packages = vec![native_package(&account_package["event"], account_identity),
+            native_package(&signed_qualification_package(observer).await, &observer.public_key_hex())];
         let mut removed = Vec::new();
         let mut added = Vec::new();
-        for _ in 0..count {
-            let peer = OfficialRecipient::generate().unwrap();
-            added.push(native_package(&signed_qualification_package(&peer).await, &peer.public_key_hex()));
-            removed.push(peer.keys().public_key().to_bytes().to_vec());
+        if let Some(leaver) = &leaver {
+            packages.push(native_package(&signed_qualification_package(leaver).await, &leaver.public_key_hex()));
+            removed.push(hex::decode(account_identity).unwrap());
+        } else {
+            for _ in 0..count {
+                let peer = OfficialRecipient::generate().unwrap();
+                added.push(native_package(&signed_qualification_package(&peer).await, &peer.public_key_hex()));
+                removed.push(peer.keys().public_key().to_bytes().to_vec());
+            }
         }
         let (id, created) = author.qualification_engine().unwrap().create_group(CreateGroupRequest {
             name: "synthetic authorized by-reference removal".into(),
@@ -1421,7 +1453,7 @@ new_sqlite_classes = ["MarmotSender"]
         let welcome_for = |account: &[u8]| welcomes.iter().find(|welcome| {
             matches!(&welcome.envelope, TransportEnvelope::Welcome { recipient } if recipient.as_slice() == account)
         }).unwrap().clone();
-        orders.join_welcome(welcome_for(&orders.keys().public_key().to_bytes())).await.unwrap();
+        observer.join_welcome(welcome_for(&observer.keys().public_key().to_bytes())).await.unwrap();
         let remote_welcome = welcome_for(&hex::decode(account_identity).unwrap());
         publish_value(&worker_dir, &relay.url, &scratch.0,
             &marmot_worker_runtime::Session::transport_json(&remote_welcome).unwrap());
@@ -1446,11 +1478,11 @@ new_sqlite_classes = ["MarmotSender"]
             }).await.unwrap();
             let SendResult::GroupEvolution { msg, pending, .. } = result else { panic!("expected a native Add commit") };
             founder.confirm_published(pending).await.unwrap();
-            orders.ingest(msg.clone()).await.unwrap();
-            orders.settle(&id).await.unwrap();
+            observer.ingest(msg.clone()).await.unwrap();
+            observer.settle(&id).await.unwrap();
             publish_value(&worker_dir, &relay.url, &scratch.0,
                 &marmot_worker_runtime::Session::transport_json(&msg).unwrap());
-            let target = orders.epoch(&id).unwrap();
+            let target = observer.epoch(&id).unwrap();
             for _ in 0..10 {
                 due();
                 tick();
@@ -1460,15 +1492,22 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(inspect()["epoch"], target, "native add did not prepare the proposal cohort");
         }
         drop(founder);
-        let source = orders.epoch(&id).unwrap();
+        let source = observer.epoch(&id).unwrap();
         assert_eq!(inspect()["epoch"], source);
-        let cold_chat = orders.send_chat(&id, "native application after proposal hydration").await.unwrap();
-        let cold_chat_id = native_output_id(orders.storage(), &cold_chat);
-        let (proposals, commit) = native_removals_by_reference(&author, &id, &removed).await;
+        let cold_chat = observer.send_chat(&id, "native application after proposal hydration").await.unwrap();
+        let cold_chat_id = native_output_id(observer.storage(), &cold_chat);
+        let self_remove = if let Some(leaver) = leaver {
+            leaver.join_welcome(welcome_for(&leaver.keys().public_key().to_bytes())).await.unwrap();
+            let SendResult::Proposal { msg, .. } = leaver.qualification_engine().unwrap().send(
+                SendIntent::Leave { group_id: id.clone() },
+            ).await.unwrap() else { panic!("expected a native SelfRemove") };
+            Some(msg)
+        } else { None };
+        let (proposals, commit) = native_removals_by_reference(&author, &id, &removed, self_remove).await;
         let started = Instant::now();
         let mut before = std::collections::BTreeMap::new();
         for (proposal_id, proposal) in proposals {
-            orders.ingest(proposal.clone()).await.unwrap();
+            observer.ingest(proposal.clone()).await.unwrap();
             let signed = marmot_worker_runtime::Session::transport_json(&proposal).unwrap();
             publish_value(&worker_dir, &relay.url, &scratch.0, &signed);
             assert!(before.insert(proposal_id, Value::Null).is_none());
@@ -1507,12 +1546,12 @@ new_sqlite_classes = ["MarmotSender"]
             stop_child(&mut worker.0);
             return;
         }
-        orders.ingest(commit.clone()).await.unwrap();
-        orders.settle(&id).await.unwrap();
-        assert_eq!(orders.epoch(&id).unwrap(), source + 1);
+        observer.ingest(commit.clone()).await.unwrap();
+        observer.settle(&id).await.unwrap();
+        assert_eq!(observer.epoch(&id).unwrap(), source + 1);
         for proposal_id in before.keys() {
             let id = MessageId::new(hex::decode(proposal_id).unwrap());
-            assert_eq!(orders.storage().get_message(&id).unwrap().state, MessageState::Processed);
+            assert_eq!(observer.storage().get_message(&id).unwrap().state, MessageState::Processed);
         }
         let signed = marmot_worker_runtime::Session::transport_json(&commit).unwrap();
         publish_value(&worker_dir, &relay.url, &scratch.0, &signed);
@@ -1533,18 +1572,22 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(current["ordinal"], previous["ordinal"]);
             assert_eq!(current["payloadDigest"], previous["payloadDigest"]);
         }
-        let follow = orders.send_chat(&id, "native peer after by-reference removal").await.unwrap();
-        let follow_id = native_output_id(orders.storage(), &follow);
+        let (follow_peer, follow_group) = if mixed { (&orders, &group_id) } else { (observer, &id) };
+        if mixed { assert_eq!(inspect()["lifecycle"]["removed"], true); }
+        let follow = follow_peer.send_chat(follow_group, "native peer after by-reference removal").await.unwrap();
+        let follow_id = native_output_id(follow_peer.storage(), &follow);
         publish_value(&worker_dir, &relay.url, &scratch.0,
             &marmot_worker_runtime::Session::transport_json(&follow).unwrap());
+        let follow_row = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":hex::encode(follow_group.as_slice()),
+            "message":{"action":"fixture_message_arrival","id":follow_id}}));
         for _ in 0..8 {
             due();
             tick();
-            if row(&follow_id)["state"] == "Processed" { break; }
+            if follow_row()["state"] == "Processed" { break; }
         }
-        assert_eq!(row(&follow_id)["state"], "Processed");
+        assert_eq!(follow_row()["state"], "Processed");
         println!("phase3_native_removals_by_reference {}", json!({"proposals":count,"originalOrdinals":true,
-            "nativePeerAgreement":true,"coldReopen":true,"schedulerCycles":cycles,"elapsedMs":started.elapsed().as_millis()}));
+            "mixedSelfRemove":mixed,"nativePeerAgreement":true,"coldReopen":true,"schedulerCycles":cycles,"elapsedMs":started.elapsed().as_millis()}));
         stop_child(&mut worker.0);
         return;
     }
