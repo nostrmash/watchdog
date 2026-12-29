@@ -267,7 +267,7 @@ records the remaining atomic and boundedness gates.
 
 ### Inactive build maintenance inventory
 
-The integrated candidate at `d9d6813` adds 13,272 lines in 29 runtime or
+The integrated candidate at `04b3401` adds 13,386 lines in 29 runtime or
 provider source paths against merge base `5c32d7353d3858c232e59a9f1b7a1eea22fcad60`.
 This path-based upper bound includes inline tests and excludes separate
 integration fixtures, patch files and historical evidence. The selected build
@@ -279,7 +279,7 @@ the harness's other modes are separate qualification tools.
 | Selected patch | Native surface and maintenance impact |
 | --- | --- |
 | `cold-hydration.patch` | Defers work when a host has opened one selected group. Follow pinned startup and pending-state invariants. |
-| `selected-cold-hydration.patch` | Separates selected proposal scheduling, runnable applications, and commit and witness discovery inside one read snapshot. Native SQLite uses matching content selectors. This preserves the pinned convergence classifier. The narrower queries and provider parity are an upstream contribution candidate. |
+| `selected-cold-hydration.patch` | Separates selected proposal scheduling, runnable applications, and commit and witness discovery inside one read snapshot. The input-only Watchdog opener omits rebuilding local SelfRemove timers. Native default hydration keeps those timers and SQLite uses matching selectors. The narrower queries and explicit host scope are upstream contribution candidates. |
 | `selected-runtime.patch` | Exposes selected canonical hydration and narrower semantic selectors. Provider defaults retain the native complete-result methods. Recheck when native consumers or selectors change. |
 | `readonly-deferred-accounting.patch` | Uses scoped read-only deferred usage while preserving native charging. Recheck quota selection and account/group scope. |
 | `live-buffered-replay.patch` | Allows the host to own bounded canonical replay and confirmation wakeups. Maintain the native reduction and receipt boundary. |
@@ -294,9 +294,9 @@ the harness's other modes are separate qualification tools.
 | `terminal-deferred-retirement.patch` | Lets the host carry a complete terminal deferred retirement in the existing cutover. Native providers retain eager behavior. Recheck lifecycle metadata and the transition that removes quota. |
 | `candidate-peel-commit-selection.patch` | Narrows fork discovery to commits and candidate peel to commits and proposals. Canonical scoring still receives the full applicable application evidence. Keep both paths aligned with the native retained floors. |
 
-This increment adds no record family or scheduler. It extends an existing
-ledger cutover with a terminal deferred disposition, journals the native Invite
-fixture with the existing evolution record, and shares the existing image
+The terminal and image paths add no record family or scheduler. They extend an
+existing ledger cutover with a terminal deferred disposition, journal the native Invite
+fixture with the existing evolution record, and share the existing image
 settlement check across both representations. Qualification-only fixture
 commands remain loopback-scoped. The previously isolated candidate edit now qualifies the 65-witness case with the scoped checkpoint correction. Live typed values
 that outgrow the legacy hex JSON may use exact byte encoding inside the same
@@ -322,3 +322,14 @@ transaction so previous inactive readers refuse at the account boundary. Later
 compatible reads and writes preserve that envelope. The ordinary MWG5 format
 keeps its existing writer and reader. The body pages require no new scheduler,
 continuation, or independent authority. Standard Welcome retention still applies.
+
+### Selected conversation migration
+
+The host opens the active source or saved target for exact profile validation.
+It rechecks the persisted source when relay discovery returns. A new target uses
+the existing provisional group and journals the prepared Welcome with its
+pending binding before publication. A reused target keeps the original Welcome
+evidence. The existing migration reducers read the exact target test and source
+settlement evidence and commit the binding through the same account transaction.
+The ordinary scheduler already discovers the pending target routes. No new
+record family, publication queue, or scheduler is needed.
