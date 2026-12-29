@@ -93,11 +93,50 @@ pub(super) enum ProtocolWrite {
 pub(super) struct LiveWrite(LiveChange);
 
 #[cfg(mdk_selected_queries)]
+pub(super) use recovery::ReceiptWork;
+
+#[cfg(mdk_selected_queries)]
+pub(super) fn resume_staged_receipt(
+    directories: &mut ImageDirectories, store: &mut Store<'_>, group: &cgka_traits::GroupId, receipt: &ReceiptWork,
+) -> Result<bool> {
+    let view = directories.live.as_mut().ok_or_else(corrupt)?;
+    let owner = format!("{}{}", recovery::RECEIPT_PREFIX, hex::encode(group.as_slice()));
+    let Some(checkpoint) = view.root.recovery_proof(store, &owner)? else { return Ok(false) };
+    let recovery::SelectorWork::Receipt(previous) = &checkpoint.work else { return Err(corrupt()) };
+    if previous.operation != receipt.operation || previous.event != receipt.event {
+        return Err("another publication receipt awaits canonical completion in the group".into());
+    }
+    view.resume_recovery_proof(store, &owner, &checkpoint.work)?;
+    Ok(true)
+}
+
+#[cfg(mdk_selected_queries)]
+pub(super) fn persist_staged_receipt(
+    mut scope: ScopedAccount<'_>, group: &cgka_traits::GroupId, receipt: ReceiptWork,
+    proof: &Value, reader: &super::live_messages::Reader,
+) -> Result<Trace> {
+    let owner = format!("{}{}", recovery::RECEIPT_PREFIX, hex::encode(group.as_slice()));
+    reader.collect(&mut scope.store.trace);
+    let root = live::Root::open(&mut scope)?;
+    let receipt = match root.recovery_proof(&mut scope.store, &owner)? {
+        Some(recovery::Checkpoint { work: recovery::SelectorWork::Receipt(previous), .. })
+            if previous.operation == receipt.operation && previous.event == receipt.event => previous,
+        None => receipt,
+        _ => return Err(corrupt()),
+    };
+    let work = recovery::SelectorWork::Receipt(receipt);
+    let proof = proof["selectorContinuation"].as_str().ok_or_else(corrupt)?.to_owned();
+    scope.commit_protocol_change(None, None, None,
+        Some(ProtocolWrite::Live(LiveWrite(LiveChange::RecoveryProof(root, owner, recovery::Checkpoint { work, proof })))))
+}
+
+#[cfg(mdk_selected_queries)]
 enum LiveChange {
     Custody(live::Root, custody::Queue),
     Supersession(live::Root, cgka_traits::GroupId),
     Drain(live::Root, cgka_traits::GroupId),
     RecoveryProof(live::Root, String, recovery::Checkpoint),
+    FinishRecoveryProof(live::Root, String),
     Image(live::Root, partitioned::Change),
 }
 
@@ -115,6 +154,10 @@ impl LiveWrite {
             }
             LiveChange::RecoveryProof(mut root, owner, checkpoint) => {
                 root.persist_recovery_proof(store, revision, owner, checkpoint)?;
+                root.persist(store, revision)
+            }
+            LiveChange::FinishRecoveryProof(mut root, owner) => {
+                root.remove_recovery_proof(store, &owner)?;
                 root.persist(store, revision)
             }
             LiveChange::Drain(mut root, group) => {
@@ -264,6 +307,7 @@ pub(in crate::durable) async fn retained_rehearsal(
             command.fault.as_deref(),
             Some(&group),
             continuation,
+            false,
         )
         .await?;
         return match result {

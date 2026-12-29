@@ -160,8 +160,11 @@ impl Root {
         #[cfg(mdk_selected_queries)]
         {
             root.custody.validate(revision)?;
-            if root.repairs.len() > MAX_GROUPS || root.recovery_proofs.len() > MAX_GROUPS + 1
-                || root.recovery_proofs.values().any(|pointer| pointer.revision > revision)
+            if root.repairs.len() > MAX_GROUPS || root.recovery_proofs.len() > 2 * MAX_GROUPS + 1
+                || root.recovery_proofs.iter().any(|(owner, pointer)| {
+                    pointer.revision > revision || owner != ACCOUNT
+                        && parse_group_hex(owner.strip_prefix(recovery::RECEIPT_PREFIX).unwrap_or(owner)).is_err()
+                })
                 || root.image_captures.len() > MAX_GROUPS
                 || root.image_restores.len() > MAX_GROUPS
                 || (!root.partitioned_images && (!root.image_captures.is_empty() || !root.image_restores.is_empty() || !root.image_garbage.is_empty()))
@@ -195,7 +198,7 @@ impl Root {
     pub(super) fn persist_recovery_proof(&mut self, store: &mut Store<'_>, revision: u64,
         owner: String, checkpoint: recovery::Checkpoint,
     ) -> Result<()> {
-        if self.recovery_proofs.len() == MAX_GROUPS + 1 && !self.recovery_proofs.contains_key(&owner) {
+        if self.recovery_proofs.len() == 2 * MAX_GROUPS + 1 && !self.recovery_proofs.contains_key(&owner) {
             return Err(corrupt());
         }
         let key = recovery::proof_key(store, &owner)?;
@@ -205,12 +208,19 @@ impl Root {
     }
 
     #[cfg(mdk_selected_queries)]
-    fn remove_recovery_proof(&mut self, store: &Store<'_>, owner: &str) -> Result<bool> {
+    pub(super) fn remove_recovery_proof(&mut self, store: &Store<'_>, owner: &str) -> Result<bool> {
         if self.recovery_proofs.remove(owner).is_none() {
             return Ok(false);
         }
         remove(store, recovery::PROOF, &recovery::proof_key(store, owner)?)?;
         Ok(true)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn recovery_proof(&self, store: &mut Store<'_>, owner: &str) -> Result<Option<recovery::Checkpoint>> {
+        let Some(pointer) = self.recovery_proofs.get(owner) else { return Ok(None) };
+        let key = recovery::proof_key(store, owner)?;
+        store.read(recovery::PROOF, &key, pointer, recovery::PROOF_LIMIT).map(Some)
     }
 
     pub(super) fn persist(self, store: &mut Store<'_>, revision: u64) -> Result<Pointer> {
@@ -247,8 +257,11 @@ impl Root {
         let images = self.image_captures.iter().map(|(group, work)| (work.revision, group.as_str(), Action::Image));
         let restores = self.image_restores.iter().map(|(group, work)| (work.revision, group.as_str(), Action::RestoreImage));
         let image_garbage = self.image_garbage.values().map(|work| (work.revision, work.group.as_str(), Action::CollectImage));
+        let receipts = self.recovery_proofs.iter().filter_map(|(owner, point)| {
+            owner.strip_prefix(recovery::RECEIPT_PREFIX).map(|group| (point.revision, group, Action::Receipt))
+        });
         outputs.chain(cutovers).chain(repairs).chain(replay).chain(custody).chain(drains).chain(images).chain(restores)
-            .chain(image_garbage)
+            .chain(image_garbage).chain(receipts)
             .filter(|(_, group, _)| !excluded.contains(*group))
             .min_by_key(|(revision, group, _)| (*revision, *group)).map(|(_, group, action)| (group, action))
     }
@@ -388,9 +401,7 @@ impl View {
     pub(super) fn resume_recovery_proof(&mut self, store: &mut Store<'_>, owner: &str,
         identity: &recovery::SelectorWork,
     ) -> Result<()> {
-        if let Some(pointer) = self.root.recovery_proofs.get(owner) {
-            let key = recovery::proof_key(store, owner)?;
-            let checkpoint: recovery::Checkpoint = store.read(recovery::PROOF, &key, pointer, recovery::PROOF_LIMIT)?;
+        if let Some(checkpoint) = self.root.recovery_proof(store, owner)? {
             if &checkpoint.work == identity {
                 self.reader.resume_recovery_selectors(&checkpoint.proof)?;
             }

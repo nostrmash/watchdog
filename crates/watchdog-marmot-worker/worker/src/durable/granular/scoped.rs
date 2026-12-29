@@ -1615,7 +1615,7 @@ pub(in crate::durable) async fn mutate_attempt(
         let Some(account) = ScopedAccount::open_operational(sql, key, project, row, allow_loopback)? else {
             return Ok(None);
         };
-        let result = mutate_open_attempt(account, operation, attempt, action, push, fault, None, selector.as_deref()).await?;
+        let result = mutate_open_attempt(account, operation, attempt, action, push, fault, None, selector.as_deref(), true).await?;
         let Some((AttemptMutationResult::PendingSelector(progress), _)) = &result else { return Ok(result); };
         selector = Some(progress["selectorContinuation"].as_str().ok_or_else(corrupt)?.to_owned());
     }
@@ -1631,6 +1631,7 @@ async fn mutate_open_attempt(
     fault: Option<&str>,
     expected_group: Option<&GroupId>,
     selector_continuation: Option<&str>,
+    _managed_receipt: bool,
 ) -> Result<Option<(AttemptMutationResult, Trace)>> {
     let row = account.row;
     let project = account.project;
@@ -1960,7 +1961,20 @@ async fn mutate_open_attempt(
         was_unresolved,
         allow_trigger_change: false,
     };
-    account.commit_attempt(edit, result, confirm, fault, selector_continuation).await
+    #[cfg(mdk_selected_queries)]
+    let recoverable_receipt = match action {
+        AttemptMutation::Receipt { outcome: "relay_accepted", reason } if _managed_receipt && confirm && !push && fault.is_none() => {
+            Some(retained::ReceiptWork {
+                operation: operation.to_owned(), event: attempt.event.to_owned(), destination: attempt.destination.to_owned(),
+                attempt: attempt.id.to_owned(), reason: reason.to_owned(),
+            })
+        }
+        _ => None,
+    };
+    account.commit_attempt(edit, result, confirm, fault, selector_continuation,
+        #[cfg(mdk_selected_queries)]
+        recoverable_receipt,
+    ).await
 }
 
 impl ScopedAccount<'_> {
@@ -2065,7 +2079,10 @@ impl ScopedAccount<'_> {
             was_unresolved,
             allow_trigger_change: false,
         };
-        self.commit_attempt(edit, result, confirm, fault, None).await
+        self.commit_attempt(edit, result, confirm, fault, None,
+            #[cfg(mdk_selected_queries)]
+            None,
+        ).await
     }
 
     async fn commit_attempt(
@@ -2075,6 +2092,8 @@ impl ScopedAccount<'_> {
         confirm: bool,
         fault: Option<&str>,
         selector_continuation: Option<&str>,
+        #[cfg(mdk_selected_queries)]
+        recoverable_receipt: Option<retained::ReceiptWork>,
     ) -> Result<Option<(AttemptMutationResult, Trace)>> {
         if !self.head.indexed_outcomes && self.head.active > TARGET && self.head.retirable > usize::from(edit.was_retirable) {
             return Ok(None);
@@ -2084,9 +2103,18 @@ impl ScopedAccount<'_> {
             "key_package" | "welcome"
         );
         if (confirm || needs_readiness) && self.head.retained_images.is_some() {
-            let (session, directories) = retained::open_view(&mut self, &edit.current.group_id)?;
+            #[allow(unused_mut)]
+            let (session, mut directories) = retained::open_view(&mut self, &edit.current.group_id)?;
             let reader = directories.reader()?;
             reader.resume_selectors(selector_continuation)?;
+            #[cfg(mdk_selected_queries)]
+            let receipt_scope = if let Some(receipt) = &recoverable_receipt {
+                let group = edit.current.group_id.clone();
+                let continuing = retained::resume_staged_receipt(&mut directories, &mut self.store, &group, receipt)?;
+                Some((self.store.sql, self.key, self.project, self.row, group, continuing))
+            } else {
+                None
+            };
             let committed = reader.run(&session, async {
                 if confirm {
                     session.confirm_prepared(&mut edit.current).await.map_err(|error| error.to_string())?;
@@ -2098,6 +2126,16 @@ impl ScopedAccount<'_> {
                 Ok(Some((result, trace)))
             }).await;
             if let Some(progress) = reader.pending_selectors()? {
+                #[cfg(mdk_selected_queries)]
+                if let Some((sql, key, project, row, group, continuing)) = receipt_scope {
+                    if continuing || progress["stagedWelcome"] == true {
+                        let scope = ScopedAccount::open_operational(sql, key, project, row, true)?.ok_or_else(corrupt)?;
+                        let trace = retained::persist_staged_receipt(
+                            scope, &group, recoverable_receipt.ok_or_else(corrupt)?, &progress, &reader,
+                        )?;
+                        return Ok(Some((AttemptMutationResult::Receipt("completion_unknown".into()), trace)));
+                    }
+                }
                 return Ok(Some((AttemptMutationResult::PendingSelector(progress), Trace::default())));
             }
             return committed;

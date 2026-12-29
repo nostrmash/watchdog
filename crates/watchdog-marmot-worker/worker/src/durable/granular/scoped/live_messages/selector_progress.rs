@@ -103,6 +103,7 @@ impl SelectorProgress {
     #[cfg(mdk_selected_queries)]
     pub(super) fn validate_welcome(
         &mut self, db: &mut Store<'_>, ledger: &Ledger, draft: &cgka_traits::storage::StagedWelcomeTransition,
+        verify: impl FnOnce(&mut Store<'_>, &[OrderedMessage]) -> Result<()>,
     ) -> Result<bool> {
         if self.next.is_some() || ledger.projection_pending() {
             return Err("staged Welcome transition awaits the existing selector or cutover".into());
@@ -131,6 +132,7 @@ impl SelectorProgress {
             return Ok(matched);
         }
         let page = ledger.typed_page(db, &query, scan.through, None)?;
+        verify(db, &page.selection.records)?;
         for (_, mut row) in page.selection.records {
             if draft.apply(&mut row).map_err(super::display)? {
                 if serde_json::to_vec(&row).map_err(super::display)?.len() > super::LIMIT {
@@ -249,6 +251,10 @@ impl SelectorProgress {
         let sealed = cipher
             .seal(token_scope(generation), self, TOKEN_BYTES)
             .map_err(|_| invalid_checkpoint())?;
+        #[cfg(mdk_selected_queries)]
+        let staged_welcome = self.welcome.is_some();
+        #[cfg(not(mdk_selected_queries))]
+        let staged_welcome = false;
         Ok(Some(json!({
             "selectorPending": true,
             "selectorContinuation": hex::encode(sealed),
@@ -256,6 +262,7 @@ impl SelectorProgress {
             "matchedRows": report.count,
             "selectorNodes": report.nodes,
             "proofComplete": report.complete,
+            "stagedWelcome": staged_welcome,
         })))
     }
 

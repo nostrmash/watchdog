@@ -445,7 +445,8 @@ impl MessageRoot {
                 let Some(ledger) = self.groups.get(&hex::encode(draft.group.as_slice())) else {
                     return Ok(MessageReadResult::ValidatedWelcome(false));
                 };
-                progress.validate_welcome(db, ledger, &draft).map(MessageReadResult::ValidatedWelcome)
+                progress.validate_welcome(db, ledger, &draft, |db, rows| self.verify(db, rows))
+                    .map(MessageReadResult::ValidatedWelcome)
             }
             #[cfg(mdk_selected_queries)]
             MessageRead::WithWelcomeProjection(_, _) => Err(corrupt()),

@@ -5,7 +5,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Action { Output, Replay, Custody, Supersession, Repair, Drain, Image, RestoreImage, CollectImage }
+pub(super) enum Action { Output, Replay, Custody, Supersession, Repair, Drain, Image, RestoreImage, CollectImage, Receipt }
 
 pub(super) const PROOF: &str = "retained_recovery_selector";
 pub(super) const PROOF_LIMIT: usize = 25 * 1024;
@@ -16,7 +16,21 @@ pub(super) enum SelectorWork {
     Repair(u64),
     Custody(String),
     Inbox { target: String, event: String },
+    Receipt(ReceiptWork),
 }
+
+/// One verified relay acceptance awaiting the canonical receipt transaction.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in super::super) struct ReceiptWork {
+    pub(in super::super) operation: String,
+    pub(in super::super) event: String,
+    pub(in super::super) destination: String,
+    pub(in super::super) attempt: String,
+    pub(in super::super) reason: String,
+}
+
+pub(super) const RECEIPT_PREFIX: &str = "receipt/";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -73,6 +87,36 @@ pub(in crate::durable) async fn recover(
     }
     let group = parse_group_hex(tag)?;
     let tag = tag.to_owned();
+    if action == Action::Receipt {
+        let owner = format!("{RECEIPT_PREFIX}{tag}");
+        let checkpoint = live.recovery_proof(&mut scope.store, &owner)?.ok_or_else(corrupt)?;
+        let SelectorWork::Receipt(receipt) = checkpoint.work else { return Err(corrupt()) };
+        let result = mutate_open_attempt(
+            scope, &receipt.operation, AttemptIdentity { event: &receipt.event, id: &receipt.attempt, destination: &receipt.destination },
+            AttemptMutation::Receipt { outcome: "relay_accepted", reason: &receipt.reason }, false, None, Some(&group), None, true,
+        ).await;
+        return match result {
+            Ok(Some((AttemptMutationResult::Receipt(phase), trace))) if phase == "completion_unknown" => {
+                Ok(json!({"state":"selector_pending","reads":trace.record_reads,"writes":trace.records_written,
+                    "readBytes":trace.payload_read,"writtenBytes":trace.payload_written}))
+            }
+            Ok(Some((AttemptMutationResult::Receipt(phase), trace))) if phase == "relay_accepted" => {
+                // A concurrent retry can have settled the receipt already.
+                // Normal completion clears the proof in its protocol commit.
+                let current = load(sql)?.ok_or_else(corrupt)?;
+                if current.revision == row.revision {
+                    let scope = open_scope(sql, key, project, row)?;
+                    scope.commit_protocol_change(None, None, None,
+                        Some(ProtocolWrite::Live(LiveWrite(LiveChange::FinishRecoveryProof(live, owner)))))?;
+                }
+                Ok(json!({"state":"advanced","reads":trace.record_reads,"writes":trace.records_written,
+                    "readBytes":trace.payload_read,"writtenBytes":trace.payload_written}))
+            }
+            Err(error) if recovery_refused(&error) => Ok(json!({"state":"resource_refused","skip":tag})),
+            Err(error) => Err(error),
+            _ => Err("retained receipt did not match its journal operation".into()),
+        };
+    }
     if matches!(action, Action::Image | Action::RestoreImage) {
         let restoring = action == Action::RestoreImage;
         let fail_install = command.message.as_ref().and_then(|input| input["qualificationImageFailure"].as_bool()) == Some(true);

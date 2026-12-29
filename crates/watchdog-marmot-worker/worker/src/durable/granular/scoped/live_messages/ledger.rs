@@ -179,9 +179,10 @@ impl Cutover {
     #[cfg(mdk_selected_queries)]
     fn might_project_welcome(&self, query: &MessageQuery) -> bool {
         let CutoverIntent::Welcome(draft) = &self.intent else { return false };
-        query.after_epoch <= draft.source_epoch
-            && query.through_epoch.is_none_or(|epoch| draft.source_epoch <= epoch)
-            && (query.states.is_empty() || query.states.contains(&MessageState::Failed) || query.states.contains(&draft.state))
+        let epoch = draft.source_epoch.0;
+        [MessageState::Failed, draft.state].into_iter().any(|state| {
+            query.could_match(state, epoch, epoch, MessageContent::Other, 0, 0)
+        })
     }
 }
 

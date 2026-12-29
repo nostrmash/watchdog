@@ -1090,11 +1090,19 @@ new_sqlite_classes = ["MarmotSender"]
         let mut encoded_bytes = 0;
         // Model legacy artifacts left at the same source epoch, using
         // exact signed rows produced by genuine native Add operations.
-        for batch in (0..129).collect::<Vec<_>>().chunks(8) {
+        use base64::Engine as _;
+        use nostr::event::FinalizeEvent;
+        for start in (0..129).step_by(8) {
             let mut packages = Vec::new();
-            for _ in batch {
+            for _ in start..(start + 8).min(129) {
                 let peer = OfficialRecipient::generate().unwrap();
-                packages.push(peer.fresh_key_package().await.unwrap());
+                let package = peer.fresh_key_package().await.unwrap();
+                let event = nostr::prelude::EventBuilder::new(
+                    Kind::Custom(30443), base64::engine::general_purpose::STANDARD.encode(package.bytes),
+                ).finalize(peer.keys()).unwrap();
+                packages.push(marmot_worker_runtime::Session::key_package_from_relay_event(
+                    &serde_json::to_value(event).unwrap(), &peer.public_key_hex(),
+                ).unwrap());
             }
             for row in second.qualification_cancelled_invite(&second_group_id, packages).await.unwrap() {
                 encoded_bytes += row.payload.len();
