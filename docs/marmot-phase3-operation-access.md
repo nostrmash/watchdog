@@ -299,6 +299,7 @@ fixture with the existing evolution record, and shares the existing image
 settlement check across both representations. Qualification-only fixture
 commands remain loopback-scoped. The isolated contested candidate edit remains separate. Live typed values
 that outgrow the legacy hex JSON may use exact byte encoding inside the same
-authenticated 512 KiB record. Typed retained-image bodies keep their existing
-envelope and representation. Intended-build integration and
+authenticated 512 KiB record. Their first write marks the authenticated live
+root so older selected readers refuse that root before reading typed bodies.
+Typed retained-image bodies keep their existing envelope and representation. Intended-build integration and
 retirement of historical compatibility modes require separate qualification.

@@ -76,7 +76,11 @@ row was about 370 KB. A local capacity diagnostic at `96c0a76` identified a
 524,288-byte envelope. The selected provider now writes oversized typed live
 rows as exact bytes inside the same authenticated body and limit. Ordinary
 rows keep their compatible JSON format. The writer preserves the exact opaque
-key and value and keeps the existing typed owner and point verification.
+key and value and keeps the existing typed owner and point verification. The
+new encoding is declared in the authenticated live root. Earlier selected
+readers refuse the unknown field when opening that root. The current reader
+requires the declaration to decode a compact value and still opens old JSON
+rows. Distinct-build rollback qualification remains a Phase 3B gate.
 
 The local optimized variant at `3d6c380` promoted 65 genuine matching artifacts
 totaling 7,146,360 encoded bytes in 19.07 seconds. Its 64 validation pages read
@@ -89,7 +93,9 @@ joined with the selected artifact.
 
 CI sets `MARMOT_INTEROP_MATCHING_WELCOMES=65`. This covers the former 64-match
 and byte limits. The distinct 128-mutation boundary for matching-origin
-promotion remains unqualified. The fixture covers the loopback Invite and a
-native join from an exact artifact. An ordinary Invite command and relay fanout
+promotion remains unqualified. With the new typed encoding, the separate
+129-recipient diagnostic at `4fb84c7` refused preparation with `granular message
+delta exceeds its transaction envelope`. It never reached confirmation. The
+fixture covers the loopback Invite and a native join from an exact artifact. An ordinary Invite command and relay fanout
 remain outside the result. The pinned 129-artifact native reference has a
 separate workload totaling 28,272,672 encoded bytes.
