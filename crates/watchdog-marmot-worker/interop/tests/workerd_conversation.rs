@@ -6312,11 +6312,14 @@ async fn sync_cursor_ignores_invalid_relay_timestamp_after_restart() {
     assert_eq!(caught_up["caughtUp"], true, "{caught_up}");
     assert_eq!(page_for(&multi_sync(), "group-gossip")["caughtUp"], true);
 
-    publish_page(&upper.url, (0..21).map(|sequence| gossip(200, sequence)).collect());
-    assert_eq!(page_for(&multi_sync(), "group-gossip")["until"], 200);
+    let mut burst = start_relay_with(&worker_dir, Some("sync-reverse"));
+    let _burst_guard = KillProcess(burst.child.id());
+    let burst_sync = || post(json!({"op":"sync","relays":[lower.url,burst.url]}));
+    publish_page(&burst.url, (0..21).map(|sequence| gossip(200, sequence)).collect());
+    assert_eq!(page_for(&burst_sync(), "group-gossip")["until"], 200);
     let third = peer.send_chat(&group, "independent chat while gossip is saturated").await.unwrap();
     publish_page(&lower.url, vec![serde_json::from_slice(&third.payload).unwrap()]);
-    let held = multi_sync();
+    let held = burst_sync();
     let saturated = page_for(&held, "group-gossip");
     assert_eq!(saturated["hold"], "timestamp_saturated", "{held}");
     assert_eq!(saturated["since"], 140);
@@ -6325,14 +6328,14 @@ async fn sync_cursor_ignores_invalid_relay_timestamp_after_restart() {
 
     // An older event proves that the uncapped relay crossed the saturated
     // second in its larger page. A short same-second reply alone cannot.
-    publish_page(&upper.url, vec![gossip(199, 199)]);
+    publish_page(&burst.url, vec![gossip(199, 199)]);
     stop_child(&mut server);
     server = start_phase2a(&worker_dir, &persist.0, false);
     guard.0 = server.id();
-    let wider = page_for(&multi_sync(), "group-gossip");
+    let wider = page_for(&burst_sync(), "group-gossip");
     assert_eq!(wider["until"], 199, "{wider}");
     assert_eq!(wider["since"], 140, "{wider}");
-    let finished = page_for(&multi_sync(), "group-gossip");
+    let finished = page_for(&burst_sync(), "group-gossip");
     assert_eq!(finished["since"], 200, "{finished}");
     assert_eq!(finished["caughtUp"], true, "{finished}");
 
@@ -6352,6 +6355,7 @@ async fn sync_cursor_ignores_invalid_relay_timestamp_after_restart() {
     let partial = multi_sync();
     assert_eq!(page_for(&partial, "group-gossip")["hold"], "relay_unavailable");
     assert_eq!(page_for(&partial, "group-gossip")["until"], 260);
+    stop_child(&mut burst.child);
     stop_child(&mut lower.child);
     stop_child(&mut server);
     stop_child(&mut relay.child);
