@@ -147,12 +147,18 @@ async fn dense_competing_commit_graph_reaches_a_canonical_disposition() {
 
 #[tokio::test]
 #[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn signed_native_proposals_are_consumed_by_a_peer_commit_after_cold_reopen() {
+    scheduled_fixture(Scenario::IncomingProposals).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
 async fn full_image_preserves_the_typed_state_of_a_large_native_invite() {
     scheduled_fixture(Scenario::LargeTypedImages).await;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, RepeatedRemoval, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, FullDeferred, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, MatchingWelcomesAuto, LargeTypedImages, ContestedWitnesses, DenseCommitGraph, FullImages }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, RepeatedRemoval, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, FullDeferred, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, MatchingWelcomesAuto, LargeTypedImages, ContestedWitnesses, DenseCommitGraph, FullImages, IncomingProposals }
 
 async fn signed_qualification_package(peer: &OfficialRecipient) -> Value {
     use base64::Engine as _;
@@ -1309,6 +1315,139 @@ new_sqlite_classes = ["MarmotSender"]
                 assert_eq!(output()["events"], json!([]));
             }
         }
+        stop_child(&mut worker.0);
+        return;
+    }
+    if scenario == Scenario::IncomingProposals {
+        use cgka_traits::app_components::{AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, encode_nostr_routing_v1};
+        use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
+        use cgka_traits::engine::CreateGroupRequest;
+        use cgka_traits::message::MessageState;
+        use cgka_traits::{SendIntent, SendResult};
+        let count = std::env::var("MARMOT_INTEROP_INCOMING_PROPOSALS")
+            .map_or(1, |value| value.parse::<usize>().unwrap());
+        let mut features = cgka_engine::FeatureRegistry::new();
+        features.register(Feature("self-remove"), CapabilityRequirement {
+            requires: Capability::Proposal(10),
+            level: RequirementLevel::Required,
+            description: "MIP-03",
+        });
+        let author = OfficialRecipient::generate().unwrap().with_app_capabilities(features.clone(), vec![]);
+        let mut native = author.qualification_engine().unwrap();
+        let mut peers = Vec::new();
+        let mut packages = vec![marmot_worker_runtime::Session::key_package_from_relay_event(
+            &account_package["event"], account_identity,
+        ).unwrap()];
+        for _ in 0..count {
+            let peer = OfficialRecipient::generate().unwrap().with_app_capabilities(features.clone(), vec![]);
+            let signed = signed_qualification_package(&peer).await;
+            packages.push(marmot_worker_runtime::Session::key_package_from_relay_event(
+                &signed, &peer.public_key_hex(),
+            ).unwrap());
+            peers.push(peer);
+        }
+        let (id, created) = native.create_group(CreateGroupRequest {
+            name: "synthetic native proposal observer".into(),
+            description: String::new(),
+            members: packages,
+            required_features: vec![],
+            app_components: vec![AppComponentData {
+                component_id: NOSTR_ROUTING_COMPONENT_ID,
+                data: encode_nostr_routing_v1(&NostrRoutingV1::new([0x61; 32], vec![relay.url.clone()]).unwrap()).unwrap(),
+            }],
+            initial_admins: vec![],
+        }).await.unwrap();
+        let SendResult::FoundingGroupCreated { welcomes } = created else { panic!("expected native founding") };
+        let welcome_for = |account: &[u8]| welcomes.iter().find(|welcome| {
+            matches!(&welcome.envelope, TransportEnvelope::Welcome { recipient } if recipient == account)
+        }).unwrap().clone();
+        let group = hex::encode(id.as_slice());
+        let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+        let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"inspect"}}));
+        let row = |message_id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":"fixture_message_arrival","id":message_id,"payloadDigest":true}}));
+        let signed = marmot_worker_runtime::Session::transport_json(&welcome_for(&hex::decode(account_identity).unwrap())).unwrap();
+        publish_value(&worker_dir, &relay.url, &scratch.0, &signed);
+        for _ in 0..8 {
+            due();
+            tick();
+        }
+        let epoch = native.group_record(&id).unwrap().epoch;
+        assert_eq!(inspect()["epoch"], epoch.0);
+        let started = Instant::now();
+        let mut identities = std::collections::BTreeMap::new();
+        for (index, peer) in peers.iter().enumerate() {
+            if index != 0 && index % 8 == 0 {
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                due();
+                tick();
+            }
+            peer.join_welcome(welcome_for(&peer.keys().public_key().to_bytes())).await.unwrap();
+            let SendResult::Proposal { msg, .. } = peer.qualification_engine().unwrap().send(
+                SendIntent::Leave { group_id: id.clone() },
+            ).await.unwrap() else { panic!("expected a genuine SelfRemove proposal") };
+            let proposal = native_output_id(peer.storage(), &msg);
+            let signed = marmot_worker_runtime::Session::transport_json(&msg).unwrap();
+            native.ingest(msg).await.unwrap();
+            publish_value(&worker_dir, &relay.url, &scratch.0, &signed);
+            assert!(identities.insert(proposal, Value::Null).is_none());
+        }
+        for _ in 0..count.div_ceil(8) + 8 {
+            due();
+            tick();
+            for (id, previous) in &mut identities {
+                if previous.is_null() {
+                    let current = row(id);
+                    if current["state"] == "Created" {
+                        assert!(current["ordinal"].is_u64(), "{current}");
+                        *previous = current;
+                    }
+                }
+            }
+            if identities.values().all(|row| !row.is_null()) { break; }
+        }
+        assert!(identities.values().all(|row| !row.is_null()), "selected Worker did not retain every original proposal");
+        assert_eq!(inspect()["epoch"], epoch.0);
+        stop_child(&mut worker.0);
+        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        native.advance_convergence(&id).await.unwrap();
+        let auto = native.drain_auto_publish().into_iter().next().expect("native peer committed the stored proposals");
+        native.confirm_published(auto.pending).await.unwrap();
+        assert_eq!(native.group_record(&id).unwrap().epoch.0, epoch.0 + 1);
+        for id in identities.keys() {
+            let id = MessageId::from_bytes(hex::decode(id).unwrap());
+            assert_eq!(author.storage().get_message(&id).unwrap().state, MessageState::Processed);
+        }
+        let signed = marmot_worker_runtime::Session::transport_json(&auto.msg).unwrap();
+        publish_value(&worker_dir, &relay.url, &scratch.0, &signed);
+        let mut cycles = 0;
+        for _ in 0..count.div_ceil(8) + 12 {
+            due();
+            tick();
+            cycles += 1;
+            if inspect()["epoch"] == epoch.0 + 1 { break; }
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+        assert_eq!(inspect()["epoch"], epoch.0 + 1, "authorized peer commit did not advance the installed group");
+        for (id, previous) in &identities {
+            let current = row(id);
+            assert_eq!(current["state"], "Processed", "{current}");
+            assert_eq!(current["ordinal"], previous["ordinal"]);
+            assert_eq!(current["payloadDigest"], previous["payloadDigest"]);
+        }
+        let chat = author.send_chat(&id, "native proposal observer advanced").await.unwrap();
+        let chat_id = native_output_id(author.storage(), &chat);
+        let signed = marmot_worker_runtime::Session::transport_json(&chat).unwrap();
+        publish_value(&worker_dir, &relay.url, &scratch.0, &signed);
+        for _ in 0..8 {
+            due();
+            tick();
+            if row(&chat_id)["state"] == "Processed" { break; }
+        }
+        assert_eq!(row(&chat_id)["state"], "Processed");
+        println!("phase3_incoming_native_proposals {}", json!({"signedProposals":count,"originalOrdinals":true,
+            "nativePeerAgreement":true,"coldReopen":true,"confirmationCycles":cycles,"elapsedMs":started.elapsed().as_millis()}));
         stop_child(&mut worker.0);
         return;
     }
