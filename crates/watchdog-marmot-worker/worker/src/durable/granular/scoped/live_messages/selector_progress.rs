@@ -27,10 +27,24 @@ fn invalid_checkpoint() -> String {
 #[serde(deny_unknown_fields)]
 pub(super) struct SelectorProgress {
     scans: BTreeMap<String, Scan>,
+    #[cfg(mdk_selected_queries)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ring: Option<RingScan>,
     #[serde(skip)]
     next: Option<ProgressReport>,
     #[serde(skip)]
     recheck_changed_source: bool,
+}
+
+#[cfg(mdk_selected_queries)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RingScan {
+    query: [u8; 32],
+    source: [u8; 32],
+    through: u64,
+    count: usize,
+    oldest: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -73,6 +87,71 @@ impl Scan {
 }
 
 impl SelectorProgress {
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn removed_ring_eviction(
+        &mut self, db: &mut Store<'_>, ledger: &Ledger, group: &cgka_traits::GroupId,
+        minimum: usize, excluded: &BTreeSet<u64>,
+    ) -> Result<Option<OrderedMessage>> {
+        use cgka_traits::{EpochId, message::MessageState, storage::removed_ring_candidate};
+        if self.next.is_some() {
+            return Err("removed-copy ring awaits another request".into());
+        }
+        if let Some(result) = ledger.removed_ring_eviction(db, group, minimum, excluded)? {
+            return Ok(result);
+        }
+
+        // A pre-summary ledger uses the existing authenticated traversal.
+        // Keep only the tally and first ordinal, never a complete result list.
+        let query = MessageQuery {group: group.clone(), states: vec![MessageState::Retryable],
+            after_epoch: EpochId(0), through_epoch: None, content: None};
+        let identity: [u8; 32] = Sha256::digest(format!("{query:?}/{minimum}/{excluded:?}").as_bytes()).into();
+        let mut proof_nodes = 0;
+        let mut scan = self.ring.take().filter(|scan| scan.query == identity);
+        if let Some(previous) = &scan {
+            let source = if previous.through <= ledger.last() {
+                let (source, nodes) = ledger.prefix_commitment(db, group, previous.through)?;
+                proof_nodes = nodes;
+                Some(source)
+            } else { None };
+            if source != Some(previous.source) {
+                if !self.recheck_changed_source {
+                    return Err("removed-copy ring source changed; restart on the current group view".into());
+                }
+                scan = None;
+            } else if previous.oldest.is_some() && previous.count >= minimum {
+                let ordinal = previous.oldest.ok_or_else(invalid_checkpoint)?;
+                let row = ledger.point(db, group, ordinal)?
+                    .filter(removed_ring_candidate).ok_or_else(invalid_checkpoint)?;
+                return Ok(Some((ordinal, row)));
+            } else if previous.through == ledger.last() {
+                return Ok(None);
+            }
+        }
+        let mut scan = scan.unwrap_or(RingScan {query: identity, source: [0; 32], through: 0, count: 0, oldest: None});
+        let page = ledger.typed_page(db, &query, scan.through, None)?;
+        for (ordinal, row) in page.selection.records {
+            if !excluded.contains(&ordinal) && removed_ring_candidate(&row) {
+                scan.count += 1;
+                scan.oldest.get_or_insert(ordinal);
+                if scan.count >= minimum {
+                    scan.through = ordinal;
+                    break;
+                }
+            }
+        }
+        let at_capacity = scan.oldest.is_some() && scan.count >= minimum;
+        if !at_capacity {
+            scan.through = page.through;
+            if !page.selection.more { return Ok(None); }
+        }
+        let (source, nodes) = ledger.prefix_commitment(db, group, scan.through)?;
+        scan.source = source;
+        self.next = Some(ProgressReport {through: scan.through, count: scan.count,
+            nodes: proof_nodes + page.nodes + nodes, complete: at_capacity});
+        self.ring = Some(scan);
+        Err("removed-copy ring awaits another request".into())
+    }
+
     pub(super) fn open(cipher: &RecordCipher, generation: u64, token: &str) -> Result<Self> {
         if token.len() > (TOKEN_BYTES + 30) * 2 {
             return Err("selector continuation exceeds its envelope".into());

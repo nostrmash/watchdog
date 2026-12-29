@@ -65,7 +65,7 @@ pub(in crate::durable) async fn recover(
         return Err("project identity mismatch".into());
     }
     let parked = live.replay.values().filter(|pass| pass.parked).count();
-    let Some((tag, action)) = live.recovery_work(&excluded) else {
+    let Some((tag, action)) = live.recovery_work(&excluded, &metadata.removed_copies) else {
         return Ok(json!({"state":if parked == 0 {"idle"} else {"parked"}}));
     };
     if tag == ACCOUNT && action == Action::Custody {
@@ -74,7 +74,7 @@ pub(in crate::durable) async fn recover(
     let group = parse_group_hex(tag)?;
     let tag = tag.to_owned();
     if action == Action::Custody {
-        return recover_custody(scope, live, &group, &tag).await;
+        return recover_custody(scope, live, &group, &tag, metadata.removed_copies.contains(&tag)).await;
     }
     if matches!(action, Action::Supersession | Action::Drain) {
         let change = if action == Action::Drain {
@@ -426,10 +426,15 @@ fn unprocessed_group_events(
 
 async fn recover_custody(
     mut scope: ScopedAccount<'_>, live: live::Root, group: &cgka_traits::GroupId, tag: &str,
+    removed: bool,
 ) -> Result<Value> {
     const WAITING: &str = "canonical ingress has not taken custody";
     let mut queue = live.custody.open(&mut scope.store, tag)?;
-    let event = Session::verify_relay_event(queue.first()?, &marmot_worker_runtime::RelayFilter::new())
+    let Some((index, event)) = queue.first_runnable(removed) else {
+        // A legacy queue pointer may predate the released-only projection.
+        return Ok(json!({"state":"custody_blocked","skip":tag}));
+    };
+    let event = Session::verify_relay_event(event, &marmot_worker_runtime::RelayFilter::new())
         .ok_or_else(corrupt)?;
     let work = SelectorWork::Custody(event.position.1.clone());
     let (sql, key, project, row) = (scope.store.sql, scope.key, scope.project, scope.row);
@@ -446,7 +451,7 @@ async fn recover_custody(
         if ingress.needs_relay_retry || reader.pending_selectors()?.is_some() {
             return Err(WAITING.into());
         }
-        queue.remove_first();
+        queue.remove(index);
         directories.live.as_mut().ok_or_else(corrupt)?.custody_edit = Some(queue);
         scope.commit_protocol_change(Some(&session), None, None, Some(ProtocolWrite::Update(directories)))
     }).await;
@@ -519,7 +524,8 @@ pub(in crate::durable) fn retained_sync_metadata(
     let mut scope = open_scope(sql, key, project, row)?;
     let state = sync_metadata(&mut scope, command)?;
     let live = live::Root::open(&mut scope)?;
-    Ok((state, live.recovery_work(&BTreeSet::new()).is_some()))
+    let runnable = live.recovery_work(&BTreeSet::new(), &state.removed_copies).is_some();
+    Ok((state, runnable))
 }
 
 fn sync_metadata(
@@ -650,6 +656,12 @@ pub(in crate::durable) fn ingest_direct(
                 .is_some_and(|owner| state.groups.contains(&owner))
             {
                 return Ok(json!({"chats":[],"custody":"canonical"}));
+            }
+            for group in &state.groups {
+                let owner = hex::encode(group.as_slice());
+                if live.custody.contains(&owner) && live.custody.open(&mut scope.store, &owner)?.owns_signed_event(&event) {
+                    return Ok(json!({"chats":[],"custody":"retained"}));
+                }
             }
             return Err("transport is outside the configured conversation".into());
         };

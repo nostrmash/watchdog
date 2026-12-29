@@ -388,6 +388,16 @@ impl MessageRoot {
     fn read(&self, db: &mut Store<'_>, progress: &mut SelectorProgress, query: MessageRead) -> Result<MessageReadResult> {
         match query {
             #[cfg(mdk_selected_queries)]
+            MessageRead::RemovedRing {group, minimum, excluded} => {
+                let Some(ledger) = self.groups.get(&hex::encode(group.as_slice())) else {
+                    return Ok(MessageReadResult::Records(Vec::new()));
+                };
+                let rows = progress.removed_ring_eviction(db, ledger, &group, minimum, &excluded)?
+                    .into_iter().collect::<Vec<_>>();
+                self.verify(db, &rows)?;
+                Ok(MessageReadResult::Records(rows))
+            }
+            #[cfg(mdk_selected_queries)]
             MessageRead::RefusedRepair(group, window) => {
                 let ledger = self.groups.get(&hex::encode(group.as_slice())).ok_or_else(corrupt)?;
                 let page = ledger.repair_page(db, &group, window)?;

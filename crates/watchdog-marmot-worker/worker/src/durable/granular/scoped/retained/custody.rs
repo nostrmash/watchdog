@@ -8,13 +8,26 @@ const MAX_EVENTS: usize = 16;
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(transparent)]
-pub(super) struct Directory(BTreeMap<String, Pointer>);
+pub(super) struct Directory(BTreeMap<String, QueueLink>);
 
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
-enum Payload {
-    Relay(Vec<Value>),
-    WithArrivals { events: Vec<Value>, arrivals: BTreeMap<String, u64> },
+enum QueueLink {
+    ReleasedOnly { body: Pointer },
+    Regular(Pointer),
+}
+
+impl QueueLink {
+    fn body(&self) -> &Pointer {
+        match self { Self::ReleasedOnly {body} | Self::Regular(body) => body }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Payload<E = Vec<Value>, A = BTreeMap<String, u64>> {
+    Relay(E),
+    WithArrivals { events: E, arrivals: A },
 }
 
 pub(super) struct Queue {
@@ -37,10 +50,11 @@ impl Directory {
         if self.0.len() > MAX_GROUPS + 1 {
             return Err(corrupt());
         }
-        for (owner, point) in &self.0 {
+        for (owner, link) in &self.0 {
             if owner != ACCOUNT {
                 parse_group_hex(owner)?;
             }
+            let point = link.body();
             if point.revision == 0 || point.revision > revision || point.sealed_bytes > RECORD_LIMIT + 30 {
                 return Err(corrupt());
             }
@@ -48,8 +62,8 @@ impl Directory {
         Ok(())
     }
 
-    pub(super) fn work(&self) -> impl Iterator<Item = (u64, &str)> {
-        self.0.iter().map(|(owner, pointer)| (pointer.revision, owner.as_str()))
+    pub(super) fn work(&self) -> impl Iterator<Item = (u64, &str, bool)> {
+        self.0.iter().map(|(owner, link)| (link.body().revision, owner.as_str(), matches!(link, QueueLink::ReleasedOnly {..})))
     }
 
     pub(super) fn contains(&self, owner: &str) -> bool {
@@ -58,7 +72,7 @@ impl Directory {
 
     pub(super) fn open(&self, store: &mut Store<'_>, owner: &str) -> Result<Queue> {
         let (events, arrivals) = match self.0.get(owner) {
-            Some(point) => match store.read(FAMILY, &name(&store.cipher, owner)?, point, RECORD_LIMIT)? {
+            Some(link) => match store.read::<Payload>(FAMILY, &name(&store.cipher, owner)?, link.body(), RECORD_LIMIT)? {
                 Payload::Relay(events) => (events, BTreeMap::new()),
                 Payload::WithArrivals { events, arrivals } => (events, arrivals),
             },
@@ -73,6 +87,7 @@ impl Directory {
         let mut ordinals = std::collections::BTreeSet::new();
         if arrivals.iter().any(|(id, ordinal)| owner == ACCOUNT || !ids.contains(id.as_str())
             || *ordinal == 0 || !ordinals.insert(*ordinal))
+            || self.0.get(owner).is_some_and(|link| matches!(link, QueueLink::ReleasedOnly {..}) && arrivals.len() != events.len())
         {
             return Err(corrupt());
         }
@@ -85,13 +100,12 @@ impl Directory {
             self.0.remove(&queue.owner).ok_or_else(corrupt)?;
             live::remove(store, FAMILY, &key)?;
         } else {
-            let payload = if queue.arrivals.is_empty() {
-                Payload::Relay(queue.events)
-            } else {
-                Payload::WithArrivals {events:queue.events, arrivals:queue.arrivals}
-            };
+            let payload = if queue.arrivals.is_empty() { Payload::Relay(&queue.events) }
+                else { Payload::WithArrivals {events:&queue.events, arrivals:&queue.arrivals} };
             let point = store.write(FAMILY, &key, revision, &payload, RECORD_LIMIT)?;
-            self.0.insert(queue.owner, point);
+            let link = if queue.events.len() == queue.arrivals.len() { QueueLink::ReleasedOnly {body:point} }
+                else { QueueLink::Regular(point) };
+            self.0.insert(queue.owner, link);
         }
         self.validate(revision)
     }
@@ -99,7 +113,18 @@ impl Directory {
 
 impl Queue {
     pub(super) fn accept(&mut self, events: impl IntoIterator<Item = Value>) -> Result<(usize, usize)> {
+        self.accept_with_overhead(events, Self::arrival_overhead(&self.arrivals)?)
+    }
+
+    fn arrival_overhead(arrivals: &BTreeMap<String, u64>) -> Result<usize> {
+        if arrivals.is_empty() { return Ok(0); }
+        let payload = Payload::WithArrivals {events: [0_u8; 0], arrivals};
+        Ok(serde_json::to_vec(&payload).map_err(|_| corrupt())?.len() - 2)
+    }
+
+    fn accept_with_overhead(&mut self, events: impl IntoIterator<Item = Value>, overhead: usize) -> Result<(usize, usize)> {
         let mut bytes = serde_json::to_vec(&self.events).map_err(|_| corrupt())?.len();
+        if overhead + bytes > RECORD_LIMIT { return Err(ELECTIVE_CAPACITY.into()); }
         let mut accepted = 0;
         let mut refused = 0;
         for event in events {
@@ -107,14 +132,15 @@ impl Queue {
                 continue;
             }
             let size = serde_json::to_vec(&event).map_err(|_| corrupt())?.len();
-            if refused > 0 || self.events.len() == MAX_EVENTS || bytes + size + 1 > RECORD_LIMIT {
+            let separator = usize::from(!self.events.is_empty());
+            if refused > 0 || self.events.len() == MAX_EVENTS || overhead + bytes + size + separator > RECORD_LIMIT {
                 // Keep the accepted prefix and leave the relay window open
                 // for every new input beyond the first refusal.
                 refused += 1;
                 continue;
             }
             self.events.push(event);
-            bytes += size + 1;
+            bytes += size + separator;
             accepted += 1;
         }
         self.admitting |= accepted != 0;
@@ -123,12 +149,14 @@ impl Queue {
 
     pub(super) fn accept_release(&mut self, ordinal: u64, event: Value) -> Result<()> {
         let id = event["id"].as_str().ok_or_else(corrupt)?.to_owned();
-        if self.accept([event])?.1 != 0 {
-            return Err(ELECTIVE_CAPACITY.into());
-        }
-        if self.arrivals.insert(id, ordinal).is_some_and(|prior| prior != ordinal) {
+        let mut arrivals = self.arrivals.clone();
+        if arrivals.insert(id, ordinal).is_some_and(|prior| prior != ordinal) {
             return Err(corrupt());
         }
+        if self.accept_with_overhead([event], Self::arrival_overhead(&arrivals)?)?.1 != 0 {
+            return Err(ELECTIVE_CAPACITY.into());
+        }
+        self.arrivals = arrivals;
         Ok(())
     }
 
@@ -140,12 +168,26 @@ impl Queue {
         self.owner == owner
     }
 
+    pub(super) fn owns_signed_event(&self, event: &Value) -> bool {
+        self.events.iter().any(|saved| saved == event)
+    }
+
     pub(super) fn first(&self) -> Result<Value> {
         self.events.first().cloned().ok_or_else(corrupt)
     }
 
     pub(super) fn remove_first(&mut self) {
-        if let Some(id) = self.events.remove(0)["id"].as_str() {
+        self.remove(0);
+    }
+
+    pub(super) fn first_runnable(&self, removed: bool) -> Option<(usize, Value)> {
+        self.events.iter().enumerate().find(|(_, event)| {
+            !removed || event["id"].as_str().is_some_and(|id| !self.arrivals.contains_key(id))
+        }).map(|(index, event)| (index, event.clone()))
+    }
+
+    pub(super) fn remove(&mut self, index: usize) {
+        if let Some(id) = self.events.remove(index)["id"].as_str() {
             self.arrivals.remove(id);
         }
     }

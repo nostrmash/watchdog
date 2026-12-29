@@ -157,6 +157,8 @@ struct Summary {
     state_content: [u8; 8],
     application_epochs: Option<(u64, u64)>,
     convergence_epochs: Option<(u64, u64)>,
+    #[serde(default, rename = "rr", skip_serializing_if = "Option::is_none")]
+    removed_ring_rows: Option<usize>,
 }
 
 // Fixed-width representation keeps a fully populated branch inside its
@@ -217,6 +219,10 @@ impl Summary {
         summary.state_epochs[row.state as usize] = Some((row.epoch.0, row.epoch.0));
         summary.epoch_residues[row.state as usize] = 1 << (row.epoch.0 % 64);
         summary.state_content[row.state as usize] = 1 << (content as u8);
+        #[cfg(mdk_selected_queries)]
+        if summary.may_hold_removed_ring_rows() {
+            summary.removed_ring_rows = Some(usize::from(cgka_traits::storage::removed_ring_candidate(row)));
+        }
         match content {
             MessageContent::Application => summary.application_epochs = Some((epoch, epoch)),
             MessageContent::Commit | MessageContent::Proposal => {
@@ -305,7 +311,19 @@ impl Summary {
             })
     }
 
+    fn may_hold_removed_ring_rows(&self) -> bool {
+        self.state_content[MessageState::Retryable as usize] & (1 << MessageContent::Other as u8) != 0
+    }
+
+    fn removed_ring_count(&self) -> Option<usize> {
+        if self.may_hold_removed_ring_rows() { self.removed_ring_rows } else { Some(0) }
+    }
+
     fn merge(&mut self, other: &Self) {
+        if self.may_hold_removed_ring_rows() || other.may_hold_removed_ring_rows() {
+            self.removed_ring_rows = self.removed_ring_count().zip(other.removed_ring_count())
+                .and_then(|(left, right)| left.checked_add(right));
+        }
         self.records = self.records.saturating_add(other.records);
         for state in 0..STATES.len() {
             union(&mut self.state_epochs[state], other.state_epochs[state]);
@@ -343,6 +361,7 @@ pub(super) fn maximum_node_encoding() -> Fallible<usize> {
             state_content: [31; 8],
             application_epochs: epochs,
             convergence_epochs: epochs,
+            removed_ring_rows: Some(usize::MAX),
         },
     };
     let children: Children = (0..WIDTH).map(|digit| (digit, largest.clone())).collect();
@@ -368,10 +387,16 @@ fn refused_raw_epoch(record: &MessageRecord) -> Option<u64> {
 }
 
 fn check_leaf(row: &MessageRecord, link: &Link, group: &GroupId) -> Fallible<()> {
+    let mut expected = Summary::row(row);
+    if link.summary.removed_ring_rows.is_none() {
+        // Existing MWIL nodes omit this classification. They cannot certify
+        // a raw count, even when their other summary fields still match.
+        expected.removed_ring_rows = None;
+    }
     if &row.group_id != group
         || eligible(row) != link.replay
         || refused_raw_epoch(row) != link.refused_epoch
-        || link.summary != Summary::row(row)
+        || link.summary != expected
     {
         return Err("message differs from the selector commitment".into());
     }
@@ -465,6 +490,33 @@ fn branch(db: &mut Store<'_>, name: &str, link: &Link) -> Fallible<Children> {
 impl Ledger {
     pub(super) fn len(&self) -> usize {
         self.head.as_ref().map_or(0, |head| head.summary.records)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn removed_ring_eviction(
+        &self, db: &mut Store<'_>, group: &GroupId, minimum: usize, excluded: &BTreeSet<u64>,
+    ) -> Fallible<Option<Option<(u64, MessageRecord)>>> {
+        let Some(head) = &self.head else { return Ok(Some(None)) };
+        let Some(count) = head.summary.removed_ring_count() else { return Ok(None) };
+        let count = count.checked_sub(excluded.len()).ok_or("invalid removed-copy ring overlay")?;
+        if count == 0 || count < minimum {
+            return Ok(Some(None));
+        }
+        // More exclusions could require many distinct paths. Let the usual
+        // bounded continuation carry that work instead.
+        if excluded.len() > 8 {
+            return Ok(None);
+        }
+        if self.root_depth >= DEPTH {
+            return Err("invalid removed-copy ring authority depth".into());
+        }
+        let mut walk = RingOldest {owner: scope(db, group)?, excluded, remaining: 256};
+        let Some(ordinal) = walk.seek(db, head, 0, self.root_depth)? else {
+            return Err("removed-copy ring count has no matching row".into());
+        };
+        let row = self.point(db, group, ordinal)?
+            .filter(cgka_traits::storage::removed_ring_candidate).ok_or("invalid removed-copy ring witness")?;
+        Ok(Some(Some((ordinal, row))))
     }
 
     #[cfg(not(archive_ledger))]
@@ -1179,6 +1231,35 @@ struct PrefixProof<'a> {
     through: u64,
     hash: Sha256,
     nodes: usize,
+}
+
+#[cfg(mdk_selected_queries)]
+struct RingOldest<'a> {
+    owner: String,
+    excluded: &'a BTreeSet<u64>,
+    remaining: usize,
+}
+
+#[cfg(mdk_selected_queries)]
+impl RingOldest<'_> {
+    fn seek(&mut self, db: &mut Store<'_>, link: &Link, base: u64, depth: u8) -> Fallible<Option<u64>> {
+        match link.summary.removed_ring_count() {
+            Some(0) => return Ok(None),
+            Some(_) => (),
+            None => return Err("missing removed-copy ring child count".into()),
+        }
+        if depth == DEPTH {
+            return Ok((!self.excluded.contains(&base)).then_some(base));
+        }
+        self.remaining = self.remaining.checked_sub(1).ok_or("removed-copy ring proof exceeds its operation envelope")?;
+        let shift = 4 * (DEPTH - depth - 1);
+        for (digit, child) in branch(db, &path(&self.owner, base, depth), link)? {
+            if let Some(position) = self.seek(db, &child, base | (u64::from(digit) << shift), depth + 1)? {
+                return Ok(Some(position));
+            }
+        }
+        Ok(None)
+    }
 }
 
 impl PrefixProof<'_> {

@@ -26,6 +26,8 @@ pub enum MessageRead {
     Replay(GroupId, cgka_traits::storage::BufferedReplayWindow),
     #[cfg(mdk_selected_queries)]
     RefusedRepair(GroupId, cgka_traits::storage::RefusedRepairWindow),
+    #[cfg(mdk_selected_queries)]
+    RemovedRing { group: GroupId, minimum: usize, excluded: BTreeSet<u64> },
     ProcessedTransport(MessageId),
     Ingress(MessageId),
     Exists {
@@ -291,6 +293,35 @@ impl MemoryMdkStorage {
             MessageReadResult::RefusedRepair(page) => Ok(page),
             _ => self.refuse_message_operation("unexpected authenticated refused repair result"),
         }
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn live_removed_ring_eviction(
+        &self, group: &GroupId, capacity: usize,
+    ) -> StorageResult<Option<MessageRecord>> {
+        use cgka_traits::storage::removed_ring_candidate;
+        let (excluded, pending, oldest) = {
+            let bag = self.lock()?;
+            let overlay = bag.state.message_overlay.as_ref().ok_or(StorageError::NotFound)?;
+            if !overlay.groups.contains_key(group.as_slice()) || overlay.detached.contains(group) {
+                return self.refuse_message_operation("removed-copy ring outside the bound group");
+            }
+            let belongs = |row: &MessageRecord| &row.group_id == group && removed_ring_candidate(row);
+            let excluded = overlay.changes.values().filter_map(|change| change.previous.as_ref())
+                .filter(|(_, row)| belongs(row)).map(|(ordinal, _)| *ordinal).collect();
+            let eligible = overlay.changes.values().filter_map(|change| change.current.as_ref())
+                .filter(|(_, row)| belongs(row));
+            (excluded, eligible.clone().count(), eligible.min_by_key(|(ordinal, _)| *ordinal).cloned())
+        };
+        let minimum = capacity.saturating_sub(pending);
+        let records = self.read_message_records(MessageRead::RemovedRing {group: group.clone(), minimum, excluded})?;
+        if records.len() > 1 || records.iter().any(|(_, row)| &row.group_id != group || !removed_ring_candidate(row)) {
+            return self.refuse_message_operation("invalid removed-copy ring witness");
+        }
+        if records.is_empty() && minimum != 0 {
+            return Ok(None);
+        }
+        Ok(records.into_iter().chain(oldest).min_by_key(|(ordinal, _)| *ordinal).map(|(_, row)| row))
     }
 
     #[cfg(mdk_selected_queries)]

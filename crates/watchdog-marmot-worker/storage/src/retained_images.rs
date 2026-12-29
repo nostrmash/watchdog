@@ -150,6 +150,12 @@ impl<'a> VerifiedRetainedImageBase<'a> {
         })
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub fn removed_copies(&self) -> impl Iterator<Item = &GroupId> {
+        self.base.protocol_without_retained_images.state.groups.iter()
+            .filter(|group| group.removed && group.disbanded.is_none()).map(|group| &group.id)
+    }
+
     pub fn readiness_groups(&self) -> impl Iterator<Item = &str> {
         let binding = &self.base.protocol_without_retained_images.state.binding;
         binding.group_id_hex.as_deref().into_iter().chain(binding.migrations.values()

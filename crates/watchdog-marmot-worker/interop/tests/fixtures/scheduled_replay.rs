@@ -45,6 +45,12 @@ async fn removed_copy_releases_previously_accepted_inputs_to_autonomous_custody(
 
 #[tokio::test]
 #[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn native_removed_ring_evicts_oldest_and_resumes_released_inputs_after_rejoin() {
+    scheduled_fixture(Scenario::NativeRing).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
 async fn ordinary_mwil_establishment_reuses_the_committed_welcome_after_restart() {
     scheduled_fixture(Scenario::Outbound).await;
 }
@@ -68,7 +74,7 @@ async fn recovery_proof_survives_lost_response_and_unrelated_commit() {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, PublicationFence, Outbound, Repeated, Terminal, Selector }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector }
 
 async fn scheduled_fixture(scenario: Scenario) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
@@ -134,6 +140,9 @@ export class MarmotSender {{
       }}
     }}
     if (body?.op === "ingest" && body?.fixtureDropCustodyResponse && response.ok) {{
+      return new Response(null, {{status:503}});
+    }}
+    if (body?.op === "phase3_retained_rehearsal" && body?.fixtureDropRingReply && response.ok) {{
       return new Response(null, {{status:503}});
     }}
     if (body?.operationId === "scheduler-replay-update" && body?.message?.action === "ack" && response.ok) {{
@@ -347,13 +356,13 @@ new_sqlite_classes = ["MarmotSender"]
         assert_eq!(post(json!({"op":"ingest","message":welcome}))["custody"], "retained");
         query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
         tick();
-    } else if !matches!(scenario, Scenario::Welcome | Scenario::Replacement | Scenario::Repair | Scenario::PublicationFence) {
+    } else if !matches!(scenario, Scenario::Welcome | Scenario::Replacement | Scenario::Repair | Scenario::NativeRing | Scenario::PublicationFence) {
         assert_eq!(post(json!({"op":"join_welcome","welcome":welcome}))["joined"], true);
     }
     if scenario != Scenario::Outbound {
         import_orders();
     }
-    if matches!(scenario, Scenario::Welcome | Scenario::Replacement | Scenario::Repair | Scenario::PublicationFence) {
+    if matches!(scenario, Scenario::Welcome | Scenario::Replacement | Scenario::Repair | Scenario::NativeRing | Scenario::PublicationFence) {
         let update = post(json!({"op":"self_update","groupIdHex":group,"operationId":"welcome-overlapping-update"}));
         let buffered = orders.send_chat(&group_id, "primary history during account ingress").await.unwrap();
         assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
@@ -362,6 +371,10 @@ new_sqlite_classes = ["MarmotSender"]
             "role":"message","outcome":"relay_accepted","eventId":update["messageEventId"],
             "attemptId":"welcome-overlapping-update","relay":relay.url
         }}))["phase"], "relay_accepted");
+        if scenario == Scenario::NativeRing {
+            orders.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
+            orders.settle(&group_id).await.unwrap();
+        }
         let pending = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"inspect"}}));
         assert_eq!(pending["replay"]["after"], 0);
 
@@ -404,7 +417,7 @@ new_sqlite_classes = ["MarmotSender"]
             cursor["stream"].as_str().is_some_and(|stream| stream.starts_with(&format!("joined:{second_group}:445:")))
                 && cursor["caught_up"] == true
         }), "{after_sync}");
-        if matches!(scenario, Scenario::Replacement | Scenario::Repair | Scenario::PublicationFence) {
+        if matches!(scenario, Scenario::Replacement | Scenario::Repair | Scenario::NativeRing | Scenario::PublicationFence) {
             use cgka_traits::{MemberId, SendIntent};
 
             let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
@@ -525,13 +538,25 @@ new_sqlite_classes = ["MarmotSender"]
             println!("phase3_live_replacement_consent {}", json!({"before":5,"installed":3,"after":4,
                 "staleConsentRejected":true,"rollback":true,"schedulerFollowUp":true}));
 
-            if scenario == Scenario::Repair {
+            if matches!(scenario, Scenario::Repair | Scenario::NativeRing) {
+                let accepted_before_removal = if scenario == Scenario::NativeRing {
+                    let input = second.send_chat("accepted-before-removal", &second_group_id,
+                        "accepted before canonical removal").await.unwrap();
+                    assert_eq!(post(json!({"op":"ingest","message":input}))["custody"], "retained");
+                    Some(marmot_worker_runtime::Session::message_id_hex(&input))
+                } else { None };
                 let (removal, _) = second.qualification_evolve_membership(SendIntent::RemoveMembers {
                     group_id: second_group_id.clone(),
                     members: vec![MemberId::new(hex::decode(account_identity).unwrap())],
                 }).await.unwrap();
-                publish(&removal);
+                if accepted_before_removal.is_some() {
+                    // Settle the signed removal without running the scheduler
+                    // first so an already accepted input spans the boundary.
+                    post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                        "message":{"action":"ingest","transport":removal}}));
+                } else { publish(&removal); }
                 for _ in 0..5 {
+                    if inspect()["lifecycle"]["removed"] == true { break; }
                     due();
                     tick();
                     if inspect()["lifecycle"]["removed"] == true { break; }
@@ -546,6 +571,98 @@ new_sqlite_classes = ["MarmotSender"]
                     group_id: second_group_id.clone(), key_packages: vec![package], initial_admins: Vec::new(),
                 }).await.unwrap();
                 let replacement = welcomes.pop().unwrap();
+                if let Some(accepted) = accepted_before_removal {
+                    let arrival = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                        "message":{"action":"fixture_message_arrival","id":id}}));
+                    let processed = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                        "message":{"action":"inspect","transportId":id}}))["processedTransport"] == true;
+                    let mut inputs: Vec<(String, Value, TransportMessage)> = Vec::new();
+                    let mut maximum_message_reads = 0;
+                    for index in 0..259 {
+                        let operation = format!("native-ring-{index}");
+                        let input = second.send_chat(&operation, &second_group_id,
+                            &format!("native removed copy input {index}")).await.unwrap();
+                        let id = marmot_worker_runtime::Session::message_id_hex(&input);
+                        let mut request = json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                            "message":{"action":"ingest","transport":input,"verifyReplayInput":true}});
+                        if index == 256 {
+                            let revision = inspect()["revision"].clone();
+                            request["fault"] = json!("before_head");
+                            assert_eq!(post_status(request.clone()).0, 400);
+                            assert_eq!(inspect()["revision"], revision);
+                            assert_eq!(arrival(&inputs[0].0)["ordinal"], inputs[0].1);
+                            request["fault"] = Value::Null;
+                            request["fixtureDropRingReply"] = json!(true);
+                            assert_eq!(post_status(request).0, 503);
+                            stop_child(&mut worker.0);
+                            worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+                            assert_eq!(post(json!({"op":"ingest","message":inputs[0].2}))["custody"], "retained");
+                        } else {
+                            let retained = post(request);
+                            assert_eq!(retained["retainedRaw"], true, "input {}: {retained}", index + 1);
+                            maximum_message_reads = maximum_message_reads.max(retained["trace"]["selectedMessageReads"].as_u64().unwrap());
+                        }
+                        let position = arrival(&id)["ordinal"].clone();
+                        assert!(position.is_u64(), "input {} has no native owner", index + 1);
+                        inputs.push((id.clone(), position, input));
+                        if index >= 256 {
+                            let (old_id, old_ordinal, _) = &inputs[index - 256];
+                            let old = arrival(old_id);
+                            assert_eq!(old["custodyOrdinal"], *old_ordinal, "{old}");
+                            assert!(old["ordinal"].is_null(), "{old}");
+                        }
+                        second.note_message_outcome(&operation, "relay_accepted", &id, &relay.url,
+                            &operation, "").await.unwrap();
+                        second.storage().expire_operation_push(&operation, marmot_worker_runtime::clock::unix_ms()).unwrap();
+                    }
+                    assert!(maximum_message_reads < 16, "removed-ring query opened {maximum_message_reads} bodies");
+                    due();
+                    tick();
+                    assert!(arrival(&accepted)["ordinal"].is_u64(), "fresh custody was stranded behind releases");
+                    for (id, ordinal, _) in &inputs[..4] {
+                        let old = arrival(id);
+                        assert_eq!(old["custodyOrdinal"], *ordinal, "{old}");
+                        assert!(old["ordinal"].is_null(), "release cycled into the same ring: {old}");
+                    }
+                    let independent = orders.send_chat(&group_id, "independent ingress while release waits for Welcome").await.unwrap();
+                    let independent_id = marmot_worker_runtime::Session::message_id_hex(&independent);
+                    publish(&independent);
+                    due();
+                    tick();
+                    assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+                        "message":{"action":"inspect","transportId":independent_id}}))["processedTransport"], true);
+                    let welcome_id = marmot_worker_runtime::Session::message_id_hex(&replacement);
+                    assert_eq!(post(json!({"op":"ingest","message":replacement}))["custody"], "retained");
+                    assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[welcome_id,inputs[0].0]})).is_empty());
+                    stop_child(&mut worker.0);
+                    worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+                    let mut cycles = 0;
+                    for _ in 0..12 {
+                        due();
+                        tick();
+                        cycles += 1;
+                        let progress = inspect();
+                        if progress["lifecycle"]["removed"] == false && progress["lifecycle"]["custody"] == false
+                            && progress["replay"].is_null() { break; }
+                    }
+                    let installed = inspect();
+                    assert_eq!(installed["epoch"], second.epoch(&second_group_id).unwrap(), "{installed}");
+                    assert_eq!(installed["lifecycle"]["custody"], false, "{installed}");
+                    for (id, _, _) in &inputs {
+                        assert!(processed(id), "signed ring input has no completed canonical disposition");
+                    }
+                    let fresh = second.send_chat("after-native-ring", &second_group_id, "peer progress after native ring").await.unwrap();
+                    let id = marmot_worker_runtime::Session::message_id_hex(&fresh);
+                    publish(&fresh);
+                    due();
+                    tick();
+                    assert!(processed(&id));
+                    println!("phase3_native_removed_ring_completed {}", json!({"signedInputs":inputs.len(),
+                        "maximumMessageReads":maximum_message_reads,"cycles":cycles,"evictedAfterSaturation":4,
+                        "oldestOrdinalPreserved":true,"independentIngress":true}));
+                    stop_child(&mut worker.0);
+                    return;
+                }
                 let mut expected = Vec::new();
                 const ROWS: usize = 66;
                 for index in 0..ROWS {

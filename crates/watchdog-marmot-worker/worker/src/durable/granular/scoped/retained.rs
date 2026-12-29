@@ -41,6 +41,8 @@ pub(in crate::durable) struct RetainedSyncState {
     pub joined: Vec<JoinedRoute>,
     #[cfg(mdk_selected_queries)]
     pub groups: Vec<cgka_traits::GroupId>,
+    #[cfg(mdk_selected_queries)]
+    pub removed_copies: std::collections::BTreeSet<String>,
 }
 
 impl Store<'_> {
@@ -65,6 +67,8 @@ impl Store<'_> {
             joined,
             #[cfg(mdk_selected_queries)]
             groups: base.groups().cloned().collect(),
+            #[cfg(mdk_selected_queries)]
+            removed_copies: base.removed_copies().map(|group| hex::encode(group.as_slice())).collect(),
         })
     }
 }

@@ -1287,6 +1287,15 @@ impl CommittedRosterStorage for MemoryMdkStorage {
 
 impl MessageStorage for MemoryMdkStorage {
     #[cfg(mdk_selected_queries)]
+    fn removed_ring_eviction(&self, group: &GroupId, capacity: usize) -> StorageResult<Option<Option<MessageRecord>>> {
+        if self.message_ledger_bound()? {
+            self.live_removed_ring_eviction(group, capacity).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[cfg(mdk_selected_queries)]
     fn owned_transport_group(&self, id: &MessageId) -> StorageResult<Option<GroupId>> {
         self.live_owned_transport_group(id)
     }
