@@ -326,3 +326,7 @@ impl AccountIdentityProofSigner for ProofSigner {
 fn _epoch(epoch: EpochId) -> u64 {
     epoch.0
 }
+
+#[cfg(test)]
+#[path = "../tests/fixtures/large_lifecycle_native.rs"]
+mod large_lifecycle_native;
