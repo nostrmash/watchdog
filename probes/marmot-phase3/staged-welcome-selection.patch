@@ -1,0 +1,69 @@
+--- a/crates/cgka-engine/src/engine.rs
++++ b/crates/cgka-engine/src/engine.rs
+@@ -3333,11 +3333,7 @@ impl<S: StorageProvider> Engine<S> {
+         origin_commit_id: &MessageId,
+     ) -> Result<Vec<TransportMessage>, EngineError> {
+         let mut welcomes = Vec::new();
+-        for record in self.storage.list_messages_in_states_at_epoch(
+-            group_id,
+-            &[MessageState::Sent],
+-            source_epoch,
+-        )? {
++        for record in self.storage.list_staged_welcome_candidates(group_id, source_epoch)? {
+             if record.epoch != source_epoch {
+                 continue;
+             }
+--- a/crates/cgka-engine/src/message_processor/store.rs
++++ b/crates/cgka-engine/src/message_processor/store.rs
+@@ -87,11 +87,7 @@ pub(crate) fn transition_staged_invite_welcomes<S: StorageProvider>(
+     state: MessageState,
+ ) -> Result<(), EngineError> {
+     debug_assert!(matches!(state, MessageState::Sent | MessageState::Failed));
+-    for mut record in storage.list_messages_in_states_at_epoch(
+-        group_id,
+-        &[MessageState::Sent],
+-        source_epoch,
+-    )? {
++    for mut record in storage.list_staged_welcome_candidates(group_id, source_epoch)? {
+         if record.epoch != source_epoch || record.state != MessageState::Sent {
+             continue;
+         }
+--- a/crates/traits/src/storage.rs
++++ b/crates/traits/src/storage.rs
+@@ -458,6 +458,20 @@ pub struct RefusedRepairProgress {
+     pub reopen_remaining: usize,
+ }
+ 
++/// Retain malformed encodings for the native reducer to report. Ordinary
++/// OpenMLS wire rows cannot carry a staged invitation or a raw Welcome.
++pub fn staged_welcome_candidate(record: &MessageRecord) -> bool {
++    use crate::{TransportEnvelope, message::StoredMessagePayload};
++    let Ok(payload) = StoredMessagePayload::decode(&record.payload) else {
++        return true;
++    };
++    matches!(payload, StoredMessagePayload::StagedSiblingWelcome { .. })
++        || payload.as_raw_transport().is_some_and(|message|
++            matches!(message.envelope, TransportEnvelope::Welcome { .. }))
++        || payload.as_staged_invite_welcome().is_some_and(|(message, _)|
++            matches!(message.envelope, TransportEnvelope::Welcome { .. }))
++}
++
+ /// Messages + epoch-scoped snapshot/rollback hooks.
+ ///
+ /// Snapshots are name-keyed per-group: the engine's `EpochManager` creates
+@@ -646,6 +660,15 @@ pub trait MessageStorage {
+         Ok(None)
+     }
+ 
++    /// Staged invitations, legacy raw Welcomes and undecodable rows in
++    /// native order at the commit's source epoch.
++    fn list_staged_welcome_candidates(
++        &self, group: &GroupId, epoch: EpochId,
++    ) -> StorageResult<Vec<MessageRecord>> {
++        Ok(self.list_messages_in_states_at_epoch(group, &[MessageState::Sent], epoch)?
++            .into_iter().filter(staged_welcome_candidate).collect())
++    }
++
+     /// Deferred rows in the same stable order as `list_messages_in_states`,
+     /// without copying payload bytes when the backend supports separate metadata.
+     /// This is a complete metadata enumeration: callers must still discover work

@@ -79,8 +79,14 @@ async fn active_deferred_quota_tracks_signed_input_across_rollback_and_restart()
     scheduled_fixture(Scenario::DeferredQuota).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn confirmation_skips_sent_chats_when_selecting_staged_welcomes() {
+    scheduled_fixture(Scenario::StagedWelcomeSearch).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, StagedWelcomeSearch }
 
 async fn scheduled_fixture(scenario: Scenario) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
@@ -969,6 +975,51 @@ new_sqlite_classes = ["MarmotSender"]
                 assert_eq!(output()["events"], json!([]));
             }
         }
+        stop_child(&mut worker.0);
+        return;
+    }
+    if scenario == Scenario::StagedWelcomeSearch {
+        let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+        due();
+        tick();
+        let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":"inspect"}}));
+        let epoch = inspect()["epoch"].as_u64().unwrap();
+        for index in 0..65 {
+            let operation = format!("welcome-search-after-sent-{index}");
+            let prepared = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+                "operationId":operation,"text":"genuine same-epoch outbound application","message":{"action":"chat"}}));
+            let settled = post(json!({"op":"phase2a_receipt","operationId":operation,"message":{
+                "role":"message","outcome":"relay_accepted","eventId":prepared["messageEventId"],
+                "attemptId":operation,"relay":relay.url}}));
+            assert_eq!(settled["phase"], "relay_accepted");
+            let now = marmot_worker_runtime::clock::unix_ms() + 910_000;
+            post(json!({"op":"phase2a_settle_due","message":{"nowMs":now}}));
+            assert_eq!(orders.ingest(serde_json::from_value(prepared["message"].clone()).unwrap()).await.unwrap(),
+                ["genuine same-epoch outbound application"]);
+        }
+        assert_eq!(inspect()["epoch"], epoch);
+        let operation = "welcome-search-native-confirm";
+        let update = post(json!({"op":"self_update","groupIdHex":group,"operationId":operation}));
+        let receipt = json!({"op":"phase2a_receipt","operationId":operation,"message":{
+            "role":"message","outcome":"relay_accepted","eventId":update["messageEventId"],
+            "attemptId":operation,"relay":relay.url}});
+        let before = inspect();
+        let mut fault = receipt.clone();
+        fault["fault"] = json!("before_head");
+        assert_eq!(post_status(fault).0, 400);
+        assert_eq!(inspect()["revision"], before["revision"]);
+        let committed = post(receipt);
+        assert_eq!(committed["phase"], "relay_accepted");
+        assert_eq!(inspect()["epoch"], epoch + 1);
+        orders.ingest(serde_json::from_value(update["message"].clone()).unwrap()).await.unwrap();
+        orders.settle(&group_id).await.unwrap();
+        assert_eq!(orders.epoch(&group_id).unwrap(), epoch + 1);
+        let trace = &committed["trace"];
+        assert!(trace["selectedMessageReads"].as_u64().unwrap() < 16, "{trace}");
+        println!("phase3_staged_search_scoped {}", json!({"sentChats":65,"canonicalEpoch":epoch + 1,
+            "nativePeerEpoch":true,"rollback":true,"selectedMessageReads":trace["selectedMessageReads"],
+            "sealedBytesRead":trace["payloadRead"]}));
         stop_child(&mut worker.0);
         return;
     }

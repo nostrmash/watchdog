@@ -83,7 +83,7 @@ replace(provider, """        _filter: OpenMlsContentFilter,
             if states.is_empty() { return Ok(Vec::new()); }
             return self.scoped_message_select(MessageQuery { group: group_id.clone(),
                 states: states.to_vec(), after_epoch: at_or_after_epoch, through_epoch: None,
-                content: Some(filter) });
+                content: Some(filter.into()) });
         }
         self.list_messages_in_states(group_id, states, at_or_after_epoch)
     }

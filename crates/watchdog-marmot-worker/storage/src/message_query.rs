@@ -5,6 +5,7 @@ use cgka_traits::storage::OpenMlsContentFilter;
 use cgka_traits::{EpochId, GroupId};
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::{ContentType, MlsMessageBodyIn, MlsMessageIn, ProtocolMessage};
+use std::fmt;
 
 #[derive(Clone, Debug)]
 pub struct MessageQuery {
@@ -12,7 +13,31 @@ pub struct MessageQuery {
     pub states: Vec<MessageState>,
     pub after_epoch: EpochId,
     pub through_epoch: Option<EpochId>,
-    pub content: Option<OpenMlsContentFilter>,
+    pub content: Option<MessageSelection>,
+}
+
+#[derive(Clone, Copy)]
+pub enum MessageSelection {
+    OpenMls(OpenMlsContentFilter),
+    #[cfg(mdk_selected_queries)]
+    StagedWelcome,
+}
+
+impl From<OpenMlsContentFilter> for MessageSelection {
+    fn from(filter: OpenMlsContentFilter) -> Self {
+        Self::OpenMls(filter)
+    }
+}
+
+impl fmt::Debug for MessageSelection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Existing continuation identities use the OpenMLS filter's spelling.
+        match self {
+            Self::OpenMls(filter) => fmt::Debug::fmt(filter, formatter),
+            #[cfg(mdk_selected_queries)]
+            Self::StagedWelcome => formatter.write_str("StagedWelcome"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -71,23 +96,28 @@ impl MessageQuery {
         }
         use MessageContent::*;
         use OpenMlsContentFilter::*;
-        match self.content {
-            None => true,
-            Some(_) if content == Unclassified => true,
-            Some(WithoutProcessedApplications) => {
+        let filter = match self.content {
+            None => return true,
+            Some(MessageSelection::OpenMls(filter)) => filter,
+            #[cfg(mdk_selected_queries)]
+            Some(MessageSelection::StagedWelcome) => return matches!(content, Other | Unclassified),
+        };
+        match filter {
+            _ if content == Unclassified => true,
+            WithoutProcessedApplications => {
                 content != Other && (content != Application || state != MessageState::Processed)
             }
-            Some(WithoutProcessedApplicationsThrough(epoch)) => {
+            WithoutProcessedApplicationsThrough(epoch) => {
                 content != Other
                     && (content != Application
                         || state != MessageState::Processed
                         || through_wire_epoch > epoch.0)
             }
-            Some(Commits) => content == Commit,
-            Some(ApplicationsAt(epoch)) => {
+            Commits => content == Commit,
+            ApplicationsAt(epoch) => {
                 content == Application && (from_wire_epoch..=through_wire_epoch).contains(&epoch.0)
             }
-            Some(CommitsAndProposalsBetween { from, through }) => {
+            CommitsAndProposalsBetween { from, through } => {
                 matches!(content, Commit | Proposal)
                     && through_wire_epoch >= from.0
                     && from_wire_epoch <= through.0
@@ -106,6 +136,11 @@ impl MessageQuery {
             return false;
         }
         let epoch = row.epoch.0;
+        #[cfg(mdk_selected_queries)]
+        if matches!(self.content, Some(MessageSelection::StagedWelcome)) {
+            return self.record_range_matches(row.state, epoch, epoch)
+                && cgka_traits::storage::staged_welcome_candidate(row);
+        }
         let (content, wire_epoch) =
             if self.content.is_some() && self.record_range_matches(row.state, epoch, epoch) {
                 message_content(row)

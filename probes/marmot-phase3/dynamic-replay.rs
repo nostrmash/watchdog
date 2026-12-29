@@ -858,7 +858,7 @@ pub(super) async fn run(
                     states: vec![MessageState::Processed],
                     after_epoch: EpochId(0),
                     through_epoch: None,
-                    content: Some(OpenMlsContentFilter::ApplicationsAt(EpochId(1))),
+                    content: Some(OpenMlsContentFilter::ApplicationsAt(EpochId(1)).into()),
                 },
                 &Default::default(),
             )?
@@ -1110,7 +1110,7 @@ pub(super) async fn run(
                     states: vec![MessageState::Sent],
                     after_epoch: EpochId(0),
                     through_epoch: None,
-                    content: Some(OpenMlsContentFilter::Commits),
+                    content: Some(OpenMlsContentFilter::Commits.into()),
                 },
                 &Default::default(),
             )?

@@ -14,7 +14,7 @@ mod persist;
 mod message_query;
 mod message_overlay;
 pub use message_overlay::{MessageMutation, MessageRead, MessageReadResult, OrderedMessage, SupersessionDraft, with_message_reader};
-pub use message_query::{MessageContent, MessageQuery, message_content};
+pub use message_query::{MessageContent, MessageQuery, MessageSelection, message_content};
 mod retained_images;
 mod state;
 pub use state::MAX_INGRESS_MARKERS;
@@ -1463,6 +1463,18 @@ impl MessageStorage for MemoryMdkStorage {
         Ok(!self.list_messages_in_states(group, states, from)?.is_empty())
     }
 
+    #[cfg(mdk_selected_queries)]
+    fn list_staged_welcome_candidates(&self, group: &GroupId, epoch: EpochId) -> StorageResult<Vec<MessageRecord>> {
+        if self.message_ledger_bound()? {
+            return self.scoped_message_select(MessageQuery {
+                group: group.clone(), states: vec![MessageState::Sent], after_epoch: epoch,
+                through_epoch: Some(epoch), content: Some(MessageSelection::StagedWelcome),
+            });
+        }
+        Ok(self.list_messages_in_states_at_epoch(group, &[MessageState::Sent], epoch)?
+            .into_iter().filter(cgka_traits::storage::staged_welcome_candidate).collect())
+    }
+
     fn list_openmls_messages_in_states(
         &self,
         group_id: &GroupId,
@@ -1476,7 +1488,7 @@ impl MessageStorage for MemoryMdkStorage {
             }
             return self.scoped_message_select(MessageQuery {
                 group: group_id.clone(), states: states.to_vec(), after_epoch: at_or_after_epoch,
-                through_epoch: None, content: Some(filter),
+                through_epoch: None, content: Some(filter.into()),
             });
         }
         let bag = self.lock()?;
@@ -1492,7 +1504,7 @@ impl MessageStorage for MemoryMdkStorage {
             states: states.to_vec(),
             after_epoch: at_or_after_epoch,
             through_epoch: None,
-            content: Some(filter),
+            content: Some(filter.into()),
         };
         Ok(bag
             .state
