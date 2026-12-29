@@ -15,6 +15,9 @@ const MAX_IMPORT_MESSAGES: usize = 4096;
 pub(super) struct Root {
     pub(super) messages: live_messages::MessageRoot,
     openmls_scopes: BTreeMap<String, Pointer>,
+    #[cfg(mdk_selected_queries)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    compact_typed_openmls: bool,
     outputs: output::Root,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) replay: BTreeMap<String, replay::Pass>,
@@ -367,7 +370,8 @@ impl View {
                     let row = {
                         let sealed = scope.store.bytes(MLS, &name, &pointer, RECORD_LIMIT + 30)?;
                         LiveOpenMlsRecord::open_scoped(&scope.store.cipher,
-                            Store::scope(MLS, &name, pointer.revision), &sealed, RECORD_LIMIT).map_err(|_| corrupt())?
+                            Store::scope(MLS, &name, pointer.revision), &sealed, RECORD_LIMIT,
+                            root.compact_typed_openmls).map_err(|_| corrupt())?
                     };
                     #[cfg(not(mdk_selected_queries))]
                     let row = scope.store.read(MLS, &name, &pointer, RECORD_LIMIT)?;
@@ -617,8 +621,10 @@ impl Edit {
                     edited.insert(tag.clone());
                     #[cfg(mdk_selected_queries)]
                     {
-                        let sealed = row.seal_scoped(&store.cipher, Store::scope(MLS, &name, revision), RECORD_LIMIT)
+                        let (sealed, compact) = row.seal_scoped(&store.cipher, Store::scope(MLS, &name, revision), RECORD_LIMIT)
                             .map_err(|error| error.to_string())?;
+                        // Older selected readers reject the unknown field upon opening the live root.
+                        root.compact_typed_openmls |= compact;
                         store.write_raw(MLS, &name, revision, sealed)?
                     }
                     #[cfg(not(mdk_selected_queries))]

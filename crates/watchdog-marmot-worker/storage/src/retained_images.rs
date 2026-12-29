@@ -178,10 +178,10 @@ impl LiveOpenMlsRecord {
     #[cfg(mdk_selected_queries)]
     pub fn seal_scoped(
         &self, cipher: &crate::RecordCipher, scope: crate::RecordScope<'_>, limit: usize,
-    ) -> Result<Vec<u8>, PersistError> {
+    ) -> Result<(Vec<u8>, bool), PersistError> {
         let plain = zeroize::Zeroizing::new(serde_json::to_vec(self).map_err(|_| PersistError::Corrupt)?);
         if plain.len() <= limit {
-            return cipher.seal_record_bytes(scope, &plain, limit);
+            return Ok((cipher.seal_record_bytes(scope, &plain, limit)?, false));
         }
         // Keep the existing JSON encoding for historical records. An oversized
         // value can fit as exact bytes under the same authenticated body limit.
@@ -194,17 +194,21 @@ impl LiveOpenMlsRecord {
         let mut compact = zeroize::Zeroizing::new(vec![0; start + raw_len]);
         compact[1..start - 1].copy_from_slice(self.key_hex.as_bytes());
         hex::decode_to_slice(&self.value_hex, &mut compact[start..]).map_err(|_| PersistError::Corrupt)?;
-        cipher.seal_record_bytes(scope, &compact, limit)
+        Ok((cipher.seal_record_bytes(scope, &compact, limit)?, true))
     }
 
     #[cfg(mdk_selected_queries)]
     pub fn open_scoped(
         cipher: &crate::RecordCipher, scope: crate::RecordScope<'_>, sealed: &[u8], limit: usize,
+        allow_compact: bool,
     ) -> Result<Self, PersistError> {
         let plain = cipher.open_record_bytes(scope, sealed, limit)?;
         let Some(compact) = plain.strip_prefix(&[0]) else {
             return serde_json::from_slice(&plain).map_err(|_| PersistError::Corrupt);
         };
+        if !allow_compact {
+            return Err(PersistError::Corrupt);
+        }
         let mut parts = compact.splitn(2, |byte| *byte == 0);
         let key = parts.next().ok_or(PersistError::Corrupt)?;
         let value = parts.next().ok_or(PersistError::Corrupt)?;
