@@ -1,0 +1,33 @@
+# Staged Welcome retirement and receipt recovery
+
+The material revision is `a984077e8ede5088b8d7ead1ec6e04945a1dfcdd`, based on inactive draft `978133b24b5d71615258c9c40e0c91ecb4e3003f`. Its selected Workerd WASM SHA-256 was `35d7d547a65d68a00573bee6ee5990b27f5fee9c557899a2199818b3b173e4c6`. MDK is pinned at `ca52a04718628f08ed76b777df9c444594074182` and OpenMLS at `6100df3fb1d8c3eeab53e349fcbd621f98c44fe2`.
+
+| Isolated test | Revision | Result and measured scope |
+| --- | --- | --- |
+| `scheduled_replay::removed_copy_releases_previously_accepted_inputs_to_autonomous_custody` | `9ebd480` independent run | Passed. The original signed old-route input remained deferred through rotation at epoch 10 and retired as `Failed` under a genuine removal at epoch 11. Its exact payload and ordinal 154 survived. Deferred usage was zero rows and zero bytes. |
+| `scheduled_replay::confirmation_skips_sent_chats_when_selecting_staged_welcomes` | `dd8af5c` | Passed. Confirmation after 65 unrelated sent chats opened two selected message bodies. |
+| `scheduled_replay::confirmation_retires_more_than_128_native_staged_welcomes` | `9ebd480` independent run | Passed. The 129 genuine artifacts from other origins totaled 2,194,458 encoded bytes. Fourteen validation pages peaked at 198,356 application bytes read per page. The final receipt read 193,311 bytes and wrote 63,677 bytes, with zero unrelated message or attempt reads. Injected final SQL failure preserved the source. Exact payloads and ordinals survived retirement and physical materialization. A native peer advanced and sent on the resulting epoch. |
+| `scheduled_replay::confirmation_retires_more_than_128_native_staged_welcomes` | `a984077` | Passed. The same 129-artifact fixture used 14 pages with a 197,606 B observed peak application read per page. The final receipt used 60 record reads and 27 writes, totaling 194,132 B read and 63,624 B written. SQLite allocated 3,035,136 B after the run. |
+| `scheduled_replay::scheduler_recovers_large_staged_welcome_receipt_after_lost_reply` | `9ebd480` rerun | The original execution was interrupted. The clean rerun passed in one accelerated scheduler cycle after response loss, a cold restart and removal of the relay copy. This revision still had an exact-attempt race identified in source review. |
+| `scheduled_replay::scheduler_recovers_large_staged_welcome_receipt_after_lost_reply` | `a984077` independent run | Passed in 16.87 s overall. The recovery interval including the test restart and peer check was 5,424 ms, with one accelerated scheduler cycle and 3,022,848 B allocated in SQLite. The competing attempt left the authority revision unchanged. Only the original exact attempt was recorded as accepted. Exact signed retry, independent traffic, native peer communication and all 129 artifact payloads and ordinals survived. The test varied the attempt ID on one relay. Source inspection verified destination matching. |
+| `large_lifecycle_native::qualification_native_true_large_staged_artifacts` | `9ebd480`, unpatched pinned native dependencies | Passed in 7.05 s. Native SQLite promoted 129 matching-origin Welcomes totaling 28,272,672 encoded B and separately consumed 129 genuine SelfRemove proposals. This fixture has a different matching set and byte envelope from the integrated retirement test. |
+
+Earlier versions of the retirement fixture failed first because the generated KeyPackages lacked signed relay event metadata and later because the native peer epoch was asserted before its convergence cutoff. The final fixture supplies signed relay KeyPackages and verifies post-convergence peer communication.
+
+The existing authenticated selector authenticates each new ordered page against the exact-ID index and rechecks the inspected source prefix. The publication receipt, native epoch and effective Welcome dispositions commit under one `ScopedAccount` transaction. Later scheduler steps materialize the disposition through the existing ledger cutover. The Durable Object retains the original verified relay acceptance in the existing authenticated recovery proof family and advances it under the existing D1 lease. A competing attempt leaves that owner and proof intact. The patch adds no D1 tables, scheduler, record family or secondary canonical ledger.
+
+Independent review approved `a984077e8ede5088b8d7ead1ec6e04945a1dfcdd` as a focused inactive checkpoint after reproducing the corrected autonomous test on fresh local D1 and Durable Object state and checking the selected artifact digest. The earlier independent run reproduced retirement and old-route disposition. Matching-origin large promotion, other oversized transitions, release-build qualification and consolidated Phase 3A approval remain open. Local timings use accelerated eligibility and the SQLite numbers report allocated bytes, including ordinary fixture state and reusable pages.
+
+## Reproduction
+
+Use a clean checkout at the material revision above. The selected runner archives committed `HEAD` and checks the named test result. Point `WATCHDOG_PHASE3_NODE_MODULES` at the Marmot Worker's installed dependencies and `WATCHDOG_PHASE3_MDK_SOURCE` at the exact pinned checkout. Both workers and all relays and databases run locally.
+
+```sh
+export WATCHDOG_PHASE3_SCHEDULER_CASES=' '
+export WATCHDOG_PHASE3_WORKERD_TEST='scheduled_replay::scheduler_recovers_large_staged_welcome_receipt_after_lost_reply scheduled_replay::confirmation_retires_more_than_128_native_staged_welcomes scheduled_replay::removed_copy_releases_previously_accepted_inputs_to_autonomous_custody'
+sh probes/marmot-phase3/run.sh workerd-selected
+
+cargo test --locked --release --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
+  -p marmot-worker-interop --lib large_lifecycle_native::qualification_native_true_large_staged_artifacts \
+  -- --exact --ignored --nocapture --test-threads=1
+```
