@@ -1009,6 +1009,14 @@ new_sqlite_classes = ["MarmotSender"]
         fault["fault"] = json!("before_head");
         assert_eq!(post_status(fault).0, 400);
         assert_eq!(inspect()["revision"], before["revision"]);
+        if std::env::var("MARMOT_INTEROP_REPRO_STAGED_SEARCH").as_deref() == Ok("1") {
+            let (status, error) = post_status(receipt);
+            assert_eq!(status, 400, "{error}");
+            assert!(error.contains("complete MDK selector exceeds its operation envelope"), "{error}");
+            assert_eq!(inspect()["revision"], before["revision"]);
+            stop_child(&mut worker.0);
+            return;
+        }
         let committed = post(receipt);
         assert_eq!(committed["phase"], "relay_accepted");
         assert_eq!(inspect()["epoch"], epoch + 1);

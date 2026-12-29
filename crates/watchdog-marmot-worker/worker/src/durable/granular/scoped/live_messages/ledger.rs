@@ -159,6 +159,8 @@ struct Summary {
     convergence_epochs: Option<(u64, u64)>,
     #[serde(default, rename = "rr", skip_serializing_if = "Option::is_none")]
     removed_ring_rows: Option<usize>,
+    #[serde(default, rename = "nw", skip_serializing_if = "std::ops::Not::not")]
+    no_staged_welcomes: bool,
 }
 
 // Fixed-width representation keeps a fully populated branch inside its
@@ -223,6 +225,10 @@ impl Summary {
         if summary.may_hold_removed_ring_rows() {
             summary.removed_ring_rows = Some(usize::from(cgka_traits::storage::removed_ring_candidate(row)));
         }
+        #[cfg(mdk_selected_queries)]
+        if summary.staged_welcome_candidates() {
+            summary.no_staged_welcomes = !cgka_traits::storage::staged_welcome_candidate(row);
+        }
         match content {
             MessageContent::Application => summary.application_epochs = Some((epoch, epoch)),
             MessageContent::Commit | MessageContent::Proposal => {
@@ -239,6 +245,10 @@ impl Summary {
         cutover_epoch: Option<u64>,
         fully_covered: bool,
     ) -> bool {
+        #[cfg(mdk_selected_queries)]
+        if query.selects_staged_welcomes() && self.no_staged_welcomes {
+            return false;
+        }
         STATES.into_iter().any(|state| {
             let Some((from, through)) = self.state_epochs[state as usize] else {
                 return false;
@@ -319,11 +329,21 @@ impl Summary {
         if self.may_hold_removed_ring_rows() { self.removed_ring_rows } else { Some(0) }
     }
 
+    fn staged_welcome_candidates(&self) -> bool {
+        let bits = self.state_content[MessageState::Sent as usize];
+        bits & ((1 << MessageContent::Other as u8) | (1 << MessageContent::Unclassified as u8)) != 0
+    }
+
     fn merge(&mut self, other: &Self) {
         if self.may_hold_removed_ring_rows() || other.may_hold_removed_ring_rows() {
             self.removed_ring_rows = self.removed_ring_count().zip(other.removed_ring_count())
                 .and_then(|(left, right)| left.checked_add(right));
         }
+        let left = self.staged_welcome_candidates();
+        let right = other.staged_welcome_candidates();
+        self.no_staged_welcomes = (left || right)
+            && (!left || self.no_staged_welcomes)
+            && (!right || other.no_staged_welcomes);
         self.records = self.records.saturating_add(other.records);
         for state in 0..STATES.len() {
             union(&mut self.state_epochs[state], other.state_epochs[state]);
@@ -362,6 +382,7 @@ pub(super) fn maximum_node_encoding() -> Fallible<usize> {
             application_epochs: epochs,
             convergence_epochs: epochs,
             removed_ring_rows: Some(usize::MAX),
+            no_staged_welcomes: true,
         },
     };
     let children: Children = (0..WIDTH).map(|digit| (digit, largest.clone())).collect();
@@ -392,6 +413,10 @@ fn check_leaf(row: &MessageRecord, link: &Link, group: &GroupId) -> Fallible<()>
         // Existing MWIL nodes omit this classification. They cannot certify
         // a raw count, even when their other summary fields still match.
         expected.removed_ring_rows = None;
+    }
+    if !link.summary.no_staged_welcomes {
+        // A legacy node without this exclusion remains a valid conservative witness.
+        expected.no_staged_welcomes = false;
     }
     if &row.group_id != group
         || eligible(row) != link.replay

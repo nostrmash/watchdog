@@ -82,6 +82,11 @@ pub fn message_content(row: &MessageRecord) -> (MessageContent, u64) {
 }
 
 impl MessageQuery {
+    #[cfg(mdk_selected_queries)]
+    pub fn selects_staged_welcomes(&self) -> bool {
+        matches!(self.content, Some(MessageSelection::StagedWelcome))
+    }
+
     pub fn could_match(
         &self,
         state: MessageState,
@@ -137,7 +142,7 @@ impl MessageQuery {
         }
         let epoch = row.epoch.0;
         #[cfg(mdk_selected_queries)]
-        if matches!(self.content, Some(MessageSelection::StagedWelcome)) {
+        if self.selects_staged_welcomes() {
             return self.record_range_matches(row.state, epoch, epoch)
                 && cgka_traits::storage::staged_welcome_candidate(row);
         }
