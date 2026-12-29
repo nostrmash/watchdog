@@ -1329,7 +1329,7 @@ new_sqlite_classes = ["MarmotSender"]
         let mut features = cgka_engine::FeatureRegistry::new();
         features.register(Feature("self-remove"), CapabilityRequirement {
             requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
+            level: RequirementLevel::Optional,
             description: "MIP-03",
         });
         let author = OfficialRecipient::generate().unwrap().with_app_capabilities(features.clone(), vec![]);
