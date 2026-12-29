@@ -865,3 +865,26 @@ both changes at `7b8d435` for this inactive workload. The record leaves
 larger commit/proposal graphs, costs across many checkpoint bodies and durable
 progress after an actual algorithmic yield open. The ordinary selected test
 suite runs the named case directly.
+
+### Consolidated checkpoint decision
+
+The reviewer approved the inactive draft checkpoint at `b0b9817` and withheld
+consolidated Phase 3A approval. The reviewed Worker replay code and candidate
+selection match the independent `7b8d435` run. The matching receipt fixture
+matches `c7c5401`, and the retained-image follow-up checks the actual authority
+switch independently observed at `1def53f`. Required CI includes the named
+matching receipt, deferred image and genuine competing-fork regressions.
+Large proposal confirmation and restart-safe autonomous publication, matching
+Welcome cohorts beyond 65, larger contested graphs and restart at an actual
+algorithmic yield, overlapping terminal work and the remaining image contracts
+continue to block the Phase 3B handoff.
+
+The local integrated selected build at `c456d3c6cbb2d59005b6689a053640bb6d83db46`
+used WASM SHA-256 `f5e29328c92456ca1764f83f56c41a73d34bebf2b41c99b8cffa287c65043421`.
+The selected history and rollback case passed in 36.96 seconds, the contested
+65-witness case in 13.82 seconds, matching promotion in 19.36 seconds,
+autonomous matching receipt recovery in 19.70 seconds, and the deferred image
+case in 16.99 seconds. The ordinary pinned native suites passed 47 runtime,
+19 storage and eight peer tests. The explicitly selected native 129-artifact
+and 129-proposal comparator passed in 11.74 seconds. These are isolated local
+results with synthetic accounts.
