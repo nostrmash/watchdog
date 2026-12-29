@@ -1229,8 +1229,9 @@ new_sqlite_classes = ["MarmotSender"]
         let snapshot_project = "synthetic-competing-commit-source";
         let native_source = second.seal(&snapshot_key, snapshot_project).unwrap();
         let author = second.public_key_hex();
+        let rows = std::env::var("MARMOT_INTEROP_DENSE_COMMITS").map_or(65, |value| value.parse::<usize>().unwrap());
         let mut ids = std::collections::BTreeSet::new();
-        for index in 0..65 {
+        for index in 0..rows {
             let native = marmot_worker_runtime::Session::open(&snapshot_key, snapshot_project, &author, &native_source).unwrap();
             assert_eq!(native.epoch(&second_group_id).unwrap(), epoch);
             let (commit, _) = native.qualification_evolve_membership(cgka_traits::SendIntent::SelfUpdate {
