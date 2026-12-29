@@ -106,7 +106,7 @@ fn settled(scope: &mut ScopedAccount<'_>, root: &live::Root, group: &GroupId, re
 }
 
 pub(super) fn schedule(mut scope: ScopedAccount<'_>, group: &GroupId, name: &str, fault: Option<&str>) -> Result<Value> {
-    if name.is_empty() || name.len() > 128 || name.starts_with("openmls-apply-") {
+    if name.is_empty() || name.len() > 128 || name.starts_with("openmls-") {
         return Err("invalid partitioned image name".into());
     }
     let tag = hex::encode(group.as_slice());

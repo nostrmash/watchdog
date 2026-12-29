@@ -1804,6 +1804,9 @@ impl MemoryMdkStorage {
         if image.full_messages && image.messages.is_none() {
             return Err(StorageError::Backend("partitioned image requires an authoritative message switch".into()));
         }
+        if image.installation.is_some() {
+            bag.state.validate_image_installation(group_id, &image)?;
+        }
         if messages && image.full_messages && bag.state.message_overlay.is_some() {
             #[cfg(mdk_selected_queries)]
             {

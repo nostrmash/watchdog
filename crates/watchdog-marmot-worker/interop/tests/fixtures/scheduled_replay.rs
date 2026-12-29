@@ -1201,6 +1201,12 @@ new_sqlite_classes = ["MarmotSender"]
             "message":{"action":"ingest","transport":transport}}));
         due();
         tick();
+        for reserved in ["openmls-retained-anchor-1", "openmls-retained-probe-1"] {
+            let (code, reply) = post_status(image("capture_full", reserved, true));
+            assert_eq!(code, 400, "{reply}");
+            assert!(reply.contains("invalid partitioned image name"), "{reply}");
+            assert!(!visible(reserved));
+        }
         assert_eq!(post(image("capture_full", "before-extra-history", false))["captured"], true);
 
         let mut history = Vec::new();

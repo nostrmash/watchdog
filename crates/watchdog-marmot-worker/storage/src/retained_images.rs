@@ -650,7 +650,7 @@ impl MemoryMdkStorage {
     pub fn capture_partitioned_image(&self, group: &GroupId, name: &str) -> StorageResult<RetainedImageRecord> {
         let mut bag = self.lock()?;
         bag.require_image_scope(group)?;
-        if bag.state.message_overlay.is_none() || name.starts_with("openmls-apply-") {
+        if bag.state.message_overlay.is_none() || name.starts_with("openmls-") {
             return Err(StorageError::Backend("partitioned image requires a scoped snapshot name".into()));
         }
         let key = SnapKey { group: group.clone(), name: name.into() };
@@ -675,15 +675,10 @@ impl MemoryMdkStorage {
         let image = bag.state.snapshots.get(&key)
             .ok_or_else(|| StorageError::SnapshotMissing(name.into()))?.image.as_ref()
             .ok_or_else(|| StorageError::Corruption("snapshot body is missing".into()))?;
-        let current = bag.state.groups.get(group).ok_or(StorageError::NotFound)?;
-        if !image.full_messages
-            || current.local_copy_install_epoch != image.group.local_copy_install_epoch
-            || image.installation.is_none()
-            || image.installation != bag.state.image_installation(group)
-        {
+        if !image.full_messages || image.installation.is_none() {
             return Err(StorageError::Backend("partitioned rollback requires an image bound to the current installation".into()));
         }
-        Ok(())
+        bag.state.validate_image_installation(group, image)
     }
 
     #[cfg(mdk_selected_queries)]

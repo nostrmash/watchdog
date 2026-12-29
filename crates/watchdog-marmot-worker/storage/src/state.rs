@@ -380,6 +380,16 @@ impl State {
         })
     }
 
+    pub(crate) fn validate_image_installation(&self, group_id: &GroupId, image: &GroupImage) -> StorageResult<()> {
+        let current = self.groups.get(group_id).ok_or(StorageError::NotFound)?;
+        if image.installation != self.image_installation(group_id)
+            || image.group.local_copy_install_epoch != current.local_copy_install_epoch
+        {
+            return Err(StorageError::Backend("retained image belongs to a different installation".into()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn capture_image(
         &self,
         mls: &MemoryStorage,
