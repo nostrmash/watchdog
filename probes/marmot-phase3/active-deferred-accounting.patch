@@ -95,7 +95,64 @@
  }
  
  impl DeferredPeelAccountState {
-@@ -3550,7 +3551,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -1371,7 +1372,7 @@ impl<S: StorageProvider> Engine<S> {
+         // The generation/fairness barriers still settle before output drains;
+         // each queued intent retains its foreground preflight below.
+         let settled = self
+-            .advance_convergence_inputs_with_deadline(group_id, now_ms, deadline)
++            .advance_convergence_inputs_with_deadline(group_id, now_ms, deadline, MAX_DEFERRED_ROWS_PER_SWEEP)
+             .await?;
+         if !settled {
+             return Ok(Vec::new());
+@@ -1981,6 +1982,16 @@ impl<S: StorageProvider> Engine<S> {
+     pub async fn advance_convergence_inputs(
+         &mut self,
+         group_id: &GroupId,
++    ) -> Result<bool, EngineError> {
++        self.advance_convergence_inputs_with_row_budget(group_id, MAX_DEFERRED_ROWS_PER_SWEEP).await
++    }
++
++    /// Drive the same native reducer with a smaller host transaction allowance.
++    /// The existing convergence state owns any work remaining after the slice.
++    pub async fn advance_convergence_inputs_with_row_budget(
++        &mut self,
++        group_id: &GroupId,
++        rows: usize,
+     ) -> Result<bool, EngineError> {
+         if !self.prepare_convergence_input_advance(group_id)? {
+             return Ok(false);
+@@ -1990,6 +2001,7 @@ impl<S: StorageProvider> Engine<S> {
+             group_id,
+             now_ms,
+             Some(self.background_slice_deadline()),
++            rows.clamp(1, MAX_DEFERRED_ROWS_PER_SWEEP),
+         )
+         .await
+     }
+@@ -2006,7 +2018,7 @@ impl<S: StorageProvider> Engine<S> {
+         group_id: &GroupId,
+         now_ms: u64,
+     ) -> Result<bool, EngineError> {
+-        self.advance_convergence_inputs_with_deadline(group_id, now_ms, None)
++        self.advance_convergence_inputs_with_deadline(group_id, now_ms, None, MAX_DEFERRED_ROWS_PER_SWEEP)
+             .await
+     }
+ 
+@@ -2015,11 +2027,9 @@ impl<S: StorageProvider> Engine<S> {
+         group_id: &GroupId,
+         now_ms: u64,
+         deadline: Option<Duration>,
++        rows_remaining: usize,
+     ) -> Result<bool, EngineError> {
+-        let mut execution = DeferredPeelExecution::Background {
+-            deadline,
+-            rows_remaining: MAX_DEFERRED_ROWS_PER_SWEEP,
+-        };
++        let mut execution = DeferredPeelExecution::Background { deadline, rows_remaining };
+         if !self
+             .retry_pending_confirmation_replay(group_id, &mut execution)
+             .await?
+@@ -3550,7 +3560,7 @@ impl<S: StorageProvider> Engine<S> {
                  // caller retire the wrapper". Read the row once: its state says
                  // both whether the slot came back and whether this made progress.
                  let current = self.stored_message_state(&record.id)?;
@@ -104,7 +161,7 @@
                  Ok(!store::row_state_is_awaiting_retry(current))
              }
              Ok(Outcome(IngestOutcome::GroupRecovery { .. })) => Err(EngineError::Peeler(
-@@ -3571,7 +3572,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -3571,7 +3581,7 @@ impl<S: StorageProvider> Engine<S> {
                  // Release the flood-cap slot whenever the row leaves the retry
                  // lifecycle, whether this arm retired it or ingest already
                  // terminalized it.
@@ -113,7 +170,7 @@
                  Ok(true)
              }
              Ok(Outcome(IngestOutcome::LocalState {
-@@ -3606,7 +3607,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -3606,7 +3616,7 @@ impl<S: StorageProvider> Engine<S> {
                  }
                  // The cap-slot release stays outside the guard: the row has left
                  // the retry lifecycle regardless of who terminalized it.
@@ -122,7 +179,7 @@
                  Ok(true)
              }
              Err(EngineError::ForkedEpoch {
-@@ -3615,7 +3616,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -3615,7 +3625,7 @@ impl<S: StorageProvider> Engine<S> {
                  conflicting_epoch,
              }) => {
                  self.update_stored_message_state(&record.id, MessageState::EpochInvalidated)?;
@@ -131,7 +188,7 @@
                  Err(EngineError::ForkedEpoch {
                      group_id: forked_group_id,
                      last_stable,
-@@ -3624,7 +3625,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -3624,7 +3634,7 @@ impl<S: StorageProvider> Engine<S> {
              }
              Err(e) => {
                  self.update_stored_message_state(&record.id, MessageState::Retryable)?;
@@ -140,7 +197,7 @@
                  Err(e)
              }
          }
-@@ -3812,17 +3813,24 @@ impl<S: StorageProvider> Engine<S> {
+@@ -3812,17 +3822,24 @@ impl<S: StorageProvider> Engine<S> {
      /// capacity-sensitive ingest. State-filtered reads avoid decoding unrelated
      /// history, and the result is maintained incrementally for the rest of the
      /// engine incarnation.
@@ -168,7 +225,7 @@
                      (rows, bytes, Vec::new())
                  } else {
                      let records = self.storage.list_deferred_message_metadata(&group_id)?;
-@@ -3834,7 +3842,13 @@ impl<S: StorageProvider> Engine<S> {
+@@ -3834,7 +3851,13 @@ impl<S: StorageProvider> Engine<S> {
              // Per-group state is reconstructed for every group; only the
              // account total is scoped to sweepable ones.
              let sweep_is_blocked = self.deferred_peel_sweep_is_blocked(&group_id);
@@ -182,7 +239,7 @@
              state.deferred_rows = rows;
              state.deferred_bytes = bytes;
              state.deferred_payload_bytes_by_id = records
-@@ -3853,8 +3867,22 @@ impl<S: StorageProvider> Engine<S> {
+@@ -3853,8 +3876,22 @@ impl<S: StorageProvider> Engine<S> {
              peak_group_rows = peak_group_rows.max(rows);
              peak_group_bytes = peak_group_bytes.max(bytes);
          }
@@ -205,7 +262,7 @@
          self.engine_metrics.note_deferred_peel_usage(
              peak_group_rows,
              peak_group_bytes,
-@@ -3955,7 +3983,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -3955,7 +3992,7 @@ impl<S: StorageProvider> Engine<S> {
          previous_payload_bytes: Option<usize>,
          incoming_payload_bytes: usize,
      ) -> Result<bool, EngineError> {
@@ -214,7 +271,7 @@
          let incoming_rows = usize::from(previous_payload_bytes.is_none());
          let additional_bytes =
              incoming_payload_bytes.saturating_sub(previous_payload_bytes.unwrap_or_default());
-@@ -4053,7 +4081,10 @@ impl<S: StorageProvider> Engine<S> {
+@@ -4053,7 +4090,10 @@ impl<S: StorageProvider> Engine<S> {
          group_id: &GroupId,
          message_id: &MessageId,
          payload_bytes: usize,
@@ -226,7 +283,7 @@
          // The account total sums only sweepable groups, so this add has to skip
          // exactly the groups `ensure_peel_deferred_usage_initialized` skips —
          // ingest keeps retaining rows for a quarantined group, and charging
-@@ -4089,6 +4120,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -4089,6 +4129,7 @@ impl<S: StorageProvider> Engine<S> {
              group_bytes,
              self.deferred_peel_account.bytes,
          );
@@ -234,7 +291,7 @@
      }
  
      /// Drop exporter-bearing candidate contexts for one group. The aggregate
-@@ -4155,8 +4187,8 @@ impl<S: StorageProvider> Engine<S> {
+@@ -4155,8 +4196,8 @@ impl<S: StorageProvider> Engine<S> {
      /// attempt-tracking entry. Once the backlog drops back below the cap, the
      /// cap-rejection audit re-arms so a fresh cap-full episode is recorded
      /// once more.
@@ -245,7 +302,7 @@
      }
  
      /// Release the flood-cap slot of a row that has left `PeelDeferred`, given
-@@ -4171,11 +4203,12 @@ impl<S: StorageProvider> Engine<S> {
+@@ -4171,11 +4212,12 @@ impl<S: StorageProvider> Engine<S> {
          &mut self,
          record: &MessageRecord,
          current: Option<MessageState>,
@@ -260,7 +317,7 @@
      }
  
      /// [`Self::note_peel_deferred_row_retired`] keyed by the only two fields
-@@ -4185,12 +4218,15 @@ impl<S: StorageProvider> Engine<S> {
+@@ -4185,12 +4227,15 @@ impl<S: StorageProvider> Engine<S> {
          &mut self,
          group_id: &GroupId,
          id: &MessageId,
@@ -278,7 +335,7 @@
              };
              state.deferred_rows = state.deferred_rows.saturating_sub(1);
              state.deferred_bytes = state.deferred_bytes.saturating_sub(payload_bytes);
-@@ -4218,6 +4254,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -4218,6 +4263,7 @@ impl<S: StorageProvider> Engine<S> {
          } else if local_reopened && let Some(state) = self.deferred_peel.get_mut(group_id) {
              state.cap_rejection_audited = false;
          }
@@ -286,7 +343,7 @@
      }
  
      /// Whether a cap-exceeded `Rejection` should be audited now: `true` only
-@@ -4262,7 +4299,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -4262,7 +4308,7 @@ impl<S: StorageProvider> Engine<S> {
          let prepared = self
              .storage
              .with_transaction(|storage| prepare_local_group_termination(storage, group_id))?;
@@ -295,7 +352,7 @@
      }
  
      /// Publish terminal effects and reconcile derived state after durable commit.
-@@ -4271,7 +4308,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -4271,7 +4317,7 @@ impl<S: StorageProvider> Engine<S> {
          group_id: &GroupId,
          prepared: LocalGroupTermination,
          announce_transition: bool,
@@ -304,7 +361,7 @@
          let LocalGroupTermination {
              queued,
              retired,
-@@ -4284,7 +4321,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -4284,7 +4330,7 @@ impl<S: StorageProvider> Engine<S> {
          self.leave_requests.remove(group_id);
          self.leaving_groups.remove(group_id);
          self.pending_confirmation_replays.remove(group_id);
@@ -313,7 +370,7 @@
          if !disbanded && (announce_transition || newly_removed || !queued.is_empty()) {
              self.events_buf
                  .push_back(cgka_traits::engine::GroupEvent::LocalGroupCopyTerminated {
-@@ -4293,7 +4330,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -4293,7 +4339,7 @@ impl<S: StorageProvider> Engine<S> {
                  });
          }
          if queued.is_empty() {
@@ -322,7 +379,7 @@
          }
          for record in &queued {
              self.audit_group(
-@@ -4312,7 +4349,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -4312,7 +4358,7 @@ impl<S: StorageProvider> Engine<S> {
              discarded = queued.len(),
              "discarded queued outbound intents for a removed group copy"
          );
@@ -331,7 +388,7 @@
      }
  
      pub(crate) fn queue_outbound_intent(
-@@ -4653,7 +4690,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -4653,7 +4699,7 @@ impl<S: StorageProvider> Engine<S> {
                  // `retire_raw_wrapper` (the direct path, where wrapper and
                  // content share an id) has no other release site.
                  let current = self.stored_message_state(&record.id)?;
@@ -340,7 +397,7 @@
              }
              Ok(Outcome(IngestOutcome::LocalState {
                  state: LocalIngestState::Removed,
-@@ -4727,7 +4764,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -4727,7 +4773,7 @@ impl<S: StorageProvider> Engine<S> {
                  // the slot whenever the row leaves the retry lifecycle — whether
                  // this arm retired it or ingest already terminalized it.
                  if was_peel_deferred {
@@ -349,7 +406,7 @@
                  }
              }
              Err(EngineError::ForkedEpoch {
-@@ -4737,7 +4774,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -4737,7 +4783,7 @@ impl<S: StorageProvider> Engine<S> {
              }) => {
                  self.update_stored_message_state(&record.id, MessageState::EpochInvalidated)?;
                  if was_peel_deferred {
@@ -358,7 +415,7 @@
                  }
                  return Err(EngineError::ForkedEpoch {
                      group_id: forked_group_id,
-@@ -4748,7 +4785,7 @@ impl<S: StorageProvider> Engine<S> {
+@@ -4748,7 +4794,7 @@ impl<S: StorageProvider> Engine<S> {
              Err(e) => {
                  self.update_stored_message_state(&record.id, MessageState::Retryable)?;
                  if was_peel_deferred {

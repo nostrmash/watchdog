@@ -909,7 +909,7 @@ impl Session {
             None => return Ok(ConvergenceStep::Settled),
         }
         let prior = engine.drain_events();
-        let settled = engine.advance_convergence_inputs(group).await.map_err(map_engine)?;
+        let settled = engine.advance_convergence_inputs_with_row_budget(group, 8).await.map_err(map_engine)?;
         self.record_unqueued_group_events(prior.into_iter().chain(engine.drain_events()))?;
         self.note_epochs()?;
         if self.epoch(group)? != prior_epoch {
