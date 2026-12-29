@@ -259,6 +259,7 @@ if [ "$mode" = workerd-selected ]; then
     qualify_workerd scheduled_replay::scheduler_recovers_large_staged_welcome_receipt_after_lost_reply
     MARMOT_INTEROP_DEFERRED_ROWS=65 qualify_workerd scheduled_replay::active_deferred_quota_tracks_signed_input_across_rollback_and_restart
     qualify_workerd scheduled_replay::full_images_capture_and_restore_distinct_large_histories
+    MARMOT_INTEROP_DEFERRED_ROWS=65 qualify_workerd scheduled_replay::full_image_preserves_owned_deferred_inputs_until_protocol_progress
     MARMOT_INTEROP_DEFERRED_ROWS=65 qualify_workerd scheduled_replay::incoming_native_removal_retires_deferred_rows_atomically
     MARMOT_INTEROP_DEFERRED_ROWS=129 qualify_workerd scheduled_replay::incoming_native_removal_retires_deferred_rows_atomically
     qualify_workerd scheduled_replay::second_native_removal_remains_owned_during_incomplete_refused_repair

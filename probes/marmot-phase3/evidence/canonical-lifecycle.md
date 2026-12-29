@@ -805,3 +805,22 @@ sequence of 1,031 outputs from 1,024 primary signed inputs and independent
 traffic. This rerun leaves the previously recorded ordinary-cadence measurement
 as the applicable cadence evidence. Local SQLite allocation was 4,993,024
 bytes for that run.
+
+### Full-image recovery after canonical deferred ownership settles
+
+`scheduled_replay::full_image_preserves_owned_deferred_inputs_until_protocol_progress`
+qualified the existing full-image fences for 65 genuine `PeelDeferred` inputs
+and 69,380 encoded bytes. Both older full-image restores refused without a
+revision change. State-only restore preserved the exact original payload
+checks and ordinals through rollback and restart. Native input recovered
+through ordinary D1 scheduling in four cycles and released the quota. The
+old partitioned image then refused below the newly committed epoch floor. A
+fresh settled partitioned image completed its authoritative restore, held the
+quota at zero and accepted subsequent native chat.
+
+The local test at `1def53f662aafeb8291e50dd4fad89d1d569d67a` passed in 17.87
+seconds. Independent optimized Workerd/D1 reproduction passed in 31.90 seconds
+and observed `fixtureImageAuthoritySwitched`. The test now asserts that marker
+directly. The reviewer approved this fixture-level evidence. The test does not
+establish delivery of all 65 applications to consumers or general rewind and
+cross-installation restoration.
