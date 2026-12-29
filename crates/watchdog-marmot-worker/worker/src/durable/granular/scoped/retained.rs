@@ -384,6 +384,10 @@ pub(in crate::durable) async fn retained_rehearsal(
                 let view = directories.live.as_ref().ok_or_else(corrupt)?;
                 json!({
                     "removed":session.storage().get_group(&group).is_ok_and(|group| group.removed),
+                    "imageCapture":view.root.image_captures.contains_key(&tag),
+                    "imageRestore":view.root.image_restores.contains_key(&tag),
+                    "restoreCleanup":view.root.messages.restore_cleanup_pending(&group),
+                    "imageGarbage":view.root.image_garbage.values().any(|work| work.group == tag),
                     "supersession":view.root.messages.cutovers().any(|(_, owner)| owner == tag),
                     "refusedRepair":view.root.repairs.get(&tag),
                     "custody":view.root.custody.contains(&tag)

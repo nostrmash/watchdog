@@ -85,8 +85,14 @@ async fn confirmation_skips_sent_chats_when_selecting_staged_welcomes() {
     scheduled_fixture(Scenario::StagedWelcomeSearch).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn full_images_capture_and_restore_distinct_large_histories() {
+    scheduled_fixture(Scenario::FullImages).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, StagedWelcomeSearch }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, StagedWelcomeSearch, FullImages }
 
 async fn scheduled_fixture(scenario: Scenario) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
@@ -1131,6 +1137,101 @@ new_sqlite_classes = ["MarmotSender"]
         println!("phase3_active_deferred_quota {}", json!({"signedInputs":rows,"encodedBytes":bytes,
             "rollback":true,"restarted":true,"duplicateExact":true,"retiredBytes":bytes,
             "maximumDeferredMetadataBytesDuringWrite":maximum_deferred_metadata_bytes}));
+        stop_child(&mut worker.0);
+        return;
+    }
+    if scenario == Scenario::FullImages {
+        let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+        let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"inspect"}}));
+        let image = |action, name, partitioned| json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":action,"image":name,"partitioned":partitioned}});
+        let arrival = |id| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"fixture_message_arrival","id":id}}))["ordinal"].clone();
+        let visible = |name| inspect()["snapshots"].as_array().unwrap().iter().any(|entry| entry == name);
+        let ingress = |transport| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"ingest","transport":transport}}));
+        due();
+        tick();
+        assert_eq!(post(image("capture_full", "before-extra-history", false))["captured"], true);
+
+        let mut history = Vec::new();
+        let mut sealed_large_bytes = 0;
+        let append = |index, large| {
+            let operation = format!("partitioned-history-{index}");
+            let text = if large { format!("{operation} {}", "signed large chat ".repeat(900)) } else { operation.clone() };
+            (operation, text)
+        };
+        for (start, end, name) in [(0, 44, "large-earlier"), (44, 173, "large-later")] {
+            for index in start..end {
+                let (operation, text) = append(index, start == 0);
+                let signed = second.send_chat(&operation, &second_group_id, &text).await.unwrap();
+                let id = native_output_id(second.storage(), &signed);
+                let transport_id = marmot_worker_runtime::Session::message_id_hex(&signed);
+                let received = ingress(signed);
+                assert_eq!(received["chats"], json!([text]));
+                if start == 0 { sealed_large_bytes += received["trace"]["writeBytesByFamily"]["mdk-message"].as_u64().unwrap(); }
+                let ordinal = arrival(&id);
+                assert!(ordinal.as_u64().unwrap() > history.last().map_or(0, |(_, ordinal): &(String, Value)| ordinal.as_u64().unwrap()));
+                history.push((id, ordinal));
+                second.note_message_outcome(&operation, "relay_accepted", &transport_id, &relay.url, &operation, "").await.unwrap();
+                second.storage().expire_operation_push(&operation, marmot_worker_runtime::clock::unix_ms()).unwrap();
+            }
+            assert_eq!(post(image("capture_full", name, true))["capturePending"], true);
+            assert!(!visible(name));
+            if start == 0 {
+                assert_eq!(post(json!({"op":"recover_replay"}))["recovery"]["imageStep"], true);
+                assert!(!visible(name));
+                stop_child(&mut worker.0);
+                worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+                let active = orders.send_chat(&group_id, "independent traffic during image capture").await.unwrap();
+                post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"ingest","transport":active}}));
+            }
+            for _ in 0..8 {
+                due();
+                tick();
+                if visible(name) { break; }
+            }
+            assert!(visible(name), "scheduler did not commit the image: {}", inspect());
+            assert_eq!(inspect()["lifecycle"]["imageCapture"], false);
+        }
+        assert!(sealed_large_bytes > 512 * 1024);
+        let with_two_images = inspect()["databaseBytes"].clone();
+        for (name, expected) in [("large-earlier", 44), ("large-later", 173), ("before-extra-history", 0), ("large-later", 173)] {
+            assert_eq!(post(image("restore_full", name, true))["restorePending"], true);
+            if expected == 44 {
+                let (last, ordinal) = history.last().unwrap();
+                assert_eq!(&arrival(last), ordinal);
+                assert_eq!(post(json!({"op":"recover_replay"}))["recovery"]["imageStep"], true);
+                let before = inspect()["revision"].clone();
+                let (code, reply) = post_status(json!({"op":"recover_replay","fault":"before_head"}));
+                assert_eq!(code, 400, "{reply}");
+                assert!(reply.contains("crash_injected:before_head"), "{reply}");
+                assert_eq!(inspect()["revision"], before);
+                assert_eq!(&arrival(last), ordinal);
+                stop_child(&mut worker.0);
+                worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+            }
+            for _ in 0..12 {
+                due();
+                tick();
+                let status = inspect();
+                if status["lifecycle"]["imageRestore"] == false && status["lifecycle"]["restoreCleanup"] == false {
+                    break;
+                }
+            }
+            let status = inspect();
+            assert_eq!(status["lifecycle"]["imageRestore"], false, "{status}");
+            assert_eq!(status["lifecycle"]["restoreCleanup"], false, "{status}");
+            for (index, (id, ordinal)) in history.iter().enumerate() {
+                assert_eq!(arrival(id), if index < expected { ordinal.clone() } else { Value::Null }, "arrival {index} after {name}");
+            }
+        }
+        let fresh = second.send_chat("partitioned-after-restore", &second_group_id, "native after staged restore").await.unwrap();
+        assert_eq!(ingress(fresh)["chats"], json!(["native after staged restore"]));
+        println!("phase3_partitioned_images {}", json!({"largeSignedInputs":44,"laterSignedInputs":129,
+            "sealedLargeMessageBytes":sealed_large_bytes,"withTwoImagesSQLiteBytes":with_two_images,
+            "afterRestoreSQLiteBytes":inspect()["databaseBytes"],"arrivalOrdinals":true,"nativeIngress":true,"restarted":true}));
         stop_child(&mut worker.0);
         return;
     }
