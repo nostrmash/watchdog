@@ -773,3 +773,35 @@ per-group deferred metadata envelope remain separate.
 `WATCHDOG_PHASE3_ORDINARY_MWIL=1` executes both named regressions in the usual
 selected-runtime harness. `MARMOT_INTEROP_DEFERRED_ROWS=129` selects the larger
 `scheduled_replay::incoming_native_removal_retires_deferred_rows_atomically` variant.
+
+### Integrated checkpoint and independent scope
+
+The original selected-history failure was corrected at `09d30a6`. All 11 jobs
+passed for `4ac79e5620012975289d22a87bc55c7469481001`, tested on merge commit
+`647eb2f009706df373e782c9c741482d1ec7af0b`. The exact Marmot job logs
+`phase3_canonical_receipt_rollback step=1 revision=155` and the successful named
+selected-history regression. [Repository CI](https://github.com/nostrmash/watchdog/actions/runs/52581038213) · [Marmot job](https://github.com/nostrmash/watchdog/actions/runs/52581038213/job/162697716700) · [Gitleaks](https://github.com/nostrmash/watchdog/actions/runs/52581038228)
+
+Independent optimized Workerd/D1 reproduction at
+`b67833d872c645e2ed15250606279fe7c13bc9b6` used fresh state and a selected WASM
+with SHA-256 `c7b2f67f02fee5a5a1e3ec66558cec2739444f01330d3bc7a4a13d214e4afe5f`.
+The 65 matching genuine Welcomes passed in 24.31 seconds. The 129-input native
+terminal case passed in 25.50 seconds. The reviewer approved publication of the
+inactive synthetic checkpoint and reviewed the authenticated typed reader
+fence at `b585a2a8950ca72afc3059856d8da5a61fc7880e`. Consolidated Phase 3A
+approval was withheld. The 129-recipient matching Invite, large proposal
+consumption and native-generated publication, genuinely oversized contested
+scoring, overlapping terminal ownership and the remaining image contracts
+are outside that approval.
+
+The exact `b585a2a` selected WASM had SHA-256
+`31d4fec2bc6ffbc09300bf3824a96bf43b062c8c7fe76ab7147c833edfa6acdf`.
+The local matching-65 test passed in 20.10 seconds. With
+`WATCHDOG_PHASE3_SCHEDULER_CASES='1024:0'` and
+`MARMOT_INTEROP_REPLAY_RELAY_LOSS=required`, the autonomous replay passed in
+41.72 seconds including setup. Its measured recovery took 12,931 ms at
+accelerated lease eligibility and eight cycles. It settled the complete ordered
+sequence of 1,031 outputs from 1,024 primary signed inputs and independent
+traffic. This rerun leaves the previously recorded ordinary-cadence measurement
+as the applicable cadence evidence. Local SQLite allocation was 4,993,024
+bytes for that run.
