@@ -58,14 +58,14 @@ pub(in crate::durable) async fn recover(
     command: &Command,
 ) -> Result<Value> {
     let mut scope = open_scope(sql, key, project, row)?;
-    let live = live::Root::open(&mut scope)?;
+    let mut live = live::Root::open(&mut scope)?;
     let excluded = recovery_exclusions(command)?;
     let metadata = sync_metadata(&mut scope, command)?;
     if metadata.binding.project_id != project {
         return Err("project identity mismatch".into());
     }
     let parked = live.replay.values().filter(|pass| pass.parked).count();
-    let Some((tag, action)) = live.recovery_work(&excluded, &metadata.removed_copies) else {
+    let Some((tag, mut action)) = live.recovery_work(&excluded, &metadata.removed_copies) else {
         return Ok(json!({"state":if parked == 0 {"idle"} else {"parked"}}));
     };
     if tag == ACCOUNT && action == Action::Custody {
@@ -74,7 +74,19 @@ pub(in crate::durable) async fn recover(
     let group = parse_group_hex(tag)?;
     let tag = tag.to_owned();
     if action == Action::Custody {
-        return recover_custody(scope, live, &group, &tag, metadata.removed_copies.contains(&tag)).await;
+        // After installation, give the oldest released input the first
+        // opportunity to peel. A later replay can advance the receive ratchet
+        // past the native window for those original arrivals.
+        let earlier_release = live.custody.released_only(&tag)
+            && live.replay.get(&tag).is_some_and(|pass| !pass.parked);
+        let settled = recover_custody(scope, live, &group, &tag, metadata.removed_copies.contains(&tag)).await?;
+        if !earlier_release || settled["state"] != "custody_blocked" {
+            return Ok(settled);
+        }
+        // Retained native inputs may themselves unlock the waiting custody.
+        scope = open_scope(sql, key, project, row)?;
+        live = live::Root::open(&mut scope)?;
+        action = Action::Replay;
     }
     if matches!(action, Action::Supersession | Action::Drain) {
         let change = if action == Action::Drain {

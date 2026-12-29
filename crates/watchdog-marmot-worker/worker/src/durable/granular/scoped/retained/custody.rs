@@ -70,6 +70,10 @@ impl Directory {
         self.0.contains_key(owner)
     }
 
+    pub(super) fn released_only(&self, owner: &str) -> bool {
+        matches!(self.0.get(owner), Some(QueueLink::ReleasedOnly { .. }))
+    }
+
     pub(super) fn open(&self, store: &mut Store<'_>, owner: &str) -> Result<Queue> {
         let (events, arrivals) = match self.0.get(owner) {
             Some(link) => match store.read::<Payload>(FAMILY, &name(&store.cipher, owner)?, link.body(), RECORD_LIMIT)? {

@@ -587,6 +587,8 @@ new_sqlite_classes = ["MarmotSender"]
                     let mut inputs: Vec<(String, Value, TransportMessage)> = Vec::new();
                     let mut expected_outputs = Vec::new();
                     let mut maximum_message_reads = 0;
+                    let mut maximum_read_bytes = 0;
+                    let mut maximum_written_bytes = 0;
                     for index in 0..if pre_summary_worker.is_some() { 66 } else { 259 } {
                         let operation = format!("native-ring-{index}");
                         let input = second.send_chat(&operation, &second_group_id,
@@ -639,6 +641,8 @@ new_sqlite_classes = ["MarmotSender"]
                             let retained = post(request);
                             assert_eq!(retained["retainedRaw"], true, "input {}: {retained}", index + 1);
                             maximum_message_reads = maximum_message_reads.max(retained["trace"]["selectedMessageReads"].as_u64().unwrap());
+                            maximum_read_bytes = maximum_read_bytes.max(retained["trace"]["payloadRead"].as_u64().unwrap());
+                            maximum_written_bytes = maximum_written_bytes.max(retained["trace"]["payloadWritten"].as_u64().unwrap());
                         }
                         let position = arrival(&id)["ordinal"].clone();
                         assert!(position.is_u64(), "input {} has no native owner", index + 1);
@@ -674,6 +678,7 @@ new_sqlite_classes = ["MarmotSender"]
                     assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[welcome_id,inputs[0].0]})).is_empty());
                     stop_child(&mut worker.0);
                     worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+                    let recovery_started = Instant::now();
                     let mut cycles = 0;
                     for _ in 0..12 {
                         due();
@@ -681,7 +686,12 @@ new_sqlite_classes = ["MarmotSender"]
                         cycles += 1;
                         let progress = inspect();
                         if progress["lifecycle"]["removed"] == false && progress["lifecycle"]["custody"] == false
-                            && progress["replay"].is_null() { break; }
+                            && progress["replay"].is_null()
+                            && post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                                "message":{"action":"output_page"}}))["events"] == json!([])
+                        {
+                            break;
+                        }
                     }
                     let installed = inspect();
                     assert_eq!(installed["epoch"], second.epoch(&second_group_id).unwrap(), "{installed}");
@@ -696,15 +706,14 @@ new_sqlite_classes = ["MarmotSender"]
                         }
                     }
                     let recovery_log = fs::read_to_string(scratch.0.join("watchdog-wrangler.log")).unwrap();
-                    let mut settled = recovery_log.lines().filter_map(|line| {
+                    let settled = recovery_log.lines().filter_map(|line| {
                         let (_, json) = line.split_once("{\"fixtureOutput\":")?;
                         let row: Value = serde_json::from_str(json.strip_suffix('}')?).ok()?;
                         (row["group"] == second_group).then(|| row["ids"].as_array().unwrap().clone())
                     }).flatten().filter_map(|value| value.as_str().map(str::to_owned))
                         .filter(|id| expected_outputs.contains(id)).collect::<Vec<_>>();
-                    settled.sort();
-                    expected_outputs.sort();
-                    assert_eq!(settled, expected_outputs, "native application outputs were missing or duplicated");
+                    assert_eq!(settled.len(), expected_outputs.len(), "native application outputs were missing or duplicated");
+                    assert!(settled.iter().eq(&expected_outputs), "native application outputs changed arrival order");
                     let fresh = second.send_chat("after-native-ring", &second_group_id, "peer progress after native ring").await.unwrap();
                     let id = marmot_worker_runtime::Session::message_id_hex(&fresh);
                     publish(&fresh);
@@ -713,6 +722,8 @@ new_sqlite_classes = ["MarmotSender"]
                     assert!(processed(&id));
                     println!("phase3_native_removed_ring_completed {}", json!({"signedInputs":inputs.len(),
                         "maximumMessageReads":maximum_message_reads,"cycles":cycles,"evictedAfterSaturation":3,
+                        "maximumReadBytes":maximum_read_bytes,"maximumWrittenBytes":maximum_written_bytes,
+                        "recoveryElapsedMs":recovery_started.elapsed().as_millis(),"databaseBytes":installed["databaseBytes"],
                         "oldestOrdinalPreserved":true,"independentIngress":true,"exactApplicationOutputs":settled.len()}));
                     stop_child(&mut worker.0);
                     return;

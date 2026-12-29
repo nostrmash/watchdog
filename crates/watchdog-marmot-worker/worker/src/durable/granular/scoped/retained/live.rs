@@ -191,11 +191,12 @@ impl Root {
         let outputs = self.outputs.groups().map(|(group, revision)| (revision, group, Action::Output));
         let replay = self.replay.iter()
             .filter(|(group, pass)| !pass.parked && !self.outputs.groups().any(|(pending, _)| pending == *group))
+            .filter(|(group, _)| removed.contains(*group) || !self.custody.released_only(group))
             .filter(|(group, _)| self.repairs.get(*group).is_none_or(|pass| !pass.reopening() && self.custody.contains(group)))
             .map(|(group, pass)| (pass.revision, group.as_str(), Action::Replay));
         let custody = self.custody.work().filter(|(_, group, released_only)| {
             self.repairs.get(*group).is_none_or(|pass| !pass.reopening())
-                && !self.replay.get(*group).is_some_and(|pass| !pass.parked)
+                && (*released_only || !self.replay.get(*group).is_some_and(|pass| !pass.parked))
                 && !self.outputs.groups().any(|(pending, _)| pending == *group)
                 && !(*released_only && removed.contains(*group))
         }).map(|(revision, group, _)| (revision, group, Action::Custody));
