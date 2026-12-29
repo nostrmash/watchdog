@@ -186,6 +186,7 @@ export class MarmotSender {{
     }}
     if (body?.op === "recover_replay" && response.ok) {{
       const result = await response.clone().json();
+      if (result.recovery?.imageRestored) console.log("fixtureImageAuthoritySwitched");
       if (body.fixtureDropImageReply && result.recovery?.imageStep) {{
         return new Response(null, {{status:503}});
       }}
@@ -1362,8 +1363,12 @@ new_sqlite_classes = ["MarmotSender"]
         }
         post(json!({"op":"phase2a_settle_due","message":{"nowMs":marmot_worker_runtime::clock::unix_ms() + 910_000}}));
         assert_eq!(post(primary_image("restore_full"))["restorePending"], true);
+        let image_log = scratch.0.join("watchdog-wrangler.log");
+        let before_switch = fs::metadata(&image_log).unwrap().len() as usize;
         due();
         tick();
+        let image_log = fs::read(image_log).unwrap();
+        assert!(String::from_utf8_lossy(&image_log[before_switch..]).contains("fixtureImageAuthoritySwitched"));
         let primary_status = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"inspect"}}));
         let primary = primary_status();
         assert_eq!(primary["lifecycle"]["imageRestore"], false, "{primary}");

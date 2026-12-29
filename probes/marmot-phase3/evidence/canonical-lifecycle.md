@@ -689,3 +689,14 @@ case passed in 0.40 seconds. It distinguishes deferral before the eligibility
 boundary from retirement at the native deadline. It also checks that a
 backward wall-clock movement preserves the remaining residence window and
 that a younger input stays eligible for a later wake.
+
+The independently archived `4eb10b3` test-only extension passed in 35.05
+seconds with the unchanged Worker source at `32d20eb`. The test confirmed the
+outbound publication fence and physical reclamation of both large immutable
+image namespaces after a separate group's canonical forget. The final state
+contained one image message root, two retained bodies, one retained directory
+and four message rows. The archived source remained present at 29,731 sealed
+bytes. Canonical forget freed 3,829,760 occupied bytes. SQLite allocated
+5,185,536 bytes, including 4,943,872 reusable free bytes after cleanup. The
+review approved these tested inactive operations and kept the consolidated
+Phase 3A decision withheld.
