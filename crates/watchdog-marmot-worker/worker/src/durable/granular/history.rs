@@ -246,7 +246,7 @@ impl History {
             check_absent(store, "retired_prepared", &owner)?;
             return Ok(None);
         };
-        let row: Map<String, Value> = store.read("retired_prepared", &owner, &pointer, RECORD_LIMIT)?;
+        let row = store.read_preparation("retired_prepared", &owner, &pointer)?;
         if row.get("alert_id").and_then(Value::as_str) != Some(id) {
             return Err(corrupt());
         }

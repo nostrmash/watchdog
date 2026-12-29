@@ -362,7 +362,7 @@ impl<'a> ScopedAccount<'a> {
         for index in 0..PAGES {
             let page = self.store.page(&self.head, index)?;
             for entry in page.into_iter().flatten().filter(|entry| entry.unresolved_since.is_some()) {
-                let material: Map<String, Value> = self.store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+                let material = self.store.preparation_metadata(&entry)?;
                 preparation_schema(&material)?;
                 let owner: GroupId = serde_json::from_value(material["group_id"].clone()).map_err(|_| corrupt())?;
                 if hex::encode(owner.as_slice()) == group {
@@ -694,7 +694,7 @@ impl<'a> ScopedAccount<'a> {
     }
 
     fn preparation_and_receipt(&mut self, entry: &Entry, operation: &str) -> Result<PreparedPublication> {
-        let prepared = self.store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+        let prepared = self.store.prepared_fields(entry)?;
         let mut receipt: Receipt = self.store.read_receipt(&entry)?;
         if let Some(tree) = &receipt.attempts {
             if !tree.is_indexed() || receipt.fields.insert("publications".into(), json!([])).is_some() {
@@ -777,7 +777,7 @@ impl<'a> ScopedAccount<'a> {
         let messages: Vec<TransportMessage> = if matches!(phase, "relay_accepted" | "rejected") {
             Vec::new()
         } else {
-            let material: Map<String, Value> = self.store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+            let material: Map<String, Value> = self.store.prepared_fields(entry)?;
             preparation_schema(&material)?;
             let welcomes: Vec<TransportMessage> = serde_json::from_value(material["welcomes"].clone()).map_err(|_| corrupt())?;
             if welcomes.is_empty() {
@@ -1001,7 +1001,7 @@ impl<'a> ScopedAccount<'a> {
             return Err(corrupt());
         }
 
-        let material = self.store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+        let material = self.store.prepared_fields(entry)?;
         if previous.fields.insert("publications".into(), json!([])).is_some() {
             return Err(corrupt());
         }
@@ -1086,8 +1086,7 @@ impl<'a> ScopedAccount<'a> {
             }
             if entry.welcome_records > 0 {
                 let preparation: Map<String, Value> =
-                    self.store
-                        .read("prepared", &key, &entry.prepared, RECORD_LIMIT)?;
+                    self.store.preparation_metadata(entry)?;
                 preparation_schema(&preparation)?;
                 let operation = preparation["alert_id"].as_str().ok_or_else(corrupt)?;
                 if preparation["operation_kind"] != "welcome"
@@ -1655,9 +1654,7 @@ async fn mutate_open_attempt(
     let entry = page[slot % WIDTH].clone().ok_or_else(corrupt)?;
     account.store.attempt_owner = Some(entry.key.clone());
     let material: Map<String, Value> =
-        account
-            .store
-            .read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+        account.store.prepared_fields(&entry)?;
     let mut receipt: Receipt =
         account
             .store.read_receipt(&entry)?;

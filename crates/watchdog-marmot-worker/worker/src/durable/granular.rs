@@ -11,6 +11,7 @@ mod attempts;
 mod history;
 mod scoped;
 mod outcomes;
+mod prepared;
 mod settlement;
 pub(super) use settlement::{settle_due, settled_preparation};
 
@@ -728,7 +729,7 @@ impl<'a> Store<'a> {
         &mut self,
         entry: &Entry,
     ) -> Result<(Map<String, Value>, Receipt, PreparedPublication)> {
-        let material = self.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+        let material = self.prepared_fields(entry)?;
         let receipt: Receipt =
             self.read_receipt(entry)?;
         self.complete_publication(entry, material, receipt)
@@ -1174,6 +1175,7 @@ impl Store<'_> {
                             self.write("retired_receipt", key, revision, &attempts, 1024)?;
                         }
                     }
+                    self.delete_preparation_parts(entry)?;
                     self.sql.exec("DELETE FROM marmot_granular WHERE generation=? AND name=? AND family IN ('prepared','receipt')",
                         vec![(GENERATION as i64).into(), key.as_str().into()]).map_err(|error| error.to_string())?;
                     pages[slot / WIDTH][slot % WIDTH] = None;
@@ -1196,6 +1198,7 @@ impl Store<'_> {
             return Err(KEY_PACKAGE_SLOT_CAPACITY.into());
         }
         head.active = assigned.len();
+        let split_welcome = cfg!(mdk_selected_queries) && head.retained_images.is_some() && head.indexed_outcomes;
         for (key, publication) in assigned {
             let existing_slot = directory.slots.get(&key).copied().map(usize::from);
             let Some(publication) = publication else {
@@ -1233,8 +1236,8 @@ impl Store<'_> {
                 } else {
                     let (_, exact) = split(&publication)?;
                     receipt = exact;
-                    self.write("prepared", &key, revision, &material, RECORD_LIMIT)
-                        .map_err(publication_envelope_error)?
+                    self.delete_preparation_parts(old)?;
+                    self.write_preparation(&key, revision, &material, split_welcome)?
                 }
             } else {
                 if self.raw("prepared", &key, RECORD_LIMIT + 30)?.is_some()
@@ -1242,8 +1245,7 @@ impl Store<'_> {
                 {
                     return Err(corrupt());
                 }
-                self.write("prepared", &key, revision, &material, RECORD_LIMIT)
-                    .map_err(publication_envelope_error)?
+                self.write_preparation(&key, revision, &material, split_welcome)?
             };
             let (receipt, attempt_bytes) = self.write_receipt(
                 &key,
@@ -1633,7 +1635,7 @@ pub(super) fn reconcile_operation(
             return Ok(None);
         }
         let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt).map_err(history_error)?;
-        let material: Map<String, Value> = store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT).map_err(history_error)?;
+        let material: Map<String, Value> = store.prepared_fields(entry).map_err(history_error)?;
         preparation_schema(&material).map_err(history_error)?;
         if material["alert_id"].as_str() != Some(id) {
             return Err(history_error(corrupt()));
@@ -1718,7 +1720,7 @@ fn project_selected(
     if head.indexed_outcomes {
         use marmot_worker_runtime::{LivePublicationEvidence, project_publication_evidence};
         store.attempt_owner = Some(entry.key.clone());
-        let material = store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+        let material = store.prepared_fields(entry)?;
         let mut receipt: Receipt = store.read_receipt(&entry)?;
         let Some(tree) = receipt.attempts.take() else {
             let publication = join(&material, &receipt)?;
@@ -1751,7 +1753,7 @@ fn project_selected(
         return Ok((body, publication.group_id));
     }
     let publication = if head.indexed_attempts {
-        let material: Map<String, Value> = store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+        let material: Map<String, Value> = store.prepared_fields(entry)?;
         let mut receipt: Receipt = store.read_receipt(&entry)?;
         if receipt.fields.get("message_phase").and_then(Value::as_str) != Some("completion_unknown")
             && receipt.acceptance.as_ref().is_some_and(|summary| !summary.has_push)
@@ -1801,7 +1803,7 @@ pub(super) fn settle_indexed_message(
     };
     let mut entry = page[slot % WIDTH].clone().ok_or_else(corrupt)?;
     let material: Map<String, Value> =
-        store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+        store.prepared_fields(&entry)?;
     let mut receipt: Receipt = store.read_receipt(&entry)?;
     if material.get("operation_kind").and_then(Value::as_str) != Some("chat")
         || receipt.fields.get("message_phase").and_then(Value::as_str) == Some("relay_accepted")
