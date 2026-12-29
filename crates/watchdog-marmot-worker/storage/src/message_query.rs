@@ -119,6 +119,10 @@ impl MessageQuery {
                         || through_wire_epoch > epoch.0)
             }
             Commits => content == Commit,
+            #[cfg(mdk_selected_queries)]
+            Proposals => content == Proposal,
+            #[cfg(mdk_selected_queries)]
+            ApplicationsThrough(epoch) => content == Application && from_wire_epoch <= epoch.0,
             ApplicationsAt(epoch) => {
                 content == Application && (from_wire_epoch..=through_wire_epoch).contains(&epoch.0)
             }

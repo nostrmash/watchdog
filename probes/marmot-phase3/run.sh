@@ -44,6 +44,7 @@ case "$mode" in
   if [ "$mode" != native-upstream ]; then
     if [ "$mode" = workerd-selected ]; then
       git -C ../.phase3-mdk apply "$fixtures/cold-hydration.patch"
+      git -C ../.phase3-mdk apply "$fixtures/selected-cold-hydration.patch"
       git -C ../.phase3-mdk apply "$fixtures/selected-runtime.patch"
       git -C ../.phase3-mdk apply "$fixtures/readonly-deferred-accounting.patch"
       git -C ../.phase3-mdk apply "$fixtures/live-buffered-replay.patch"
