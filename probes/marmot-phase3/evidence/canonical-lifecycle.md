@@ -560,3 +560,35 @@ bound independently of the 129-row restore mutation refusal. Run the existing
 retained-image fixture with `MARMOT_INTEROP_REPRO_LARGE_IMAGE_CAPTURE=1` to
 reproduce capture, or with `MARMOT_INTEROP_REPRO_LARGE_IMAGE=1` for the separate
 restore reproduction.
+
+## Genuine large native lifecycle reference
+
+The pinned native MDK engine, SQLite provider and Nostr peeler produced
+129 distinct staged Welcomes. Publish failure retired each at the original
+epoch. A second genuine invite promoted every origin-bound artifact in one
+confirmation, advanced the author and observer, and accounted for 28,272,672
+encoded payload bytes. The 129 joined recipients then produced distinct,
+authenticated same-epoch SelfRemove proposals. A native auto-commit consumed
+all 129 exact stored proposal identities and advanced the epoch once. The
+first repository reproduction of the fixture passed in 7.02 seconds.
+
+```sh
+cargo test --locked --release --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
+  -p marmot-worker-interop --lib \
+  large_lifecycle_native::qualification_native_true_large_staged_artifacts \
+  -- --exact --ignored --nocapture --test-threads=1
+
+WATCHDOG_PHASE3_UPSTREAM_TEST=removal_retires_deferred_peel_rows_without_refusal \
+  sh probes/marmot-phase3/run.sh native-upstream
+```
+
+The native removal reference retired the genuine future-epoch row as `Failed`,
+released its quota and produced no resource refusal. The selected Watchdog
+provider still needs integrated evidence at each canonical transition bound.
+The large native reference specifies the required outputs. Watchdog's current
+128-mutation cap and complete selector bounds still apply to genuinely large
+proposal and Welcome confirmation transactions. There is also no qualified
+Watchdog delivery path for the native SelfRemove auto-generated publication.
+The tested uncontested graph selection still falls back to the full native
+seed on a genuinely contested graph. Source-consistent native preparation
+and exact receipt ownership remain required for these cases.
