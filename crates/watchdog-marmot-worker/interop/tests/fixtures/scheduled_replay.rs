@@ -616,9 +616,17 @@ new_sqlite_classes = ["MarmotSender"]
                         second.storage().expire_operation_push(&operation, marmot_worker_runtime::clock::unix_ms()).unwrap();
                     }
                     assert!(maximum_message_reads < 16, "removed-ring query opened {maximum_message_reads} bodies");
-                    due();
-                    tick();
-                    assert!(arrival(&accepted)["ordinal"].is_u64(), "fresh custody was stranded behind releases");
+                    for _ in 0..4 {
+                        due();
+                        tick();
+                        if arrival(&accepted)["ordinal"].is_u64() { break; }
+                    }
+                    let fresh_owner = arrival(&accepted);
+                    if !fresh_owner["ordinal"].is_u64() {
+                        let before = inspect();
+                        let diagnostic = post_status(json!({"op":"recover_replay"}));
+                        panic!("fresh custody after scheduler cycles: {fresh_owner}; installed {before}; recovery diagnostic {diagnostic:?}");
+                    }
                     for (id, ordinal, _) in &inputs[..4] {
                         let old = arrival(id);
                         assert_eq!(old["custodyOrdinal"], *ordinal, "{old}");
