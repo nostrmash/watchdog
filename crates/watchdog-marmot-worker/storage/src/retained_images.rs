@@ -669,12 +669,30 @@ impl MemoryMdkStorage {
     }
 
     #[cfg(mdk_selected_queries)]
+    pub fn validate_partitioned_image_installation(&self, group: &GroupId, name: &str) -> StorageResult<()> {
+        let bag = self.lock()?;
+        let key = SnapKey { group: group.clone(), name: name.into() };
+        let image = bag.state.snapshots.get(&key)
+            .ok_or_else(|| StorageError::SnapshotMissing(name.into()))?.image.as_ref()
+            .ok_or_else(|| StorageError::Corruption("snapshot body is missing".into()))?;
+        let current = bag.state.groups.get(group).ok_or(StorageError::NotFound)?;
+        if !image.full_messages
+            || current.local_copy_install_epoch != image.group.local_copy_install_epoch
+            || image.installation.as_ref() != Some(&bag.state.image_installation(group))
+        {
+            return Err(StorageError::Backend("partitioned rollback requires an image bound to the current installation".into()));
+        }
+        Ok(())
+    }
+
+    #[cfg(mdk_selected_queries)]
     pub fn restore_partitioned_image(
         &self, group: &GroupId, name: &str, messages: usize,
         mut contains: impl FnMut(&MessageId) -> StorageResult<bool>,
     ) -> StorageResult<()> {
         use cgka_traits::storage::StorageProvider;
         self.with_transaction(|store| {
+            store.validate_partitioned_image_installation(group, name)?;
             store.project_partitioned_message_count(group, messages)?;
             let mut bag = store.lock()?;
             bag.require_image_scope(group)?;
@@ -682,12 +700,6 @@ impl MemoryMdkStorage {
             let slot = bag.state.snapshots.get(&key)
                 .ok_or_else(|| StorageError::SnapshotMissing(name.into()))?;
             let image = slot.image.clone().ok_or_else(|| StorageError::Corruption("snapshot body is missing".into()))?;
-            let current = bag.state.groups.get(group).ok_or(StorageError::NotFound)?;
-            if bag.state.message_overlay.is_none() || !image.full_messages
-                || current.local_copy_install_epoch != image.group.local_copy_install_epoch
-            {
-                return Err(StorageError::Backend("partitioned rollback requires the same installed copy".into()));
-            }
             let mut restored = (*image).clone();
             restored.messages = None;
             restored.arrival_ordinals = None;

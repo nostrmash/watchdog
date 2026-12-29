@@ -120,9 +120,17 @@ pub(crate) struct SnapKey {
     pub name: String,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ImageInstallation {
+    LocalCreation,
+    Welcome(MessageId),
+}
+
 #[derive(Clone)]
 pub(crate) struct GroupImage {
     pub full_messages: bool,
+    pub installation: Option<ImageInstallation>,
     pub policy: Option<Option<Vec<u8>>>,
     pub marker: Option<Option<Vec<u8>>>,
     pub group: Group,
@@ -363,6 +371,11 @@ impl State {
             .collect()
     }
 
+    pub(crate) fn image_installation(&self, group_id: &GroupId) -> ImageInstallation {
+        self.admissions.get(group_id).and_then(|admission| admission.via_welcome.clone())
+            .map_or(ImageInstallation::LocalCreation, ImageInstallation::Welcome)
+    }
+
     pub(crate) fn capture_image(
         &self,
         mls: &MemoryStorage,
@@ -377,6 +390,8 @@ impl State {
             .ok_or(StorageError::NotFound)?;
         Ok(GroupImage {
             full_messages,
+            installation: (full_messages && self.message_overlay.is_some())
+                .then(|| self.image_installation(group_id)),
             policy: include_policy.then(|| self.policies.get(group_id).cloned()),
             marker: Some(self.markers.get(group_id).cloned()),
             group,
@@ -865,6 +880,7 @@ impl GroupImage {
             group_id: group_id.clone(),
             name: name.to_owned(),
             full_messages: self.full_messages,
+            installation: self.installation.clone(),
             policy: tri_save(&self.policy),
             marker: tri_save(&self.marker),
             group: serde_json::to_value(&self.group).map_err(|_| PersistError::Corrupt)?,
@@ -1641,6 +1657,8 @@ pub(crate) struct SavedImage {
     pub group_id: GroupId,
     pub name: String,
     pub full_messages: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation: Option<ImageInstallation>,
     pub policy: SavedTri,
     pub marker: SavedTri,
     pub group: Value,
@@ -1666,6 +1684,7 @@ impl SavedImage {
             .transpose()?;
         let image = GroupImage {
             full_messages: self.full_messages,
+            installation: self.installation,
             policy: tri_load(&self.policy),
             marker: tri_load(&self.marker),
             group,

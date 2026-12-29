@@ -1133,7 +1133,7 @@ impl<'a> ScopedAccount<'a> {
         retained: Option<retained::ProtocolWrite>,
     ) -> Result<Trace> {
         #[cfg(mdk_selected_queries)]
-        let accepting_custody = retained.as_ref().is_some_and(retained::ProtocolWrite::admits_custody)
+        let needs_admission_reserve = retained.as_ref().is_some_and(retained::ProtocolWrite::uses_admission_reserve)
             || protocol.map(|session| session.storage().live_message_releases())
                 .transpose().map_err(|error| error.to_string())?.is_some_and(|releases| !releases.is_empty());
         #[cfg(mdk_selected_queries)]
@@ -1142,7 +1142,7 @@ impl<'a> ScopedAccount<'a> {
             retained => (None, retained),
         };
         #[cfg(not(mdk_selected_queries))]
-        let accepting_custody = false;
+        let needs_admission_reserve = false;
         let admission = matches!(change, Some(PublicationChange::Admit(_)));
         let importing = matches!(&retained, Some(retained::ProtocolWrite::Import { .. }));
         let (next, update) = if let Some(session) = protocol {
@@ -1291,7 +1291,7 @@ impl<'a> ScopedAccount<'a> {
                 return Err("revision_conflict".into());
             }
             self.store.set_head(self.row, next, &floors, &self.head)?;
-            if let Some(budget) = self.head.admission_budget.filter(|_| new_elective || importing || accepting_custody) {
+            if let Some(budget) = self.head.admission_budget.filter(|_| new_elective || importing || needs_admission_reserve) {
                 let (used, reserve) = resources(sql, &self.head)?;
                 if used.saturating_add(reserve) > budget {
                     return Err(ELECTIVE_CAPACITY.into());

@@ -5,6 +5,7 @@ use cgka_traits::GroupId;
 
 const MESSAGE_ROOT: &str = "retained_image_message_root";
 const MESSAGE_ROOT_BYTES: usize = 16 * 1024;
+pub(super) const RESTORE_CONFLICT: &str = "retained image no longer owns an exclusive message identity";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -172,7 +173,8 @@ pub(super) fn schedule_restore(mut scope: ScopedAccount<'_>, group: &GroupId, na
         return Err("full-image operation requires settled group ownership".into());
     }
     let source = root.messages.image_source(group)?;
-    let (session, mut directories) = open_with_images(&mut scope, group, ImageSelection::Committed(root), Vec::new())?;
+    let (session, mut directories) = open_with_images(&mut scope, group, ImageSelection::Exact(name, RetainedImageKind::Snapshot), Vec::new())?;
+    session.storage().validate_partitioned_image_installation(group, name).map_err(|error| error.to_string())?;
     let before = session.storage().capture_partitioned_image(group, name).map_err(|error| error.to_string())?;
     let next = next_revision(scope.row)?;
     let work = Restore { revision: next, member: selected, messages: RestoreMessages::new(next),
@@ -208,6 +210,14 @@ pub(super) fn advance(mut scope: ScopedAccount<'_>, mut root: live::Root, group:
         Change::Append { group, page, finish }
     };
     Ok(advanced(commit(scope, root, change, None)?))
+}
+
+pub(super) fn abandon(mut scope: ScopedAccount<'_>, tag: String, restoring: bool) -> Result<Value> {
+    let root = live::Root::open(&mut scope)?;
+    let change = if restoring { Change::IgnoreRestore { tag } } else { Change::Ignore { tag } };
+    let mut result = advanced(commit(scope, root, change, None)?);
+    result["imageAbandoned"] = json!(true);
+    Ok(result)
 }
 
 pub(super) fn collect(scope: ScopedAccount<'_>, root: live::Root, group: GroupId) -> Result<Value> {
@@ -289,6 +299,15 @@ impl Change {
             }
             Self::AppendRestore { group, page } => {
                 let tag = hex::encode(group.as_slice());
+                for (other, restore) in &root.image_restores {
+                    if other != &tag && !restore.discarding {
+                        for (_, row) in &page.rows {
+                            if restore.messages.owns(store, revision, &row.id)? {
+                                return Err(RESTORE_CONFLICT.into());
+                            }
+                        }
+                    }
+                }
                 let work = root.image_restores.get_mut(&tag).ok_or_else(corrupt)?;
                 work.after = page.through;
                 work.ready = page.complete;

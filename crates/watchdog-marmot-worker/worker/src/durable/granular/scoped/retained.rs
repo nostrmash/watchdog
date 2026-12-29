@@ -952,7 +952,7 @@ fn open_with_images(
 
 impl ProtocolWrite {
     #[cfg(mdk_selected_queries)]
-    pub(super) fn admits_custody(&self) -> bool {
+    pub(super) fn uses_admission_reserve(&self) -> bool {
         match self {
             Self::Live(LiveWrite(LiveChange::Custody(..))) => true,
             Self::Live(LiveWrite(LiveChange::Image(_, partitioned::Change::Begin {..} | partitioned::Change::Append {..}

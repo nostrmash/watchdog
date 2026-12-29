@@ -73,14 +73,23 @@ pub(in crate::durable) async fn recover(
     }
     let group = parse_group_hex(tag)?;
     let tag = tag.to_owned();
-    if action == Action::Image {
-        return partitioned::advance(scope, live, group).or_else(|error| {
-            if recovery_refused(&error) { Ok(json!({"state":"resource_refused","skip":tag})) } else { Err(error) }
-        });
-    }
-    if action == Action::RestoreImage {
-        return partitioned::advance_restore(scope, live, group, command.fault.as_deref()).await.or_else(|error| {
-            if recovery_refused(&error) { Ok(json!({"state":"resource_refused","skip":tag})) } else { Err(error) }
+    if matches!(action, Action::Image | Action::RestoreImage) {
+        let restoring = action == Action::RestoreImage;
+        let result = if restoring {
+            partitioned::advance_restore(scope, live, group, command.fault.as_deref()).await
+        } else {
+            partitioned::advance(scope, live, group)
+        };
+        return result.or_else(|error| {
+            if matches!(error.as_str(), ELECTIVE_CAPACITY | partitioned::RESTORE_CONFLICT) {
+                // The failed page rolled back. Existing staging can drain
+                // without claiming further admission capacity.
+                partitioned::abandon(open_scope(sql, key, project, row)?, tag, restoring)
+            } else if recovery_refused(&error) {
+                Ok(json!({"state":"resource_refused","skip":tag}))
+            } else {
+                Err(error)
+            }
         });
     }
     if action == Action::CollectImage {

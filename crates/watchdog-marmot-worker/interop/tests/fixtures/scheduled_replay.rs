@@ -186,6 +186,9 @@ export class MarmotSender {{
     }}
     if (body?.op === "recover_replay" && response.ok) {{
       const result = await response.clone().json();
+      if (body.fixtureDropImageReply && result.recovery?.imageStep) {{
+        return new Response(null, {{status:503}});
+      }}
       if (result.recovery?.qualificationOutputIds) {{
         console.log(JSON.stringify({{fixtureOutput:result.recovery.qualificationOutputIds}}));
       }}
@@ -1248,11 +1251,10 @@ new_sqlite_classes = ["MarmotSender"]
                 let (last, ordinal) = history.last().unwrap();
                 assert_eq!(&arrival(last), ordinal);
                 assert_eq!(post(json!({"op":"recover_replay"}))["recovery"]["imageStep"], true);
-                let before = inspect()["revision"].clone();
-                let (code, reply) = post_status(json!({"op":"recover_replay","fault":"before_head"}));
-                assert_eq!(code, 400, "{reply}");
-                assert!(reply.contains("crash_injected:before_head"), "{reply}");
-                assert_eq!(inspect()["revision"], before);
+                let before = inspect()["revision"].as_u64().unwrap();
+                let (code, reply) = post_status(json!({"op":"recover_replay","fixtureDropImageReply":true}));
+                assert_eq!(code, 503, "{reply}");
+                assert!(inspect()["revision"].as_u64().unwrap() > before, "preparation should have committed before the lost reply");
                 assert_eq!(&arrival(last), ordinal);
                 stop_child(&mut worker.0);
                 worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
