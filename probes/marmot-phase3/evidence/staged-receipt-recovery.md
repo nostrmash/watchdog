@@ -70,13 +70,26 @@ ingress while confirmation was pending and retained the pinned failure cleanup.
 
 Set `WATCHDOG_PHASE3_SCHEDULER_CASES=' '` and set `WATCHDOG_PHASE3_WORKERD_TEST`
 to the named test above when running `sh probes/marmot-phase3/run.sh workerd-selected`.
-The normal case uses 32 recipients. `MARMOT_INTEROP_MATCHING_WELCOMES=65` is a
-separate capacity reproduction. That larger synthetic Invite refused during
-preparation, with a largest serialized message row of about 370 KB, before the
-confirmation selector ran. A separate local capacity diagnostic at `96c0a76`
-identified a typed `retained_live_openmls` body of 605,649 serialized bytes
-against the existing 524,288-byte record envelope. The positive proof covers the former byte
-envelope. The distinct 64-match and 128-mutation boundaries for matching-origin
-promotion remain open. The fixture does not establish a public Invite endpoint
-or per-recipient relay fanout. The pinned 129-artifact native comparator has a
+The 65-recipient test previously refused preparation while the largest message
+row was about 370 KB. A local capacity diagnostic at `96c0a76` identified a
+`retained_live_openmls` body of 605,649 serialized bytes against its existing
+524,288-byte envelope. The selected provider now writes oversized typed live
+rows as exact bytes inside the same authenticated body and limit. Ordinary
+rows keep their compatible JSON format. The writer preserves the exact opaque
+key and value and keeps the existing typed owner and point verification.
+
+The local optimized variant at `3d6c380` promoted 65 genuine matching artifacts
+totaling 7,146,360 encoded bytes in 19.07 seconds. Its 64 validation pages read
+at most 211,891 sealed bytes per page. Final confirmation read 857,944 bytes
+over 44 records and wrote 587,465 bytes over 28 records. Two D1 cycles finished
+materialization. Local allocated SQLite bytes were 9,265,152 at the terminal
+inspection. The run preserved the exact artifact fields after fault injection,
+restart, independent peer ingress and materialization. A native recipient
+joined with the selected artifact.
+
+CI sets `MARMOT_INTEROP_MATCHING_WELCOMES=65`. This covers the former 64-match
+and byte limits. The distinct 128-mutation boundary for matching-origin
+promotion remains unqualified. The fixture covers the loopback Invite and a
+native join from an exact artifact. An ordinary Invite command and relay fanout
+remain outside the result. The pinned 129-artifact native reference has a
 separate workload totaling 28,272,672 encoded bytes.
