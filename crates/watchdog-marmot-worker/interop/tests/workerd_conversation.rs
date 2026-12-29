@@ -6462,6 +6462,28 @@ async fn scoped_founding_preserves_the_full_admitted_welcome_fanout() {
     server = start_phase2a(&worker_dir, &persist.0, false);
     guard.0 = server.id();
     assert_eq!(inspect()["revision"], prepared_revision);
+    let qualify_partial = std::env::var("MARMOT_INTEROP_FOUNDING_PARTIAL").as_deref() == Ok("1");
+    if qualify_partial {
+        let last: TransportMessage = serde_json::from_value(original.last().unwrap().clone()).unwrap();
+        let TransportEnvelope::Welcome { recipient } = last.envelope else { panic!("expected a Welcome") };
+        let interrupted = hex::encode(recipient.as_slice());
+        for relay in &relays {
+            worker_json(&format!("{}/control", relay.http), Some(&json!({"interruptedRecipient":interrupted})));
+        }
+        let partial = establish(None);
+        assert_eq!(partial["welcomes"].as_array(), Some(original));
+        assert_eq!(partial["messagePhase"], "completion_unknown");
+        for relay in &relays {
+            let published = query_relay(&worker_dir, &relay.url, &json!({"kinds":[1059]}));
+            assert_eq!(published.len(), 35);
+        }
+        stop_child(&mut server);
+        for relay in &relays {
+            worker_json(&format!("{}/control", relay.http), Some(&json!({"interruptedRecipient":""})));
+        }
+        server = start_phase2a(&worker_dir, &persist.0, false);
+        guard.0 = server.id();
+    }
     let retried = establish(None);
     assert_eq!(retried["welcomes"].as_array(), Some(original));
     assert_eq!(retried["messagePhase"], "relay_accepted");
@@ -6482,7 +6504,7 @@ async fn scoped_founding_preserves_the_full_admitted_welcome_fanout() {
     }
     println!("phase3_scoped_founding_welcome_fanout {}", json!({"accounts":roster.len(),"welcomes":original.len(),
         "preparedJsonBytes":serde_json::to_vec(original).unwrap().len(),"elapsedMs":started.elapsed().as_millis(),
-        "exactRetry":true,"allDevicesJoined":true}));
+        "exactRetry":true,"allDevicesJoined":true,"partialPublicationRestart":qualify_partial}));
     stop_child(&mut server);
     profile_phase3_sqlite(&persist.0, "segmented-founding", false);
     for relay in &mut relays {
