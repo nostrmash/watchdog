@@ -133,8 +133,14 @@ async fn full_image_preserves_owned_deferred_inputs_until_protocol_progress() {
     scheduled_fixture(Scenario::FullDeferred).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn contested_native_fork_after_65_processed_application_witnesses() {
+    scheduled_fixture(Scenario::ContestedWitnesses).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, RepeatedRemoval, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, FullDeferred, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, MatchingWelcomesAuto, FullImages }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, RepeatedRemoval, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, FullDeferred, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, MatchingWelcomesAuto, ContestedWitnesses, FullImages }
 
 async fn signed_qualification_package(peer: &OfficialRecipient) -> Value {
     use base64::Engine as _;
@@ -1201,6 +1207,94 @@ new_sqlite_classes = ["MarmotSender"]
                 assert_eq!(output()["events"], json!([]));
             }
         }
+        stop_child(&mut worker.0);
+        return;
+    }
+    if scenario == Scenario::ContestedWitnesses {
+        let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+        let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"inspect"}}));
+        let arrival = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"fixture_message_arrival","id":id,"payloadDigest":true}}));
+        let ingress = |transport| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"ingest","transport":transport}}));
+        due();
+        tick();
+        let epoch = inspect()["epoch"].as_u64().unwrap();
+        let mut witnessed = Vec::new();
+        for index in 0..65 {
+            let text = format!("processed application witness {index}");
+            let transport = second.send_chat(&text, &second_group_id, &text).await.unwrap();
+            let id = native_output_id(second.storage(), &transport);
+            let transport_id = marmot_worker_runtime::Session::message_id_hex(&transport);
+            assert_eq!(ingress(transport)["chats"], json!([text]));
+            let row = arrival(&id);
+            assert_eq!(row["state"], "Processed", "{row}");
+            witnessed.push((id, row));
+            second.note_message_outcome(&text, "relay_accepted", &transport_id, &relay.url, &text, "").await.unwrap();
+            second.storage().expire_operation_push(&text, marmot_worker_runtime::clock::unix_ms()).unwrap();
+        }
+        let operation = "contested-witness-watchdog-update";
+        let prepared = post(json!({"op":"self_update","groupIdHex":second_group,"operationId":operation}));
+        let (competing, _) = second.qualification_evolve_membership(cgka_traits::SendIntent::SelfUpdate {
+            group_id: second_group_id.clone(),
+        }).await.unwrap();
+        assert_eq!(second.epoch(&second_group_id).unwrap(), epoch + 1);
+        assert_ne!(prepared["messageEventId"], marmot_worker_runtime::Session::message_id_hex(&competing));
+        let competing_id = native_output_id(second.storage(), &competing);
+        assert_eq!(post(json!({"op":"phase2a_receipt","operationId":operation,"message":{
+            "role":"message","outcome":"relay_accepted","eventId":prepared["messageEventId"],
+            "attemptId":operation,"relay":relay.url
+        }}))["phase"], "relay_accepted");
+        assert_eq!(inspect()["epoch"], epoch + 1);
+        let watch_commit = serde_json::from_value(prepared["message"].clone()).unwrap();
+        second.ingest(watch_commit).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        for _ in 0..16 {
+            if !matches!(second.advance_scoped_convergence(&second_group_id).await.unwrap(),
+                marmot_worker_runtime::ConvergenceStep::Continue) { break; }
+        }
+        publish_value(&worker_dir, &relay.url, &scratch.0,
+            &marmot_worker_runtime::Session::transport_json(&competing).unwrap());
+        due();
+        tick();
+        stop_child(&mut worker.0);
+        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+        let text = "native traffic after both competing commits";
+        let native_follow_up = second.send_chat("contested-native-follow-up", &second_group_id, text).await.unwrap();
+        let follow_up = native_output_id(second.storage(), &native_follow_up);
+        publish_value(&worker_dir, &relay.url, &scratch.0,
+            &marmot_worker_runtime::Session::transport_json(&native_follow_up).unwrap());
+        let independent = "independent conversation while the fork is outstanding";
+        let other_chat = orders.send_chat(&group_id, independent).await.unwrap();
+        assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":"ingest","transport":other_chat}}))["chats"], json!([independent]));
+        let chosen = |row: &Value| matches!(row["state"].as_str(), Some("Processed" | "ConvergenceDeferred" | "Failed"));
+        for _ in 0..8 {
+            // The native reducer waits for the commit cutoff before it scores a newly observed branch.
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            due();
+            tick();
+            if chosen(&arrival(&competing_id)) && arrival(&follow_up)["state"] == "Processed" { break; }
+        }
+        let after = inspect();
+        let competing_row = arrival(&competing_id);
+        let successor = arrival(&follow_up);
+        let diagnostic = if chosen(&competing_row) && successor["state"] == "Processed" {
+            None
+        } else {
+            Some(post_status(json!({"op":"recover_replay"})))
+        };
+        assert_eq!(after["epoch"], second.epoch(&second_group_id).unwrap());
+        assert_eq!(successor["state"], "Processed", "recovery={diagnostic:?}; competing={competing_row}; {after}");
+        assert!(chosen(&competing_row), "competing commit lacks canonical disposition: {competing_row}; {after}");
+        for (id, original) in witnessed {
+            let durable = arrival(&id);
+            assert_eq!(durable["ordinal"], original["ordinal"]);
+            assert_eq!(durable["payloadDigest"], original["payloadDigest"]);
+        }
+        println!("phase3_contested_native_witnesses {}", json!({"witnesses":65,"epoch":after["epoch"],"restart":true,
+            "competingDisposition":competing_row["state"],"retainedAnchors":after["snapshots"]}));
         stop_child(&mut worker.0);
         return;
     }

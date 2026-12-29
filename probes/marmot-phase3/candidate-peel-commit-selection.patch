@@ -1,7 +1,8 @@
 diff --git a/crates/cgka-engine/src/openmls_projection.rs b/crates/cgka-engine/src/openmls_projection.rs
+index d74a5c7..fa034a0 100644
 --- a/crates/cgka-engine/src/openmls_projection.rs
 +++ b/crates/cgka-engine/src/openmls_projection.rs
-@@ -16,7 +16,7 @@
+@@ -16,7 +16,7 @@ use cgka_traits::engine::CommitOrderingPriority;
  use cgka_traits::error::EngineError;
  use cgka_traits::group::{Member, ProtocolProfile};
  use cgka_traits::message::{MessageState, OwnApplicationConvergenceStamp, StoredMessagePayload};
@@ -10,10 +11,11 @@ diff --git a/crates/cgka-engine/src/openmls_projection.rs b/crates/cgka-engine/s
  use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage};
  use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
  use openmls::group::{
-@@ -1498,6 +1498,22 @@
+@@ -1497,6 +1497,22 @@ fn seed_stored_openmls_graph_inputs<S: StorageProvider>(
+     group_id: &GroupId,
      retained_anchor_epoch: u64,
      admitted_message_ids: Option<&[MessageId]>,
- ) -> Result<StoredOpenMlsGraphInputs, OpenMlsProjectionError> {
++) -> Result<StoredOpenMlsGraphInputs, OpenMlsProjectionError> {
 +    seed_stored_openmls_graph_inputs_with_filter(
 +        storage,
 +        group_id,
@@ -29,11 +31,10 @@ diff --git a/crates/cgka-engine/src/openmls_projection.rs b/crates/cgka-engine/s
 +    retained_anchor_epoch: u64,
 +    admitted_message_ids: Option<&[MessageId]>,
 +    filter: Option<OpenMlsContentFilter>,
-+) -> Result<StoredOpenMlsGraphInputs, OpenMlsProjectionError> {
+ ) -> Result<StoredOpenMlsGraphInputs, OpenMlsProjectionError> {
      // Keep the group epoch and message records in the same read snapshot.
      let (current_epoch, records) = storage
-         .with_transaction(|storage| {
-@@ -1520,11 +1536,15 @@
+@@ -1520,11 +1536,15 @@ fn seed_stored_openmls_graph_inputs<S: StorageProvider>(
                  } else {
                      0
                  };
@@ -54,16 +55,17 @@ diff --git a/crates/cgka-engine/src/openmls_projection.rs b/crates/cgka-engine/s
              }
              Ok::<_, StorageError>((current_epoch, records))
          })
-@@ -2165,12 +2185,14 @@
+@@ -2165,12 +2185,14 @@ pub(crate) fn candidate_branch_peel<S: StorageProvider>(
  ) -> Result<CandidateBranchPeel, CandidateBranchPeelFailure> {
      use crate::snapshot_guard::SnapshotRollbackGuard;
  
+-    let inputs = seed_stored_openmls_graph_inputs(storage, group_id, retained_anchor_epoch, None)
 +    if !peel_graph_contested(storage, group_id, retained_anchor_epoch)
 +        .map_err(|error| CandidateBranchPeelFailure::new(error, 0))?
 +    {
 +        return Ok(CandidateBranchPeel::UNCONTESTED);
 +    }
-     let inputs = seed_stored_openmls_graph_inputs(storage, group_id, retained_anchor_epoch, None)
++    let inputs = seed_candidate_peel_inputs(storage, group_id, retained_anchor_epoch)
          .map_err(|error| CandidateBranchPeelFailure::new(error, 0))?;
 -    // Cheap contested-graph gate ahead of any replay: competing branches exist
 -    // only where two commits share a source epoch. An uncontested graph pays
@@ -73,14 +75,32 @@ diff --git a/crates/cgka-engine/src/openmls_projection.rs b/crates/cgka-engine/s
      if !commits_share_a_source_epoch(&inputs.commit_messages) {
          return Ok(CandidateBranchPeel::UNCONTESTED);
      }
-@@ -2270,6 +2292,23 @@
-         edges.insert(digest);
-         edges.len() > 1
+@@ -2272,6 +2294,43 @@ impl SourceEpochForkDetector {
      }
+ }
+ 
++// Candidate peel replay ranks branch tips using commits and their proposal
++// dependencies. The canonical convergence scorer separately loads application
++// witnesses for branch choice and delivery reconciliation.
++fn seed_candidate_peel_inputs<S: StorageProvider>(
++    storage: &S,
++    group_id: &GroupId,
++    retained_anchor_epoch: u64,
++) -> Result<StoredOpenMlsGraphInputs, OpenMlsProjectionError> {
++    seed_stored_openmls_graph_inputs_with_filter(
++        storage,
++        group_id,
++        retained_anchor_epoch,
++        None,
++        Some(OpenMlsContentFilter::CommitsAndProposalsBetween {
++            from: EpochId(0),
++            through: EpochId(u64::MAX),
++        }),
++    )
 +}
 +
 +// Use the original commit classifier and replay floor without reading application
-+// witnesses. A contested graph is rechecked against the full seed before replay.
++// witnesses. A contested graph is rechecked in the same graph as its proposal dependencies.
 +fn peel_graph_contested<S: StorageProvider>(
 +    storage: &S,
 +    group: &GroupId,
@@ -94,20 +114,42 @@ diff --git a/crates/cgka-engine/src/openmls_projection.rs b/crates/cgka-engine/s
 +        Some(OpenMlsContentFilter::Commits),
 +    )?;
 +    Ok(commits_share_a_source_epoch(&inputs.commit_messages))
- }
- 
++}
++
  /// Whether two distinct stored commits fork from the same source epoch — the
+ /// structural precondition for more than one candidate branch.
+ fn commits_share_a_source_epoch(commits: &[StoredCommitMessage]) -> bool {
 diff --git a/crates/cgka-engine/src/openmls_projection/resumable.rs b/crates/cgka-engine/src/openmls_projection/resumable.rs
+index 41238ab..ff2f2c2 100644
 --- a/crates/cgka-engine/src/openmls_projection/resumable.rs
 +++ b/crates/cgka-engine/src/openmls_projection/resumable.rs
-@@ -640,6 +640,10 @@
+@@ -309,8 +309,14 @@ impl ReplaySource {
+         anchor: u64,
+         admitted: Option<&[MessageId]>,
+     ) -> Result<Self, OpenMlsProjectionError> {
++        let graph = seed_stored_openmls_graph_inputs(storage, group, anchor, admitted)?;
++        Self::with_graph(storage, group, graph)
++    }
++
++    #[allow(clippy::disallowed_methods)]
++    fn with_graph<S: StorageProvider>(storage: &S, group: &GroupId, graph: StoredOpenMlsGraphInputs) -> Result<Self, OpenMlsProjectionError> {
+         Ok(Self {
+-            graph: seed_stored_openmls_graph_inputs(storage, group, anchor, admitted)?,
++            graph,
+             group: storage.get_group(group)?,
+             snapshots: storage.list_group_snapshots(group)?,
+             write_generation: storage.mls_write_generation(),
+@@ -640,7 +646,12 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
          )
          .map(Some);
      }
+-    let mut source = ReplaySource::load(storage, group, anchor, None).map_err(fail)?;
 +    if !super::peel_graph_contested(storage, group, anchor).map_err(fail)? {
 +        *slot = None;
 +        return Ok(Some(CandidateBranchPeel::UNCONTESTED));
 +    }
-     let mut source = ReplaySource::load(storage, group, anchor, None).map_err(fail)?;
++    let graph = super::seed_candidate_peel_inputs(storage, group, anchor).map_err(fail)?;
++    let mut source = ReplaySource::with_graph(storage, group, graph).map_err(fail)?;
      if !commits_share_a_source_epoch(&source.graph.commit_messages) {
          *slot = None;
+         return Ok(Some(CandidateBranchPeel::UNCONTESTED));

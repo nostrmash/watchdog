@@ -997,6 +997,15 @@ fn open_with_images(
     }
     let mut bodies = Vec::new();
     if let Some(directory) = loaded.get(group) {
+        #[cfg(mdk_selected_queries)]
+        let checkpoint_floor = match &images {
+            ImageSelection::ReplayAnchors(root) if root.replay.get(&hex::encode(group.as_slice()))
+                .is_some_and(|pass| pass.converge) => directory.entries.iter()
+                    .filter(|member| member.entry.id.kind == RetainedImageKind::Snapshot)
+                    .filter_map(|member| marmot_worker_runtime::retained_anchor_epoch_from_snapshot_name(&member.entry.id.name))
+                    .min(),
+            _ => None,
+        };
         for member in &directory.entries {
             let needed = match &images {
                 ImageSelection::None => false,
@@ -1009,8 +1018,11 @@ fn open_with_images(
                     member.entry.id.kind == *kind && member.entry.id.name == *name
                 }
                 #[cfg(mdk_selected_queries)]
-                ImageSelection::ReplayAnchors(_) => member.entry.id.kind == RetainedImageKind::Snapshot
-                    && marmot_worker_runtime::retained_anchor_epoch_from_snapshot_name(&member.entry.id.name).is_some(),
+                ImageSelection::ReplayAnchors(_) => match member.entry.id.kind {
+                    RetainedImageKind::Snapshot => marmot_worker_runtime::retained_anchor_epoch_from_snapshot_name(&member.entry.id.name).is_some(),
+                    RetainedImageKind::Checkpoint => member.entry.id.name.starts_with("openmls-own-commit-v1-")
+                        && checkpoint_floor.zip(member.entry.checkpoint_epoch).is_some_and(|(floor, epoch)| epoch.0 >= floor),
+                },
             };
             if needed {
                 let key = body_key(&scope.store.cipher, &member.entry.id)?;
