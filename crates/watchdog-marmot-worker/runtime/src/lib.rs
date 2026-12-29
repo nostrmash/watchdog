@@ -505,9 +505,10 @@ impl Session {
     #[cfg(mdk_selected_queries)]
     pub async fn create_scoped_conversation(
         &self, group: &GroupId, operation_id: &str, name: &str, members: Vec<KeyPackage>, relays: Vec<String>,
+        migration: Option<(&str, &str)>,
     ) -> Result<(GroupId, Vec<TransportMessage>), SessionError> {
         self.storage.require_provisional_live_group(group).map_err(map_storage)?;
-        self.create_conversation_in_scope(operation_id, name, members, relays, None, Some(group)).await
+        self.create_conversation_in_scope(operation_id, name, members, relays, migration, Some(group)).await
     }
 
     async fn create_conversation_in_scope(

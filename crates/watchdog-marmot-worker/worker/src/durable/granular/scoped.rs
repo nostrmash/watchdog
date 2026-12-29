@@ -522,7 +522,7 @@ impl<'a> ScopedAccount<'a> {
             "roster_cancel" => (None, "", false),
             _ => return Err(corrupt().into()),
         };
-        let (session, _) = self.open_control(command, &operation, selected.as_deref(), kind)?;
+        let (session, _, _) = self.open_control(command, &operation, selected.as_deref(), kind, None)?;
         let directory = self.store.directory(&self.head)?;
         let present = |operation: &str| {
             let identity = self.store.cipher.operation_key(operation)
@@ -534,7 +534,7 @@ impl<'a> ScopedAccount<'a> {
             "roster_cancel" => commands::op_roster_cancel(&session, Some(operation), Some(&present))?,
             _ => dispatch(&session, self.project, allow_loopback, command).await?,
         };
-        self.commit_control(&session, command, allow_loopback, selected.as_deref().filter(|_| may_admit), kind, response)
+        self.commit_control(&session, command, allow_loopback, selected.as_deref().filter(|_| may_admit), kind, response, None)
     }
 
     pub(in crate::durable) async fn migration_control(
@@ -542,24 +542,36 @@ impl<'a> ScopedAccount<'a> {
     ) -> std::result::Result<Gate, GateFailure> {
         let operation = migration_id(command)?;
         let selected = migration_test_id(operation);
-        let (session, test_pending) = self.open_control(command, operation, Some(&selected), "chat")?;
+        let group = if self.head.retained_images.is_some() {
+            let binding = self.store.retained_sync_state(self.row, &self.head)?.binding;
+            let saved = binding.migrations.get(operation).ok_or("migration has not been prepared")?;
+            Some(decode_group(Some(saved.target_group.clone()))?)
+        } else { None };
+        let (session, test_pending, directories) = self.open_control(command, operation, Some(&selected), "chat", group.as_ref())?;
+        let reader = directories.as_ref().map(retained::ImageDirectories::reader).transpose()?;
         let project = self.project;
-        let mut evidence = ScopedMigration { scope: &mut self, test_pending };
-        let response = match command.op.as_str() {
-            "migrate_test" => commands::op_send(
-                &session, project, command, Some(operation.to_owned()), &mut evidence,
-            ).await?,
-            "migrate_commit" => commands::op_migrate_commit(&session, command, &mut evidence)?,
-            "migrate_cancel" => commands::op_migrate_cancel(&session, command, &mut evidence)?,
-            _ => return Err(corrupt().into()),
+        let apply = async {
+            let mut evidence = ScopedMigration { scope: &mut self, test_pending };
+            let response = match command.op.as_str() {
+                "migrate_test" => commands::op_send(
+                    &session, project, command, Some(operation.to_owned()), &mut evidence,
+                ).await?,
+                "migrate_commit" => commands::op_migrate_commit(&session, command, &mut evidence)?,
+                "migrate_cancel" => commands::op_migrate_cancel(&session, command, &mut evidence)?,
+                _ => return Err(corrupt().into()),
+            };
+            let admission = (command.op == "migrate_test").then_some(selected.as_str());
+            self.commit_control(&session, command, allow_loopback, admission, "chat", response, directories)
         };
-        let admission = (command.op == "migrate_test").then_some(selected.as_str());
-        self.commit_control(&session, command, allow_loopback, admission, "chat", response)
+        match reader {
+            Some(reader) => reader.enter(&session, apply).await?,
+            None => apply.await,
+        }
     }
 
     fn open_control(
-        &mut self, command: &Command, operation: &str, selected: Option<&str>, kind: &str,
-    ) -> std::result::Result<(Session, Option<bool>), GateFailure> {
+        &mut self, command: &Command, operation: &str, selected: Option<&str>, kind: &str, group: Option<&GroupId>,
+    ) -> std::result::Result<(Session, Option<bool>, Option<retained::ImageDirectories>), GateFailure> {
         let (_, raw_fact) = find_operation(
             &mut self.store, self.row, &self.head, self.project, &self.key, operation,
         ).map_err(GateFailure::at(Stage::VerifyHistory))?;
@@ -582,20 +594,31 @@ impl<'a> ScopedAccount<'a> {
             }
             history = Some((selected, retired));
         }
-        let session = self.store.open_protocol(self.row, &self.head, &self.key, self.project, existing)
-            .map_err(GateFailure::at(Stage::OpenAccount))?;
+        let (session, directories) = match group {
+            Some(group) => {
+                let fresh = command.op == "migrate_test" && existing.is_empty();
+                let (session, directories) = retained::open_publication_view(self, group, existing, fresh)
+                    .map_err(GateFailure::at(Stage::OpenAccount))?;
+                (session, Some(directories))
+            }
+            None => {
+                let session = self.store.open_protocol(self.row, &self.head, &self.key, self.project, existing)
+                    .map_err(GateFailure::at(Stage::OpenAccount))?;
+                (session, None)
+            }
+        };
         verify_configured_identity(&session, command).map_err(GateFailure::at(Stage::AuthorizeConversation))?;
         session.storage().consult_history(operation, raw_fact).map_err(|error| error.to_string())?;
         if let Some((identity, retired)) = history {
             session.storage().consult_history(identity, retired).map_err(|error| error.to_string())?;
         }
         session.storage().track_publication_changes().map_err(|error| error.to_string())?;
-        Ok((session, test_pending))
+        Ok((session, test_pending, directories))
     }
 
     fn commit_control(
         self, session: &Session, command: &Command, allow_loopback: bool,
-        admissible: Option<&str>, kind: &str, response: Value,
+        admissible: Option<&str>, kind: &str, response: Value, directories: Option<retained::ImageDirectories>,
     ) -> std::result::Result<Gate, GateFailure> {
         let updates = session.storage().publication_changes().map_err(|error| error.to_string())?
             .ok_or_else(corrupt)?;
@@ -614,7 +637,8 @@ impl<'a> ScopedAccount<'a> {
             return Err("crash_injected:before_store".into());
         }
         let trace_request = allow_loopback && self.project == "phase2b-attempts" && command.fault.as_deref() == Some("trace");
-        let trace = self.commit(Some(session), change, command.fault.as_deref())
+        let trace = self.commit_protocol_change(Some(session), change, command.fault.as_deref(),
+            directories.map(retained::ProtocolWrite::Update))
             .map_err(GateFailure::at(Stage::PersistAdmission))?;
         if command.fault.as_deref() == Some("after_store") {
             return Ok(Gate { response: json!({"ok":false}), publish: None, pull: None, hide: true, follow_push: false });
@@ -631,9 +655,9 @@ impl<'a> ScopedAccount<'a> {
     ) -> std::result::Result<Gate, GateFailure> {
         let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref())
             .ok_or("operationId is required")?;
-        let (session, _) = self.open_control(command, operation, Some(operation), "welcome")?;
+        let (session, _, _) = self.open_control(command, operation, Some(operation), "welcome", None)?;
         let response = dispatch(&session, self.project, allow_loopback, command).await?;
-        self.commit_control(&session, command, allow_loopback, Some(operation), "welcome", response)
+        self.commit_control(&session, command, allow_loopback, Some(operation), "welcome", response, None)
     }
 
     pub(in crate::durable) fn stored_publication(&mut self, command: &Command) -> Result<Value> {
@@ -804,7 +828,7 @@ impl<'a> ScopedAccount<'a> {
 
     #[cfg(mdk_selected_queries)]
     pub(in crate::durable) async fn reusable_retained_conversation(
-        &mut self, config: &ConversationConfig,
+        &mut self, config: &ConversationConfig, excluded: Option<&str>,
     ) -> Result<Option<GroupId>> {
         let state = self.store.retained_sync_state(self.row, &self.head)?;
         if state.groups.is_empty() {
@@ -814,13 +838,14 @@ impl<'a> ScopedAccount<'a> {
         let evidence = self.publication_readiness(&account, None)?;
         let mut candidates = Vec::new();
         for group in state.groups {
+            let tag = hex::encode(group.as_slice());
+            if excluded == Some(tag.as_str()) { continue; }
             let (session, directories) = retained::open_view(self, &group)?;
             let matches = directories.reader()?.run(&session, async {
                 Ok(session.conversation_profile(&group).map_err(|error| error.to_string())?.as_ref() == Some(config)
                     && session.conversation_membership(&group).map_err(|error| error.to_string())?.is_some())
             }).await?;
             if matches {
-                let tag = hex::encode(group.as_slice());
                 let welcome = evidence.welcomes.get(&tag).ok_or("existing conversation admission is unknown")?;
                 candidates.push((welcome.started_at_ms, tag, group));
             }
@@ -831,24 +856,31 @@ impl<'a> ScopedAccount<'a> {
 
     #[cfg(mdk_selected_queries)]
     pub(in crate::durable) async fn bind_retained_conversation(
-        mut self, operation: &str, group: &GroupId,
+        mut self, operation: &str, group: &GroupId, migration_source: Option<&str>,
     ) -> Result<Value> {
         let tag = hex::encode(group.as_slice());
         let (session, directories) = retained::open_view(&mut self, group)?;
         let reader = directories.reader()?;
         reader.run(&session, async {
             let mut binding = session.binding().map_err(|error| error.to_string())?;
-            if binding.group_id_hex.is_some() {
-                return Err("conversation binding changed".into());
-            }
             let (route, welcome_relays) = session.conversation_route(group).map_err(|error| error.to_string())?;
-            binding.group_id_hex = Some(tag.clone());
-            binding.nostr_group_hex = Some(route);
-            binding.welcome_relays = welcome_relays;
-            if binding.membership_generation == 0 {
-                binding.membership_generation = 1;
+            if let Some(source) = migration_source {
+                if binding.group_id_hex.as_deref() != Some(source) || binding.migrations.values().any(ConversationMigration::pending) {
+                    return Err("conversation migration changed while discovering packages".into());
+                }
+                binding.migrations.insert(operation.to_owned(), ConversationMigration {
+                    source_group: source.to_owned(), target_group: tag.clone(), target_route: route,
+                    welcome_relays: welcome_relays.clone(), prepared_at_ms: marmot_worker_runtime::clock::unix_ms(),
+                    committed: false, cancelled: false,
+                });
+            } else {
+                if binding.group_id_hex.is_some() { return Err("conversation binding changed".into()); }
+                binding.group_id_hex = Some(tag.clone());
+                binding.nostr_group_hex = Some(route);
+                binding.welcome_relays.clone_from(&welcome_relays);
+                if binding.membership_generation == 0 { binding.membership_generation = 1; }
             }
-            let relays = if binding.welcome_relays.is_empty() { binding.relays.clone() } else { binding.welcome_relays.clone() };
+            let relays = if welcome_relays.is_empty() { binding.relays.clone() } else { welcome_relays };
             session.storage().set_binding(binding, false).map_err(|error| error.to_string())?;
             let response = self.recover_welcome(&session, operation, &tag, &relays)?;
             self.commit_protocol_change(Some(&session), None, None, Some(retained::ProtocolWrite::Update(directories)))?;
@@ -857,38 +889,78 @@ impl<'a> ScopedAccount<'a> {
     }
 
     #[cfg(mdk_selected_queries)]
+    pub(in crate::durable) async fn validate_retained_migration_source(
+        &mut self, source: &str, conversation: &ConversationConfig,
+    ) -> Result<()> {
+        let group = decode_group(Some(source.to_owned()))?;
+        let (session, directories) = retained::open_view(self, &group)?;
+        directories.reader()?.run(&session, async {
+            if session.conversation_profile(&group).map_err(|error| error.to_string())?.as_ref() == Some(conversation) {
+                return Err("active conversation already matches configuration".into());
+            }
+            Ok(())
+        }).await
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(in crate::durable) async fn resume_retained_migration(
+        &mut self, operation: &str, saved: &ConversationMigration, default_relays: &[String],
+        conversation: &ConversationConfig,
+    ) -> Result<Value> {
+        if !saved.pending() { return Ok(migration_view(operation, saved)); }
+        let group = decode_group(Some(saved.target_group.clone()))?;
+        let (session, directories) = retained::open_view(self, &group)?;
+        directories.reader()?.run(&session, async {
+            validate_target_profile(&session, saved, conversation)?;
+            let relays = if saved.welcome_relays.is_empty() { default_relays } else { &saved.welcome_relays };
+            self.recover_welcome(&session, operation, &saved.target_group, relays)
+        }).await
+    }
+
+    #[cfg(mdk_selected_queries)]
     pub(in crate::durable) async fn establish_retained(
         mut self, operation: &str, conversation: &ConversationConfig, events: &[Value], relays: Vec<String>,
+        migration_source: Option<&str>,
     ) -> Result<Value> {
         let binding = self.store.retained_sync_state(self.row, &self.head)?.binding;
-        if let Some(tag) = binding.group_id_hex {
+        if let Some(source) = migration_source {
+            if let Some(saved) = binding.migrations.get(operation) {
+                return self.resume_retained_migration(operation, saved, &binding.relays, conversation).await;
+            }
+            if binding.group_id_hex.as_deref() != Some(source) || binding.migrations.values().any(ConversationMigration::pending) {
+                return Err("conversation migration changed while discovering packages".into());
+            }
+            self.validate_retained_migration_source(source, conversation).await?;
+        } else if let Some(tag) = &binding.group_id_hex {
             let group = decode_group(Some(tag.clone()))?;
             let (session, directories) = retained::open_view(&mut self, &group)?;
-            let relays = if binding.welcome_relays.is_empty() { binding.relays } else { binding.welcome_relays };
+            let relays = if binding.welcome_relays.is_empty() { &binding.relays } else { &binding.welcome_relays };
             return directories.reader()?.run(&session, async {
-                self.recover_welcome(&session, operation, &tag, &relays)
+                self.recover_welcome(&session, operation, tag, relays)
             }).await;
         }
-        if let Some(group) = self.reusable_retained_conversation(conversation).await? {
-            return self.bind_retained_conversation(operation, &group).await;
+        if let Some(group) = self.reusable_retained_conversation(conversation, migration_source).await? {
+            return self.bind_retained_conversation(operation, &group, migration_source).await;
         }
         let packages = establishment_packages(&binding, events)?;
+        let welcome_operation = migration_source.map_or_else(|| operation.to_owned(), |_| format!("migration-welcome:{operation}"));
         let mut bytes = [0; 32];
         getrandom::getrandom(&mut bytes).map_err(|_| "randomness failed")?;
         let group = GroupId::new(bytes);
         let (session, directories) = retained::open_new_conversation(&mut self, &group)?;
         let reader = directories.reader()?;
         reader.run(&session, async {
-            if self.consult_welcome_admission(&session, operation)?.is_some() {
+            if self.consult_welcome_admission(&session, &welcome_operation)?.is_some() {
                 return Err("existing Welcome is not bound to the conversation".into());
             }
-            let (created, _) = session.create_scoped_conversation(&group, operation, &conversation.name, packages, relays.clone())
+            let (created, _) = session.create_scoped_conversation(&group, &welcome_operation, &conversation.name, packages, relays.clone(),
+                migration_source.map(|source| (operation, source)))
                 .await.map_err(|error| error.to_string())?;
             if created != group || session.conversation_membership(&group).map_err(|error| error.to_string())?.is_none() {
                 return Err("conversation member accounts do not match the authorized accounts".into());
             }
             let response = recovery_response(&session, operation, &hex::encode(group.as_slice()), &relays)?;
-            let publication = session.storage().publication(operation).map_err(|error| error.to_string())?.ok_or_else(corrupt)?;
+            let publication = session.storage().publication(&welcome_operation).map_err(|error| error.to_string())?.ok_or_else(corrupt)?;
             if reader.pending_selectors()?.is_some() {
                 return Err("scoped conversation creation requires an unresolved selector".into());
             }

@@ -2182,6 +2182,27 @@ async fn scheduled_incident_reaches_official_recipient_via_combined_worker() {
     let scratch = TestDirectory::new();
     let persist = scratch.0.join("state");
     let operational = scratch.0.join("operational.toml");
+    let qualify_retained_migration = std::env::var("MARMOT_INTEROP_RETAINED_MIGRATION").as_deref() == Ok("1");
+    let production = root.join("crates/watchdog-worker/production.mjs").canonicalize().unwrap();
+    let main = if qualify_retained_migration {
+        let entry = scratch.0.join("retained-migration.mjs");
+        let module = serde_json::to_string(production.to_str().unwrap()).unwrap();
+        fs::write(&entry, format!(r#"
+import production, {{ MarmotSender }} from {module};
+export {{ MarmotSender }};
+export default {{
+    scheduled: production.scheduled,
+    fetch(request, env, ctx) {{
+        const url = new URL(request.url);
+        if (url.pathname === "/marmot" && url.hostname === "127.0.0.1") {{
+            return env.MARMOT_SENDER.get(env.MARMOT_SENDER.idFromName(url.searchParams.get("sender"))).fetch(request);
+        }}
+        return production.fetch(request, env, ctx);
+    }},
+}};
+"#)).unwrap();
+        entry
+    } else { production };
     let recipient = OfficialRecipient::generate().unwrap();
     let second_device = recipient.second_device().unwrap();
     let other_recipient = OfficialRecipient::generate().unwrap();
@@ -2238,7 +2259,7 @@ class_name = "MarmotSender"
 tag = "test-v1"
 new_sqlite_classes = ["MarmotSender"]
 "#,
-        main = root.join("crates/watchdog-worker/production.mjs").display(),
+        main = main.display(),
         migrations = root.join("migrations").display(),
         fixture = relay.http,
         relay = relay.url,
@@ -2638,6 +2659,25 @@ new_sqlite_classes = ["MarmotSender"]
     assert_eq!(earlier()[0]["message_state"], "relay_accepted");
     assert_eq!(earlier()[0]["auth_message_submissions"], 1);
     let direct = hex::encode(other_group.as_slice());
+    if qualify_retained_migration {
+        let raw = |command: Value| {
+            let (status, response) = post_raw(port, "nostrmash", &serde_json::to_vec(&command).unwrap(), true);
+            assert_eq!(status, 200, "{}: {response}", command["op"]);
+            serde_json::from_str::<Value>(&response).unwrap()
+        };
+        let migrate = |step| raw(json!({"op":"phase2a_migration","text":step}));
+        assert_eq!(migrate("stage")["staged"], true);
+        assert!((0..96).any(|_| migrate("validate_history")["historyReady"] == true));
+        assert_eq!(migrate("promote")["format"], "granular");
+        assert!((0..96).any(|_| raw(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true));
+        assert_eq!(raw(json!({"op":"phase2a_history","text":"promote","message":{
+            "segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true
+        }}))["active"], true);
+        let retained = |message| raw(json!({"op":"phase3_retained_rehearsal","message":message}));
+        let source = retained(json!({"action":"preflight"}));
+        assert_eq!(retained(json!({"action":"import","sourceRevision":source["sourceRevision"],
+            "sourceGeneration":source["sourceGeneration"]}))["imported"], true);
+    }
     let original_config = fs::read_to_string(operational).unwrap();
     let restart = |worker: &mut WatchdogWorkerd| {
         stop_child(&mut worker.0);
@@ -2741,6 +2781,10 @@ MARMOT_BOOTSTRAP_RELAYS =",
     assert_eq!(other_recipient.ingest(ciphertext).await.unwrap(), [text]);
     assert_eq!(assert_delivered(&named_alert).0.envelope, named_route);
     assert_eq!(assert_delivered(&test_alert["alertId"]).0.envelope, direct_route);
+    if qualify_retained_migration {
+        println!("phase3_retained_conversation_migration {}", json!({"exactWelcomeRetry":true,
+            "authoredTarget":true,"reusedPriorTarget":true,"testChatAndPush":true,"coldReopen":true}));
+    }
 
     let health = || worker_json(&format!("{worker_url}/v1/status/transports"), None);
     let health_tick = || {

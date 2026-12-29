@@ -1495,7 +1495,9 @@ new_sqlite_classes = ["MarmotSender"]
             if inspect()["epoch"] == source + 1 { break; }
             tokio::time::sleep(Duration::from_millis(350)).await;
         }
-        assert_eq!(inspect()["epoch"], source + 1, "by-reference native commit remains unresolved");
+        let installed = inspect()["epoch"].clone();
+        let blocked = (installed != source + 1).then(|| post_status(json!({"op":"recover_replay"})));
+        assert_eq!(installed, source + 1, "by-reference native commit remains unresolved: {blocked:?}");
         for (id, previous) in &before {
             let current = row(id);
             assert_eq!(current["state"], "Processed", "{current}");

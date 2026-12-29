@@ -921,8 +921,12 @@ async fn execute(
     let stored_publication = command.op == "publication" && !allow_loopback;
     if (roster || migration_control || create_group || stored_publication) && imports_existing {
         if let Some(row) = &loaded {
-            if let Some(mut scope) = granular::ScopedAccount::open(sql, storage_key, project, row)
-                .map_err(GateFailure::at(Stage::OpenAccount))? {
+            let scope = if migration_control {
+                granular::ScopedAccount::open_operational(sql, storage_key, project, row, allow_loopback)
+            } else {
+                granular::ScopedAccount::open(sql, storage_key, project, row)
+            };
+            if let Some(mut scope) = scope.map_err(GateFailure::at(Stage::OpenAccount))? {
                 if scope.supports_scoped_publications() {
                     return if roster {
                         scope.roster(&command, allow_loopback).await
@@ -1148,19 +1152,32 @@ async fn establish_plan(
     let row = load(sql)?.ok_or("account is not initialized")?;
     #[cfg(mdk_selected_queries)]
     if granular::retained_runtime(&row, allow_loopback) {
-        if command.op != "establish" {
-            return Err("scoped conversation establishment is unavailable".into());
-        }
         let mut scope = granular::ScopedAccount::open_operational(sql, storage_key, project, &row, allow_loopback)?
             .ok_or("scoped conversation establishment is unavailable")?;
         let state = scope.establishment_binding(command)?;
+        if command.op == "migrate_prepare" {
+            let operation = migration_id(command)?;
+            if let Some(saved) = state.migrations.get(operation) {
+                return Ok(response_gate(scope.resume_retained_migration(operation, saved, &state.relays, &command.conversation).await?));
+            }
+            if state.migrations.values().any(ConversationMigration::pending) {
+                return Err("another conversation migration is pending".into());
+            }
+            let source = state.group_id_hex.as_deref().ok_or("no active conversation to migrate")?;
+            scope.validate_retained_migration_source(source, &command.conversation).await?;
+            if let Some(group) = scope.reusable_retained_conversation(&command.conversation, Some(source)).await? {
+                return Ok(response_gate(scope.bind_retained_conversation(operation, &group, Some(source)).await?));
+            }
+            return establish_relay_plan(&state, &row.account_hex, allow_loopback, command,
+                operation.to_owned(), Some(source.to_owned()));
+        }
         if state.group_id_hex.is_some() {
             return Ok(response_gate(scope.recover_bound_welcome(command).await?));
         }
         let operation = command.operation_id.clone().or(command.operation_id_camel.clone())
             .unwrap_or_else(|| "establish".into());
-        if let Some(group) = scope.reusable_retained_conversation(&command.conversation).await? {
-            return Ok(response_gate(scope.bind_retained_conversation(&operation, &group).await?));
+        if let Some(group) = scope.reusable_retained_conversation(&command.conversation, None).await? {
+            return Ok(response_gate(scope.bind_retained_conversation(&operation, &group, None).await?));
         }
         return establish_relay_plan(&state, &row.account_hex, allow_loopback, command, operation, None);
     }
@@ -1271,12 +1288,9 @@ async fn establish_from(
     let row = load(sql)?.ok_or("account is not initialized")?;
     #[cfg(mdk_selected_queries)]
     if granular::retained_runtime(&row, allow_loopback) {
-        if migration_source.is_some() {
-            return Err("scoped conversation migration is unavailable".into());
-        }
         let scope = granular::ScopedAccount::open_operational(sql, storage_key, project, &row, allow_loopback)?
             .ok_or("scoped conversation establishment is unavailable")?;
-        return scope.establish_retained(operation_id, conversation, &events, relays).await;
+        return scope.establish_retained(operation_id, conversation, &events, relays, migration_source).await;
     }
     let _ = allow_loopback;
     let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?
