@@ -1035,6 +1035,37 @@ preparation header held 188,282 bytes including the primary message, and the
 retained receipt row held 3,836 sealed bytes. These measurements describe the
 same local post-settlement file. They do not measure hosted peak resource use.
 
+`MARMOT_INTEROP_REWIND_DEFERRED=1` extends
+`scheduled_replay::contested_native_fork_after_65_processed_application_witnesses`.
+At `33683df` a genuine signed application from the rival branch entered through
+ordinary custody. It reached `PeelDeferred` at ordinal 70 with a charge of
+1,080 encoded bytes. The local relays did not have the application. Cold reopen
+preserved the charge and raw ordinal. The signed rival Commit replaced the
+incumbent at the same tip epoch and the application became `Processed`. The
+post-rewind count and encoded bytes were both zero. The test compared all 65
+original witness ordinals and payload digests and verified ordinary traffic on
+the selected branch. The optimized local fixture passed in 16.58 seconds.
+
+`scheduled_replay::stock_leaf_capabilities_preserve_an_inbound_self_remove_without_authoring`
+passed at `7d6e277` in 14.60 seconds. A native group requiring SelfRemove refused
+the stock Watchdog KeyPackage with `MissingRequiredCapabilities`. The native
+creator could admit the same package with the feature optional. A genuine
+member proposal then reached `Created` at ordinal 4 through ordinary selected
+relay sync. Native auto-commit on that mixed roster refused with
+`UnsupportedProposalType` and prepared no publication. The selected reader
+preserved the exact proposal across restart while another group processed a
+signed application. This fixture establishes the capability boundary. It does
+not exercise a supported administrator's by-reference Remove transition.
+
+At `7d6e277`, the ordinary selected-group history test again proved the
+229-node incomplete selector and transaction rollback at step 1 and revision
+155. The local 1,024-primary-input regression used accelerated leases and
+settled all 1,031 expected outputs in exact order. It took eight cycles and
+12.691 seconds from the recovery measurement boundary, with 4,927,488
+allocated SQLite bytes. Ordinary chat, push trigger and receipt handling passed
+in separate selected Workerd runs. The normal-cadence evidence cited earlier
+continues to apply to its own fixture revision.
+
 ### Native replay yield reference and remaining selected limitation
 
 `WATCHDOG_PHASE3_UPSTREAM_TEST=resumable_slices_kill_with_live_state_restored_and_restart_from_durable_inputs`
