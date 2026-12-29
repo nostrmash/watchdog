@@ -1023,3 +1023,23 @@ applicable immutable pages for exact retry. Each body fits the existing 512 KiB
 record envelope. There is no separate staged ledger or asynchronous coordinator.
 See [NIP-01 relay filtering](https://github.com/nostr-protocol/nips/blob/master/01.md#communication-between-clients-and-relays)
 for the relay contract.
+
+### Native replay yield reference and remaining selected limitation
+
+`WATCHDOG_PHASE3_UPSTREAM_TEST=resumable_slices_kill_with_live_state_restored_and_restart_from_durable_inputs`
+with `probes/marmot-phase3/run.sh native-upstream` ran the exact pinned SQLCipher
+test. At harness `f970fbd` it passed all four internal crash boundaries in 8.59
+seconds. The test stops during canonical replay and candidate peel with a
+one-probe slice, verifies the persisted live state after reopen, and resumes
+from exact durable inputs. The earlier harness configuration executed zero
+tests because the integration crate lacked the crash-hook feature. The runner
+requires one passed test.
+
+The selected provider supplies no MLS write generation. At the pin,
+`canonicalize_stored_slice` and `candidate_peel_slice` fall through to complete
+evaluation for that provider. The 65-commit Workerd run establishes completion
+of its graph and durable input recovery. It does not exercise a native yielded
+frontier. Providing a generation alone would reconstruct the in-memory frontier
+on each selected request. A restart-safe operating bound requires either a
+qualified complete-pass bound over existing admitted work or a native slice
+handoff with authenticated source and progress. Neither is established here.
