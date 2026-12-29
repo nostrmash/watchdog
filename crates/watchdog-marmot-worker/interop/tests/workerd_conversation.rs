@@ -7395,7 +7395,26 @@ else:
                 let mut completed = false;
                 let mut proved_rollback = false;
                 for step in 0..8 {
-                    let result = post(receipt.clone());
+                    let result = if proved_rollback {
+                        post(receipt.clone())
+                    } else {
+                        // The last proof page can enter the canonical commit
+                        // in the same request. Arm the fault before that page.
+                        let mut interrupted = receipt.clone();
+                        interrupted["fault"] = json!("before_head");
+                        let (status, body) = post_status(interrupted);
+                        if status == 400 {
+                            assert!(body.contains("crash_injected:before_head"), "{body}");
+                            assert_eq!(post(inspect())["revision"], revision);
+                            assert_eq!(post(inspect())["epoch"], sealing_epoch);
+                            proved_rollback = true;
+                            println!("phase3_canonical_receipt_rollback step={step} revision={revision}");
+                            post(receipt.clone())
+                        } else {
+                            assert_eq!(status, 200, "{body}");
+                            serde_json::from_str(&body).unwrap()
+                        }
+                    };
                     if result["selectorPending"] != true {
                         assert_eq!(result["phase"], "relay_accepted", "{result}");
                         assert_eq!(post(inspect())["revision"], revision + 1);
@@ -7413,20 +7432,14 @@ else:
                         "through":position,"nodes":result["selectorNodes"],"proofComplete":result["proofComplete"],"trace":result["selectorTrace"]
                     }));
                     receipt["message"]["selectorContinuation"] = result["selectorContinuation"].clone();
-                    if result["proofComplete"] == true && !proved_rollback {
-                        let mut interrupted = receipt.clone();
-                        interrupted["fault"] = json!("before_head");
-                        let (status, error) = post_status(interrupted);
-                        assert_eq!(status, 400, "{error}");
-                        assert!(error.contains("crash_injected:before_head"), "{error}");
-                        assert_eq!(post(inspect())["revision"], revision);
-                        assert_eq!(post(inspect())["epoch"], sealing_epoch);
-                        proved_rollback = true;
-                    }
                     if step == 0 {
                         stop_child(&mut server);
                         server = start_phase2a(&worker_dir, &compatibility.0, false);
                         guard.0 = server.id();
+                        assert_eq!(post(inspect())["revision"], revision);
+                        let retry = post(preparation.clone());
+                        assert_eq!(retry["message"], update["message"]);
+                        assert_eq!(retry["messageEventId"], update["messageEventId"]);
                         assert_eq!(post(inspect())["revision"], revision);
                     }
                 }
