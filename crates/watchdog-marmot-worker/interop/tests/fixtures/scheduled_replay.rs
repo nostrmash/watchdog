@@ -99,12 +99,18 @@ async fn confirmation_retires_more_than_128_native_staged_welcomes() {
 
 #[tokio::test]
 #[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn scheduler_recovers_large_staged_welcome_receipt_after_lost_reply() {
+    scheduled_fixture(Scenario::StagedWelcomeAutonomous).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
 async fn full_images_capture_and_restore_distinct_large_histories() {
     scheduled_fixture(Scenario::FullImages).await;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, StagedWelcomeSearch, StagedWelcomeTransition, FullImages }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, FullImages }
 
 async fn scheduled_fixture(scenario: Scenario) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
@@ -189,6 +195,10 @@ export class MarmotSender {{
     }}
     if (body?.operationId === "scheduler-replay-update" && body?.message?.action === "ack" && response.ok) {{
       return new Response(null, {{status:503}});
+    }}
+    if (body?.fixtureDropStagedReceipt === true && body?.op === "phase2a_receipt" && response.ok) {{
+      const result = await response.clone().json();
+      if (result.phase === "completion_unknown") return new Response(null, {{status:503}});
     }}
     if (body?.op === "recover_replay" && response.ok) {{
       const result = await response.clone().json();
@@ -1073,7 +1083,7 @@ new_sqlite_classes = ["MarmotSender"]
         stop_child(&mut worker.0);
         return;
     }
-    if scenario == Scenario::StagedWelcomeTransition {
+    if matches!(scenario, Scenario::StagedWelcomeTransition | Scenario::StagedWelcomeAutonomous) {
         let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
         let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"inspect"}}));
@@ -1119,6 +1129,45 @@ new_sqlite_classes = ["MarmotSender"]
         let prepared = post(json!({"op":"self_update","groupIdHex":second_group,"operationId":operation}));
         let request = json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,"operationId":operation,
             "message":{"action":"ack","eventId":prepared["messageEventId"],"attemptId":operation,"relay":relay.url}});
+        if scenario == Scenario::StagedWelcomeAutonomous {
+            let started = Instant::now();
+            publish_value(&worker_dir, &relay.url, &scratch.0, &prepared["message"]);
+            let (status, reply) = post_status(json!({"op":"phase2a_receipt","operationId":operation,
+                "fixtureDropStagedReceipt":true,"message":{"role":"message","outcome":"relay_accepted",
+                "eventId":prepared["messageEventId"],"attemptId":operation,"relay":relay.url}}));
+            assert_eq!(status, 503, "{reply}");
+            assert_eq!(inspect()["epoch"], before_epoch);
+            assert_eq!(arrival(&artifacts[0].1), artifacts[0].2);
+            worker_json(&format!("{}/control", relay.http), Some(&json!({"forgetIds":[prepared["messageEventId"]]})));
+            assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[prepared["messageEventId"]]})).is_empty());
+            stop_child(&mut worker.0);
+            worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+            let mut cycles = 0;
+            for _ in 0..10 {
+                due();
+                tick();
+                cycles += 1;
+                let progress = inspect();
+                if progress["epoch"] == before_epoch + 1 && progress["lifecycle"]["supersession"] == false {
+                    break;
+                }
+            }
+            assert_eq!(inspect()["epoch"], before_epoch + 1);
+            assert_eq!(inspect()["lifecycle"]["supersession"], false);
+            for (_, id, original) in &artifacts {
+                let retired = arrival(id);
+                assert_eq!(retired["state"], "Failed");
+                assert_eq!(retired["ordinal"], original["ordinal"]);
+                assert_eq!(retired["payloadDigest"], original["payloadDigest"]);
+            }
+            println!("phase3_staged_receipt_autonomous {}", json!({
+                "stagedWelcomes":artifacts.len(),"encodedBytes":encoded_bytes,"cycles":cycles,
+                "elapsedWithTestRestartMs":started.elapsed().as_millis(),"databaseBytes":inspect()["databaseBytes"],
+                "lostReceiptResponse":true,"relayInputAvailable":false
+            }));
+            stop_child(&mut worker.0);
+            return;
+        }
         let initial = inspect()["revision"].clone();
         let first = post(request.clone());
         assert_eq!(first["selectorPending"], true);
@@ -1187,7 +1236,13 @@ new_sqlite_classes = ["MarmotSender"]
         }
         let native_commit = serde_json::from_value(prepared["message"].clone()).unwrap();
         second.ingest(native_commit).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let native_chat = second.send_chat("after-staged-retirement", &second_group_id,
+            "peer chat on the epoch selected by the large receipt").await.unwrap();
         assert_eq!(second.epoch(&second_group_id).unwrap(), before_epoch + 1);
+        assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"ingest","transport":native_chat}}))["chats"],
+            json!(["peer chat on the epoch selected by the large receipt"]));
         println!("phase3_large_staged_retirement {}", json!({
             "stagedWelcomes":artifacts.len(),"encodedBytes":encoded_bytes,"validationPages":pages,
             "maximumValidationReadBytes":maximum_read_bytes,"finalCommitTrace":receipt["trace"],
