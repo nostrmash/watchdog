@@ -937,3 +937,67 @@ fence and authority switch in 21.61 seconds. Its selected WASM SHA-256 was
 `87e5f4a624317a5c434df1e724b9986eb8c8ea32660fd2bc0d65d2b513667a6e`.
 The reviewer approved the no-op deletion filter and the 32-commit inactive
 scope. The reproduced 65-commit selector refusal remains a Phase 3A blocker.
+
+A read-only diagnostic of the same selected message query at `d85c1de`, on a
+fresh local Workerd reopen of the saved synthetic state, identified the
+rejected selector. Its states were `Created`, `Retryable`,
+`ConvergenceDeferred` and `Processed`, with lower epoch 0, no upper epoch, and
+the `WithoutProcessedApplications` content filter. This is the native hydration
+read in `cold-hydration.patch`. It feeds convergence gating, application work
+detection and native schedule restoration. Bounding candidate peel alone leaves
+that dependency intact. Processed commits can still supply fork context.
+
+### Dense relay fixture correction
+
+CI run `52597314009` on draft `22c9040` passed the original selected-history
+rollback at step 1 and revision 155. Its new dense fixture reported one
+`Processed`, 19 `ConvergenceDeferred` and 12 absent records after 48 cycles.
+Recovery reported idle. The relay page limit is 20. A full inclusive window
+whose oldest timestamp repeats reports `timestamp_saturated` and retains its
+cursor. The failing CI log omitted signed timestamps and the cursor hold.
+
+Isolated diagnostic `9336545` built all 32 genuine native commits before relay
+publication, with signing starting just after a clock boundary. All 32 signed
+events shared one relay second. The test recorded 47 `timestamp_saturated`
+holds and exactly the CI disposition counts after 48 cycles. The other 12
+events remained available on the test relay outside the returned page. The
+positive canonical fixture must ensure the relay offers every signed input.
+
+Fixture `592e45b` prepares all 32 distinct native commits from the same MLS
+epoch before synchronization. It bounds the number actually signed at the
+same relay second to eight so the inclusive backfill can complete. The test
+keeps the existing cold restart, cycle limit, exact disposition counts and
+epoch assertion. On fresh local Workerd/D1 it passed in 19.07 seconds. Four
+cycles reached idle with one `Processed` and 31 `ConvergenceDeferred` records.
+Independent reproduction at `592e45b` passed in 22.44 seconds. It reached the
+same dispositions and idle state in three cycles after cold restart.
+The separate `sync_cursor_ignores_invalid_relay_timestamp_after_restart` test
+passed locally and independently, preserving the existing hold behavior for a
+saturated window. Independent review approved the fixture correction and
+withheld consolidated Phase 3A approval.
+
+Reproduce the two tests with `probes/marmot-phase3/run.sh workerd-selected`,
+`WATCHDOG_PHASE3_SCHEDULER_CASES=' '`, `MARMOT_INTEROP_DENSE_COMMITS=32`,
+`MARMOT_INTEROP_TRACE_SYNC=1`, and
+`WATCHDOG_PHASE3_WORKERD_TEST='scheduled_replay::dense_competing_commit_graph_reaches_a_canonical_disposition sync_cursor_ignores_invalid_relay_timestamp_after_restart'`.
+Use the pinned MDK source and the optimized ordinary monitoring bundle.
+
+### Supplemental retained-image obligations
+
+The fixture-only `26682cab8e4a2fdd8e640d0dbe3a81ce8b885034` build exercised
+`scheduled_replay::replacement_consent_reopens_the_installed_epoch_on_the_scheduler_route`
+with `MARMOT_INTEROP_REPLACEMENT_IMAGE_FENCE=1`. At epoch 5 it captured an inline
+and a partitioned full image. Explicit replacement installed epoch 3 and native
+traffic advanced the new copy to epoch 4 through ordinary synchronization. Both
+prior images then returned `not found` without changing the new revision. The
+pinned native consent reducer releases the prior copy's snapshots. Independent
+fresh Workerd/D1 reproduction approved this scope in 36.77 seconds. Physical
+reclamation and other replacement paths are outside this result.
+
+The separate `840e7a8` diagnostic captured a partitioned full image after a
+genuine 65-member Invite. Restore staged from that committed image and hit the
+fixture's 27,500,000-byte elective admission budget, including settlement reserve.
+It abandoned staging before switching authority. The saved primary local SQLite
+file allocated 23,572,480 bytes, of which 5,853,184 bytes were reusable freelist
+pages. That result establishes a local staging admission limit. Large restore
+completion in this case and hosted capacity remain unqualified.

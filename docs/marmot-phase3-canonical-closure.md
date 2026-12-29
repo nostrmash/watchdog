@@ -47,3 +47,13 @@ Once canonical closure is approved, Phase 3B still needs reproducible release
 artifacts, hosted envelope and reserve qualification, resumable MWG5 migration,
 older-reader refusal, distinct-build rollback against current committed state,
 and independent implementation approval.
+
+Supplemental qualification matched native explicit-consent snapshot retirement
+for both image formats at `26682ca`. Other replacement variants and physical
+reclamation remain open. The 65-member Invite image captured successfully, but
+restore staging exceeded the local elective budget before switching authority.
+The saved 65-commit graph refused the complete cold-hydration selection over
+`Created`, `Retryable`, `ConvergenceDeferred` and `Processed` records with
+`WithoutProcessedApplications`. The candidate peel and cold-hydration reads
+serve different native operations. The exact results are in the
+[canonical lifecycle evidence](../probes/marmot-phase3/evidence/canonical-lifecycle.md).
