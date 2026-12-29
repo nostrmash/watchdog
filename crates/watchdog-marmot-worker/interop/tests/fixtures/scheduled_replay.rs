@@ -81,6 +81,12 @@ async fn active_deferred_quota_tracks_signed_input_across_rollback_and_restart()
 
 #[tokio::test]
 #[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn incoming_native_removal_retires_deferred_rows_atomically() {
+    scheduled_fixture(Scenario::DeferredRemoval).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
 async fn confirmation_skips_sent_chats_when_selecting_staged_welcomes() {
     scheduled_fixture(Scenario::StagedWelcomeSearch).await;
 }
@@ -92,7 +98,7 @@ async fn full_images_capture_and_restore_distinct_large_histories() {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, StagedWelcomeSearch, FullImages }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, StagedWelcomeSearch, FullImages }
 
 async fn scheduled_fixture(scenario: Scenario) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
@@ -1079,15 +1085,25 @@ new_sqlite_classes = ["MarmotSender"]
         stop_child(&mut worker.0);
         return;
     }
-    if scenario == Scenario::DeferredQuota {
+    if matches!(scenario, Scenario::DeferredQuota | Scenario::DeferredRemoval) {
         use cgka_traits::{SendIntent, message::StoredMessagePayload};
         let usage = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"fixture_deferred_usage"}}));
         let arrival = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"fixture_message_arrival","id":id}}));
-        let (future_commit, _) = second.qualification_evolve_membership(SendIntent::SelfUpdate {
-            group_id: second_group_id.clone(),
-        }).await.unwrap();
+        let removing = scenario == Scenario::DeferredRemoval;
+        let intent = if removing {
+            SendIntent::RemoveMembers {
+                group_id: second_group_id.clone(),
+                members: vec![MemberId::new(hex::decode(account_identity).unwrap())],
+            }
+        } else {
+            SendIntent::SelfUpdate { group_id: second_group_id.clone() }
+        };
+        let (future_commit, _) = second.qualification_evolve_membership(intent).await.unwrap();
+        let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"inspect"}}));
+        let mut original_ordinals = Vec::new();
         let rows = std::env::var("MARMOT_INTEROP_DEFERRED_ROWS")
             .map_or(12, |value| value.parse::<usize>().unwrap());
         let mut bytes = 0usize;
@@ -1114,7 +1130,11 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(result["retainedRaw"], true);
             maximum_deferred_metadata_bytes = maximum_deferred_metadata_bytes.max(
                 result["trace"]["readBytesByFamily"]["retained_live_deferred"].as_u64().unwrap_or(0));
-            assert_eq!(arrival(&id)["state"], "PeelDeferred");
+            let stored = arrival(&id);
+            assert_eq!(stored["state"], "PeelDeferred");
+            if removing {
+                original_ordinals.push((id.clone(), stored["ordinal"].as_u64().unwrap()));
+            }
             bytes += incoming_bytes;
             let retained = usage();
             assert_eq!(retained["bytes"], bytes, "{retained}");
@@ -1126,6 +1146,19 @@ new_sqlite_classes = ["MarmotSender"]
         }
         post(last_request.unwrap());
         assert_eq!(usage()["bytes"], bytes);
+        if removing {
+            let before = inspect()["revision"].clone();
+            let fault = json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                "fault":"before_head","message":{"action":"ingest","transport":future_commit}});
+            let (code, reply) = post_status(fault);
+            assert_eq!(code, 400, "{reply}");
+            assert!(reply.contains("crash_injected:before_head"), "{reply}");
+            assert_eq!(inspect()["revision"], before);
+            assert_eq!(inspect()["lifecycle"]["removed"], false);
+            assert_eq!(usage()["bytes"], bytes);
+            stop_child(&mut worker.0);
+            worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+        }
         publish_value(&worker_dir, &relay.url, &scratch.0,
             &marmot_worker_runtime::Session::transport_json(&future_commit).unwrap());
         for _ in 0..8 {
@@ -1133,8 +1166,20 @@ new_sqlite_classes = ["MarmotSender"]
             tick();
             if usage()["rows"] == 0 { break; }
         }
-        assert_eq!(usage()["bytes"], 0, "native replay did not release deferred bytes");
-        println!("phase3_active_deferred_quota {}", json!({"signedInputs":rows,"encodedBytes":bytes,
+        assert_eq!(usage()["bytes"], 0, "native transition did not release deferred bytes");
+        if removing {
+            assert_eq!(inspect()["lifecycle"]["removed"], true);
+            for (id, ordinal) in &original_ordinals {
+                let durable = arrival(id);
+                assert_eq!(durable["ordinal"], *ordinal);
+                assert_eq!(durable["state"], "Failed", "native removal must retire the original row");
+            }
+            let active = orders.send_chat(&group_id, "independent chat after native removal").await.unwrap();
+            let received = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+                "message":{"action":"ingest","transport":active}}));
+            assert_eq!(received["chats"], json!(["independent chat after native removal"]));
+        }
+        println!("phase3_active_deferred_quota {}", json!({"signedInputs":rows,"encodedBytes":bytes,"nativeRemoval":removing,
             "rollback":true,"restarted":true,"duplicateExact":true,"retiredBytes":bytes,
             "maximumDeferredMetadataBytesDuringWrite":maximum_deferred_metadata_bytes}));
         stop_child(&mut worker.0);
