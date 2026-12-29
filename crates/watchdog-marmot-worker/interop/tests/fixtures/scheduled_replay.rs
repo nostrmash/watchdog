@@ -1534,6 +1534,15 @@ FIXTURE_SELECTOR_EPOCH = "{epoch}""#);
     if relay_loss != "baseline" {
         assert_eq!(post(json!({"op":"ingest","message":late}))["custody"], "retained");
         assert_eq!(status_for_late()["revision"], held_view["revision"]);
+        let mut relay_order = [&old_epoch_input, &late].map(|input| {
+            let event = marmot_worker_runtime::Session::transport_json(input).unwrap();
+            let verified = marmot_worker_runtime::Session::verify_relay_event(
+                event, &marmot_worker_runtime::RelayFilter::new(),
+            ).unwrap();
+            (verified.position, native_output_id(orders.storage(), input))
+        });
+        relay_order.sort_by(|left, right| left.0.cmp(&right.0));
+        expected_ids.extend(relay_order.into_iter().map(|(_, output)| output));
         println!("phase3_exact_ingress_custody {}", held["pages"].as_array().unwrap().iter()
             .find(|page| page["stream"] == "group-445").unwrap());
     }
@@ -1562,6 +1571,7 @@ FIXTURE_SELECTOR_EPOCH = "{epoch}""#);
                     assert_eq!(post(request)["custody"], "retained");
                 }
                 additional_custody.push(marmot_worker_runtime::Session::message_id_hex(&input));
+                expected_ids.push(native_output_id(orders.storage(), &input));
                 last_revision = status_for_late()["revision"].clone();
             } else {
                 let (status, response) = post_status(request);
@@ -1671,8 +1681,9 @@ FIXTURE_SELECTOR_EPOCH = "{epoch}""#);
     assert_eq!(exact_output_ids(&group), json!(expected_ids).as_array().unwrap().clone());
     assert_eq!(exact_output_ids(&second_group), json!(second_ids).as_array().unwrap().clone());
     let lost_chats = if repeat_failures { 0 } else { first.len() as u64 };
-    assert_eq!(chats + lost_chats, rows as u64 + 4, "{metrics:?}");
-    assert_eq!(settled + lost_settlement, rows as u64 + 4 + prior_events.len() as u64, "{metrics:?}");
+    let application_outputs = (expected_ids.len() + second_ids.len()) as u64;
+    assert_eq!(chats + lost_chats, application_outputs, "{metrics:?}");
+    assert_eq!(settled + lost_settlement, application_outputs + prior_events.len() as u64, "{metrics:?}");
     if repeat_failures {
         assert_eq!(metrics.iter().filter(|row| row["blockedGroups"] == 1).count(), 2, "{metrics:?}");
         assert_eq!(metrics[1]["settledChats"], 4, "independent output did not settle during failure");

@@ -431,6 +431,29 @@ took two scheduler cycles. The fixture's 10,863 ms recovery interval includes
 the final checks of individual rows and follow-up ingress. Allocated SQLite
 bytes at the post-rejoin checkpoint were 1,691,648, including the archive.
 
+The independent review approved this corrected runtime at
+`30a00dd1eb7a51eb1b7e4294825c7f26ace5eae5`. It verified both optimized
+Worker manifests and reproduced the complete 259-output ordering in 54.63
+seconds. It also reran the adjacent 66-input repair and successive-Welcome
+fixture in 34.93 seconds and verified ordinary new-route ingress. That
+fixture's separate old-route input had exact native raw ownership at the
+handoff and was still unprocessed. The independent consolidated verdict
+remains **Phase 3A not approved** due to the remaining large atomic
+proposal and staged-Welcome paths, terminal reducers, multi-record image
+lifecycle and unresolved recovery pressure across successive removal.
+
+The extended image fixture at `ce89372c8457071efbab1ad2ccfcef69f3492225`
+captured a qualified single-body image, accepted 129 later genuine signed
+messages, then reproduced the restore's transaction mutation refusal.
+The authoritative revision, original retained image, later arrival
+ordinal and exact prepared publication remained intact. The optional
+`MARMOT_INTEROP_REPRO_LARGE_IMAGE=1` case in
+`scoped_retained_images_and_prepared_chat_share_authority_commit`
+reproduces this distinct limit. Bounded restoration must stage both the
+desired group ledger and exact identity ownership before the authoritative
+MLS state switches. Splitting only the capture body's SQL representation
+does not address the restore mutation limit.
+
 ```sh
 export WATCHDOG_PHASE3_MDK_SOURCE=/path/to/pinned/mdk
 export WATCHDOG_PHASE3_SCHEDULER_CASES='65:0'
