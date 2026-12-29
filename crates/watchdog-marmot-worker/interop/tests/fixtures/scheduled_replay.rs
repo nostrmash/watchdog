@@ -1002,7 +1002,10 @@ DROP_TERMINAL_RESPONSE = "1""#;
             let welcome = welcomes.pop().unwrap();
             let id = marmot_worker_runtime::Session::message_id_hex(&welcome);
             assert_eq!(post(json!({"op":"ingest","message":welcome}))["custody"], "retained");
-            let (competing_group, mut competing) = second.create_group(
+            let other_inviter = marmot_worker_runtime::Session::generate().unwrap();
+            other_inviter.configure("competing-inbox-peer", account_identity,
+                std::slice::from_ref(&relay.url), false).unwrap();
+            let (competing_group, mut competing) = other_inviter.create_group(
                 "shared-key-package-welcome", "independent invitation using the same KeyPackage",
                 vec![package], vec![relay.url.clone()],
             ).await.unwrap();
