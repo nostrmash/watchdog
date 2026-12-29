@@ -1001,3 +1001,25 @@ It abandoned staging before switching authority. The saved primary local SQLite
 file allocated 23,572,480 bytes, of which 5,853,184 bytes were reusable freelist
 pages. That result establishes a local staging admission limit. Large restore
 completion in this case and hosted capacity remain unqualified.
+
+### Closure-sprint integration samples
+
+Run `probes/marmot-phase3/run.sh workerd-selected` with the pinned MDK checkout,
+the ordinary monitoring bundle, isolated local relays, and the following named
+fixtures in `WATCHDOG_PHASE3_WORKERD_TEST`. The ordinary selected CI suite now
+includes these regression cases. All durations in this table are local samples.
+
+| Fixture and conditions | Tested revision | Result |
+| --- | --- | --- |
+| `scoped_founding_preserves_the_full_admitted_welcome_fanout` with eight accounts and five native devices per account across two relays | `d9d6813` runtime | 40 exact Welcomes, 7,418,410 prepared reply JSON bytes, no initial relay effect, identical ordered retry after restart, and all 40 native devices joined. The sequence took 20.625 seconds and the full test 32.19 seconds. `bda02e2` refused this same cohort with `prepared publication exceeds the supported granular envelope` before publishing. The independent `a26dd76` run reached the same result with 7,418,383 reply JSON bytes in a 19.39-second test. The subsequent authenticated envelope fence was tested separately at `b1e60b4` and in `d9d6813`. |
+| `sync_cursor_ignores_invalid_relay_timestamp_after_restart`, including the saturation, relay cap, and shared-byte-budget cases | `d9d6813` | 9.75 seconds. The wider query advanced an eligible window when it recovered an earlier signed witness. A still-saturated or over-budget reply retained its cursor and reported debt. NIP-01 supplies inclusive time filters and permits a relay to return fewer results than the requested limit. The bounded attempt cannot guarantee discovery of every event on a capped relay. |
+| `scheduled_replay::dense_competing_commit_graph_reaches_a_canonical_disposition` with `MARMOT_INTEROP_DENSE_COMMITS=65` | `d9d6813` | 65 distinct signed competing commits, one `Processed`, 64 `ConvergenceDeferred`, one epoch advance, and recovery `idle` after cold reopen. Five cycles and 10.769 seconds after the last relay submission. Full fixture 33.58 seconds. An independent `573a956` run reached the same exact disposition counts in 43.24 seconds. The later revisions keep all correlated cold reads in one native snapshot. Neither run proves continuation across a yielded native replay frontier. |
+| `scheduled_replay::incoming_native_removal_retires_deferred_rows_atomically` with `MARMOT_INTEROP_DEFERRED_ROWS=129` and `MARMOT_INTEROP_REJOIN_DURING_RETIREMENT=1` | `677ea3d` | 129 exact deferred rows and 154,800 encoded bytes retired. A younger Welcome remained in custody while the terminal cutover was active and completed four scheduler cycles after reopen. Native peer traffic succeeded at epoch 132. Full fixture 22.52 seconds, with 614,400 allocated SQLite bytes at the sample. |
+| `scheduled_replay::full_image_preserves_owned_deferred_inputs_until_protocol_progress` with `MARMOT_INTEROP_DEFERRED_ROWS=129` | `677ea3d` | State-only restore preserved the original ordinals and 137,732 encoded bytes through rollback and cold reopen. The full-image fence held while deferred work was owned. Five recovery cycles released the quota, the older floor refused, and settled restore enabled subsequent native chat. The local sample allocated 1,748,992 SQLite bytes. |
+
+The founding sample measures encoded response JSON. It does not estimate sealed
+SQLite bytes, per-attempt CPU or relay throughput. The same journal reads the
+applicable immutable pages for exact retry. Each body fits the existing 512 KiB
+record envelope. There is no separate staged ledger or asynchronous coordinator.
+See [NIP-01 relay filtering](https://github.com/nostr-protocol/nips/blob/master/01.md#communication-between-clients-and-relays)
+for the relay contract.
