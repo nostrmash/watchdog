@@ -133,6 +133,7 @@ case "$mode" in
     native_test deferred_peel_lifecycle removal_retires_deferred_peel_rows_without_refusal
     native_test deferred_peel_lifecycle quarantined_group_does_not_charge_the_account_byte_budget
     native_test deferred_peel_lifecycle deferred_peel_restart_resumes_first_uncompleted_row_not_numeric_offset
+    native_test deferred_peel_lifecycle deferred_peel_residence_survives_restart_and_backward_clock
     case "$selected_test" in
       superseded_invite_retains_recovery_material_after_reporting|phase3_explicit_consent_supersedes_newer_copy_without_fencing_new_ingress)
         native_test distributed_convergence "$selected_test"
