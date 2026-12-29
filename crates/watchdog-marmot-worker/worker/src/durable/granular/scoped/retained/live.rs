@@ -363,6 +363,13 @@ impl View {
                     if pointer.revision > revision {
                         return Err(corrupt());
                     }
+                    #[cfg(mdk_selected_queries)]
+                    let row = {
+                        let sealed = scope.store.bytes(MLS, &name, &pointer, RECORD_LIMIT + 30)?;
+                        LiveOpenMlsRecord::open_scoped(&scope.store.cipher,
+                            Store::scope(MLS, &name, pointer.revision), &sealed, RECORD_LIMIT).map_err(|_| corrupt())?
+                    };
+                    #[cfg(not(mdk_selected_queries))]
                     let row = scope.store.read(MLS, &name, &pointer, RECORD_LIMIT)?;
                     if key(&scope.store.cipher, &row)? != (tag.clone(), name.clone()) {
                         return Err(corrupt());
@@ -608,6 +615,13 @@ impl Edit {
                 Some((pointer, old)) if old == row => pointer,
                 _ => {
                     edited.insert(tag.clone());
+                    #[cfg(mdk_selected_queries)]
+                    {
+                        let sealed = row.seal_scoped(&store.cipher, Store::scope(MLS, &name, revision), RECORD_LIMIT)
+                            .map_err(|error| error.to_string())?;
+                        store.write_raw(MLS, &name, revision, sealed)?
+                    }
+                    #[cfg(not(mdk_selected_queries))]
                     store.write(MLS, &name, revision, &row, RECORD_LIMIT)?
                 }
             };

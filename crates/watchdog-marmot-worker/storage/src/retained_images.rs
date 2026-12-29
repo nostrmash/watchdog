@@ -175,6 +175,43 @@ pub struct LiveOpenMlsRecord {
 }
 
 impl LiveOpenMlsRecord {
+    #[cfg(mdk_selected_queries)]
+    pub fn seal_scoped(
+        &self, cipher: &crate::RecordCipher, scope: crate::RecordScope<'_>, limit: usize,
+    ) -> Result<Vec<u8>, PersistError> {
+        let plain = zeroize::Zeroizing::new(serde_json::to_vec(self).map_err(|_| PersistError::Corrupt)?);
+        if plain.len() <= limit {
+            return cipher.seal_record_bytes(scope, &plain, limit);
+        }
+        // Keep the existing JSON encoding for historical records. An oversized
+        // value can fit as exact bytes under the same authenticated body limit.
+        self.classify()?;
+        let raw_len = self.value_hex.len() / 2;
+        let start = 2 + self.key_hex.len();
+        if start + raw_len > limit {
+            return Err(PersistError::Capacity);
+        }
+        let mut compact = zeroize::Zeroizing::new(vec![0; start + raw_len]);
+        compact[1..start - 1].copy_from_slice(self.key_hex.as_bytes());
+        hex::decode_to_slice(&self.value_hex, &mut compact[start..]).map_err(|_| PersistError::Corrupt)?;
+        cipher.seal_record_bytes(scope, &compact, limit)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub fn open_scoped(
+        cipher: &crate::RecordCipher, scope: crate::RecordScope<'_>, sealed: &[u8], limit: usize,
+    ) -> Result<Self, PersistError> {
+        let plain = cipher.open_record_bytes(scope, sealed, limit)?;
+        let Some(compact) = plain.strip_prefix(&[0]) else {
+            return serde_json::from_slice(&plain).map_err(|_| PersistError::Corrupt);
+        };
+        let mut parts = compact.splitn(2, |byte| *byte == 0);
+        let key = parts.next().ok_or(PersistError::Corrupt)?;
+        let value = parts.next().ok_or(PersistError::Corrupt)?;
+        let key_hex = std::str::from_utf8(key).map_err(|_| PersistError::Corrupt)?.to_owned();
+        Ok(Self { key_hex, value_hex: hex::encode(value) })
+    }
+
     pub fn classify(&self) -> Result<(String, Option<GroupId>), PersistError> {
         let key = hex::decode(&self.key_hex).map_err(|_| PersistError::Corrupt)?;
         if hex::encode(&key) != self.key_hex {

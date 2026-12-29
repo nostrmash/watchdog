@@ -420,7 +420,7 @@ impl RecordCipher {
         self.seal_record_bytes(scope, &compressed, limit)
     }
 
-    fn seal_record_bytes(&self, scope: RecordScope<'_>, bytes: &[u8], limit: usize) -> Result<Vec<u8>, PersistError> {
+    pub(crate) fn seal_record_bytes(&self, scope: RecordScope<'_>, bytes: &[u8], limit: usize) -> Result<Vec<u8>, PersistError> {
         if bytes.len() > limit { return Err(PersistError::Capacity); }
         let mut nonce = [0u8; 12];
         getrandom::getrandom(&mut nonce).map_err(|_| PersistError::Random)?;
@@ -490,7 +490,7 @@ impl RecordCipher {
         serde_json::from_slice(plain).map_err(|_| PersistError::Corrupt)
     }
 
-    fn open_record_bytes(&self, scope: RecordScope<'_>, bytes: &[u8], limit: usize) -> Result<Zeroizing<Vec<u8>>, PersistError> {
+    pub(crate) fn open_record_bytes(&self, scope: RecordScope<'_>, bytes: &[u8], limit: usize) -> Result<Zeroizing<Vec<u8>>, PersistError> {
         if !(30..=limit + 30).contains(&bytes.len()) || bytes[..2] != [1, KEY_VERSION] {
             return Err(PersistError::Corrupt);
         }
