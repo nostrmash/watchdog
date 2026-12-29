@@ -617,7 +617,9 @@ new_sqlite_classes = ["MarmotSender"]
                             request["message"]["selectorContinuation"] = first["selectorContinuation"].clone();
                             let continued = post(request);
                             assert_eq!(continued["retainedRaw"], true, "{continued}");
-                            assert_eq!(arrival(&inputs[0].0)["ordinal"], inputs[0].1);
+                            for (previous_id, ordinal, _) in &inputs {
+                                assert_eq!(arrival(previous_id)["ordinal"], *ordinal);
+                            }
                             assert!(arrival(&id)["ordinal"].is_u64());
                             println!("phase3_legacy_removed_ring {}", json!({"baselineRetained":65,
                                 "candidateRetained":66,"sameDatabase":true,"selectorNodes":first["selectorNodes"],

@@ -6920,6 +6920,28 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
         println!("phase3_full_image {}", json!({"signedHistoryRows":65,"originalOrdinals":true,"rollback":true,"nativeIngress":true,
             "captureFirst":first_image["trace"],"captureSecond":second_image["trace"],
             "restoreFirst":earlier["trace"],"restoreSecond":later["trace"]}));
+        if std::env::var("MARMOT_INTEROP_REPRO_LARGE_IMAGE").as_deref() == Ok("1") {
+            for index in 0..129 {
+                let operation = format!("full-image-divergence-{index}");
+                let message = other_peer.send_chat(&operation, &other, &operation).await.unwrap();
+                let message_id = marmot_worker_runtime::Session::message_id_hex(&message);
+                let received = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
+                    "message":{"action":"ingest","transport":message}}));
+                assert_eq!(received["chats"], json!([operation]));
+                other_peer.note_message_outcome(&operation, "relay_accepted", &message_id, &relay.url,
+                    &operation, "").await.unwrap();
+                other_peer.storage().expire_operation_push(&operation, marmot_worker_runtime::clock::unix_ms()).unwrap();
+            }
+            let before = post(inspect())["revision"].clone();
+            let (status, error) = post_status(image_command("restore_full", "retained-full-first"));
+            assert_eq!(status, 400, "{error}");
+            assert!(error.contains("granular message delta exceeds its transaction envelope"), "{error}");
+            assert_eq!(post(inspect())["revision"], before);
+            assert_eq!(arrival(&second), second_arrival);
+            assert_eq!(post(chat())["message"], committed["message"]);
+            println!("phase3_large_image_restore_limit {}", json!({"additionalSignedMessages":129,
+                "authorityUnchanged":true,"originalImageStillPresent":true,"exactPublicationRetry":true}));
+        }
     } else {
         let before_full = post(inspect());
         let (status, error) = post_status(json!({
