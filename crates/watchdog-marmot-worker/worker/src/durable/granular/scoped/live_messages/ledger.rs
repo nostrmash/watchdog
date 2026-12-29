@@ -38,8 +38,10 @@ const WIDTH: u8 = 16;
 const DEPTH: u8 = 16;
 const SEAL_OVERHEAD: usize = 30;
 const NODE_BYTES: usize = 16 * 1024;
-const MAX_LINK_JSON_BYTES: usize = 1008;
-const _: () = assert!(16 * (MAX_LINK_JSON_BYTES + 8) + 2 < NODE_BYTES);
+const MAX_LINK_JSON_BYTES: usize = 1016;
+// Radix digits use at most two decimal characters, two quotes, a colon
+// and a separator. The enclosing JSON object adds two braces.
+const _: () = assert!(16 * (MAX_LINK_JSON_BYTES + 6) + 2 < NODE_BYTES);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
