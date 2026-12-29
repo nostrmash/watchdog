@@ -1231,7 +1231,15 @@ new_sqlite_classes = ["MarmotSender"]
         let author = second.public_key_hex();
         let rows = std::env::var("MARMOT_INTEROP_DENSE_COMMITS").map_or(32, |value| value.parse::<usize>().unwrap());
         let mut ids = std::collections::BTreeSet::new();
+        let mut commits_per_relay_second = std::collections::BTreeMap::<u64, usize>::new();
+        const COMMITS_PER_BATCH: usize = 8;
         for index in 0..rows {
+            // All commits share the same MLS source epoch. Spread their signed
+            // relay timestamps so the 20-event inclusive backfill window can
+            // expose the whole graph. Same-second saturation has its own test.
+            if index % COMMITS_PER_BATCH == 0 {
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+            }
             let native = marmot_worker_runtime::Session::open(&snapshot_key, snapshot_project, &author, &native_source).unwrap();
             assert_eq!(native.epoch(&second_group_id).unwrap(), epoch);
             let (commit, _) = native.qualification_evolve_membership(cgka_traits::SendIntent::SelfUpdate {
@@ -1240,9 +1248,13 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(native.epoch(&second_group_id).unwrap(), epoch + 1);
             let id = native_output_id(native.storage(), &commit);
             assert!(ids.insert(id.clone()), "duplicate native commit at {index}");
-            publish_value(&worker_dir, &relay.url, &scratch.0,
-                &marmot_worker_runtime::Session::transport_json(&commit).unwrap());
+            let event = marmot_worker_runtime::Session::transport_json(&commit).unwrap();
+            let created_at = event["created_at"].as_u64().unwrap();
+            *commits_per_relay_second.entry(created_at).or_default() += 1;
+            publish_value(&worker_dir, &relay.url, &scratch.0, &event);
         }
+        let max_same_second = *commits_per_relay_second.values().max().unwrap();
+        assert!(max_same_second <= COMMITS_PER_BATCH, "{commits_per_relay_second:?}");
         let deadline = Instant::now();
         let mut cycles = 0;
         // Relay intake and native cutoff can each span several leases as later
@@ -1271,7 +1283,7 @@ new_sqlite_classes = ["MarmotSender"]
         let (status, response) = post_status(json!({"op":"recover_replay"}));
         println!("phase3_dense_native_commit_graph {}", json!({"distinctCommits":ids.len(),
             "reportedStates":counts,"recoveryHttpStatus":status,"recovery":response,
-            "cycles":cycles,"elapsedMs":deadline.elapsed().as_millis()}));
+            "maxCommitsPerRelaySecond":max_same_second,"cycles":cycles,"elapsedMs":deadline.elapsed().as_millis()}));
         assert_eq!(status, 200, "{response}");
         assert_eq!(serde_json::from_str::<Value>(&response).unwrap()["recovery"]["state"], "idle");
         assert_eq!(counts, std::collections::BTreeMap::from([
