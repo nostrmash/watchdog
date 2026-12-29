@@ -592,3 +592,41 @@ Watchdog delivery path for the native SelfRemove auto-generated publication.
 The tested uncontested graph selection still falls back to the full native
 seed on a genuinely contested graph. Source-consistent native preparation
 and exact receipt ownership remain required for these cases.
+
+## Partitioned image and native terminal workload
+
+At `32d20eb822c2d41a88a6c1c31ea644d8799a00e3`, the optimized selected
+Workerd and normal monitoring Worker reproduced both former image limits as
+positive operations. The 44 signed large inputs occupied 1,061,318 sealed
+message-record bytes. The two retained images covered the earlier and later
+histories with 129 intervening signed inputs. Four switches restored those
+images and a small inline image by their original arrival ordinals. The test
+checked staging across a lost response and restart, rollback at the final
+commit, old-ledger cleanup, a selected-source change during capture, genuine
+independent conversation ingress, and native chat after restoration. Workerd
+reported 4,071,424 SQLite bytes with the two committed images and after all
+four restores. Those are allocated bytes and include reusable pages and the
+archived source. The complete fixture took 31.20 seconds.
+
+The native membership-removal Workerd test accepted 65 genuine future-epoch
+commits and charged 78,000 encoded deferred bytes. The delayed native removal
+atomically retired all exact rows to `Failed` with unchanged ordinals and zero
+quota after a pre-head rollback and restart. Another conversation accepted a
+native chat. This fixture completed in 13.48 seconds and applies to the tested
+65-row collateral set. It leaves large atomic terminal sets open.
+
+The same optimized Worker settled the exact ordered 1,031-output sequence
+after 1,024 primary signed inputs plus four inputs in the independent group.
+Recovery took 13.053 seconds in eight accelerated scheduler cycles on local
+Workerd. The measured fresh-alert relay latency was 666 ms and reported
+SQLite allocation was 4,968,448 bytes. These measurements do not include
+hosted resource use. Large canonical proposal, staged-Welcome and contested
+graph processing continue to block Phase 3A.
+
+```sh
+export WATCHDOG_PHASE3_MDK_SOURCE=/path/to/pinned/mdk
+export WATCHDOG_PHASE3_SCHEDULER_CASES='65:0 1024:0'
+export WATCHDOG_PHASE3_WORKERD_TEST='scheduled_replay::full_images_capture_and_restore_distinct_large_histories scheduled_replay::incoming_native_removal_retires_deferred_rows_atomically'
+MARMOT_INTEROP_DEFERRED_ROWS=65 MARMOT_INTEROP_SQLITE_PROFILE=1 \
+  sh probes/marmot-phase3/run.sh workerd-selected
+```
