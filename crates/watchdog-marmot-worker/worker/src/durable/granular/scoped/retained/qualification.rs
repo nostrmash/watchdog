@@ -46,9 +46,8 @@ pub(super) fn set_deferred_fixture(session: &Session, group: &GroupId, input: &M
 }
 
 pub(super) fn deferred_usage(session: &Session, group: &GroupId) -> Result<(usize, usize)> {
-    session.storage().scoped_group_startup(&GroupId::new(Vec::new()))
-        .readonly_deferred_message_usage(group).map_err(|error| error.to_string())?
-        .ok_or_else(|| "fixture requires a read-only deferred group".into())
+    session.storage().projected_deferred_message_usage(group).map_err(|error| error.to_string())?
+        .ok_or_else(|| "fixture requires an authenticated deferred aggregate".into())
 }
 
 fn fixture_id(domain: u8, number: u64) -> MessageId {

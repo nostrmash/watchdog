@@ -73,8 +73,14 @@ async fn recovery_proof_survives_lost_response_and_unrelated_commit() {
     scheduled_fixture(Scenario::Selector).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn active_deferred_quota_tracks_signed_input_across_rollback_and_restart() {
+    scheduled_fixture(Scenario::DeferredQuota).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota }
 
 async fn scheduled_fixture(scenario: Scenario) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
@@ -890,6 +896,61 @@ new_sqlite_classes = ["MarmotSender"]
                 assert_eq!(output()["events"], json!([]));
             }
         }
+        stop_child(&mut worker.0);
+        return;
+    }
+    if scenario == Scenario::DeferredQuota {
+        use cgka_traits::{SendIntent, message::StoredMessagePayload};
+        let usage = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"fixture_deferred_usage"}}));
+        let arrival = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"fixture_message_arrival","id":id}}));
+        let (future_commit, _) = second.qualification_evolve_membership(SendIntent::SelfUpdate {
+            group_id: second_group_id.clone(),
+        }).await.unwrap();
+        let mut bytes = 0usize;
+        let mut previous = None;
+        for index in 0..12 {
+            let operation = format!("deferred-quota-{index}");
+            let input = second.send_chat(&operation, &second_group_id,
+                &format!("signed before receiving epoch update {index}")).await.unwrap();
+            let id = marmot_worker_runtime::Session::message_id_hex(&input);
+            let incoming_bytes = StoredMessagePayload::raw_transport(input.clone()).encode().unwrap().len();
+            let request = json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                "message":{"action":"ingest","transport":input,"deferProjection":true,"verifyReplayInput":true}});
+            if index == 11 {
+                let mut interrupted = request.clone();
+                interrupted["fault"] = json!("before_head");
+                assert_eq!(post_status(interrupted).0, 400);
+                assert_eq!(usage()["bytes"], bytes);
+                assert!(arrival(&id)["state"].is_null());
+                stop_child(&mut worker.0);
+                worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+            }
+            assert_eq!(post(request.clone())["retainedRaw"], true);
+            assert_eq!(arrival(&id)["state"], "PeelDeferred");
+            bytes += incoming_bytes;
+            let retained = usage();
+            assert_eq!(retained["bytes"], bytes, "{retained}");
+            assert_eq!(retained["rows"], index + 1, "{retained}");
+            assert!(retained["trace"]["readsByFamily"]["retained_live_deferred"].is_null(), "{retained}");
+            previous = Some((id.clone(), request));
+            second.note_message_outcome(&operation, "relay_accepted", &id, &relay.url, &operation, "").await.unwrap();
+            second.storage().expire_operation_push(&operation, marmot_worker_runtime::clock::unix_ms()).unwrap();
+        }
+        let (_, duplicate) = previous.unwrap();
+        post(duplicate);
+        assert_eq!(usage()["bytes"], bytes);
+        publish_value(&worker_dir, &relay.url, &scratch.0,
+            &marmot_worker_runtime::Session::transport_json(&future_commit).unwrap());
+        for _ in 0..8 {
+            query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+            tick();
+            if usage()["rows"] == 0 { break; }
+        }
+        assert_eq!(usage()["bytes"], 0, "native replay did not release deferred bytes");
+        println!("phase3_active_deferred_quota {}", json!({"signedInputs":12,"encodedBytes":bytes,
+            "rollback":true,"restarted":true,"duplicateExact":true,"retiredBytes":bytes}));
         stop_child(&mut worker.0);
         return;
     }
