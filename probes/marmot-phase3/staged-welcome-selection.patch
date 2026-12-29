@@ -1,3 +1,5 @@
+diff --git a/crates/cgka-engine/src/engine.rs b/crates/cgka-engine/src/engine.rs
+index a54379e..4be4b9f 100644
 --- a/crates/cgka-engine/src/engine.rs
 +++ b/crates/cgka-engine/src/engine.rs
 @@ -3333,11 +3333,7 @@ impl<S: StorageProvider> Engine<S> {
@@ -13,24 +15,99 @@
              if record.epoch != source_epoch {
                  continue;
              }
+diff --git a/crates/cgka-engine/src/message_processor/store.rs b/crates/cgka-engine/src/message_processor/store.rs
+index e934f2c..5eec2cb 100644
 --- a/crates/cgka-engine/src/message_processor/store.rs
 +++ b/crates/cgka-engine/src/message_processor/store.rs
-@@ -87,11 +87,7 @@ pub(crate) fn transition_staged_invite_welcomes<S: StorageProvider>(
+@@ -86,73 +86,19 @@ pub(crate) fn transition_staged_invite_welcomes<S: StorageProvider>(
+     origin_commit_id: Option<&MessageId>,
      state: MessageState,
  ) -> Result<(), EngineError> {
-     debug_assert!(matches!(state, MessageState::Sent | MessageState::Failed));
+-    debug_assert!(matches!(state, MessageState::Sent | MessageState::Failed));
 -    for mut record in storage.list_messages_in_states_at_epoch(
 -        group_id,
 -        &[MessageState::Sent],
--        source_epoch,
++    let transition = cgka_traits::storage::StagedWelcomeTransition {
++        group: group_id.clone(),
+         source_epoch,
 -    )? {
+-        if record.epoch != source_epoch || record.state != MessageState::Sent {
+-            continue;
+-        }
+-        let payload = StoredMessagePayload::decode(&record.payload)
+-            .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
+-        if let Some(message) = payload.as_raw_transport()
+-            && matches!(message.envelope, TransportEnvelope::Welcome { .. })
+-        {
+-            record.state = MessageState::Failed;
+-            storage.put_message(&record)?;
+-            continue;
+-        }
+-        if let StoredMessagePayload::StagedSiblingWelcome {
+-            welcome,
+-            origin_commit_id: staged_origin_commit_id,
+-            key_package_ref,
+-            deliver_until,
+-        } = &payload
+-        {
+-            record.state =
+-                if origin_commit_id.is_some_and(|expected| expected != staged_origin_commit_id) {
+-                    MessageState::Failed
+-                } else {
+-                    record.payload = StoredMessagePayload::outbound_sibling_welcome(
+-                        welcome.clone(),
+-                        key_package_ref.clone(),
+-                        *deliver_until,
+-                        None,
+-                        cgka_traits::message::SiblingWelcomeOrigin::ConfirmedCommit(
+-                            staged_origin_commit_id.clone(),
+-                        ),
+-                    )
+-                    .encode()
+-                    .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
+-                    state
+-                };
+-            storage.put_message(&record)?;
+-            continue;
+-        }
+-        let Some((message, staged_origin_commit_id)) = payload.as_staged_invite_welcome() else {
+-            continue;
+-        };
+-        if !matches!(message.envelope, TransportEnvelope::Welcome { .. }) {
+-            continue;
+-        }
+-        if origin_commit_id.is_some_and(|expected| expected != staged_origin_commit_id) {
+-            record.state = MessageState::Failed;
++        origin_commit_id: origin_commit_id.cloned(),
++        state,
++    };
++    if storage.stage_welcome_transition(&transition)? {
++        return Ok(());
++    }
 +    for mut record in storage.list_staged_welcome_candidates(group_id, source_epoch)? {
-         if record.epoch != source_epoch || record.state != MessageState::Sent {
-             continue;
++        if transition.apply(&mut record)? {
+             storage.put_message(&record)?;
+-            continue;
          }
+-        record.payload = StoredMessagePayload::outbound_welcome(
+-            message.clone(),
+-            Some(staged_origin_commit_id.clone()),
+-            payload.welcome_key_package_ref().map(<[u8]>::to_vec),
+-            payload.welcome_deliver_until(),
+-        )
+-        .with_key_package_event_id(payload.welcome_key_package_event_id().cloned())
+-        .encode()
+-        .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
+-        record.state = state;
+-        storage.put_message(&record)?;
+     }
+     Ok(())
+ }
+diff --git a/crates/traits/src/storage.rs b/crates/traits/src/storage.rs
+index 7697a54..9c76dbd 100644
 --- a/crates/traits/src/storage.rs
 +++ b/crates/traits/src/storage.rs
-@@ -466,6 +466,20 @@ pub fn removed_ring_candidate(record: &MessageRecord) -> bool {
+@@ -466,6 +466,98 @@ pub fn removed_ring_candidate(record: &MessageRecord) -> bool {
              .is_ok_and(|payload| payload.as_raw_transport().is_some())
  }
  
@@ -48,10 +125,88 @@
 +            matches!(message.envelope, TransportEnvelope::Welcome { .. }))
 +}
 +
++/// The native per-record transition for delivery artifacts of a staged Add.
++/// Both eager and bounded storage providers use the same classification and
++/// encoding rules.
++#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
++pub struct StagedWelcomeTransition {
++    pub group: GroupId,
++    pub source_epoch: EpochId,
++    pub origin_commit_id: Option<MessageId>,
++    pub state: MessageState,
++}
++
++impl StagedWelcomeTransition {
++    pub fn apply(&self, record: &mut MessageRecord) -> Result<bool, crate::EngineError> {
++        use crate::{EngineError, TransportEnvelope, message::StoredMessagePayload};
++        let Self { group, source_epoch, origin_commit_id, state } = self;
++        let (source_epoch, origin_commit_id, state) = (*source_epoch, origin_commit_id.as_ref(), *state);
++        debug_assert!(matches!(state, MessageState::Sent | MessageState::Failed));
++        if &record.group_id != group || record.epoch != source_epoch || record.state != MessageState::Sent {
++            return Ok(false);
++        }
++        let payload = StoredMessagePayload::decode(&record.payload)
++            .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
++        if let Some(message) = payload.as_raw_transport()
++            && matches!(message.envelope, TransportEnvelope::Welcome { .. })
++        {
++            record.state = MessageState::Failed;
++            return Ok(true);
++        }
++        if let StoredMessagePayload::StagedSiblingWelcome {
++            welcome,
++            origin_commit_id: staged_origin_commit_id,
++            key_package_ref,
++            deliver_until,
++        } = &payload
++        {
++            record.state =
++                if origin_commit_id.is_some_and(|expected| expected != staged_origin_commit_id) {
++                    MessageState::Failed
++                } else {
++                    record.payload = StoredMessagePayload::outbound_sibling_welcome(
++                        welcome.clone(),
++                        key_package_ref.clone(),
++                        *deliver_until,
++                        None,
++                        crate::message::SiblingWelcomeOrigin::ConfirmedCommit(
++                            staged_origin_commit_id.clone(),
++                        ),
++                    )
++                    .encode()
++                    .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
++                    state
++                };
++            return Ok(true);
++        }
++        let Some((message, staged_origin_commit_id)) = payload.as_staged_invite_welcome() else {
++            return Ok(false);
++        };
++        if !matches!(message.envelope, TransportEnvelope::Welcome { .. }) {
++            return Ok(false);
++        }
++        if origin_commit_id.is_some_and(|expected| expected != staged_origin_commit_id) {
++            record.state = MessageState::Failed;
++            return Ok(true);
++        }
++        record.payload = StoredMessagePayload::outbound_welcome(
++            message.clone(),
++            Some(staged_origin_commit_id.clone()),
++            payload.welcome_key_package_ref().map(<[u8]>::to_vec),
++            payload.welcome_deliver_until(),
++        )
++        .with_key_package_event_id(payload.welcome_key_package_event_id().cloned())
++        .encode()
++        .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
++        record.state = state;
++        Ok(true)
++    }
++}
++
  /// Messages + epoch-scoped snapshot/rollback hooks.
  ///
  /// Snapshots are name-keyed per-group: the engine's `EpochManager` creates
-@@ -662,6 +676,15 @@ pub trait MessageStorage {
+@@ -662,6 +754,22 @@ pub trait MessageStorage {
          Ok(None)
      }
  
@@ -62,6 +217,13 @@
 +    ) -> StorageResult<Vec<MessageRecord>> {
 +        Ok(self.list_messages_in_states_at_epoch(group, &[MessageState::Sent], epoch)?
 +            .into_iter().filter(staged_welcome_candidate).collect())
++    }
++
++    /// Handle the entire staged-Welcome transition under the caller's
++    /// transaction. A successful `true` must have the same visible result
++    /// as applying the native transition to each stored candidate.
++    fn stage_welcome_transition(&self, _transition: &StagedWelcomeTransition) -> StorageResult<bool> {
++        Ok(false)
 +    }
 +
      /// Deferred rows in the same stable order as `list_messages_in_states`,

@@ -412,6 +412,12 @@ impl MessageRoot {
     }
 
     #[cfg(mdk_selected_queries)]
+    pub(super) fn begin_welcome_transition(&mut self, revision: i64, draft: cgka_traits::storage::StagedWelcomeTransition) -> Result<()> {
+        let ledger = self.groups.get_mut(&hex::encode(draft.group.as_slice())).ok_or_else(corrupt)?;
+        ledger.begin_welcome_transition(revision, draft)
+    }
+
+    #[cfg(mdk_selected_queries)]
     pub(super) fn materialize_cutover(
         &mut self, store: &mut super::super::Store<'_>, revision: u64, group: &GroupId,
     ) -> Result<()> {
@@ -434,6 +440,15 @@ impl MessageRoot {
 
     fn read(&self, db: &mut Store<'_>, progress: &mut SelectorProgress, query: MessageRead) -> Result<MessageReadResult> {
         match query {
+            #[cfg(mdk_selected_queries)]
+            MessageRead::ValidateWelcome(draft) => {
+                let Some(ledger) = self.groups.get(&hex::encode(draft.group.as_slice())) else {
+                    return Ok(MessageReadResult::ValidatedWelcome(false));
+                };
+                progress.validate_welcome(db, ledger, &draft).map(MessageReadResult::ValidatedWelcome)
+            }
+            #[cfg(mdk_selected_queries)]
+            MessageRead::WithWelcomeProjection(_, _) => Err(corrupt()),
             #[cfg(mdk_selected_queries)]
             MessageRead::RemovedRing {group, minimum, excluded} => {
                 let Some(ledger) = self.groups.get(&hex::encode(group.as_slice())) else {
@@ -1027,6 +1042,11 @@ impl Reader {
 impl ReadScope {
     fn read(&mut self, query: MessageRead, draft: Option<marmot_worker_runtime::SupersessionDraft>) -> Result<MessageReadResult> {
         #[cfg(mdk_selected_queries)]
+        let (query, welcome) = match query {
+            MessageRead::WithWelcomeProjection(query, welcome) => (*query, Some(welcome)),
+            query => (query, None),
+        };
+        #[cfg(mdk_selected_queries)]
         let view = if let Some(draft) = draft {
             if draft.group.as_ref() != Some(&self.group) {
                 return Err("replacement draft outside the selected message scope".into());
@@ -1034,9 +1054,20 @@ impl ReadScope {
             let mut view = self.root.clone();
             view.begin_cutover(self.revision, draft)?;
             Some(view)
+        } else if let Some(welcome) = welcome {
+            if welcome.group != self.group {
+                return Err("staged Welcome outside the selected message scope".into());
+            }
+            let mut view = self.root.clone();
+            view.begin_welcome_transition(self.revision, welcome)?;
+            Some(view)
         } else {
             None
         };
+        #[cfg(mdk_selected_queries)]
+        if matches!(&query, MessageRead::ValidateWelcome(transition) if transition.group != self.group) {
+            return Err("staged Welcome outside the selected message scope".into());
+        }
         #[cfg(not(mdk_selected_queries))]
         let view: Option<MessageRoot> = if draft.is_some() {
             return Err("live replacement cutover is not enabled".into());

@@ -9,6 +9,8 @@ use std::{
 use super::{MemoryMdkStorage, MessageQuery};
 use cgka_traits::message::{DeferredMessageMetadata, MessageRecord, MessageState};
 use cgka_traits::storage::{StorageError, StorageProvider, StorageResult};
+#[cfg(mdk_selected_queries)]
+use cgka_traits::storage::{StagedWelcomeTransition, staged_welcome_candidate};
 use cgka_traits::{GroupId, MessageId};
 
 pub type OrderedMessage = (u64, MessageRecord);
@@ -20,6 +22,10 @@ pub enum MessageRead {
     Deferred(GroupId),
     #[cfg(mdk_selected_queries)]
     DeferredUsage(GroupId),
+    #[cfg(mdk_selected_queries)]
+    ValidateWelcome(StagedWelcomeTransition),
+    #[cfg(mdk_selected_queries)]
+    WithWelcomeProjection(Box<MessageRead>, StagedWelcomeTransition),
     #[cfg(mdk_selected_queries)]
     FullImage(GroupId),
     #[cfg(mdk_selected_queries)]
@@ -45,6 +51,8 @@ pub enum MessageReadResult {
     Deferred(Vec<(u64, DeferredMessageMetadata)>),
     #[cfg(mdk_selected_queries)]
     DeferredUsage(usize, usize),
+    #[cfg(mdk_selected_queries)]
+    ValidatedWelcome(bool),
     ProcessedTransport(Option<GroupId>),
     Ingress { last: u64, ordinal: Option<u64> },
 }
@@ -138,6 +146,8 @@ pub(super) struct MessageOverlay {
     has_cutover: bool,
     #[cfg(any(archive_ledger, mdk_selected_queries))]
     cutover: Option<SupersessionDraft>,
+    #[cfg(mdk_selected_queries)]
+    welcome: Option<StagedWelcomeTransition>,
 }
 
 #[cfg(mdk_selected_queries)]
@@ -213,6 +223,8 @@ impl MemoryMdkStorage {
                 has_cutover: false,
                 #[cfg(any(archive_ledger, mdk_selected_queries))]
                 cutover: None,
+                #[cfg(mdk_selected_queries)]
+                welcome: None,
             });
             Ok(())
         })
@@ -276,6 +288,44 @@ impl MemoryMdkStorage {
     #[cfg(mdk_selected_queries)]
     pub fn live_supersession(&self) -> StorageResult<Option<SupersessionDraft>> {
         Ok(self.lock()?.state.message_overlay.as_ref().and_then(|overlay| overlay.cutover.clone()))
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub fn live_welcome_transition(&self) -> StorageResult<Option<StagedWelcomeTransition>> {
+        Ok(self.lock()?.state.message_overlay.as_ref().and_then(|overlay| overlay.welcome.clone()))
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn stage_live_welcome_transition(&self, transition: &StagedWelcomeTransition) -> StorageResult<bool> {
+        {
+            let bag = self.lock()?;
+            let Some(overlay) = bag.state.message_overlay.as_ref() else { return Ok(false) };
+            if !overlay.groups.contains_key(transition.group.as_slice()) || overlay.cutover.is_some()
+                || overlay.welcome.is_some() || bag.state.message_read_depth > 0
+                || overlay.changes.values().any(|change| {
+                    change.previous.iter().chain(&change.current).any(|(_, row)| {
+                        row.group_id == transition.group && row.epoch == transition.source_epoch
+                            && row.state == MessageState::Sent && staged_welcome_candidate(row)
+                    })
+                })
+            {
+                return Err(StorageError::Backend("staged Welcome requires unchanged source candidates".into()));
+            }
+        }
+        let MessageReadResult::ValidatedWelcome(matched) =
+            self.read_message_scope(MessageRead::ValidateWelcome(transition.clone()))?
+        else {
+            return self.refuse_message_operation("unexpected staged Welcome validation result");
+        };
+        if matched {
+            self.mutate(|state| {
+                let overlay = state.message_overlay.as_mut().ok_or(StorageError::NotFound)?;
+                overlay.points.clear();
+                overlay.welcome = Some(transition.clone());
+                Ok(())
+            })?;
+        }
+        Ok(true)
     }
 
     #[cfg(mdk_selected_queries)]
@@ -516,6 +566,11 @@ impl MemoryMdkStorage {
     }
 
     fn read_message_scope(&self, query: MessageRead) -> StorageResult<MessageReadResult> {
+        #[cfg(mdk_selected_queries)]
+        let query = match self.live_welcome_transition()? {
+            Some(transition) => MessageRead::WithWelcomeProjection(Box::new(query), transition),
+            None => query,
+        };
         let reader = READER.with(|slot| {
             slot.borrow()
                 .as_ref()

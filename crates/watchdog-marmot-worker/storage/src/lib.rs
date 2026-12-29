@@ -1475,6 +1475,11 @@ impl MessageStorage for MemoryMdkStorage {
             .into_iter().filter(cgka_traits::storage::staged_welcome_candidate).collect())
     }
 
+    #[cfg(mdk_selected_queries)]
+    fn stage_welcome_transition(&self, transition: &cgka_traits::storage::StagedWelcomeTransition) -> StorageResult<bool> {
+        self.stage_live_welcome_transition(transition)
+    }
+
     fn list_openmls_messages_in_states(
         &self,
         group_id: &GroupId,

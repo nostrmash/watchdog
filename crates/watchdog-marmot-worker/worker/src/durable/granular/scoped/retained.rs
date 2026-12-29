@@ -1113,6 +1113,8 @@ impl ProtocolWrite {
                     #[cfg(mdk_selected_queries)]
                     cutover,
                     #[cfg(mdk_selected_queries)]
+                    welcome_transition: session.storage().live_welcome_transition().map_err(|error| error.to_string())?,
+                    #[cfg(mdk_selected_queries)]
                     repair,
                     #[cfg(mdk_selected_queries)]
                     releases: session.storage().live_message_releases().map_err(|error| error.to_string())?,

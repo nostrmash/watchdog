@@ -30,6 +30,9 @@ pub(super) struct SelectorProgress {
     #[cfg(mdk_selected_queries)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ring: Option<RingScan>,
+    #[cfg(mdk_selected_queries)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    welcome: Option<WelcomeValidation>,
     #[serde(skip)]
     next: Option<ProgressReport>,
     #[serde(skip)]
@@ -45,6 +48,16 @@ struct RingScan {
     through: u64,
     count: usize,
     oldest: Option<u64>,
+}
+
+#[cfg(mdk_selected_queries)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WelcomeValidation {
+    transition: [u8; 32],
+    source: [u8; 32],
+    through: u64,
+    validated: usize,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -87,6 +100,64 @@ impl Scan {
 }
 
 impl SelectorProgress {
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn validate_welcome(
+        &mut self, db: &mut Store<'_>, ledger: &Ledger, draft: &cgka_traits::storage::StagedWelcomeTransition,
+    ) -> Result<bool> {
+        if self.next.is_some() || ledger.projection_pending() {
+            return Err("staged Welcome transition awaits the existing selector or cutover".into());
+        }
+        let query = super::ledger::welcome_query(draft);
+        let transition = Sha256::digest(serde_json::to_vec(draft).map_err(super::display)?).into();
+        let mut scan = self.welcome.take().filter(|scan| scan.transition == transition);
+        let mut proof_nodes = 0;
+        if let Some(previous) = &scan {
+            if previous.through > ledger.last() {
+                scan = None;
+            } else {
+                let (source, nodes) = ledger.prefix_commitment(db, &draft.group, previous.through)?;
+                proof_nodes = nodes;
+                if source != previous.source {
+                    scan = None;
+                }
+            }
+        }
+        let mut scan = scan.unwrap_or(WelcomeValidation {
+            transition, source: [0; 32], through: 0, validated: 0,
+        });
+        if scan.through == ledger.last() {
+            let matched = scan.validated != 0;
+            self.welcome = Some(scan);
+            return Ok(matched);
+        }
+        let page = ledger.typed_page(db, &query, scan.through, None)?;
+        for (_, mut row) in page.selection.records {
+            if draft.apply(&mut row).map_err(super::display)? {
+                if serde_json::to_vec(&row).map_err(super::display)?.len() > super::LIMIT {
+                    return Err("promoted Welcome exceeds its record envelope".into());
+                }
+                scan.validated = scan.validated.checked_add(1).ok_or_else(invalid_checkpoint)?;
+            }
+        }
+        if !page.selection.more && scan.through == 0 && scan.validated == 0 {
+            return Ok(false);
+        }
+        scan.through = page.through;
+        let (source, nodes) = ledger.prefix_commitment(db, &draft.group, scan.through)?;
+        scan.source = source;
+        let report = ProgressReport {
+            through: scan.through, count: scan.validated, nodes: proof_nodes + page.nodes + nodes,
+            complete: !page.selection.more,
+        };
+        let matched = scan.validated != 0;
+        self.welcome = Some(scan);
+        if report.complete {
+            return Ok(matched);
+        }
+        self.next = Some(report);
+        Err("staged Welcome validation awaits another request".into())
+    }
+
     #[cfg(mdk_selected_queries)]
     pub(super) fn removed_ring_eviction(
         &mut self, db: &mut Store<'_>, ledger: &Ledger, group: &cgka_traits::GroupId,

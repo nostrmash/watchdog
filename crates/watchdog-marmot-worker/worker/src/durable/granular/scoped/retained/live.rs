@@ -77,6 +77,8 @@ pub(super) enum Edit {
         #[cfg(mdk_selected_queries)]
         cutover: Option<marmot_worker_runtime::SupersessionDraft>,
         #[cfg(mdk_selected_queries)]
+        welcome_transition: Option<cgka_traits::storage::StagedWelcomeTransition>,
+        #[cfg(mdk_selected_queries)]
         repair: Option<(GroupId, repair::Pass)>,
         #[cfg(mdk_selected_queries)]
         releases: Vec<marmot_worker_runtime::OrderedMessage>,
@@ -456,6 +458,8 @@ impl Edit {
                 #[cfg(mdk_selected_queries)]
                 cutover,
                 #[cfg(mdk_selected_queries)]
+                welcome_transition,
+                #[cfg(mdk_selected_queries)]
                 repair,
                 #[cfg(mdk_selected_queries)]
                 releases,
@@ -484,6 +488,13 @@ impl Edit {
                 #[cfg(mdk_selected_queries)]
                 let changed = if let Some(cutover) = cutover {
                     view.root.messages.begin_cutover(view.reader.revision(), cutover)?;
+                    true
+                } else {
+                    changed
+                };
+                #[cfg(mdk_selected_queries)]
+                let changed = if let Some(transition) = welcome_transition {
+                    view.root.messages.begin_welcome_transition(view.reader.revision(), transition)?;
                     true
                 } else {
                     changed

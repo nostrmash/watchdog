@@ -5,6 +5,8 @@ use cgka_traits::message::{MessageRecord, MessageState, StoredMessagePayload};
 #[cfg(archive_ledger)]
 use cgka_traits::storage::{BufferedReplayWindow, RefusedRepairWindow};
 use cgka_traits::{GroupId, MessageId};
+#[cfg(mdk_selected_queries)]
+use cgka_traits::storage::StagedWelcomeTransition;
 use marmot_worker_runtime::{MessageContent, MessageQuery, message_content};
 #[cfg(any(archive_ledger, mdk_selected_queries))]
 use marmot_worker_runtime::replacement_superseded_source_epoch;
@@ -84,10 +86,41 @@ impl Default for Ledger {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cutover {
-    intent: SupersessionDraft,
+    intent: CutoverIntent,
     source_revision: i64,
     through: u64,
     examined: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum CutoverIntent {
+    Replacement(SupersessionDraft),
+    #[cfg(mdk_selected_queries)]
+    Welcome(StagedWelcomeTransition),
+}
+
+impl CutoverIntent {
+    fn replacement(&self) -> Option<&SupersessionDraft> {
+        match self {
+            Self::Replacement(draft) => Some(draft),
+            #[cfg(mdk_selected_queries)]
+            Self::Welcome(_) => None,
+        }
+    }
+
+    #[cfg(not(archive_ledger))]
+    fn valid(&self, group: &str) -> bool {
+        match self {
+            Self::Replacement(draft) => draft.group.as_ref().is_some_and(|id| hex::encode(id.as_slice()) == group)
+                && draft.welcome.as_slice().len() == 32
+                && draft.discard_fork == (draft.before_epoch == u64::MAX),
+            #[cfg(mdk_selected_queries)]
+            Self::Welcome(draft) => hex::encode(draft.group.as_slice()) == group
+                && matches!(draft.state, MessageState::Sent | MessageState::Failed)
+                && draft.origin_commit_id.as_ref().is_none_or(|id| id.as_slice().len() == 32),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -117,16 +150,46 @@ impl Cutover {
             return None;
         }
         #[cfg(any(archive_ledger, mdk_selected_queries))]
-        { replacement_superseded_source_epoch(row, self.intent.before_epoch) }
+        { replacement_superseded_source_epoch(row, self.intent.replacement()?.before_epoch) }
         #[cfg(not(any(archive_ledger, mdk_selected_queries)))]
         { let _ = row; None }
     }
 
-    fn project(&self, ordinal: u64, revision: i64, row: &mut MessageRecord) {
+    fn project(&self, ordinal: u64, revision: i64, row: &mut MessageRecord) -> Fallible<bool> {
+        #[cfg(mdk_selected_queries)]
+        if let CutoverIntent::Welcome(draft) = &self.intent {
+            return if self.includes(ordinal, revision) { draft.apply(row).map_err(display) } else { Ok(false) };
+        }
         if self.source_epoch(ordinal, revision, row).is_some() {
             row.state = MessageState::EpochInvalidated;
             row.deferred_peel = None;
+            return Ok(true);
         }
+        Ok(false)
+    }
+
+    fn might_change(&self, summary: &Summary) -> bool {
+        match &self.intent {
+            CutoverIntent::Replacement(draft) => summary.may_be_superseded(draft.before_epoch),
+            #[cfg(mdk_selected_queries)]
+            CutoverIntent::Welcome(draft) => summary.could_match(&welcome_query(draft), None, false),
+        }
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn might_project_welcome(&self, query: &MessageQuery) -> bool {
+        let CutoverIntent::Welcome(draft) = &self.intent else { return false };
+        query.after_epoch <= draft.source_epoch
+            && query.through_epoch.is_none_or(|epoch| draft.source_epoch <= epoch)
+            && (query.states.is_empty() || query.states.contains(&MessageState::Failed) || query.states.contains(&draft.state))
+    }
+}
+
+#[cfg(mdk_selected_queries)]
+pub(super) fn welcome_query(draft: &StagedWelcomeTransition) -> MessageQuery {
+    MessageQuery {
+        group: draft.group.clone(), states: vec![MessageState::Sent], after_epoch: draft.source_epoch,
+        through_epoch: Some(draft.source_epoch), content: Some(marmot_worker_runtime::MessageSelection::StagedWelcome),
     }
 }
 
@@ -572,9 +635,7 @@ impl Ledger {
             || self.cutover.as_ref().is_some_and(|cutover| {
                 u64::try_from(cutover.source_revision).map_or(true, |source| source >= revision)
                     || cutover.examined > cutover.through || cutover.through > self.last
-                    || cutover.intent.group.as_ref().is_none_or(|id| hex::encode(id.as_slice()) != group)
-                    || cutover.intent.welcome.as_slice().len() != 32
-                    || cutover.intent.discard_fork != (cutover.intent.before_epoch == u64::MAX)
+                    || !cutover.intent.valid(group)
             })
         {
             return Err("unsupported live message ledger state".into());
@@ -625,12 +686,26 @@ impl Ledger {
         {
             return Err("invalid or already pending replacement cutover".into());
         }
-        self.cutover = Some(Cutover {
-            intent,
-            source_revision,
-            through: self.last,
-            examined: 0,
-        });
+        self.begin_projection(source_revision, CutoverIntent::Replacement(intent))?;
+        Ok(())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn begin_welcome_transition(&mut self, source_revision: i64, draft: StagedWelcomeTransition) -> Fallible<()> {
+        self.begin_projection(source_revision, CutoverIntent::Welcome(draft))
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn projection_pending(&self) -> bool {
+        self.cutover.is_some()
+    }
+
+    #[cfg(any(archive_ledger, mdk_selected_queries))]
+    fn begin_projection(&mut self, source_revision: i64, intent: CutoverIntent) -> Fallible<()> {
+        if self.cutover.is_some() {
+            return Err("message cutover is already pending".into());
+        }
+        self.cutover = Some(Cutover { intent, source_revision, through: self.last, examined: 0 });
         Ok(())
     }
 
@@ -732,9 +807,7 @@ impl Ledger {
         if query.result.more && next <= examined {
             return Err("replacement sweep did not advance".into());
         }
-        for (ordinal, mut row) in query.result.records {
-            row.state = MessageState::EpochInvalidated;
-            row.deferred_peel = None;
+        for (ordinal, row) in query.result.records {
             let id = row.id.clone();
             self.edit(db, revision, group, ordinal, Some(&id), Some(&row))?;
         }
@@ -764,9 +837,10 @@ impl Ledger {
             return Err("invalid scoped message change".into());
         }
         let owner = self.owner(db.cipher()?, group)?;
-        if let Some(cutover) = self.cutover.as_ref().filter(|cutover| {
-            expected.is_some() && ordinal > cutover.examined && ordinal <= cutover.through
-        }) {
+        let supersession = self.cutover.as_ref()
+            .filter(|cutover| expected.is_some() && ordinal > cutover.examined && ordinal <= cutover.through)
+            .and_then(|cutover| Some((cutover, cutover.intent.replacement()?)));
+        if let Some((cutover, intent)) = supersession {
             let (prior_revision, prior) = self
                 .physical_point(db, group, ordinal)?
                 .ok_or("replacement write-through lost physical preimage")?;
@@ -782,7 +856,7 @@ impl Ledger {
                     ordinal,
                     &prior.id,
                     epoch,
-                    cutover.intent.clone(),
+                    intent.clone(),
                 )?;
             }
         }
@@ -830,7 +904,7 @@ impl Ledger {
             return Ok(None);
         };
         if let Some(cutover) = &self.cutover {
-            cutover.project(ordinal, revision, &mut row);
+            cutover.project(ordinal, revision, &mut row)?;
         }
         Ok(Some(row))
     }
@@ -1504,7 +1578,7 @@ impl<'a> Query<'a> {
             base <= cutover.through
                 && through > cutover.examined
                 && (depth != DEPTH || cutover.includes(base, link.point.revision))
-                && link.summary.may_be_superseded(cutover.intent.before_epoch)
+                && cutover.might_change(&link.summary)
         });
         let fully_covered = self.cutover.is_some_and(|cutover| {
             cutover.includes(base.max(self.bounds.first), link.point.revision)
@@ -1516,8 +1590,12 @@ impl<'a> Query<'a> {
             let epoch = self
                 .cutover
                 .filter(|_| maybe_superseded)
-                .map(|row| row.intent.before_epoch);
-            link.summary.could_match(query, epoch, fully_covered)
+                .and_then(|row| row.intent.replacement()).map(|draft| draft.before_epoch);
+            #[cfg(mdk_selected_queries)]
+            let welcome = maybe_superseded && self.cutover.is_some_and(|cutover| cutover.might_project_welcome(query));
+            #[cfg(not(mdk_selected_queries))]
+            let welcome = false;
+            welcome || link.summary.could_match(query, epoch, fully_covered)
         } else if let Some(floor) = self.bounds.refused_floor {
             link.refused_epoch.is_some_and(|epoch| epoch >= floor)
                 && (depth != DEPTH
@@ -1531,10 +1609,8 @@ impl<'a> Query<'a> {
             // deferred raw input and unclassified legacy payloads.
             link.replay
                 && !(fully_covered
-                    && self.cutover.is_some_and(|cutover| {
-                        link.summary
-                            .all_replay_rows_are_old_commits(cutover.intent.before_epoch)
-                    }))
+                    && self.cutover.and_then(|cutover| cutover.intent.replacement())
+                        .is_some_and(|draft| link.summary.all_replay_rows_are_old_commits(draft.before_epoch)))
         };
         if !eligible {
             self.examined_through = through;
@@ -1572,15 +1648,8 @@ impl<'a> Query<'a> {
             self.payload_reads += 1;
             self.examined_through = base;
             if let Some(cutover) = self.cutover {
-                if self.materialize {
-                    if cutover
-                        .source_epoch(base, link.point.revision, &row)
-                        .is_none()
-                    {
-                        return Ok(());
-                    }
-                } else {
-                    cutover.project(base, link.point.revision, &mut row);
+                if !cutover.project(base, link.point.revision, &mut row)? && self.materialize {
+                    return Ok(());
                 }
             }
             if !self.materialize

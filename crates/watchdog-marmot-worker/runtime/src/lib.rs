@@ -10,7 +10,7 @@ use roster::Admission;
 pub use roster::{test_id as roster_test_id, welcome_id as roster_welcome_id};
 pub use mdk_do_storage::{
     LiveOpenMlsRecord, LiveProtocolRecords, LiveProtocolView, MessageContent, MessageMutation,
-    MessageQuery, MessageRead, MessageReadResult, OrderedMessage, SupersessionDraft, message_content, pending_output_identity, with_message_reader,
+    MessageQuery, MessageRead, MessageReadResult, MessageSelection, OrderedMessage, SupersessionDraft, message_content, pending_output_identity, with_message_reader,
     RetainedImageAuthority, RetainedImageBase, RetainedImageCommit, RetainedImageDirectory, RetainedImageEdit,
     RetainedImageEntry, RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
     VerifiedRetainedImageBase, VerifiedRetainedImageDirectory, VerifiedRetainedImageRecord,
