@@ -27,6 +27,18 @@ pub(super) struct Root {
     #[cfg(mdk_selected_queries)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     recovery_proofs: BTreeMap<String, Pointer>,
+    #[cfg(mdk_selected_queries)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) image_captures: BTreeMap<String, partitioned::Capture>,
+    #[cfg(mdk_selected_queries)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) image_restores: BTreeMap<String, partitioned::Restore>,
+    #[cfg(mdk_selected_queries)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) image_garbage: BTreeMap<u64, partitioned::Garbage>,
+    #[cfg(mdk_selected_queries)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) partitioned_images: bool,
 }
 
 type Records = BTreeMap<String, (Pointer, LiveOpenMlsRecord)>;
@@ -42,6 +54,8 @@ pub(super) struct View {
     pub(super) repair_dirty: bool,
     #[cfg(mdk_selected_queries)]
     pub(super) custody_edit: Option<custody::Queue>,
+    #[cfg(mdk_selected_queries)]
+    pub(super) restored_image: Option<(GroupId, live_messages::RestoreMessages)>,
     #[cfg(mdk_selected_queries)]
     settled_proof_owner: Option<String>,
 }
@@ -146,8 +160,24 @@ impl Root {
             root.custody.validate(revision)?;
             if root.repairs.len() > MAX_GROUPS || root.recovery_proofs.len() > MAX_GROUPS + 1
                 || root.recovery_proofs.values().any(|pointer| pointer.revision > revision)
+                || root.image_captures.len() > MAX_GROUPS
+                || root.image_restores.len() > MAX_GROUPS
+                || (!root.partitioned_images && (!root.image_captures.is_empty() || !root.image_restores.is_empty() || !root.image_garbage.is_empty()))
             {
                 return Err(corrupt());
+            }
+            for (tag, capture) in &root.image_captures {
+                parse_group_hex(tag)?;
+                capture.validate(revision)?;
+            }
+            for (tag, restore) in &root.image_restores {
+                restore.validate(&parse_group_hex(tag)?, revision)?;
+            }
+            for (namespace, garbage) in &root.image_garbage {
+                parse_group_hex(&garbage.group)?;
+                if *namespace == 0 || *namespace != garbage.namespace() || *namespace > garbage.revision || garbage.revision > revision {
+                    return Err(corrupt());
+                }
             }
             for (tag, pass) in &root.repairs {
                 let group = parse_group_hex(tag)?;
@@ -212,7 +242,12 @@ impl Root {
             .map(|(group, pass)| (pass.revision(), group.as_str(), Action::Repair));
         let drains = self.messages.detached_work()
             .map(|(revision, group)| (revision, group, Action::Drain));
-        outputs.chain(cutovers).chain(repairs).chain(replay).chain(custody).chain(drains).filter(|(_, group, _)| !excluded.contains(*group))
+        let images = self.image_captures.iter().map(|(group, work)| (work.revision, group.as_str(), Action::Image));
+        let restores = self.image_restores.iter().map(|(group, work)| (work.revision, group.as_str(), Action::RestoreImage));
+        let image_garbage = self.image_garbage.values().map(|work| (work.revision, work.group.as_str(), Action::CollectImage));
+        outputs.chain(cutovers).chain(repairs).chain(replay).chain(custody).chain(drains).chain(images).chain(restores)
+            .chain(image_garbage)
+            .filter(|(_, group, _)| !excluded.contains(*group))
             .min_by_key(|(revision, group, _)| (*revision, *group)).map(|(_, group, action)| (group, action))
     }
 
@@ -341,6 +376,8 @@ impl View {
             #[cfg(mdk_selected_queries)]
             custody_edit: None,
             #[cfg(mdk_selected_queries)]
+            restored_image: None,
+            #[cfg(mdk_selected_queries)]
             settled_proof_owner: None,
         })
     }
@@ -369,6 +406,16 @@ impl View {
 }
 
 impl Edit {
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn retire_image(&mut self, work: partitioned::Garbage) -> Result<()> {
+        let Self::Update { view, .. } = self else { return Err(corrupt()) };
+        if view.root.image_garbage.insert(work.namespace(), work).is_some() {
+            return Err(corrupt());
+        }
+        view.replay_dirty = true;
+        Ok(())
+    }
+
     pub(super) fn persist(
         self,
         store: &mut Store<'_>,
@@ -416,6 +463,22 @@ impl Edit {
                 view.reader.collect(&mut store.trace);
                 if messages.len() > 128 {
                     return Err("granular message delta exceeds its transaction envelope".into());
+                }
+                #[cfg(mdk_selected_queries)]
+                let restored = if let Some((group, prepared)) = view.restored_image.take() {
+                    view.root.messages.install_image(store, revision, &group, prepared)?;
+                    view.root.remove_recovery_proof(store, &owner(Some(&group)))?;
+                    true
+                } else { false };
+                #[cfg(not(mdk_selected_queries))]
+                let restored = false;
+                #[cfg(mdk_selected_queries)]
+                for row in messages.iter().filter(|change| change.previous.is_none()).filter_map(|change| change.current.as_ref().map(|(_, row)| row)) {
+                    for (tag, work) in &view.root.image_restores {
+                        if tag != &owner(Some(&row.group_id)) && !work.discarding && work.messages.owns(store, revision, &row.id)? {
+                            return Err("message identity is reserved by a prepared restore".into());
+                        }
+                    }
                 }
                 let changed = !messages.is_empty() || view.root.messages.last() != last;
                 #[cfg(mdk_selected_queries)]
@@ -491,7 +554,7 @@ impl Edit {
                     view.before,
                     openmls,
                     false,
-                    changed || output_changed || processed_changed || ingress_changed || replay_changed || !removed_groups.is_empty(),
+                    restored || changed || output_changed || processed_changed || ingress_changed || replay_changed || !removed_groups.is_empty(),
                 )
             }
         };

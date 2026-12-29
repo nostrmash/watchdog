@@ -156,6 +156,21 @@ impl MessageOverlay {
 }
 
 impl MemoryMdkStorage {
+    #[cfg(mdk_selected_queries)]
+    pub(crate) fn project_partitioned_message_count(&self, group: &GroupId, count: usize) -> StorageResult<()> {
+        let mut bag = self.lock()?;
+        let overlay = bag.state.message_overlay.as_mut()
+            .ok_or_else(|| StorageError::Corruption("partitioned rollback requires a message view".into()))?;
+        if !overlay.changes.is_empty() || overlay.detached.contains(group) {
+            return Err(StorageError::Corruption("partitioned rollback has pending message changes".into()));
+        }
+        let current = overlay.groups.get_mut(group.as_slice())
+            .ok_or_else(|| StorageError::Corruption("partitioned rollback scope is missing".into()))?;
+        *current = count;
+        overlay.points.clear();
+        Ok(())
+    }
+
     fn message_read_owner(&self) -> usize {
         std::sync::Arc::as_ptr(&self.shared) as usize
     }

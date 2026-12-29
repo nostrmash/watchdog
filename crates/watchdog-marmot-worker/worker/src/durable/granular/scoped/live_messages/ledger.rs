@@ -59,6 +59,8 @@ pub(super) struct Ledger {
     head: Option<Link>,
     last: u64,
     root_depth: u8,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    namespace: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cutover: Option<Cutover>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +73,7 @@ impl Default for Ledger {
             head: None,
             last: 0,
             root_depth: DEPTH - 1,
+            namespace: 0,
             cutover: None,
             audit: None,
         }
@@ -430,9 +433,8 @@ fn check_leaf(row: &MessageRecord, link: &Link, group: &GroupId) -> Fallible<()>
     Ok(())
 }
 
-fn scope(db: &Store<'_>, group: &GroupId) -> Fallible<String> {
-    let cipher = db.cipher()?;
-    group_owner(&cipher, group)
+fn is_zero(number: &u64) -> bool {
+    *number == 0
 }
 
 pub(super) fn group_owner(cipher: &RecordCipher, group: &GroupId) -> Fallible<String> {
@@ -515,6 +517,22 @@ fn branch(db: &mut Store<'_>, name: &str, link: &Link) -> Fallible<Children> {
 }
 
 impl Ledger {
+    pub(super) fn owner(&self, cipher: &RecordCipher, group: &GroupId) -> Fallible<String> {
+        if self.namespace == 0 {
+            return group_owner(cipher, group);
+        }
+        cipher.operation_key(&format!("mdk-image-messages\0{}\0{}", self.namespace, hex::encode(group.as_slice())))
+            .map_err(display)
+    }
+
+    pub(super) fn namespaced(namespace: u64) -> Self {
+        Self { namespace, ..Self::default() }
+    }
+
+    pub(super) fn namespace(&self) -> u64 {
+        self.namespace
+    }
+
     pub(super) fn len(&self) -> usize {
         self.head.as_ref().map_or(0, |head| head.summary.records)
     }
@@ -537,7 +555,7 @@ impl Ledger {
         if self.root_depth >= DEPTH {
             return Err("invalid removed-copy ring authority depth".into());
         }
-        let mut walk = RingOldest {owner: scope(db, group)?, excluded, remaining: 256};
+        let mut walk = RingOldest {owner: self.owner(db.cipher()?, group)?, excluded, remaining: 256};
         let Some(ordinal) = walk.seek(db, head, 0, self.root_depth)? else {
             return Err("removed-copy ring count has no matching row".into());
         };
@@ -549,7 +567,7 @@ impl Ledger {
     #[cfg(not(archive_ledger))]
     pub(super) fn validate_live(&self, last: u64, revision: u64, group: &str) -> Fallible<()> {
         if (!cfg!(mdk_selected_queries) && (self.cutover.is_some() || self.audit.is_some()))
-            || self.last > last || self.root_depth >= DEPTH
+            || self.namespace > revision || self.last > last || self.root_depth >= DEPTH
             || self.cutover.as_ref().is_some_and(|cutover| {
                 u64::try_from(cutover.source_revision).map_or(true, |source| source >= revision)
                     || cutover.examined > cutover.through || cutover.through > self.last
@@ -561,6 +579,11 @@ impl Ledger {
             return Err("unsupported live message ledger state".into());
         }
         Ok(())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn inherit_audit(&mut self, source: &mut Ledger) {
+        self.audit = source.audit.take();
     }
 
     pub(super) fn has_buffered_replay(&self) -> bool {
@@ -655,7 +678,7 @@ impl Ledger {
         let Some(tip) = &self.audit else {
             return Ok(serde_json::Value::Null);
         };
-        let name = audit_path(&scope(db, group)?, tip.sequence);
+        let name = audit_path(&group_owner(db.cipher()?, group)?, tip.sequence);
         let entry: AuditEntry = db.read_point(&tip.point, &name)?;
         Ok(
             serde_json::json!({"count":tip.sequence,"lastID":hex::encode(entry.id.as_slice()),
@@ -678,7 +701,7 @@ impl Ledger {
         };
         let through = cutover.through;
         let examined = cutover.examined;
-        let owner = scope(db, group)?;
+        let owner = self.owner(db.cipher()?, group)?;
         let mut query = Query::new(
             &owner,
             group,
@@ -739,7 +762,7 @@ impl Ledger {
         {
             return Err("invalid scoped message change".into());
         }
-        let owner = scope(db, group)?;
+        let owner = self.owner(db.cipher()?, group)?;
         if let Some(cutover) = self.cutover.as_ref().filter(|cutover| {
             expected.is_some() && ordinal > cutover.examined && ordinal <= cutover.through
         }) {
@@ -750,9 +773,10 @@ impl Ledger {
                 return Err("replacement write-through preimage conflict".into());
             }
             if let Some(epoch) = cutover.source_epoch(ordinal, prior_revision, &prior) {
+                let audit_owner = group_owner(db.cipher()?, group)?;
                 self.write_audit(
                     db,
-                    &owner,
+                    &audit_owner,
                     revision,
                     ordinal,
                     &prior.id,
@@ -816,7 +840,7 @@ impl Ledger {
         group: &GroupId,
         ordinal: u64,
     ) -> Fallible<Option<(i64, MessageRecord)>> {
-        let owner = scope(db, group)?;
+        let owner = self.owner(db.cipher()?, group)?;
         let mut current = self.head.clone();
         if ordinal == 0 || depth_for(ordinal) < self.root_depth {
             if db.raw(&path(&owner, ordinal, DEPTH))?.is_some() {
@@ -859,24 +883,28 @@ impl Ledger {
     }
 
     #[cfg(mdk_selected_queries)]
-    fn all_messages(&self, db: &mut Store<'_>, group: &GroupId, rows: usize, nodes: usize) -> Fallible<Selection> {
-        let owner = scope(db, group)?;
+    fn all_messages(&self, db: &mut Store<'_>, group: &GroupId, after: u64, rows: usize, nodes: usize) -> Fallible<SelectorPage> {
+        let owner = self.owner(db.cipher()?, group)?;
         let query = MessageQuery {group: group.clone(), states: Vec::new(), after_epoch: cgka_traits::EpochId(0),
             through_epoch: None, content: None};
         let mut walk = Query::new(&owner, group, QueryBounds {
-            first: 1, last: self.last, rows, bytes: LIMIT + SEAL_OVERHEAD, refused_floor: None,
+            first: after.saturating_add(1), last: self.last, rows, bytes: LIMIT + SEAL_OVERHEAD, refused_floor: None,
             refused_source_revision: None, message_query: Some(&query), excluded: None,
         }, self.cutover.as_ref(), false);
         walk.page_proof_nodes = Some(nodes);
-        if let Some(head) = &self.head {
+        if let Some(head) = self.head.as_ref().filter(|_| after < self.last) {
             walk.visit(db, head, 0, self.root_depth)?;
         }
-        Ok(walk.result)
+        let through = if walk.result.more { walk.examined_through } else { self.last };
+        if through <= after && walk.result.more {
+            return Err("message image page did not advance".into());
+        }
+        Ok(SelectorPage { through, selection: walk.result, nodes: walk.proof_nodes, matched_bytes: walk.matched_bytes })
     }
 
     #[cfg(mdk_selected_queries)]
     pub(super) fn terminal_page(&self, db: &mut Store<'_>, group: &GroupId) -> Fallible<Vec<(u64, MessageRecord)>> {
-        let page = self.all_messages(db, group, 8, 64)?;
+        let page = self.all_messages(db, group, 0, 8, 64)?.selection;
         if self.head.is_some() && page.records.is_empty() {
             return Err("terminal message page did not advance".into());
         }
@@ -887,7 +915,7 @@ impl Ledger {
     pub(super) fn image_messages(&self, db: &mut Store<'_>, group: &GroupId) -> Fallible<Vec<(u64, MessageRecord)>> {
         // A complete single-record image is limited by its existing byte
         // envelope. Ordinary selector result limits do not describe an image.
-        let result = self.all_messages(db, group, usize::MAX, 256)?;
+        let result = self.all_messages(db, group, 0, usize::MAX, 256)?.selection;
         if result.more || result.records.len() != self.len() {
             return Err("full image requires bounded staging".into());
         }
@@ -895,8 +923,13 @@ impl Ledger {
     }
 
     #[cfg(mdk_selected_queries)]
+    pub(super) fn image_page(&self, db: &mut Store<'_>, group: &GroupId, after: u64) -> Fallible<SelectorPage> {
+        self.all_messages(db, group, after, 8, 64)
+    }
+
+    #[cfg(mdk_selected_queries)]
     pub(super) fn drain_terminal_audit(&mut self, db: &mut Store<'_>, group: &GroupId) -> Fallible<bool> {
-        let owner = scope(db, group)?;
+        let owner = group_owner(db.cipher()?, group)?;
         for _ in 0..8 {
             let Some(tip) = self.audit.as_ref() else { return Ok(true) };
             let name = audit_path(&owner, tip.sequence);
@@ -924,7 +957,7 @@ impl Ledger {
         window: cgka_traits::storage::BufferedReplayWindow,
     ) -> Fallible<cgka_traits::storage::BufferedReplayPage> {
         window.validate().map_err(display)?;
-        let owner = scope(db, group)?;
+        let owner = self.owner(db.cipher()?, group)?;
         let through = window.through.min(self.last);
         let mut walk = Query::new(&owner, group, QueryBounds {
             first: window.after.saturating_add(1), last: through, rows: window.rows,
@@ -975,7 +1008,7 @@ impl Ledger {
         if window.before == 0 || window.through > self.last || window.source_revision > db.revision {
             return Err("invalid live refused repair scope".into());
         }
-        let owner = scope(db, group)?;
+        let owner = self.owner(db.cipher()?, group)?;
         let last = window.through.min(window.before - 1);
         let mut walk = Query::new(&owner, group, QueryBounds {
             first: 1, last, rows: window.rows, bytes: window.bytes,
@@ -1066,7 +1099,7 @@ impl Ledger {
         if through > self.last || self.root_depth >= DEPTH {
             return Err("selector source changed; restart on the current group view".into());
         }
-        let owner = scope(db, group)?;
+        let owner = self.owner(db.cipher()?, group)?;
         let mut hash = Sha256::new();
         hash.update(b"marmot-selector-prefix-v1");
         hash.update(through.to_be_bytes());
@@ -1090,7 +1123,7 @@ impl Ledger {
         if after > self.last {
             return Err("selector checkpoint exceeds its arrival ceiling".into());
         }
-        let owner = scope(db, &query.group)?;
+        let owner = self.owner(db.cipher()?, &query.group)?;
         let mut walk = Query::new(&owner, &query.group, QueryBounds {
             first: after.saturating_add(1),
             last: self.last,
@@ -1191,7 +1224,7 @@ impl Ledger {
             .into_iter()
             .next()
             .ok_or("no dynamic replay record to qualify")?;
-        let owner = scope(db, group)?;
+        let owner = self.owner(db.cipher()?, group)?;
         let name = path(&owner, first.0, DEPTH);
         let mut cases = Vec::new();
         for remove in [true, false] {
@@ -1241,7 +1274,7 @@ impl Ledger {
         group: &GroupId,
         bounds: QueryBounds<'_>,
     ) -> Fallible<Selection> {
-        let owner = scope(db, group)?;
+        let owner = self.owner(db.cipher()?, group)?;
         let mut query = Query::new(&owner, group, bounds, self.cutover.as_ref(), false);
         if let Some(head) = &self.head {
             if self.root_depth >= DEPTH {

@@ -5,7 +5,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Action { Output, Replay, Custody, Supersession, Repair, Drain }
+pub(super) enum Action { Output, Replay, Custody, Supersession, Repair, Drain, Image, RestoreImage, CollectImage }
 
 pub(super) const PROOF: &str = "retained_recovery_selector";
 pub(super) const PROOF_LIMIT: usize = 25 * 1024;
@@ -73,6 +73,19 @@ pub(in crate::durable) async fn recover(
     }
     let group = parse_group_hex(tag)?;
     let tag = tag.to_owned();
+    if action == Action::Image {
+        return partitioned::advance(scope, live, group).or_else(|error| {
+            if recovery_refused(&error) { Ok(json!({"state":"resource_refused","skip":tag})) } else { Err(error) }
+        });
+    }
+    if action == Action::RestoreImage {
+        return partitioned::advance_restore(scope, live, group, command.fault.as_deref()).await.or_else(|error| {
+            if recovery_refused(&error) { Ok(json!({"state":"resource_refused","skip":tag})) } else { Err(error) }
+        });
+    }
+    if action == Action::CollectImage {
+        return partitioned::collect(scope, live, group);
+    }
     if action == Action::Custody {
         return recover_custody(scope, live, &group, &tag, metadata.removed_copies.contains(&tag)).await;
     }

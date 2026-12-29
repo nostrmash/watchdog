@@ -9,6 +9,8 @@ mod replay;
 #[cfg(mdk_selected_queries)]
 mod custody;
 #[cfg(mdk_selected_queries)]
+mod partitioned;
+#[cfg(mdk_selected_queries)]
 mod qualification;
 #[cfg(mdk_selected_queries)]
 mod recovery;
@@ -96,11 +98,12 @@ enum LiveChange {
     Supersession(live::Root, cgka_traits::GroupId),
     Drain(live::Root, cgka_traits::GroupId),
     RecoveryProof(live::Root, String, recovery::Checkpoint),
+    Image(live::Root, partitioned::Change),
 }
 
 #[cfg(mdk_selected_queries)]
 impl LiveWrite {
-    pub(super) fn persist(self, store: &mut Store<'_>, revision: u64) -> Result<Pointer> {
+    pub(super) fn persist(self, store: &mut Store<'_>, head: &mut Head, revision: u64) -> Result<Pointer> {
         match self.0 {
             LiveChange::Custody(mut root, queue) => {
                 root.custody.commit(store, revision, queue)?;
@@ -116,6 +119,10 @@ impl LiveWrite {
             }
             LiveChange::Drain(mut root, group) => {
                 root.messages.drain_group(store, revision, &group)?;
+                root.persist(store, revision)
+            }
+            LiveChange::Image(mut root, change) => {
+                change.persist(&mut root, store, head, revision)?;
                 root.persist(store, revision)
             }
         }
@@ -208,6 +215,19 @@ pub(in crate::durable) async fn retained_rehearsal(
             .ok_or("groupIdHex required")?,
     )?;
     let image = input.get("image").and_then(Value::as_str);
+    #[cfg(mdk_selected_queries)]
+    if action == "capture_full" && input.get("partitioned").and_then(Value::as_bool) == Some(true) {
+        return partitioned::schedule(scope, &group, image.ok_or("image name required")?, command.fault.as_deref());
+    }
+    #[cfg(mdk_selected_queries)]
+    if action == "restore_full" {
+        let name = image.ok_or("image name required")?;
+        if input.get("partitioned").and_then(Value::as_bool) == Some(true)
+            || partitioned::is_partitioned(&mut scope, &group, name)?
+        {
+            return partitioned::schedule_restore(scope, &group, name, command.fault.as_deref());
+        }
+    }
     let operation = command
         .operation_id
         .as_deref()
@@ -931,9 +951,11 @@ impl ProtocolWrite {
     pub(super) fn admits_custody(&self) -> bool {
         match self {
             Self::Live(LiveWrite(LiveChange::Custody(..))) => true,
+            Self::Live(LiveWrite(LiveChange::Image(_, partitioned::Change::Begin {..} | partitioned::Change::Append {..}
+                | partitioned::Change::BeginRestore {..} | partitioned::Change::AppendRestore {..}))) => true,
             Self::Update(directories) => directories.live.as_ref().and_then(|view| view.custody_edit.as_ref())
                 .is_some_and(|queue| queue.admitting),
-            Self::Import { .. } | Self::Live(LiveWrite(LiveChange::Supersession(..) | LiveChange::Drain(..) | LiveChange::RecoveryProof(..))) => false,
+            _ => false,
         }
     }
 
@@ -1114,7 +1136,6 @@ impl PreparedImageWrite {
     pub(super) fn persist(
         mut self, store: &mut Store<'_>, revision: u64, old_live: Option<Pointer>,
     ) -> Result<(Pointer, Pointer)> {
-        let live = self.live.persist(store, revision, old_live)?;
         if let Some(source) = self.source {
             let expected = &self.directories.root.legacy_protocol;
             if !expected.matches(expected.revision, &source) {
@@ -1156,6 +1177,12 @@ impl PreparedImageWrite {
                 .ok_or_else(corrupt)?;
             let name = body_key(&store.cipher, id)?;
             changed.insert(id.group.clone());
+            #[cfg(mdk_selected_queries)]
+            if let Some(old) = directory.entries.iter().find(|entry| entry.entry.id == *id) {
+                if let Some(work) = partitioned::Garbage::take(store, revision, old)? {
+                    self.live.retire_image(work)?;
+                }
+            }
             directory.entries.retain(|entry| entry.entry.id != *id);
             match edit {
                 RetainedImageEdit::Put(body) => {
@@ -1164,6 +1191,7 @@ impl PreparedImageWrite {
                     directory.entries.push(RetainedImageMember {
                         entry: body.entry,
                         pointer,
+                        messages: None,
                     });
                 }
                 RetainedImageEdit::Delete(_) => {
@@ -1178,6 +1206,10 @@ impl PreparedImageWrite {
             // Directory validation bounds these exact deletions by the
             // native per-group image limit. Body materialization is unnecessary.
             for member in directory.entries {
+                #[cfg(mdk_selected_queries)]
+                if let Some(work) = partitioned::Garbage::take(store, revision, &member)? {
+                    self.live.retire_image(work)?;
+                }
                 let name = body_key(&store.cipher, &member.entry.id)?;
                 store.sql.exec(
                     "DELETE FROM marmot_granular WHERE generation = ? AND family = ? AND name = ?",
@@ -1192,6 +1224,7 @@ impl PreparedImageWrite {
                 vec![(GENERATION as i64).into(), DIRECTORY.into(), name.into()],
             ).map_err(|error| error.to_string())?;
         }
+        let live = self.live.persist(store, revision, old_live)?;
         if changed.is_empty() && self.removed.is_empty() {
             if let Some(previous) = self.directories.previous {
                 return Ok((previous, live));

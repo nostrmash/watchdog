@@ -37,6 +37,8 @@ enum Node {
 #[derive(Clone, Copy)]
 pub(super) enum IndexKind {
     Message,
+    #[cfg(mdk_selected_queries)]
+    Restored(u64),
     ProcessedTransport,
     Ingress,
 }
@@ -45,6 +47,8 @@ impl IndexKind {
     fn name(self, prefix: &str) -> String {
         let family = match self {
             Self::Message => "mdk-message-id",
+            #[cfg(mdk_selected_queries)]
+            Self::Restored(namespace) => return format!("mdk-message-id/{namespace:016x}/{prefix}"),
             Self::ProcessedTransport => "retained_live_processed_transport",
             Self::Ingress => "retained_live_ingress_ids",
         };
@@ -54,6 +58,8 @@ impl IndexKind {
     fn key(self, db: &Store<'_>, id: &MessageId) -> Fallible<String> {
         let domain = match self {
             Self::Message => "mdk-native-id",
+            #[cfg(mdk_selected_queries)]
+            Self::Restored(_) => "mdk-native-id",
             Self::ProcessedTransport => "mdk-processed-transport-id",
             Self::Ingress => "mdk-ingress-id",
         };

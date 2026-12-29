@@ -65,6 +65,8 @@ pub struct RetainedImageRecord {
 pub struct RetainedImageMember {
     pub entry: RetainedImageEntry,
     pub pointer: crate::RecordCommitment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<crate::RecordCommitment>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -302,6 +304,13 @@ pub struct VerifiedRetainedImageRecord<'a> {
     record: RetainedImageRecord,
 }
 
+#[cfg(mdk_selected_queries)]
+impl VerifiedRetainedImageRecord<'_> {
+    pub fn record(&self) -> &RetainedImageRecord {
+        &self.record
+    }
+}
+
 impl VerifiedRetainedImageDirectory<'_> {
     pub fn directory(&self) -> &RetainedImageDirectory {
         &self.directory
@@ -361,7 +370,8 @@ impl RetainedImageDirectory {
             || directory
                 .entries
                 .iter()
-                .any(|entry| entry.pointer.revision > expected.revision)
+                .any(|entry| entry.pointer.revision > expected.revision
+                    || entry.messages.as_ref().is_some_and(|point| point.revision > expected.revision))
         {
             return Err(PersistError::Corrupt);
         }
@@ -375,13 +385,14 @@ impl RetainedImageDirectory {
     fn validate(&self) -> Result<(), PersistError> {
         let mut count = [0; 2];
         let mut seen = HashSet::new();
-        for RetainedImageMember { entry, .. } in &self.entries {
+        for RetainedImageMember { entry, messages, .. } in &self.entries {
             let is_checkpoint = entry.id.kind == RetainedImageKind::Checkpoint;
             let count = &mut count[usize::from(is_checkpoint)];
             *count += 1;
             if *count > MAX_SNAPSHOTS_PER_GROUP
                 || entry.id.group != self.group
                 || entry.checkpoint_epoch.is_some() != is_checkpoint
+                || (messages.is_some() && is_checkpoint)
                 || !seen.insert(&entry.id)
             {
                 return Err(PersistError::Corrupt);
@@ -470,6 +481,23 @@ impl Document {
 }
 
 impl RetainedImageRecord {
+    #[cfg(mdk_selected_queries)]
+    pub fn inline_message_page(&self, after: u64, limit: usize) -> StorageResult<(Vec<crate::OrderedMessage>, bool)> {
+        let rows = self.image.messages.as_ref().and_then(serde_json::Value::as_array)
+            .ok_or_else(|| StorageError::Corruption("inline snapshot messages are missing".into()))?;
+        let positions = self.image.arrival_ordinals.as_ref()
+            .ok_or_else(|| StorageError::Corruption("inline snapshot arrival ordinals are missing".into()))?;
+        if positions.len() != rows.len() || positions.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(StorageError::Corruption("invalid inline snapshot arrival sequence".into()));
+        }
+        let start = positions.partition_point(|ordinal| *ordinal <= after);
+        let end = positions.len().min(start.saturating_add(limit));
+        let page = positions[start..end].iter().copied().zip(&rows[start..end]).map(|(ordinal, row)| {
+            Ok((ordinal, serde_json::from_value(row.clone()).map_err(|error| StorageError::Corruption(error.to_string()))?))
+        }).collect::<StorageResult<_>>()?;
+        Ok((page, end == positions.len()))
+    }
+
     pub fn seal(
         &self,
         cipher: &crate::RecordCipher,
@@ -502,7 +530,9 @@ impl RetainedImageRecord {
             bytes,
             crate::MAX_DOCUMENT_BYTES,
         )?;
-        if record.entry != expected.entry {
+        if record.entry != expected.entry
+            || (record.image.full_messages && record.image.messages.is_none()) != expected.messages.is_some()
+        {
             return Err(PersistError::Corrupt);
         }
         Ok(VerifiedRetainedImageRecord {
@@ -564,7 +594,8 @@ fn validate(entry: &RetainedImageEntry, image: &GroupImage) -> Result<(), Persis
     };
     if id.group != image.group.id
         || !valid_kind
-        || image.full_messages != image.messages.is_some()
+        || (!image.full_messages && image.messages.is_some())
+        || (!cfg!(mdk_selected_queries) && image.full_messages && image.messages.is_none())
         || image.full_messages != image.queued.is_some()
         || image.arrival_ordinals.as_ref().is_some_and(|positions| {
             image.messages.as_ref().is_none_or(|rows| positions.len() != rows.len())
@@ -615,6 +646,62 @@ fn validate(entry: &RetainedImageEntry, image: &GroupImage) -> Result<(), Persis
 }
 
 impl MemoryMdkStorage {
+    #[cfg(mdk_selected_queries)]
+    pub fn capture_partitioned_image(&self, group: &GroupId, name: &str) -> StorageResult<RetainedImageRecord> {
+        let mut bag = self.lock()?;
+        bag.require_image_scope(group)?;
+        if bag.state.message_overlay.is_none() || name.starts_with("openmls-apply-") {
+            return Err(StorageError::Backend("partitioned image requires a scoped snapshot name".into()));
+        }
+        let key = SnapKey { group: group.clone(), name: name.into() };
+        if !bag.state.snapshots.contains_key(&key)
+            && bag.state.snapshots.keys().filter(|item| item.group == *group).count() >= MAX_SNAPSHOTS_PER_GROUP
+        {
+            return Err(StorageError::Capacity("group snapshot limit reached".into()));
+        }
+        let mut image = bag.state.capture_image(&self.shared.mls, group, true, true)?;
+        image.messages = None;
+        RetainedImageRecord::new(RetainedImageId {
+            kind: RetainedImageKind::Snapshot,
+            group: group.clone(),
+            name: name.to_owned(),
+        }, &image).map_err(|error| StorageError::Corruption(error.to_string()))
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub fn restore_partitioned_image(
+        &self, group: &GroupId, name: &str, messages: usize,
+        mut contains: impl FnMut(&MessageId) -> StorageResult<bool>,
+    ) -> StorageResult<()> {
+        use cgka_traits::storage::StorageProvider;
+        self.with_transaction(|store| {
+            store.project_partitioned_message_count(group, messages)?;
+            let mut bag = store.lock()?;
+            bag.require_image_scope(group)?;
+            let key = SnapKey { group: group.clone(), name: name.into() };
+            let slot = bag.state.snapshots.get(&key)
+                .ok_or_else(|| StorageError::SnapshotMissing(name.into()))?;
+            let image = slot.image.clone().ok_or_else(|| StorageError::Corruption("snapshot body is missing".into()))?;
+            let current = bag.state.groups.get(group).ok_or(StorageError::NotFound)?;
+            if bag.state.message_overlay.is_none() || !image.full_messages
+                || current.local_copy_install_epoch != image.group.local_copy_install_epoch
+            {
+                return Err(StorageError::Backend("partitioned rollback requires the same installed copy".into()));
+            }
+            let mut restored = (*image).clone();
+            restored.messages = None;
+            restored.arrival_ordinals = None;
+            let mut keep = HashSet::new();
+            for entry in bag.state.authorities.iter().filter(|entry| &entry.group_id == group) {
+                if contains(&entry.message_id)? {
+                    keep.insert(entry.message_id.clone());
+                }
+            }
+            bag.state.authorities.retain(|entry| &entry.group_id != group || keep.contains(&entry.message_id));
+            bag.state.restore_image(&store.shared.mls, group, &restored, true)
+        })
+    }
+
     /// Open an owned operation view. The authenticated directory and supplied
     /// bodies must be read from the same authority revision by the host.
     pub fn from_retained_image_base(

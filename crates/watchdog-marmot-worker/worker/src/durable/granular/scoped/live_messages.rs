@@ -1,6 +1,8 @@
 //! SQLite adapter for the revision-fenced canonical message ledger.
 
 mod identities;
+#[cfg(mdk_selected_queries)]
+mod image;
 mod ledger;
 mod selector_progress;
 
@@ -10,6 +12,8 @@ use cgka_traits::message::{
 };
 use cgka_traits::{EpochId, GroupId, MessageId, storage::StorageError};
 use identities::{IdIndex, IndexKind, Location};
+#[cfg(mdk_selected_queries)]
+pub(super) use image::{ImageMessages, ImagePage, RestoreMessages};
 use ledger::Ledger;
 use selector_progress::SelectorProgress;
 use marmot_worker_runtime::{MAX_INGRESS_MARKERS, MessageMutation, MessageRead, MessageReadResult};
@@ -211,6 +215,8 @@ struct DetachedGroup {
     revision: u64,
     ledger: Ledger,
     transport_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identities: Option<IdIndex>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -222,6 +228,12 @@ pub(super) struct MessageRoot {
     #[cfg(mdk_selected_queries)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     detached: BTreeMap<String, DetachedGroup>,
+    #[cfg(mdk_selected_queries)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retired: BTreeMap<String, DetachedGroup>,
+    #[cfg(mdk_selected_queries)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    restored_ids: BTreeMap<String, IdIndex>,
     deferred: BTreeMap<String, DeferredPointer>,
     processed: ProcessedTransport,
     ingress: IngressMarkers,
@@ -231,7 +243,7 @@ impl MessageRoot {
     #[cfg(mdk_selected_queries)]
     pub(super) fn owns_inbox_transport(&self, store: &mut super::super::Store<'_>, revision: u64, id: &MessageId) -> Result<bool> {
         let mut adapter = Store {inner:store.scoped_records(), revision, remaining:None, cache:None, selected_group:None};
-        let known = self.identities.find(&mut adapter, id)?.is_some_and(|at| !self.is_detached(&at.group)) || self.ingress.find(&mut adapter, id)?.is_some();
+        let known = self.identity(&mut adapter, id)?.is_some() || self.ingress.find(&mut adapter, id)?.is_some();
         store.trace.merge_records(adapter.inner.trace);
         Ok(known)
     }
@@ -274,7 +286,10 @@ impl MessageRoot {
         }
         #[cfg(mdk_selected_queries)]
         {
-            if self.detached.len() > 8 {
+            if self.detached.len() > 8 || self.retired.len() > 8
+                || !self.restored_ids.keys().all(|tag| self.groups.contains_key(tag))
+                || self.groups.iter().any(|(tag, ledger)| (ledger.namespace() != 0) != self.restored_ids.contains_key(tag))
+            {
                 return Err(corrupt());
             }
             for (group, detached) in &self.detached {
@@ -282,6 +297,16 @@ impl MessageRoot {
                     return Err(corrupt());
                 }
                 detached.ledger.validate_live(self.last, revision, group)?;
+            }
+            for (group, retired) in &self.retired {
+                if retired.revision == 0 || retired.revision > revision
+                    || retired.transport_after.is_some()
+                    || (retired.ledger.namespace() != 0) != retired.identities.is_some()
+                    || self.groups.get(group).is_some_and(|active| active.namespace() == retired.ledger.namespace())
+                {
+                    return Err(corrupt());
+                }
+                retired.ledger.validate_live(self.last, revision, group)?;
             }
         }
         Ok(())
@@ -296,7 +321,7 @@ impl MessageRoot {
 
     #[cfg(mdk_selected_queries)]
     pub(super) fn detached_work(&self) -> impl Iterator<Item = (u64, &str)> {
-        self.detached.iter().map(|(group, work)| (work.revision, group.as_str()))
+        self.detached.iter().chain(&self.retired).map(|(group, work)| (work.revision, group.as_str()))
     }
 
     #[cfg(mdk_selected_queries)]
@@ -304,14 +329,15 @@ impl MessageRoot {
         let tag = hex::encode(group.as_slice());
         let mut ledger = self.groups.remove(&tag).unwrap_or_default();
         ledger.detach();
+        let identities = self.restored_ids.remove(&tag);
+        let key = Self::deferred_key(&store.cipher, &tag, ledger.namespace())?;
         let transport_after = self.processed.owners.contains_key(&tag).then(String::new);
         if self.detached.len() >= 8 || self.detached.insert(tag.clone(), DetachedGroup {
-            revision, ledger, transport_after,
+            revision, ledger, transport_after, identities,
         }).is_some() {
             return Err("terminal cleanup exceeds its envelope".into());
         }
         if self.deferred.remove(&tag).is_some() {
-            let key = store.cipher.operation_key(&format!("live-deferred/{tag}")).map_err(|_| corrupt())?;
             store.sql.exec(
                 "DELETE FROM marmot_granular WHERE generation = ? AND family = ? AND name = ?",
                 vec![(GENERATION as i64).into(), DEFERRED.into(), key.into()],
@@ -323,14 +349,19 @@ impl MessageRoot {
     #[cfg(mdk_selected_queries)]
     pub(super) fn drain_group(&mut self, store: &mut super::super::Store<'_>, revision: u64, group: &GroupId) -> Result<()> {
         let tag = hex::encode(group.as_slice());
-        let work = self.detached.get_mut(&tag).ok_or_else(corrupt)?;
+        let worklist = if self.retired.contains_key(&tag) { &mut self.retired } else { &mut self.detached };
+        let work = worklist.get_mut(&tag).ok_or_else(corrupt)?;
+        let owner = work.ledger.owner(&store.cipher, group)?;
         let mut adapter = Store {inner:store.scoped_records(), revision, remaining:Some(READ_BYTES), cache:None,
-            selected_group:Some(&tag)};
+            selected_group:Some(&owner)};
         let next = i64::try_from(revision).map_err(|_| corrupt())?;
         let complete = if work.ledger.len() != 0 {
             for (ordinal, row) in work.ledger.terminal_page(&mut adapter, group)? {
                 let expected = location(ordinal, &row);
-                if self.identities.find(&mut adapter, &row.id)?.as_ref() == Some(&expected) {
+                if let Some(identities) = work.identities.as_mut() {
+                    identities.edit_in(&mut adapter, IndexKind::Restored(work.ledger.namespace()),
+                        next, &row.id, Some(&expected), None)?;
+                } else if self.identities.find(&mut adapter, &row.id)?.as_ref() == Some(&expected) {
                     self.identities.edit(&mut adapter, next, &row.id, Some(&expected), None)?;
                 }
                 work.ledger.edit(&mut adapter, next, group, ordinal, Some(&row.id), None)?;
@@ -344,7 +375,7 @@ impl MessageRoot {
         };
         work.revision = revision;
         if complete {
-            self.detached.remove(&tag);
+            worklist.remove(&tag);
         }
         store.trace.merge_records(adapter.inner.trace);
         Ok(())
@@ -481,11 +512,27 @@ impl MessageRoot {
         }
     }
 
-    fn point(&self, db: &mut Store<'_>, id: &MessageId) -> Result<Option<marmot_worker_runtime::OrderedMessage>> {
-        let Some(at) = self.identities.find(db, id)? else { return Ok(None) };
-        if self.is_detached(&at.group) {
-            return Ok(None);
+    fn identity(&self, db: &mut Store<'_>, id: &MessageId) -> Result<Option<Location>> {
+        let legacy = self.identities.find(db, id)?.filter(|at| !self.is_detached(&at.group));
+        #[cfg(mdk_selected_queries)]
+        {
+            let mut found = legacy.filter(|at| !self.restored_ids.contains_key(&hex::encode(at.group.as_slice())));
+            for (tag, index) in &self.restored_ids {
+                let namespace = self.groups.get(tag).ok_or_else(corrupt)?.namespace();
+                if let Some(at) = index.find_in(db, IndexKind::Restored(namespace), id)? {
+                    if hex::encode(at.group.as_slice()) != *tag || found.replace(at).is_some() {
+                        return Err(corrupt());
+                    }
+                }
+            }
+            Ok(found)
         }
+        #[cfg(not(mdk_selected_queries))]
+        Ok(legacy)
+    }
+
+    fn point(&self, db: &mut Store<'_>, id: &MessageId) -> Result<Option<marmot_worker_runtime::OrderedMessage>> {
+        let Some(at) = self.identity(db, id)? else { return Ok(None) };
         let ledger = self.groups.get(&hex::encode(at.group.as_slice())).ok_or_else(corrupt)?;
         let row = ledger.point(db, &at.group, at.ordinal)?.ok_or_else(corrupt)?;
         if &row.id != id {
@@ -515,7 +562,19 @@ impl MessageRoot {
         records: &[marmot_worker_runtime::OrderedMessage],
     ) -> Result<()> {
         for (ordinal, row) in records {
-            if self.identities.find(db, &row.id)? != Some(location(*ordinal, row)) {
+            #[cfg(mdk_selected_queries)]
+            let known = {
+                let tag = hex::encode(row.group_id.as_slice());
+                if let Some(index) = self.restored_ids.get(&tag) {
+                    let namespace = self.groups.get(&tag).ok_or_else(corrupt)?.namespace();
+                    index.find_in(db, IndexKind::Restored(namespace), &row.id)?
+                } else {
+                    self.identities.find(db, &row.id)?
+                }
+            };
+            #[cfg(not(mdk_selected_queries))]
+            let known = self.identities.find(db, &row.id)?;
+            if known != Some(location(*ordinal, row)) {
                 return Err(corrupt());
             }
         }
@@ -524,8 +583,18 @@ impl MessageRoot {
 
     fn read_deferred(&self, db: &mut Store<'_>, tag: &str) -> Result<BTreeMap<u64, DeferredRow>> {
         let Some(pointer) = self.deferred.get(tag) else { return Ok(BTreeMap::new()) };
-        let key = db.inner.cipher.operation_key(&format!("live-deferred/{tag}")).map_err(|_| corrupt())?;
-        let name = format!("{DEFERRED}/{key}");
+        let namespace = self.groups.get(tag).map_or(0, Ledger::namespace);
+        Self::deferred_rows(db, tag, namespace, pointer)
+    }
+
+    fn deferred_key(cipher: &RecordCipher, tag: &str, namespace: u64) -> Result<String> {
+        let label = if namespace == 0 { format!("live-deferred/{tag}") }
+            else { format!("live-deferred/{tag}/{namespace}") };
+        cipher.operation_key(&label).map_err(|_| corrupt())
+    }
+
+    fn deferred_rows(db: &mut Store<'_>, tag: &str, namespace: u64, pointer: &DeferredPointer) -> Result<BTreeMap<u64, DeferredRow>> {
+        let name = format!("{DEFERRED}/{}", Self::deferred_key(&db.inner.cipher, tag, namespace)?);
         let (revision, bytes) = db.raw(&name)?.ok_or_else(corrupt)?;
         if !pointer.body().matches(u64::try_from(revision).map_err(|_| corrupt())?, &bytes) {
             return Err(corrupt());
@@ -567,6 +636,10 @@ impl MessageRoot {
                 return Err(corrupt());
             }
             let tag = hex::encode(row.group_id.as_slice());
+            #[cfg(mdk_selected_queries)]
+            if from.is_none() && !self.restored_ids.is_empty() && self.identity(&mut adapter, &row.id)?.is_some() {
+                return Err("message identity already belongs to an active group".into());
+            }
             let old_deferred = from.filter(|(_, row)| row.state == MessageState::PeelDeferred);
             let new_deferred = to.filter(|(_, row)| row.state == MessageState::PeelDeferred);
             if old_deferred.is_some() || new_deferred.is_some() {
@@ -587,7 +660,7 @@ impl MessageRoot {
                     }
                 }
             }
-            let ledger = self.groups.entry(tag).or_default();
+            let ledger = self.groups.entry(tag.clone()).or_default();
             if let Some((ordinal, old)) = from {
                 if to.is_none_or(|(new_ordinal, _)| new_ordinal != ordinal) {
                     ledger.edit(
@@ -617,24 +690,31 @@ impl MessageRoot {
                 }
             }
             let old = from.map(|(ordinal, row)| location(*ordinal, row));
+            let new = to.map(|(ordinal, row)| location(*ordinal, row));
             #[cfg(mdk_selected_queries)]
-            let old = if old.is_none() && !self.detached.is_empty() {
-                self.identities.find(&mut adapter, &row.id)?.filter(|at| self.is_detached(&at.group))
+            if let Some(index) = self.restored_ids.get_mut(&tag) {
+                if old != new {
+                    index.edit_in(&mut adapter, IndexKind::Restored(ledger.namespace()), next,
+                        &row.id, old.as_ref(), new)?;
+                }
+                continue;
+            }
+            #[cfg(mdk_selected_queries)]
+            let old = if old.is_none() && (!self.detached.is_empty() || !self.restored_ids.is_empty()) {
+                self.identities.find(&mut adapter, &row.id)?.filter(|at| {
+                    self.is_detached(&at.group) || self.restored_ids.contains_key(&hex::encode(at.group.as_slice()))
+                })
             } else {
                 old
             };
-            let new = to.map(|(ordinal, row)| location(*ordinal, row));
             if old != new {
                 self.identities
                     .edit(&mut adapter, next, &row.id, old.as_ref(), new)?;
             }
         }
         for (tag, rows) in deferred {
-            let key = adapter
-                .inner
-                .cipher
-                .operation_key(&format!("live-deferred/{tag}"))
-                .map_err(|_| corrupt())?;
+            let namespace = self.groups.get(&tag).map_or(0, Ledger::namespace);
+            let key = Self::deferred_key(&adapter.inner.cipher, &tag, namespace)?;
             if rows.is_empty() {
                 self.deferred.remove(&tag);
                 adapter.remove_ledger_row(&format!("{DEFERRED}/{key}"))?;
@@ -650,6 +730,9 @@ impl MessageRoot {
                 self.deferred.insert(tag, projection);
             }
         }
+        #[cfg(mdk_selected_queries)]
+        self.groups.retain(|tag, ledger| ledger.len() != 0 || self.restored_ids.contains_key(tag));
+        #[cfg(not(mdk_selected_queries))]
         self.groups.retain(|_, ledger| ledger.len() != 0);
         self.last = last;
         store.trace.merge_records(adapter.inner.trace);
@@ -841,7 +924,10 @@ impl Reader {
         root: MessageRoot,
         group: &GroupId,
     ) -> Result<Self> {
-        let selected_group = ledger::group_owner(&scope.store.cipher, group)?;
+        let selected_group = root.groups.get(&hex::encode(group.as_slice())).map_or_else(
+            || ledger::group_owner(&scope.store.cipher, group),
+            |ledger| ledger.owner(&scope.store.cipher, group),
+        )?;
         Ok(Self(Rc::new(RefCell::new(ReadScope {
             sql: scope.store.sql.clone(),
             cipher: scope.store.cipher.clone(),

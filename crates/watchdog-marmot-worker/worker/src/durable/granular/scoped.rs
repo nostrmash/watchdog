@@ -1261,7 +1261,7 @@ impl<'a> ScopedAccount<'a> {
             }
             #[cfg(mdk_selected_queries)]
             if let Some(write) = live_write {
-                self.head.live_protocol = Some(write.persist(&mut self.store, next)?);
+                self.head.live_protocol = Some(write.persist(&mut self.store, &mut self.head, next)?);
             }
             let floors = if let Some((sealed, readiness, floors, image_changes)) = update {
                 let family = if let Some(images) = image_changes {

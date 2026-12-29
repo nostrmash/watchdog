@@ -1023,6 +1023,7 @@ async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_im
             .map(|row| RetainedImageMember {
                 entry: row.entry.clone(),
                 pointer: RecordCommitment::from_sealed(7, &encoded[&row.entry.id]),
+                messages: None,
             })
             .collect(),
     };
@@ -1325,6 +1326,7 @@ async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_im
                 selected_directory.entries.push(RetainedImageMember {
                     entry: image.entry.clone(),
                     pointer: RecordCommitment::from_sealed(8, &bytes),
+                    messages: None,
                 });
                 wrote = true;
             }
