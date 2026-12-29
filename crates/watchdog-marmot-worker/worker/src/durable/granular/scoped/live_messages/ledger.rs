@@ -16,6 +16,7 @@ const BUFFERED_REPLAY_STATES: [MessageState; 3] = [
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(archive_ledger)]
@@ -437,8 +438,8 @@ fn is_zero(number: &u64) -> bool {
     *number == 0
 }
 
-pub(super) fn group_owner(cipher: &RecordCipher, group: &GroupId) -> Fallible<String> {
-    cipher.operation_key(&format!("mdk-messages\0{}", hex::encode(group.as_slice())))
+pub(super) fn group_owner(cipher: impl Borrow<RecordCipher>, group: &GroupId) -> Fallible<String> {
+    cipher.borrow().operation_key(&format!("mdk-messages\0{}", hex::encode(group.as_slice())))
         .map_err(display)
 }
 
@@ -517,11 +518,11 @@ fn branch(db: &mut Store<'_>, name: &str, link: &Link) -> Fallible<Children> {
 }
 
 impl Ledger {
-    pub(super) fn owner(&self, cipher: &RecordCipher, group: &GroupId) -> Fallible<String> {
+    pub(super) fn owner(&self, cipher: impl Borrow<RecordCipher>, group: &GroupId) -> Fallible<String> {
         if self.namespace == 0 {
             return group_owner(cipher, group);
         }
-        cipher.operation_key(&format!("mdk-image-messages\0{}\0{}", self.namespace, hex::encode(group.as_slice())))
+        cipher.borrow().operation_key(&format!("mdk-image-messages\0{}\0{}", self.namespace, hex::encode(group.as_slice())))
             .map_err(display)
     }
 
