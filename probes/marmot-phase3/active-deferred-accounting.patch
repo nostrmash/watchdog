@@ -42,7 +42,7 @@
          group_id: &GroupId,
          prepared: CanonicalMembershipEffects,
 -    ) {
-+    ) -> Result<(), EngineError> {
++    ) -> Result<(), cgka_traits::StorageError> {
          self.events_buf.extend(prepared.events);
          if let Some(termination) = prepared.termination {
              self.finish_local_group_termination(
@@ -140,11 +140,13 @@
                  Err(e)
              }
          }
-@@ -3813,16 +3814,18 @@ impl<S: StorageProvider> Engine<S> {
+@@ -3812,17 +3813,19 @@ impl<S: StorageProvider> Engine<S> {
+     /// capacity-sensitive ingest. State-filtered reads avoid decoding unrelated
      /// history, and the result is maintained incrementally for the rest of the
      /// engine incarnation.
-     fn ensure_peel_deferred_usage_initialized(&mut self) -> Result<(), EngineError> {
+-    fn ensure_peel_deferred_usage_initialized(&mut self) -> Result<(), EngineError> {
 -        if self.deferred_peel_account.counted {
++    fn ensure_peel_deferred_usage_initialized(&mut self) -> Result<(), cgka_traits::StorageError> {
 +        if self.deferred_peel_account.counted && !self.deferred_peel_account.projected {
              return Ok(());
          }
@@ -188,7 +190,7 @@
          message_id: &MessageId,
          payload_bytes: usize,
 -    ) {
-+    ) -> Result<(), EngineError> {
++    ) -> Result<(), cgka_traits::StorageError> {
 +        if self.deferred_peel_account.projected {
 +            return self.ensure_peel_deferred_usage_initialized();
 +        }
@@ -209,7 +211,7 @@
      /// once more.
 -    pub(crate) fn note_peel_deferred_row_retired(&mut self, record: &MessageRecord) {
 -        self.note_peel_deferred_row_retired_by_id(&record.group_id, &record.id);
-+    pub(crate) fn note_peel_deferred_row_retired(&mut self, record: &MessageRecord) -> Result<(), EngineError> {
++    pub(crate) fn note_peel_deferred_row_retired(&mut self, record: &MessageRecord) -> Result<(), cgka_traits::StorageError> {
 +        self.note_peel_deferred_row_retired_by_id(&record.group_id, &record.id)
      }
  
@@ -219,7 +221,7 @@
          record: &MessageRecord,
          current: Option<MessageState>,
 -    ) {
-+    ) -> Result<(), EngineError> {
++    ) -> Result<(), cgka_traits::StorageError> {
          if record.state == MessageState::PeelDeferred && current != Some(MessageState::PeelDeferred)
          {
 -            self.note_peel_deferred_row_retired(record);
@@ -234,7 +236,7 @@
          group_id: &GroupId,
          id: &MessageId,
 -    ) {
-+    ) -> Result<(), EngineError> {
++    ) -> Result<(), cgka_traits::StorageError> {
 +        if self.deferred_peel_account.projected {
 +            return self.ensure_peel_deferred_usage_initialized();
 +        }
@@ -260,7 +262,7 @@
              .storage
              .with_transaction(|storage| prepare_local_group_termination(storage, group_id))?;
 -        Ok(self.finish_local_group_termination(group_id, prepared, announce_transition))
-+        self.finish_local_group_termination(group_id, prepared, announce_transition)
++        Ok(self.finish_local_group_termination(group_id, prepared, announce_transition)?)
      }
  
      /// Publish terminal effects and reconcile derived state after durable commit.
@@ -269,7 +271,7 @@
          prepared: LocalGroupTermination,
          announce_transition: bool,
 -    ) -> usize {
-+    ) -> Result<usize, EngineError> {
++    ) -> Result<usize, cgka_traits::StorageError> {
          let LocalGroupTermination {
              queued,
              retired,
@@ -352,7 +354,7 @@
          &mut self,
          retired: &[DeferredMessageMetadata],
 -    ) {
-+    ) -> Result<(), EngineError> {
++    ) -> Result<(), cgka_traits::StorageError> {
          for row in retired {
              self.audit_group(
                  &row.group_id,
