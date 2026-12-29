@@ -348,3 +348,98 @@ The AMD64 image check at `892244ad3809bbd02b3fa5ba0089c9463b1fc873` failed
 on Public ECR HTTP 429 responses for the pinned Rust and Debian manifests.
 The job ran its configured retries. The image pins and CI checks are unchanged.
 [AMD64 image job](https://github.com/nostrmash/watchdog/actions/runs/52405229296/job/162103671698)
+
+## Removed-copy ring and active deferred quota
+
+The selected MDK adapter delegates the native ring's capacity and oldest-row
+selection to the existing authenticated message ledger. The ring still uses
+MDK's raw `Retryable` predicate and 256-slot limit. A full ring turns the
+eviction into an exact, atomic custody handoff with its original ordinal.
+The installed-copy wake makes that custody runnable after a genuine Welcome.
+The ordinary relay path can transfer a verified page to exact custody when
+selector proof work cannot commit the page.
+
+The independent review of `b39f1d82ad385ae69b83319886368d17ef3783f7` used freshly created local D1 and
+Durable Object state, an independently built host test runner and verified
+optimized artifact hashes. Its signed ring test passed in 78.04 seconds. A
+local run took 43.58 seconds. The workerd test admitted 259 inputs, observed
+three evictions at capacity, preserved original ordinals, survived rollback
+and response loss, and needed two post-Welcome scheduler cycles. The busiest
+insertion opened six message bodies. The independently checked Marmot Wasm
+SHA-256 was `d4dbd58eb1ada3b8965db5ec7141102e7addabb6f2ad488631ebc5c9e46e6082`.
+
+The same reviewer ran six pinned MDK ring tests, including no eviction of
+non-raw content, the newest-wins bound, rejoining with an entire ring and
+failure atomicity during insertion and eviction. The reviewer approved the
+indexed ring at the reviewed revision. The verdict explicitly withheld
+consolidated Phase 3A approval. A second removal during exhausted repair and
+mixed custody were outside the focused approval.
+
+The active deferred quota case at `6a2b831` retained 12 genuine signed inputs
+from a later epoch. It measured 12,776 encoded bytes, preserved the exact
+total during rollback, restart and duplicate submission, then returned to
+zero after the missing signed commit arrived. The optimized local case took
+9.58 seconds. Its isolated aggregate read opened no deferred metadata body.
+This only measures the aggregate read. Row mutations and canonical sweeps
+still need per-ID data. An earlier 65-input run at `a6e0212` retained all
+69,380 encoded bytes and repeatedly blocked when asked to recover them. That
+larger recovery is a separate qualification from quota initialization.
+
+The eight-row convergence allowance at
+`5740055630d0dd2d0c6db043a5c3c77d1dc08aa3` reused native deferred execution
+and allowed the 65-input backlog to retire. The independent optimized run
+took 12.21 seconds and reached zero after accounting for all 69,380 encoded
+bytes. A deferred metadata body read during a write reached 27,525 sealed
+bytes. The startup aggregate read opened no deferred metadata body.
+
+The 256-message terminal run at `5740055` also queued a genuine replacement
+for the detached group and a second genuine Welcome from another inviter.
+Both used the same published last-resort KeyPackage and neither was available
+from the relay. The reusable bundle survives ordinary native delivery. Both installed in
+custody order after interrupted cleanup and restart, and ordinary scheduler
+synchronization received signed traffic from the second inviter. This case
+does not cover private sibling KeyPackage consumption.
+
+The independent terminal case at that same revision took 24.90 seconds.
+The visible forget used 43 reads, five writes and zero message-body reads
+with 108,488 sealed bytes read and 7,943 written. Cleanup took two scheduler
+cycles and 1,756 milliseconds in the fixture. The local SQLite file changed
+from 786,432 to 225,280 allocated bytes, including archived source data.
+
+The independent old-format upgrade test at
+`a0a3eaa901f07e0ace66262d4f84e6efaf74ea5d` reopened the exact same SQLite
+database created by `8eeba1d8`. The old Worker admitted 65 and refused the
+66th signed input without moving authority. The new selector reached
+ordinal 83 in eight nodes and then admitted that exact input with the
+oldest already recorded ordinal intact. The independent run took 27.80
+seconds. This case ends before eviction and rejoin.
+
+The stricter output sequence check found that `32f4ede` settled 256 outputs
+for 259 inputs even though all transport identities were marked processed.
+Recovered custody used immediate output acknowledgement and did not publish
+the returned application projection to the scheduler. The correction at
+`30a00dd` leaves MDK-queued outputs for the existing scheduler consumer,
+commits them with custody transfer and retains the native convergence wake.
+Old released ordinals run before younger native replay on an installed copy.
+A transient refusal keeps that priority and allows independent groups to run.
+
+At `30a00dd`, the optimized local run settled all 259 application outputs
+in their original order with no relay copy. Its busiest directly observed
+ring insertion opened six message bodies, read 160,570 sealed bytes and wrote
+24,651. The sample took 52.51 seconds, including fixture setup. Recovery
+took two scheduler cycles. The fixture's 10,863 ms recovery interval includes
+the final checks of individual rows and follow-up ingress. Allocated SQLite
+bytes at the post-rejoin checkpoint were 1,691,648, including the archive.
+
+```sh
+export WATCHDOG_PHASE3_MDK_SOURCE=/path/to/pinned/mdk
+export WATCHDOG_PHASE3_SCHEDULER_CASES='65:0'
+WATCHDOG_PHASE3_WORKERD_TEST='scheduled_replay::native_removed_ring_evicts_oldest_and_resumes_released_inputs_after_rejoin' \
+  sh probes/marmot-phase3/run.sh workerd-selected
+# To exercise the old summary on the same isolated database, supply an
+# optimized selected build of exact 8eeba1d8 as MARMOT_INTEROP_PRE_SUMMARY_BUILD.
+WATCHDOG_PHASE3_WORKERD_TEST='scheduled_replay::active_deferred_quota_tracks_signed_input_across_rollback_and_restart' \
+  sh probes/marmot-phase3/run.sh workerd-selected
+WATCHDOG_PHASE3_UPSTREAM_TEST=terminal_group_releases_its_account_byte_budget_across_restart \
+  sh probes/marmot-phase3/run.sh native-upstream
+```

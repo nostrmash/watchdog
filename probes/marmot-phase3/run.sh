@@ -247,8 +247,9 @@ if [ "$mode" = workerd-selected ]; then
     qualify_workerd scheduled_replay::ordinary_mwil_establishment_reuses_the_committed_welcome_after_restart
     qualify_workerd scheduled_replay::removed_copy_releases_previously_accepted_inputs_to_autonomous_custody
     qualify_workerd scheduled_replay::native_removed_ring_evicts_oldest_and_resumes_released_inputs_after_rejoin
-    qualify_workerd scheduled_replay::active_deferred_quota_tracks_signed_input_across_rollback_and_restart
-    MARMOT_INTEROP_REJOIN_AFTER_FORGET=1 qualify_workerd scheduled_replay::terminal_forget_commits_without_history_and_recovers_cleanup_after_restart
+    MARMOT_INTEROP_DEFERRED_ROWS=65 qualify_workerd scheduled_replay::active_deferred_quota_tracks_signed_input_across_rollback_and_restart
+    MARMOT_INTEROP_REJOIN_AFTER_FORGET=1 MARMOT_INTEROP_TERMINAL_ROWS=256 \
+      qualify_workerd scheduled_replay::terminal_forget_commits_without_history_and_recovers_cleanup_after_restart
     qualify_workerd scheduled_replay::recovery_proof_survives_lost_response_and_unrelated_commit
     MARMOT_INTEROP_REPLAY_ROWS=65 qualify_workerd scheduled_replay::repeated_output_commit_failures_preserve_order_and_independent_progress
   fi
