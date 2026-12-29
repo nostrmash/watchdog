@@ -2194,8 +2194,10 @@ export default {{
     scheduled: production.scheduled,
     fetch(request, env, ctx) {{
         const url = new URL(request.url);
-        if (url.pathname === "/marmot" && url.hostname === "127.0.0.1") {{
-            return env.MARMOT_SENDER.get(env.MARMOT_SENDER.idFromName(url.searchParams.get("sender"))).fetch(request);
+        if (url.pathname === "/phase3-fixture-marmot" && url.hostname === "127.0.0.1") {{
+            url.pathname = "/marmot";
+            return env.MARMOT_SENDER.get(env.MARMOT_SENDER.idFromName(url.searchParams.get("sender")))
+                .fetch(new Request(url, request));
         }}
         return production.fetch(request, env, ctx);
     }},
@@ -2660,11 +2662,8 @@ new_sqlite_classes = ["MarmotSender"]
     assert_eq!(earlier()[0]["auth_message_submissions"], 1);
     let direct = hex::encode(other_group.as_slice());
     if qualify_retained_migration {
-        let raw = |command: Value| {
-            let (status, response) = post_raw(port, "nostrmash", &serde_json::to_vec(&command).unwrap(), true);
-            assert_eq!(status, 200, "{}: {response}", command["op"]);
-            serde_json::from_str::<Value>(&response).unwrap()
-        };
+        let endpoint = format!("{worker_url}/phase3-fixture-marmot?sender=nostrmash");
+        let raw = |command: Value| worker_json(&endpoint, Some(&command));
         let migrate = |step| raw(json!({"op":"phase2a_migration","text":step}));
         assert_eq!(migrate("stage")["staged"], true);
         assert!((0..96).any(|_| migrate("validate_history")["historyReady"] == true));

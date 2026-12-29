@@ -1068,6 +1068,24 @@ native chat. The full local fixture passed in 15.24 seconds. Native mixed
 commits may remove an unsupported leaf and consume a SelfRemove in the same
 transition. The stock-leaf check above does not exclude that case.
 
+At `b7f4460`, set `MARMOT_INTEROP_REFERENCE_REMOVALS=65` for the same
+administrator regression. The native author added 65 distinct targets in
+ordinary signed roster generations after both observers joined. The selected
+Worker retained all 65 genuine current-epoch proposals. After cold reopen, the
+native SQLite observer applied the signed peer Commit and marked every proposal
+`Processed`, advancing epoch 6 to 7. D1 recovery on the selected Worker
+returned repeated HTTP 400 admission failures and stayed at epoch 6. The test
+failed its epoch assertion in 59.40 seconds. An earlier attempt presented one
+large initial Welcome and failed before admitting the proposal workload. That
+earlier setup failure did not establish the proposal limit.
+
+The exact pinned native `large_lifecycle_native::qualification_native_true_large_staged_artifacts`
+suite also passed again locally using the ordinary native interop library. It
+qualified 129 matching native Welcome artifacts totaling 28,272,672 encoded
+bytes, rollback, and native consumption of 129 genuine SelfRemove proposals.
+The debug-profile sample took 100.10 seconds. This is native evidence and does
+not replace the selected 65-proposal integration result.
+
 At `7d6e277`, the ordinary selected-group history test again proved the
 229-node incomplete selector and transaction rollback at step 1 and revision
 155. The local 1,024-primary-input regression used accelerated leases and

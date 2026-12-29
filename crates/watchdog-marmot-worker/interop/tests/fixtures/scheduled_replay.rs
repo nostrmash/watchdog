@@ -1776,7 +1776,9 @@ new_sqlite_classes = ["MarmotSender"]
         if let Some((_, transport_id, bytes, raw)) = &rival_witness {
             assert_eq!(usage()["rows"], 1);
             assert_eq!(usage()["bytes"], *bytes);
-            assert_eq!(arrival(transport_id)["ordinal"], raw["ordinal"]);
+            let reopened_input = arrival(transport_id);
+            assert_eq!(reopened_input["ordinal"], raw["ordinal"]);
+            assert_eq!(reopened_input["payloadDigest"], raw["payloadDigest"]);
             publish_competing();
         }
         let text = "native traffic after both competing commits";
