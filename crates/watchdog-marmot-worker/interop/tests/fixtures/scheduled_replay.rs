@@ -1382,15 +1382,14 @@ new_sqlite_classes = ["MarmotSender"]
             tick();
             let status = primary_status();
             after_forget = status["databaseBytes"].as_u64().unwrap();
-            if status["terminalCleanup"] == false && before_forget.saturating_sub(after_forget) > 2 * 1024 * 1024 {
+            if status["terminalCleanup"] == false && before_forget.saturating_sub(after_forget) > 3 * 1024 * 1024 {
                 break;
             }
         }
         assert_eq!(primary_status()["terminalCleanup"], false);
-        // Both immutable images together exceed 2 MiB. A drop in occupied
-        // pages larger than that requires reclaiming image bodies as well as
-        // the detached live namespace.
-        assert!(before_forget.saturating_sub(after_forget) > 2 * 1024 * 1024);
+        // The live group and any one committed image occupy less than 3 MiB.
+        // Reclaiming over 3 MiB checks both image bodies and the live namespace.
+        assert!(before_forget.saturating_sub(after_forget) > 3 * 1024 * 1024);
         profile_phase3_sqlite(&persist, "full-image-separate-group-forgotten", false);
         let sum = |field: &str| measured.iter().filter_map(|row| row[field].as_u64()).sum::<u64>();
         assert!(!measured.is_empty(), "the D1 scheduler must advance staged work");
