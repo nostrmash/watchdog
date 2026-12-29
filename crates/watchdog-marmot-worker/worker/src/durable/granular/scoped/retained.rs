@@ -459,7 +459,7 @@ pub(in crate::durable) async fn retained_rehearsal(
                 return Err("qualification invite operation was already retired".into());
             }
             session.storage().consult_history(operation, None).map_err(|error| error.to_string())?;
-            let events = input["packages"].as_array().filter(|events| matches!(events.len(), 32 | 65))
+            let events = input.get("packages").and_then(Value::as_array).filter(|events| matches!(events.len(), 32 | 65))
                 .ok_or("expected qualification KeyPackages")?;
             let packages = events.iter().map(|event| {
                 let author = event["pubkey"].as_str().ok_or("qualification KeyPackage author is required")?;
@@ -556,7 +556,8 @@ pub(in crate::durable) async fn retained_rehearsal(
                         .is_ok_and(|payload| payload.as_raw_transport() == Some(&supplied))
                 }))
             }).transpose()?;
-            let welcome = if input["inspectWelcome"] == true {
+            let include_transport = input.get("includeWelcomeTransport").and_then(Value::as_bool) == Some(true);
+            let welcome = if input.get("inspectWelcome").and_then(Value::as_bool) == Some(true) {
                 use cgka_traits::message::StoredMessagePayload;
                 let (_, row) = record.as_ref().ok_or("qualification Welcome is missing")?;
                 let decoded = StoredMessagePayload::decode(&row.payload).map_err(|error| error.to_string())?;
@@ -572,7 +573,7 @@ pub(in crate::durable) async fn retained_rehearsal(
                     "signedDigest":digest(&serialized),"staged":staged,"devicePackage":decoded.welcome_key_package_ref().map(hex::encode),
                     "packageEvent":decoded.welcome_key_package_event_id().map(|id| hex::encode(id.as_slice())),
                     "deliveryDeadline":decoded.welcome_deliver_until(),"encodedBytes":row.payload.len(),
-                    "transport":if input["includeWelcomeTransport"] == true { json!(message) } else { Value::Null },
+                    "transport":if include_transport { json!(message) } else { Value::Null },
                 }))
             } else {
                 None
