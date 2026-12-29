@@ -358,6 +358,24 @@ pub(in crate::durable) async fn retained_rehearsal(
             Ok(json!({"rows":rows,"bytes":bytes,"trace":scope.store.trace}))
         }
         #[cfg(mdk_selected_queries)]
+        "fixture_staged_welcome" => {
+            use cgka_traits::{message::{MessageRecord, MessageState, StoredMessagePayload}, storage::MessageStorage};
+            let record: MessageRecord = serde_json::from_value(input["record"].clone()).map_err(|error| error.to_string())?;
+            if record.group_id != group || record.epoch.0 != session.epoch(&group).map_err(|error| error.to_string())?
+                || record.state != MessageState::Sent
+                || !StoredMessagePayload::decode(&record.payload).is_ok_and(|payload| {
+                    payload.as_staged_invite_welcome().is_some_and(|(welcome, _)| welcome.id == record.id)
+                })
+            {
+                return Err("fixture needs a staged Welcome of the selected epoch".into());
+            }
+            session.storage().put_message(&record).map_err(|error| error.to_string())?;
+            let trace = scope.commit_protocol_change(
+                Some(&session), None, command.fault.as_deref(), Some(ProtocolWrite::Update(directories)),
+            )?;
+            Ok(json!({"inserted":true,"trace":trace}))
+        }
+        #[cfg(mdk_selected_queries)]
         "fixture_deferred_write" => {
             qualification::set_deferred_fixture(&session, &group, input)?;
             let (rows, bytes) = qualification::deferred_usage(&session, &group)?;
@@ -436,7 +454,8 @@ pub(in crate::durable) async fn retained_rehearsal(
             }).transpose()?;
             Ok(json!({"ordinal":record.as_ref().map(|(ordinal, _)| ordinal),
                 "state":record.as_ref().map(|(_, row)| row.state),
-                "custodyOrdinal":queue.original_arrival(id),"exactTransport":exact}))
+                "custodyOrdinal":queue.original_arrival(id),"exactTransport":exact,
+                "payloadDigest":input.get("payloadDigest").and_then(|_| record.as_ref().map(|(_, row)| digest(&row.payload)))}))
         }
         "verify_source" => {
             let pointer = &directories.root.legacy_protocol;

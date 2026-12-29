@@ -93,12 +93,18 @@ async fn confirmation_skips_sent_chats_when_selecting_staged_welcomes() {
 
 #[tokio::test]
 #[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn confirmation_retires_more_than_128_native_staged_welcomes() {
+    scheduled_fixture(Scenario::StagedWelcomeTransition).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
 async fn full_images_capture_and_restore_distinct_large_histories() {
     scheduled_fixture(Scenario::FullImages).await;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, StagedWelcomeSearch, FullImages }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, StagedWelcomeSearch, StagedWelcomeTransition, FullImages }
 
 async fn scheduled_fixture(scenario: Scenario) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
@@ -1064,6 +1070,122 @@ new_sqlite_classes = ["MarmotSender"]
                 assert_eq!(output()["events"], json!([]));
             }
         }
+        stop_child(&mut worker.0);
+        return;
+    }
+    if scenario == Scenario::StagedWelcomeTransition {
+        let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+        let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"inspect"}}));
+        let arrival = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"fixture_message_arrival","id":id,"payloadDigest":true}}));
+        let seed = |row: &cgka_traits::message::MessageRecord| post(json!({
+            "op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"fixture_staged_welcome","record":row}
+        }));
+        due();
+        tick();
+        let before_epoch = inspect()["epoch"].as_u64().unwrap();
+        let mut artifacts = Vec::new();
+        let mut encoded_bytes = 0;
+        // Model legacy artifacts left at the same source epoch, using
+        // exact signed rows produced by genuine native Add operations.
+        for batch in (0..129).collect::<Vec<_>>().chunks(8) {
+            let mut packages = Vec::new();
+            for _ in batch {
+                let peer = OfficialRecipient::generate().unwrap();
+                packages.push(peer.fresh_key_package().await.unwrap());
+            }
+            for row in second.qualification_cancelled_invite(&second_group_id, packages).await.unwrap() {
+                encoded_bytes += row.payload.len();
+                assert_eq!(seed(&row)["inserted"], true);
+                let id = hex::encode(row.id.as_slice());
+                let original = arrival(&id);
+                assert_eq!(original["state"], "Sent");
+                artifacts.push((row, id, original));
+            }
+        }
+        assert_eq!(artifacts.len(), 129);
+        assert!(encoded_bytes > 512 * 1024);
+        let operation = "large-staged-native-confirm";
+        let prepared = post(json!({"op":"self_update","groupIdHex":second_group,"operationId":operation}));
+        let request = json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,"operationId":operation,
+            "message":{"action":"ack","eventId":prepared["messageEventId"],"attemptId":operation,"relay":relay.url}});
+        let initial = inspect()["revision"].clone();
+        let first = post(request.clone());
+        assert_eq!(first["selectorPending"], true);
+        assert_eq!(inspect()["revision"], initial);
+        assert_eq!(arrival(&artifacts[0].1), artifacts[0].2);
+
+        stop_child(&mut worker.0);
+        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+        let retry = post(json!({"op":"self_update","groupIdHex":second_group,"operationId":operation}));
+        assert_eq!(retry["message"], prepared["message"]);
+        let unrelated = orders.send_chat(&group_id, "independent while staged Welcome proof is pending").await.unwrap();
+        let result = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":"ingest","transport":unrelated}}));
+        assert_eq!(result["chats"], json!(["independent while staged Welcome proof is pending"]));
+
+        let mut proof = first;
+        let mut pages = 1;
+        let mut rolled_back = false;
+        let mut maximum_read_bytes = proof["selectorTrace"]["payloadRead"].as_u64().unwrap();
+        for _ in 0..96 {
+            let mut attempt = request.clone();
+            attempt["message"]["selectorContinuation"] = proof["selectorContinuation"].clone();
+            attempt["fault"] = json!("before_head");
+            let (status, body) = post_status(attempt);
+            if status == 400 && body.contains("crash_injected:before_head") {
+                rolled_back = true;
+                break;
+            }
+            assert_eq!(status, 200, "{body}");
+            proof = serde_json::from_str::<Value>(&body).unwrap();
+            assert_eq!(proof["selectorPending"], true, "{proof}");
+            maximum_read_bytes = maximum_read_bytes.max(proof["selectorTrace"]["payloadRead"].as_u64().unwrap());
+            pages += 1;
+        }
+        assert!(rolled_back, "validation must reach the final commit");
+        assert_eq!(inspect()["epoch"], before_epoch);
+        assert_eq!(arrival(&artifacts[0].1), artifacts[0].2);
+        let mut final_receipt = request;
+        final_receipt["message"]["selectorContinuation"] = proof["selectorContinuation"].clone();
+        let receipt = post(final_receipt);
+        assert_eq!(receipt["phase"], "relay_accepted", "{receipt}");
+        assert_eq!(inspect()["epoch"], before_epoch + 1);
+        assert_eq!(inspect()["lifecycle"]["supersession"], true);
+        for (_, id, original) in &artifacts {
+            let retired = arrival(id);
+            assert_eq!(retired["state"], "Failed");
+            assert_eq!(retired["ordinal"], original["ordinal"]);
+            assert_eq!(retired["payloadDigest"], original["payloadDigest"]);
+        }
+        let materialization_started = Instant::now();
+        stop_child(&mut worker.0);
+        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+        let mut cycles = 0;
+        for _ in 0..10 {
+            if inspect()["lifecycle"]["supersession"] == false { break; }
+            due();
+            tick();
+            cycles += 1;
+        }
+        assert_eq!(inspect()["lifecycle"]["supersession"], false);
+        for (_, id, original) in &artifacts {
+            let retired = arrival(id);
+            assert_eq!(retired["state"], "Failed");
+            assert_eq!(retired["ordinal"], original["ordinal"]);
+            assert_eq!(retired["payloadDigest"], original["payloadDigest"]);
+        }
+        let native_commit = serde_json::from_value(prepared["message"].clone()).unwrap();
+        second.ingest(native_commit).await.unwrap();
+        assert_eq!(second.epoch(&second_group_id).unwrap(), before_epoch + 1);
+        println!("phase3_large_staged_retirement {}", json!({
+            "stagedWelcomes":artifacts.len(),"encodedBytes":encoded_bytes,"validationPages":pages,
+            "maximumValidationReadBytes":maximum_read_bytes,"finalCommitTrace":receipt["trace"],
+            "retirementCycles":cycles,"elapsedWithTestRestartMs":materialization_started.elapsed().as_millis(),
+            "databaseBytes":inspect()["databaseBytes"],"nativePeerEpoch":true,"originalPayloadsAndOrdinals":true
+        }));
         stop_child(&mut worker.0);
         return;
     }

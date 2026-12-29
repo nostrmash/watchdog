@@ -1271,6 +1271,22 @@ impl Session {
         Ok((msg, welcomes))
     }
 
+    #[cfg(all(mdk_selected_queries, not(target_arch = "wasm32")))]
+    pub async fn qualification_cancelled_invite(
+        &self, group_id: &GroupId, packages: Vec<KeyPackage>,
+    ) -> Result<Vec<cgka_traits::message::MessageRecord>, SessionError> {
+        let mut engine = self.engine()?;
+        let SendResult::GroupEvolution { welcomes, pending, .. } = engine.send(SendIntent::Invite {
+            group_id: group_id.clone(), key_packages: packages, initial_admins: Vec::new(),
+        }).await.map_err(map_engine)? else {
+            return Err(SessionError::Engine("qualification expected a staged invitation".into()));
+        };
+        let before = welcomes.iter().map(|message| self.storage.get_message(&message.id))
+            .collect::<Result<Vec<_>, _>>().map_err(map_storage)?;
+        engine.publish_failed(pending).await.map_err(map_engine)?;
+        Ok(before)
+    }
+
     pub async fn self_update(
         &self,
         operation_id: &str,
