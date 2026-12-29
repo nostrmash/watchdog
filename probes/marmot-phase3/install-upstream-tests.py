@@ -17,6 +17,10 @@ for name in ('invite_leave.rs', 'two_phase_hydration.rs', 'deferred_peel_lifecyc
 consent_reference = "superseded_invite_retains_recovery_material_after_reporting"
 consent_boundary = "phase3_explicit_consent_supersedes_newer_copy_without_fencing_new_ingress"
 selected = os.environ.get("WATCHDOG_PHASE3_UPSTREAM_TEST")
+crash_slices = "resumable_slices_kill_with_live_state_restored_and_restart_from_durable_inputs"
+if selected == crash_slices:
+    shutil.copytree(source / "crash_recovery_sqlite", suite / "crash_recovery_sqlite")
+    shutil.copyfile(source / "crash_recovery_sqlite.rs", suite / "crash_recovery_sqlite.rs")
 if selected in (consent_reference, consent_boundary):
     shutil.copytree(source / "distributed_convergence", suite / "distributed_convergence")
     target = suite / "distributed_convergence.rs"
@@ -121,8 +125,9 @@ with (suite / 'two_phase_hydration.rs').open('a') as combined:
 
 manifest = archive / 'interop' / 'Cargo.toml'
 content = manifest.read_text().replace('edition.workspace = true', 'edition = "2024"')
+engine_features = '["test-policy-overrides", "test-crash-hooks"]' if selected == crash_slices else '["test-policy-overrides"]'
 content = content.replace('cgka-engine = { workspace = true }',
-                          'cgka-engine = { workspace = true, features = ["test-policy-overrides"] }')
+                          f'cgka-engine = {{ workspace = true, features = {engine_features} }}')
 dependencies, lints, lint_rules = content.partition('\n[lints.rust]\n')
 manifest.write_text(dependencies + '''
 async-trait = "0.1"

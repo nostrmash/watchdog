@@ -140,6 +140,9 @@ case "$mode" in
       superseded_invite_retains_recovery_material_after_reporting|phase3_explicit_consent_supersedes_newer_copy_without_fencing_new_ingress)
         native_test distributed_convergence "$selected_test"
         ;;
+      resumable_slices_kill_with_live_state_restored_and_restart_from_durable_inputs)
+        native_test crash_recovery_sqlite "$selected_test"
+        ;;
     esac
     if [ "${WATCHDOG_PHASE3_BUFFERED:-0}" = 1 ]; then
       native_test publish_lifecycle phase3_canonical_buffered_replay_pages_resume_after_native_reopen
