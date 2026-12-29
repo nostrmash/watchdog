@@ -188,18 +188,21 @@ impl Root {
     #[cfg(mdk_selected_queries)]
     pub(super) fn recovery_work(&self, excluded: &BTreeSet<String>, removed: &BTreeSet<String>) -> Option<(&str, recovery::Action)> {
         use recovery::Action;
+        // The newly installed copy can peel released arrivals before a
+        // younger replay advances the receive ratchet beyond their window.
+        let earlier_release = |group: &str| !removed.contains(group) && self.custody.has_releases(group);
         let outputs = self.outputs.groups().map(|(group, revision)| (revision, group, Action::Output));
         let replay = self.replay.iter()
             .filter(|(group, pass)| !pass.parked && !self.outputs.groups().any(|(pending, _)| pending == *group))
-            .filter(|(group, _)| removed.contains(*group) || !self.custody.released_only(group))
+            .filter(|(group, _)| !earlier_release(group))
             .filter(|(group, _)| self.repairs.get(*group).is_none_or(|pass| !pass.reopening() && self.custody.contains(group)))
             .map(|(group, pass)| (pass.revision, group.as_str(), Action::Replay));
-        let custody = self.custody.work().filter(|(_, group, released_only)| {
+        let custody = self.custody.work().filter(|(_, group)| {
             self.repairs.get(*group).is_none_or(|pass| !pass.reopening())
-                && (*released_only || !self.replay.get(*group).is_some_and(|pass| !pass.parked))
+                && (earlier_release(group) || !self.replay.get(*group).is_some_and(|pass| !pass.parked))
                 && !self.outputs.groups().any(|(pending, _)| pending == *group)
-                && !(*released_only && removed.contains(*group))
-        }).map(|(revision, group, _)| (revision, group, Action::Custody));
+                && !(self.custody.released_only(group) && removed.contains(*group))
+        }).map(|(revision, group)| (revision, group, Action::Custody));
         let cutovers = self.messages.cutovers()
             .filter(|(_, group)| !self.outputs.groups().any(|(pending, _)| pending == *group))
             .map(|(revision, group)| (revision.saturating_add(1), group, Action::Supersession));

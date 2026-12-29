@@ -13,13 +13,17 @@ pub(super) struct Directory(BTreeMap<String, QueueLink>);
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum QueueLink {
-    ReleasedOnly { body: Pointer },
+    WithReleases {
+        body: Pointer,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mixed: bool,
+    },
     Regular(Pointer),
 }
 
 impl QueueLink {
     fn body(&self) -> &Pointer {
-        match self { Self::ReleasedOnly {body} | Self::Regular(body) => body }
+        match self { Self::WithReleases {body, ..} | Self::Regular(body) => body }
     }
 }
 
@@ -62,8 +66,8 @@ impl Directory {
         Ok(())
     }
 
-    pub(super) fn work(&self) -> impl Iterator<Item = (u64, &str, bool)> {
-        self.0.iter().map(|(owner, link)| (link.body().revision, owner.as_str(), matches!(link, QueueLink::ReleasedOnly {..})))
+    pub(super) fn work(&self) -> impl Iterator<Item = (u64, &str)> {
+        self.0.iter().map(|(owner, link)| (link.body().revision, owner.as_str()))
     }
 
     pub(super) fn contains(&self, owner: &str) -> bool {
@@ -71,7 +75,11 @@ impl Directory {
     }
 
     pub(super) fn released_only(&self, owner: &str) -> bool {
-        matches!(self.0.get(owner), Some(QueueLink::ReleasedOnly { .. }))
+        matches!(self.0.get(owner), Some(QueueLink::WithReleases { mixed:false, .. }))
+    }
+
+    pub(super) fn has_releases(&self, owner: &str) -> bool {
+        matches!(self.0.get(owner), Some(QueueLink::WithReleases { .. }))
     }
 
     pub(super) fn open(&self, store: &mut Store<'_>, owner: &str) -> Result<Queue> {
@@ -91,7 +99,8 @@ impl Directory {
         let mut ordinals = std::collections::BTreeSet::new();
         if arrivals.iter().any(|(id, ordinal)| owner == ACCOUNT || !ids.contains(id.as_str())
             || *ordinal == 0 || !ordinals.insert(*ordinal))
-            || self.0.get(owner).is_some_and(|link| matches!(link, QueueLink::ReleasedOnly {..}) && arrivals.len() != events.len())
+            || matches!(self.0.get(owner), Some(QueueLink::WithReleases {mixed, ..})
+                if arrivals.is_empty() || *mixed != (arrivals.len() != events.len()))
         {
             return Err(corrupt());
         }
@@ -107,8 +116,8 @@ impl Directory {
             let payload = if queue.arrivals.is_empty() { Payload::Relay(&queue.events) }
                 else { Payload::WithArrivals {events:&queue.events, arrivals:&queue.arrivals} };
             let point = store.write(FAMILY, &key, revision, &payload, RECORD_LIMIT)?;
-            let link = if queue.events.len() == queue.arrivals.len() { QueueLink::ReleasedOnly {body:point} }
-                else { QueueLink::Regular(point) };
+            let link = if queue.arrivals.is_empty() { QueueLink::Regular(point) }
+                else { QueueLink::WithReleases {body:point,mixed:queue.arrivals.len() != queue.events.len()} };
             self.0.insert(queue.owner, link);
         }
         self.validate(revision)
@@ -196,6 +205,12 @@ impl Queue {
     }
 
     pub(super) fn first_runnable(&self, removed: bool) -> Option<(usize, Value)> {
+        if !removed && !self.arrivals.is_empty() {
+            return self.events.iter().enumerate()
+                .filter_map(|(index, event)| Some((self.arrivals.get(event["id"].as_str()?)?, index, event)))
+                .min_by_key(|(ordinal, _, _)| *ordinal)
+                .map(|(_, index, event)| (index, event.clone()));
+        }
         self.events.iter().enumerate().find(|(_, event)| {
             !removed || event["id"].as_str().is_some_and(|id| !self.arrivals.contains_key(id))
         }).map(|(index, event)| (index, event.clone()))
