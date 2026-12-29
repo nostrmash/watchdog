@@ -28,7 +28,7 @@ pub(super) struct Restore {
     source: String,
     state: String,
     after: u64,
-    ready: bool,
+    pub(super) ready: bool,
     pub(super) discarding: bool,
 }
 
@@ -326,21 +326,21 @@ impl Change {
     }
 }
 
-pub(super) async fn advance_restore(mut scope: ScopedAccount<'_>, root: live::Root, group: GroupId, fault: Option<&str>) -> Result<Value> {
+pub(super) async fn advance_restore(mut scope: ScopedAccount<'_>, root: live::Root, group: GroupId, fail_install: bool) -> Result<Value> {
     let revision = u64::try_from(scope.row.revision).map_err(|_| corrupt())?;
     let tag = hex::encode(group.as_slice());
     let work = root.image_restores.get(&tag).ok_or_else(corrupt)?;
     if work.discarding {
-        return Ok(advanced(commit(scope, root, Change::DiscardRestore { group }, fault)?));
+        return Ok(advanced(commit(scope, root, Change::DiscardRestore { group }, None)?));
     }
     let name = &work.member.entry.id.name;
     if work.source != root.messages.image_source(&group)? || !settled(&mut scope, &root, &group, revision)?
         || member(&mut scope, &group, name)?.as_ref() != Some(&work.member)
     {
-        return Ok(advanced(commit(scope, root, Change::IgnoreRestore { tag }, fault)?));
+        return Ok(advanced(commit(scope, root, Change::IgnoreRestore { tag }, None)?));
     }
     if work.ready {
-        return install(scope, root, group, fault).await;
+        return install(scope, root, group, fail_install.then_some("before_head")).await;
     }
     let key = body_key(&scope.store.cipher, &work.member.entry.id)?;
     let page = if let Some(pointer) = &work.member.messages {
@@ -354,7 +354,7 @@ pub(super) async fn advance_restore(mut scope: ScopedAccount<'_>, root: live::Ro
         let through = rows.last().map_or(work.after, |(ordinal, _)| *ordinal);
         ImagePage { rows, through, complete }
     };
-    Ok(advanced(commit(scope, root, Change::AppendRestore { group, page }, fault)?))
+    Ok(advanced(commit(scope, root, Change::AppendRestore { group, page }, None)?))
 }
 
 async fn install(mut scope: ScopedAccount<'_>, root: live::Root, group: GroupId, fault: Option<&str>) -> Result<Value> {

@@ -75,8 +75,9 @@ pub(in crate::durable) async fn recover(
     let tag = tag.to_owned();
     if matches!(action, Action::Image | Action::RestoreImage) {
         let restoring = action == Action::RestoreImage;
+        let fail_install = command.message.as_ref().and_then(|input| input["qualificationImageFailure"].as_bool()) == Some(true);
         let result = if restoring {
-            partitioned::advance_restore(scope, live, group, command.fault.as_deref()).await
+            partitioned::advance_restore(scope, live, group, fail_install).await
         } else {
             partitioned::advance(scope, live, group)
         };
@@ -85,6 +86,8 @@ pub(in crate::durable) async fn recover(
                 // The failed page rolled back. Existing staging can drain
                 // without claiming further admission capacity.
                 partitioned::abandon(open_scope(sql, key, project, row)?, tag, restoring)
+            } else if fail_install && error == "crash_injected:before_head" {
+                Ok(json!({"state":"image_commit_rolled_back"}))
             } else if recovery_refused(&error) {
                 Ok(json!({"state":"resource_refused","skip":tag}))
             } else {

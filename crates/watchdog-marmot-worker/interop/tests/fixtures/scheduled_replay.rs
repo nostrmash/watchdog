@@ -1089,7 +1089,7 @@ new_sqlite_classes = ["MarmotSender"]
         return;
     }
     if matches!(scenario, Scenario::DeferredQuota | Scenario::DeferredRemoval) {
-        use cgka_traits::{SendIntent, message::StoredMessagePayload};
+        use cgka_traits::{MemberId, SendIntent, message::StoredMessagePayload};
         let usage = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"fixture_deferred_usage"}}));
         let arrival = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
@@ -1256,6 +1256,20 @@ new_sqlite_classes = ["MarmotSender"]
                 assert_eq!(code, 503, "{reply}");
                 assert!(inspect()["revision"].as_u64().unwrap() > before, "preparation should have committed before the lost reply");
                 assert_eq!(&arrival(last), ordinal);
+                // Reach the exact install boundary without letting the scheduler
+                // commit it before the injected rollback.
+                for _ in 0..16 {
+                    if inspect()["lifecycle"]["imageReady"] == true { break; }
+                    assert_eq!(post(json!({"op":"recover_replay"}))["recovery"]["imageStep"], true);
+                }
+                let ready = inspect();
+                assert_eq!(ready["lifecycle"]["imageReady"], true);
+                let attempt = post(json!({"op":"recover_replay","message":{"qualificationImageFailure":true}}));
+                assert_eq!(attempt["recovery"]["state"], "image_commit_rolled_back", "{attempt}");
+                let rolled_back = inspect();
+                assert_eq!(rolled_back["revision"], ready["revision"]);
+                assert_eq!(rolled_back["epoch"], ready["epoch"]);
+                assert_eq!(&arrival(last), ordinal);
                 stop_child(&mut worker.0);
                 worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
             }
@@ -1274,11 +1288,19 @@ new_sqlite_classes = ["MarmotSender"]
                 assert_eq!(arrival(id), if index < expected { ordinal.clone() } else { Value::Null }, "arrival {index} after {name}");
             }
         }
+        let after_restore = inspect()["databaseBytes"].clone();
+        assert_eq!(post(image("capture_full", "source-changed", true))["capturePending"], true);
+        assert_eq!(post(json!({"op":"recover_replay"}))["recovery"]["imageStep"], true);
         let fresh = second.send_chat("partitioned-after-restore", &second_group_id, "native after staged restore").await.unwrap();
         assert_eq!(ingress(fresh)["chats"], json!(["native after staged restore"]));
+        due();
+        tick();
+        assert_eq!(inspect()["lifecycle"]["imageCapture"], false);
+        assert!(!visible("source-changed"), "an abandoned source may not publish an image");
         println!("phase3_partitioned_images {}", json!({"largeSignedInputs":44,"laterSignedInputs":129,
             "sealedLargeMessageBytes":sealed_large_bytes,"withTwoImagesSQLiteBytes":with_two_images,
-            "afterRestoreSQLiteBytes":inspect()["databaseBytes"],"arrivalOrdinals":true,"nativeIngress":true,"restarted":true}));
+            "afterRestoreSQLiteBytes":after_restore,"arrivalOrdinals":true,"nativeIngress":true,"restarted":true,
+            "finalCommitRolledBack":true,"sourceDriftDiscarded":true}));
         stop_child(&mut worker.0);
         return;
     }

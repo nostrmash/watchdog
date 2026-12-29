@@ -386,6 +386,7 @@ pub(in crate::durable) async fn retained_rehearsal(
                     "removed":session.storage().get_group(&group).is_ok_and(|group| group.removed),
                     "imageCapture":view.root.image_captures.contains_key(&tag),
                     "imageRestore":view.root.image_restores.contains_key(&tag),
+                    "imageReady":view.root.image_restores.get(&tag).is_some_and(|restore| restore.ready),
                     "restoreCleanup":view.root.messages.restore_cleanup_pending(&group),
                     "imageGarbage":view.root.image_garbage.values().any(|work| work.group == tag),
                     "supersession":view.root.messages.cutovers().any(|(_, owner)| owner == tag),
