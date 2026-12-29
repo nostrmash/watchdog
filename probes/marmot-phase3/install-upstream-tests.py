@@ -123,8 +123,7 @@ manifest = archive / 'interop' / 'Cargo.toml'
 content = manifest.read_text().replace('edition.workspace = true', 'edition = "2024"')
 content = content.replace('cgka-engine = { workspace = true }',
                           'cgka-engine = { workspace = true, features = ["test-policy-overrides"] }')
-lints = '\n[lints.rust]\n'
-dependencies, lint_rules = content.split(lints, 1)
+dependencies, lints, lint_rules = content.partition('\n[lints.rust]\n')
 manifest.write_text(dependencies + '''
 async-trait = "0.1"
 futures = "0.3"
