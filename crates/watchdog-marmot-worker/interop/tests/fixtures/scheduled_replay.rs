@@ -1364,9 +1364,34 @@ new_sqlite_classes = ["MarmotSender"]
         assert_eq!(post(primary_image("restore_full"))["restorePending"], true);
         due();
         tick();
-        let primary = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"inspect"}}));
+        let primary_status = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"inspect"}}));
+        let primary = primary_status();
         assert_eq!(primary["lifecycle"]["imageRestore"], false, "{primary}");
         assert_eq!(primary["lifecycle"]["restoreCleanup"], false, "{primary}");
+
+        let before_forget = primary["databaseBytes"].as_u64().unwrap();
+        let forgotten = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"forget_local"}}));
+        assert_eq!(forgotten["forgotten"], true);
+        assert_eq!(forgotten["trace"]["selectedMessageReads"], 0);
+        assert_eq!(post_status(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+            "message":{"action":"inspect"}})).0, 400);
+        let mut after_forget = before_forget;
+        for _ in 0..8 {
+            due();
+            tick();
+            let status = primary_status();
+            after_forget = status["databaseBytes"].as_u64().unwrap();
+            if status["terminalCleanup"] == false && before_forget.saturating_sub(after_forget) > 2 * 1024 * 1024 {
+                break;
+            }
+        }
+        assert_eq!(primary_status()["terminalCleanup"], false);
+        // Both immutable images together exceed 2 MiB. A drop in occupied
+        // pages larger than that requires reclaiming image bodies as well as
+        // the detached live namespace.
+        assert!(before_forget.saturating_sub(after_forget) > 2 * 1024 * 1024);
+        profile_phase3_sqlite(&persist, "full-image-separate-group-forgotten", false);
         let sum = |field: &str| measured.iter().filter_map(|row| row[field].as_u64()).sum::<u64>();
         assert!(!measured.is_empty(), "the D1 scheduler must advance staged work");
         println!("phase3_partitioned_images {}", json!({"largeSignedInputs":44,"laterSignedInputs":129,
@@ -1375,7 +1400,8 @@ new_sqlite_classes = ["MarmotSender"]
             "schedulerSealedBytesWritten":sum("writtenBytes"),"schedulerElapsedMs":sum("elapsedMs"),
             "sealedLargeMessageBytes":sealed_large_bytes,"withTwoImagesSQLiteBytes":with_two_images,
             "afterRestoreSQLiteBytes":after_restore,"arrivalOrdinals":true,"nativeIngress":true,"restarted":true,
-            "finalCommitRolledBack":true,"sourceDriftDiscarded":true,"publicationFenceAndExactRetry":true}));
+            "finalCommitRolledBack":true,"sourceDriftDiscarded":true,"publicationFenceAndExactRetry":true,
+            "forgottenGroupOccupiedBytesFreed":before_forget - after_forget}));
         stop_child(&mut worker.0);
         return;
     }
