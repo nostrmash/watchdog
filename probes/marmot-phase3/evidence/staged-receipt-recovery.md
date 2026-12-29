@@ -31,3 +31,19 @@ cargo test --locked --release --manifest-path crates/watchdog-marmot-worker/Carg
   -p marmot-worker-interop --lib large_lifecycle_native::qualification_native_true_large_staged_artifacts \
   -- --exact --ignored --nocapture --test-threads=1
 ```
+
+## Selected-group history CI regression
+
+GitHub's `cloudflare-marmot` job at `4be43eb81f597bb008716b2d6583fa846e02ad56` failed the `completed && examined > 0 && proved_rollback` assertion. An exact-head local replay with 65 selected and 65 unrelated rows reproduced the failure. The first page stopped at ordinal 294913 after visiting 229 selector nodes and returned `proofComplete:false`. On resume the last validation page went directly into the receipt transaction. The old fixture armed `before_head` only after a separate `proofComplete:true` response and missed that transaction. [Failed CI job](https://github.com/nostrmash/watchdog/actions/runs/52573139169/job/162670201308)
+
+The fixture-only correction at `09d30a69e165920ae49344a24e258ab42df5fb01` arms the fault while resuming the proof and requires the actual `crash_injected:before_head` error. The local Workerd test observed the rollback on step 1 after cold restart at authority revision 155. It verified unchanged revision and epoch, exact prepared bytes on retry, canonical confirmation, native peer epoch agreement, a duplicate receipt without another revision, and the ingress FIFO rollback case. Independent source review approved the fixture correction and verified the reproduced and corrected logs. The provider and its resource limits did not change.
+
+To reproduce, use the selected runner above with these options in place of its test selection.
+
+```sh
+export MARMOT_INTEROP_LIVE_HISTORY=1
+export MARMOT_INTEROP_SELECTOR_COLLISION=1
+export MARMOT_INTEROP_INGRESS_FIFO=1
+export WATCHDOG_PHASE3_WORKERD_TEST=scoped_retained_images_and_prepared_chat_share_authority_commit
+sh probes/marmot-phase3/run.sh workerd-selected
+```
