@@ -150,10 +150,21 @@ impl Queue {
     pub(super) fn accept_release(&mut self, ordinal: u64, event: Value) -> Result<()> {
         let id = event["id"].as_str().ok_or_else(corrupt)?.to_owned();
         let mut arrivals = self.arrivals.clone();
-        if arrivals.insert(id, ordinal).is_some_and(|prior| prior != ordinal) {
+        if arrivals.insert(id.clone(), ordinal).is_some_and(|prior| prior != ordinal) {
             return Err(corrupt());
         }
-        if self.accept_with_overhead([event], Self::arrival_overhead(&arrivals)?)?.1 != 0 {
+        // Custody now owns the exact representation the native ring released.
+        // Another valid signature of the same Nostr ID may already be queued.
+        let overhead = Self::arrival_overhead(&arrivals)?;
+        if let Some(index) = self.events.iter().position(|saved| saved["id"] == id) {
+            let bytes = serde_json::to_vec(&self.events).map_err(|_| corrupt())?.len();
+            let previous = serde_json::to_vec(&self.events[index]).map_err(|_| corrupt())?.len();
+            let replacement = serde_json::to_vec(&event).map_err(|_| corrupt())?.len();
+            if overhead + bytes - previous + replacement > RECORD_LIMIT {
+                return Err(ELECTIVE_CAPACITY.into());
+            }
+            self.events[index] = event;
+        } else if self.accept_with_overhead([event], overhead)?.1 != 0 {
             return Err(ELECTIVE_CAPACITY.into());
         }
         self.arrivals = arrivals;

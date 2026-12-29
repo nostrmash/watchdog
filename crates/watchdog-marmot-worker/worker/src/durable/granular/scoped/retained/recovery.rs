@@ -582,6 +582,9 @@ pub(in crate::durable) async fn ingest_sync(
             let mut deferred = BTreeSet::new();
             let mut result = apply_sync_page(&session, &pages, plan, filter, fail_after_ingress, Some((&group, convergence_parked)),
                 plan.scoped_route.as_ref().map(|_| &mut deferred)).await?;
+            if reader.pending_selectors()?.is_some() {
+                return Err("sync page awaits selector proof".into());
+            }
             if !deferred.is_empty() {
                 let live = directories.live.as_mut().ok_or_else(corrupt)?;
                 let mut queue = live.root.custody.open(&mut scope.store, &tag)?;
@@ -601,6 +604,13 @@ pub(in crate::durable) async fn ingest_sync(
             )?;
             Ok(result)
         }).await;
+        if reader.pending_selectors()?.is_some() {
+            // The page transaction has made no progress. Save the verified
+            // prefix in custody so recovery can resume proof for an exact ID.
+            let mut scope = open_scope(sql, key, project, row)?;
+            let live = live::Root::open(&mut scope)?;
+            return capture_page(scope, live, &tag, plan, &pages, filter);
+        }
         if attempt.is_ok() || anchors || !session.storage().needs_retained_image().map_err(|error| error.to_string())? {
             return attempt;
         }
