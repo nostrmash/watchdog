@@ -200,14 +200,7 @@ fn archive_candidate(
     let owner = &work.entry.key;
     history::check_absent(store, "retired_prepared", owner)?;
     history::check_absent(store, "retired_receipt", owner)?;
-    // Archive the manifest intact. Its immutable bodies are still owned by
-    // the same operation and have no reason to be written a second time.
-    let material: Map<String, Value> = if work.entry.welcome_records > 1 {
-        store.read("prepared", owner, &work.entry.prepared, RECORD_LIMIT)?
-    } else {
-        work.material
-    };
-    let prepared = store.write("retired_prepared", owner, next, &material, RECORD_LIMIT)?;
+    let prepared = store.write("retired_prepared", owner, next, &work.material, RECORD_LIMIT)?;
     let tree = match work.receipt.attempts {
         Some(tree) => Some(tree),
         None => {

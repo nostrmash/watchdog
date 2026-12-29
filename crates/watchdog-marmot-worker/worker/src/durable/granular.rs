@@ -30,6 +30,10 @@ const OUTCOMES_MAGIC: &[u8] = b"MWG5";
 const LIVE_REHEARSAL_MAGIC: &[u8] = b"MWIL\x05";
 #[cfg(mdk_selected_queries)]
 const LIVE_REHEARSAL_SCOPE: &str = "head_live_rehearsal_v5";
+#[cfg(mdk_selected_queries)]
+const SEGMENTED_WELCOME_MAGIC: &[u8] = b"MWIL\x06";
+#[cfg(mdk_selected_queries)]
+const SEGMENTED_WELCOME_SCOPE: &str = "head_live_rehearsal_v6";
 #[cfg(not(mdk_selected_queries))]
 const LIVE_REHEARSAL_MAGIC: &[u8] = b"MWIL\x03";
 #[cfg(not(mdk_selected_queries))]
@@ -50,10 +54,17 @@ const DIRECTORY_LIMIT: usize = 24 * 1024;
 const HISTORY_LIMIT: usize = 32 * 1024;
 #[cfg(mdk_selected_queries)]
 pub(super) fn is_retained_rehearsal(row: &Row) -> bool {
-    row.sealed.starts_with(LIVE_REHEARSAL_MAGIC)
+    retained_envelope(&row.sealed).is_some()
 }
 pub(super) fn retained_runtime(row: &Row, allow_loopback: bool) -> bool {
-    cfg!(mdk_selected_queries) && allow_loopback && row.sealed.starts_with(LIVE_REHEARSAL_MAGIC)
+    cfg!(mdk_selected_queries) && allow_loopback && retained_envelope(&row.sealed).is_some()
+}
+fn retained_envelope(sealed: &[u8]) -> Option<(&'static [u8], &'static str)> {
+    #[cfg(mdk_selected_queries)]
+    if sealed.starts_with(SEGMENTED_WELCOME_MAGIC) {
+        return Some((SEGMENTED_WELCOME_MAGIC, SEGMENTED_WELCOME_SCOPE));
+    }
+    sealed.starts_with(LIVE_REHEARSAL_MAGIC).then_some((LIVE_REHEARSAL_MAGIC, LIVE_REHEARSAL_SCOPE))
 }
 const RECORD_LIMIT: usize = 512 * 1024;
 const PROTOCOL_LIMIT: usize = 1_900_000;
@@ -277,6 +288,7 @@ struct Store<'a> {
     trace: Trace,
     attempt_owner: Option<String>,
     indexed_outcomes: bool,
+    segmented_welcomes: bool,
 }
 
 impl Trace {
@@ -430,6 +442,7 @@ impl<'a> Store<'a> {
             trace: Trace::default(),
             attempt_owner: None,
             indexed_outcomes: self.indexed_outcomes,
+            segmented_welcomes: self.segmented_welcomes,
         }
     }
 
@@ -448,6 +461,8 @@ impl<'a> Store<'a> {
             trace: Trace::default(),
             attempt_owner: None,
             indexed_outcomes: row.sealed.starts_with(OUTCOMES_MAGIC),
+            segmented_welcomes: retained_envelope(&row.sealed)
+                .is_some_and(|(marker, _)| marker != LIVE_REHEARSAL_MAGIC),
         })
     }
 
@@ -574,18 +589,18 @@ impl<'a> Store<'a> {
         let indexed = outcomes || row.sealed.starts_with(INDEXED_MAGIC);
         let segmented = indexed || row.sealed.starts_with(SEGMENTED_MAGIC);
         let adaptive = segmented || row.sealed.starts_with(ADAPTIVE_MAGIC);
-        let marker = if retained {
-            LIVE_REHEARSAL_MAGIC
+        let (marker, scope) = if retained {
+            retained_envelope(&row.sealed).ok_or_else(corrupt)?
         } else if outcomes {
-            OUTCOMES_MAGIC
+            (OUTCOMES_MAGIC, OUTCOME_HEAD_SCOPE)
         } else if indexed {
-            INDEXED_MAGIC
+            (INDEXED_MAGIC, "head")
         } else if segmented {
-            SEGMENTED_MAGIC
+            (SEGMENTED_MAGIC, "head")
         } else if adaptive {
-            ADAPTIVE_MAGIC
+            (ADAPTIVE_MAGIC, "head")
         } else {
-            MAGIC
+            (MAGIC, "head")
         };
         let sealed = row.sealed.strip_prefix(marker).ok_or_else(corrupt)?;
         self.trace.record_reads += 1;
@@ -596,7 +611,7 @@ impl<'a> Store<'a> {
         let head: Head = self
             .cipher
             .open(
-                Self::scope(if retained { LIVE_REHEARSAL_SCOPE } else if outcomes { OUTCOME_HEAD_SCOPE } else { "head" }, ACCOUNT, row.revision as u64),
+                Self::scope(scope, ACCOUNT, row.revision as u64),
                 sealed,
                 HEAD_LIMIT,
             )
@@ -764,23 +779,31 @@ impl<'a> Store<'a> {
 
     fn set_head(&mut self, previous: &Row, next: u64, floors: &str, head: &Head) -> Result<()> {
         verify_history_hold(self.sql)?;
-        let mut bytes = if head.retained_images.is_some() {
-            LIVE_REHEARSAL_MAGIC
+        let (marker, scope) = if head.retained_images.is_some() {
+            #[cfg(mdk_selected_queries)]
+            let envelope = if self.segmented_welcomes {
+                (SEGMENTED_WELCOME_MAGIC, SEGMENTED_WELCOME_SCOPE)
+            } else {
+                (LIVE_REHEARSAL_MAGIC, LIVE_REHEARSAL_SCOPE)
+            };
+            #[cfg(not(mdk_selected_queries))]
+            let envelope = (LIVE_REHEARSAL_MAGIC, LIVE_REHEARSAL_SCOPE);
+            envelope
         } else if head.indexed_outcomes {
-            OUTCOMES_MAGIC
+            (OUTCOMES_MAGIC, OUTCOME_HEAD_SCOPE)
         } else if head.indexed_attempts {
-            INDEXED_MAGIC
+            (INDEXED_MAGIC, "head")
         } else if head.segmented {
-            SEGMENTED_MAGIC
+            (SEGMENTED_MAGIC, "head")
         } else if head.adaptive.is_some() {
-            ADAPTIVE_MAGIC
+            (ADAPTIVE_MAGIC, "head")
         } else {
-            MAGIC
-        }
-        .to_vec();
+            (MAGIC, "head")
+        };
+        let mut bytes = marker.to_vec();
         bytes.extend(
             self.cipher
-                .seal(Self::scope(if head.retained_images.is_some() { LIVE_REHEARSAL_SCOPE } else if head.indexed_outcomes { OUTCOME_HEAD_SCOPE } else { "head" }, ACCOUNT, next), head, HEAD_LIMIT)
+                .seal(Self::scope(scope, ACCOUNT, next), head, HEAD_LIMIT)
                 .map_err(|error| error.to_string())?,
         );
         self.trace.authority_bytes = bytes.len();

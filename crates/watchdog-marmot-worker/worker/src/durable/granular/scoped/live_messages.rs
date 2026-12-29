@@ -1130,6 +1130,7 @@ impl ReadScope {
                 trace: Trace::default(),
                 attempt_owner: None,
                 indexed_outcomes: true,
+                segmented_welcomes: false,
             },
             revision: self.revision.try_into().map_err(|_| corrupt())?,
             remaining: Some(self.remaining),

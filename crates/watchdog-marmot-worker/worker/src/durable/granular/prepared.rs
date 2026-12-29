@@ -16,27 +16,25 @@ fn part_name(owner: &str, part: usize) -> String {
 }
 
 impl Store<'_> {
-    fn preparation_parts(
-        &mut self,
-        family: &str,
-        owner: &str,
-        point: &Pointer,
-    ) -> Result<(Map<String, Value>, Vec<Pointer>)> {
-        let mut fields: Map<String, Value> = self.read(family, owner, point, RECORD_LIMIT)?;
+    fn preparation_parts(&mut self, entry: &Entry) -> Result<(Map<String, Value>, Vec<Pointer>)> {
+        let mut fields: Map<String, Value> =
+            self.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
         let parts = match fields.remove(PARTS) {
             None => Vec::new(),
             Some(parts) => {
                 let parts: Vec<Pointer> = serde_json::from_value(parts).map_err(|_| corrupt())?;
-                if fields.get("operation_kind").and_then(Value::as_str) != Some("welcome")
+                if !self.segmented_welcomes
+                    || fields.get("operation_kind").and_then(Value::as_str) != Some("welcome")
                     || fields
                         .get("welcomes")
                         .and_then(Value::as_array)
                         .is_none_or(|rows| !rows.is_empty())
                     || parts.is_empty()
-                    || parts.len() > MAX_WELCOMES
+                    || parts.len() > entry.welcome_records
+                    || entry.welcome_records > MAX_WELCOMES
                     || parts
                         .iter()
-                        .any(|part| part.revision == 0 || part.revision > point.revision)
+                        .any(|part| part.revision != entry.prepared.revision)
                 {
                     return Err(corrupt());
                 }
@@ -48,38 +46,28 @@ impl Store<'_> {
     }
 
     pub(super) fn preparation_metadata(&mut self, entry: &Entry) -> Result<Map<String, Value>> {
-        self.preparation_parts("prepared", &entry.key, &entry.prepared)
-            .map(|(fields, _)| fields)
+        self.preparation_parts(entry).map(|(fields, _)| fields)
     }
 
-    pub(super) fn read_preparation(
-        &mut self,
-        family: &str,
-        owner: &str,
-        point: &Pointer,
-    ) -> Result<Map<String, Value>> {
-        let (mut fields, parts) = self.preparation_parts(family, owner, point)?;
+    pub(super) fn prepared_fields(&mut self, entry: &Entry) -> Result<Map<String, Value>> {
+        let (mut fields, parts) = self.preparation_parts(entry)?;
         if parts.is_empty() {
             return Ok(fields);
         }
         let mut welcomes = Vec::<Value>::new();
         for (index, part) in parts.iter().enumerate() {
             let rows: Vec<Value> =
-                self.read(FAMILY, &part_name(owner, index), part, RECORD_LIMIT)?;
+                self.read(FAMILY, &part_name(&entry.key, index), part, RECORD_LIMIT)?;
             if rows.is_empty() || rows.len() > MAX_WELCOMES - welcomes.len() {
                 return Err(corrupt());
             }
             welcomes.extend(rows);
         }
-        if welcomes.first() != fields.get("message") {
+        if welcomes.len() != entry.welcome_records || welcomes.first() != fields.get("message") {
             return Err(corrupt());
         }
         fields.insert("welcomes".into(), Value::Array(welcomes));
         Ok(fields)
-    }
-
-    pub(super) fn prepared_fields(&mut self, entry: &Entry) -> Result<Map<String, Value>> {
-        self.read_preparation("prepared", &entry.key, &entry.prepared)
     }
 
     pub(super) fn write_preparation(
@@ -143,15 +131,18 @@ impl Store<'_> {
         let mut header = fields.clone();
         header.insert("welcomes".into(), json!([]));
         header.insert(PARTS.into(), json!(parts));
-        self.write("prepared", owner, revision, &header, RECORD_LIMIT)
-            .map_err(publication_envelope_error)
+        let pointer = self
+            .write("prepared", owner, revision, &header, RECORD_LIMIT)
+            .map_err(publication_envelope_error)?;
+        self.segmented_welcomes = true;
+        Ok(pointer)
     }
 
     pub(super) fn delete_preparation_parts(&mut self, entry: &Entry) -> Result<()> {
         if entry.welcome_records < 2 {
             return Ok(());
         }
-        let (_, parts) = self.preparation_parts("prepared", &entry.key, &entry.prepared)?;
+        let (_, parts) = self.preparation_parts(entry)?;
         for (index, _) in parts.iter().enumerate() {
             let removed = self
                 .sql
