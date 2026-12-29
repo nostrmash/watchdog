@@ -13,7 +13,7 @@ use cgka_traits::message::{
 use cgka_traits::{EpochId, GroupId, MessageId, storage::StorageError};
 use identities::{IdIndex, IndexKind, Location};
 #[cfg(mdk_selected_queries)]
-pub(super) use image::{ImageMessages, ImagePage, RestoreMessages};
+pub(super) use image::{ImageMessages, ImagePage, RESTORE_CONFLICT, RestoreMessages};
 use ledger::Ledger;
 use selector_progress::SelectorProgress;
 use marmot_worker_runtime::{MAX_INGRESS_MARKERS, MessageMutation, MessageRead, MessageReadResult};

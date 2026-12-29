@@ -12,6 +12,8 @@ pub(in super::super) struct ImagePage {
     pub(in super::super) complete: bool,
 }
 
+pub(in super::super) const RESTORE_CONFLICT: &str = "retained image no longer owns an exclusive message identity";
+
 impl MessageRoot {
     pub(in super::super) fn image_source(&self, group: &GroupId) -> Result<String> {
         let source = self.groups.get(&hex::encode(group.as_slice()));
@@ -148,7 +150,7 @@ impl RestoreMessages {
                     .map(|ledger| ledger.point(&mut adapter, group, *ordinal)).transpose()?.flatten()
                     .is_some_and(|old| old.id != row.id)
             {
-                return Err("retained arrival ordinal or identity already has another live owner".into());
+                return Err(RESTORE_CONFLICT.into());
             }
             self.identities.edit_in(&mut adapter, IndexKind::Restored(namespace), next, &row.id, None,
                 Some(location(*ordinal, row)))?;

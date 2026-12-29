@@ -650,7 +650,7 @@ impl MemoryMdkStorage {
     pub fn capture_partitioned_image(&self, group: &GroupId, name: &str) -> StorageResult<RetainedImageRecord> {
         let mut bag = self.lock()?;
         bag.require_image_scope(group)?;
-        if bag.state.message_overlay.is_none() || name.starts_with("openmls-") {
+        if bag.state.message_overlay.is_none() || !name.starts_with("watchdog-full-") {
             return Err(StorageError::Backend("partitioned image requires a scoped snapshot name".into()));
         }
         let key = SnapKey { group: group.clone(), name: name.into() };

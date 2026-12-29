@@ -5,7 +5,7 @@ use cgka_traits::GroupId;
 
 const MESSAGE_ROOT: &str = "retained_image_message_root";
 const MESSAGE_ROOT_BYTES: usize = 16 * 1024;
-pub(super) const RESTORE_CONFLICT: &str = "retained image no longer owns an exclusive message identity";
+pub(super) use super::super::live_messages::RESTORE_CONFLICT;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,7 +106,7 @@ fn settled(scope: &mut ScopedAccount<'_>, root: &live::Root, group: &GroupId, re
 }
 
 pub(super) fn schedule(mut scope: ScopedAccount<'_>, group: &GroupId, name: &str, fault: Option<&str>) -> Result<Value> {
-    if name.is_empty() || name.len() > 128 || name.starts_with("openmls-") {
+    if !name.starts_with("watchdog-full-") || name.len() > 128 {
         return Err("invalid partitioned image name".into());
     }
     let tag = hex::encode(group.as_slice());

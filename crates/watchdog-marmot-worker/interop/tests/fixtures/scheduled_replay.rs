@@ -1201,7 +1201,7 @@ new_sqlite_classes = ["MarmotSender"]
             "message":{"action":"ingest","transport":transport}}));
         due();
         tick();
-        for reserved in ["openmls-retained-anchor-1", "openmls-retained-probe-1"] {
+        for reserved in ["openmls-retained-anchor-1", "openmls-retained-probe-1", "peel-restore-example"] {
             let (code, reply) = post_status(image("capture_full", reserved, true));
             assert_eq!(code, 400, "{reply}");
             assert!(reply.contains("invalid partitioned image name"), "{reply}");
@@ -1216,7 +1216,7 @@ new_sqlite_classes = ["MarmotSender"]
             let text = if large { format!("{operation} {}", "signed large chat ".repeat(900)) } else { operation.clone() };
             (operation, text)
         };
-        for (start, end, name) in [(0, 44, "large-earlier"), (44, 173, "large-later")] {
+        for (start, end, name) in [(0, 44, "watchdog-full-large-earlier"), (44, 173, "watchdog-full-large-later")] {
             for index in start..end {
                 let (operation, text) = append(index, start == 0);
                 let signed = second.send_chat(&operation, &second_group_id, &text).await.unwrap();
@@ -1251,7 +1251,7 @@ new_sqlite_classes = ["MarmotSender"]
         }
         assert!(sealed_large_bytes > 512 * 1024);
         let with_two_images = inspect()["databaseBytes"].clone();
-        for (name, expected) in [("large-earlier", 44), ("large-later", 173), ("before-extra-history", 0), ("large-later", 173)] {
+        for (name, expected) in [("watchdog-full-large-earlier", 44), ("watchdog-full-large-later", 173), ("before-extra-history", 0), ("watchdog-full-large-later", 173)] {
             assert_eq!(post(image("restore_full", name, true))["restorePending"], true);
             if expected == 44 {
                 let (last, ordinal) = history.last().unwrap();
@@ -1295,14 +1295,14 @@ new_sqlite_classes = ["MarmotSender"]
             }
         }
         let after_restore = inspect()["databaseBytes"].clone();
-        assert_eq!(post(image("capture_full", "source-changed", true))["capturePending"], true);
+        assert_eq!(post(image("capture_full", "watchdog-full-source-changed", true))["capturePending"], true);
         assert_eq!(post(json!({"op":"recover_replay"}))["recovery"]["imageStep"], true);
         let fresh = second.send_chat("partitioned-after-restore", &second_group_id, "native after staged restore").await.unwrap();
         assert_eq!(ingress(fresh)["chats"], json!(["native after staged restore"]));
         due();
         tick();
         assert_eq!(inspect()["lifecycle"]["imageCapture"], false);
-        assert!(!visible("source-changed"), "an abandoned source may not publish an image");
+        assert!(!visible("watchdog-full-source-changed"), "an abandoned source may not publish an image");
         println!("phase3_partitioned_images {}", json!({"largeSignedInputs":44,"laterSignedInputs":129,
             "sealedLargeMessageBytes":sealed_large_bytes,"withTwoImagesSQLiteBytes":with_two_images,
             "afterRestoreSQLiteBytes":after_restore,"arrivalOrdinals":true,"nativeIngress":true,"restarted":true,
