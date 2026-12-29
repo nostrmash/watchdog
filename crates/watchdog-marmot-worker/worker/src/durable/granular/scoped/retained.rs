@@ -96,18 +96,28 @@ pub(super) struct LiveWrite(LiveChange);
 pub(super) use recovery::ReceiptWork;
 
 #[cfg(mdk_selected_queries)]
+pub(super) enum StagedReceipt {
+    New,
+    Resume,
+    OtherAttempt,
+}
+
+#[cfg(mdk_selected_queries)]
 pub(super) fn resume_staged_receipt(
     directories: &mut ImageDirectories, store: &mut Store<'_>, group: &cgka_traits::GroupId, receipt: &ReceiptWork,
-) -> Result<bool> {
+) -> Result<StagedReceipt> {
     let view = directories.live.as_mut().ok_or_else(corrupt)?;
     let owner = format!("{}{}", recovery::RECEIPT_PREFIX, hex::encode(group.as_slice()));
-    let Some(checkpoint) = view.root.recovery_proof(store, &owner)? else { return Ok(false) };
+    let Some(checkpoint) = view.root.recovery_proof(store, &owner)? else { return Ok(StagedReceipt::New) };
     let recovery::SelectorWork::Receipt(previous) = &checkpoint.work else { return Err(corrupt()) };
     if previous.operation != receipt.operation || previous.event != receipt.event {
         return Err("another publication receipt awaits canonical completion in the group".into());
     }
+    if previous != receipt {
+        return Ok(StagedReceipt::OtherAttempt);
+    }
     view.resume_recovery_proof(store, &owner, &checkpoint.work)?;
-    Ok(true)
+    Ok(StagedReceipt::Resume)
 }
 
 #[cfg(mdk_selected_queries)]
@@ -120,7 +130,7 @@ pub(super) fn persist_staged_receipt(
     let root = live::Root::open(&mut scope)?;
     let receipt = match root.recovery_proof(&mut scope.store, &owner)? {
         Some(recovery::Checkpoint { work: recovery::SelectorWork::Receipt(previous), .. })
-            if previous.operation == receipt.operation && previous.event == receipt.event => previous,
+            if previous == receipt => previous,
         None => receipt,
         _ => return Err(corrupt()),
     };
@@ -278,6 +288,29 @@ pub(in crate::durable) async fn retained_rehearsal(
     let continuation = input.get("selectorContinuation")
         .map(|value| value.as_str().ok_or("invalid selector continuation"))
         .transpose()?;
+    #[cfg(mdk_selected_queries)]
+    if action == "fixture_publication_attempt" {
+        let operation = operation.ok_or("operationId required")?;
+        let attempt = input["attemptId"].as_str().ok_or("attemptId required")?;
+        let (active, _) = find_operation(&mut scope.store, &row, &scope.head, project, &key, operation)?;
+        let (slot, page) = active.ok_or("publication missing")?;
+        let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
+        let publication = scope.preparation_and_receipt(entry, operation)?;
+        if publication.group_id != group {
+            return Err("publication belongs to another group".into());
+        }
+        let receipt: Receipt = scope.store.read_receipt(entry)?;
+        let records = match receipt.attempts {
+            Some(tree) => tree.indexed_page(&mut scope.store, &entry.key, attempt)?
+                .map(|(_, records)| records).unwrap_or_default(),
+            None => receipt.fields["publications"].as_array().cloned().ok_or_else(corrupt)?,
+        };
+        let record = records.iter().find(|record| record["attempt_id"] == attempt);
+        return Ok(match record {
+            Some(record) => json!({"event":record["event_id"],"destination":record["destination"],"phase":record["phase"]}),
+            None => Value::Null,
+        });
+    }
     if action == "ack" {
         let event = input
             .get("eventId")

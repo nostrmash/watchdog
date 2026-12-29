@@ -2109,8 +2109,18 @@ impl ScopedAccount<'_> {
             reader.resume_selectors(selector_continuation)?;
             #[cfg(mdk_selected_queries)]
             let receipt_scope = if let Some(receipt) = &recoverable_receipt {
+                use retained::StagedReceipt;
                 let group = edit.current.group_id.clone();
-                let continuing = retained::resume_staged_receipt(&mut directories, &mut self.store, &group, receipt)?;
+                let continuing = match retained::resume_staged_receipt(&mut directories, &mut self.store, &group, receipt)? {
+                    StagedReceipt::New => false,
+                    StagedReceipt::Resume => true,
+                    StagedReceipt::OtherAttempt => {
+                        // The scheduler already owns a verified acceptance.
+                        // A later attempt can retry after that exact receipt settles.
+                        reader.collect(&mut self.store.trace);
+                        return Ok(Some((AttemptMutationResult::Receipt("completion_unknown".into()), self.store.trace)));
+                    }
+                };
                 Some((self.store.sql, self.key, self.project, self.row, group, continuing))
             } else {
                 None

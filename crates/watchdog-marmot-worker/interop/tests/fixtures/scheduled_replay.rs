@@ -1138,10 +1138,23 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(status, 503, "{reply}");
             assert_eq!(inspect()["epoch"], before_epoch);
             assert_eq!(arrival(&artifacts[0].1), artifacts[0].2);
+            let competing_attempt = "same-event-later-attempt";
+            let owned_revision = inspect()["revision"].clone();
+            let competing = post(json!({"op":"phase2a_receipt","operationId":operation,
+                "message":{"role":"message","outcome":"relay_accepted","eventId":prepared["messageEventId"],
+                "attemptId":competing_attempt,"relay":relay.url}}));
+            assert_eq!(competing["phase"], "completion_unknown", "{competing}");
+            assert_eq!(inspect()["revision"], owned_revision);
             worker_json(&format!("{}/control", relay.http), Some(&json!({"forgetIds":[prepared["messageEventId"]]})));
             assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[prepared["messageEventId"]]})).is_empty());
             stop_child(&mut worker.0);
             worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+            let retry = post(json!({"op":"self_update","groupIdHex":second_group,"operationId":operation}));
+            assert_eq!(retry["message"], prepared["message"]);
+            let independent = orders.send_chat(&group_id, "independent chat while the receipt is durably owned").await.unwrap();
+            let independent = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+                "message":{"action":"ingest","transport":independent}}));
+            assert_eq!(independent["chats"], json!(["independent chat while the receipt is durably owned"]));
             let mut cycles = 0;
             for _ in 0..10 {
                 due();
@@ -1154,16 +1167,30 @@ new_sqlite_classes = ["MarmotSender"]
             }
             assert_eq!(inspect()["epoch"], before_epoch + 1);
             assert_eq!(inspect()["lifecycle"]["supersession"], false);
+            let attempt = |id| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,"operationId":operation,
+                "message":{"action":"fixture_publication_attempt","attemptId":id}}));
+            assert_eq!(attempt(operation), json!({"event":prepared["messageEventId"],"destination":relay.url,"phase":"relay_accepted"}));
+            assert!(attempt(competing_attempt).is_null());
             for (_, id, original) in &artifacts {
                 let retired = arrival(id);
                 assert_eq!(retired["state"], "Failed");
                 assert_eq!(retired["ordinal"], original["ordinal"]);
                 assert_eq!(retired["payloadDigest"], original["payloadDigest"]);
             }
+            let native_commit = serde_json::from_value(prepared["message"].clone()).unwrap();
+            second.ingest(native_commit).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            let chat = second.send_chat("after-owned-staged-receipt", &second_group_id,
+                "native chat after the owned receipt settled").await.unwrap();
+            assert_eq!(second.epoch(&second_group_id).unwrap(), before_epoch + 1);
+            assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                "message":{"action":"ingest","transport":chat}}))["chats"],
+                json!(["native chat after the owned receipt settled"]));
             println!("phase3_staged_receipt_autonomous {}", json!({
                 "stagedWelcomes":artifacts.len(),"encodedBytes":encoded_bytes,"cycles":cycles,
                 "elapsedWithTestRestartMs":started.elapsed().as_millis(),"databaseBytes":inspect()["databaseBytes"],
-                "lostReceiptResponse":true,"relayInputAvailable":false
+                "lostReceiptResponse":true,"relayInputAvailable":false,"exactAttempt":true,
+                "exactSignedRetry":true,"nativePeer":true,"independentConversation":true
             }));
             stop_child(&mut worker.0);
             return;
