@@ -100,11 +100,23 @@ async fn scheduled_fixture(scenario: Scenario) {
 
     let production = root.join("crates/watchdog-worker/production.mjs");
     let module = serde_json::to_string(production.to_str().unwrap()).unwrap();
+    let pre_summary_worker = (scenario == Scenario::NativeRing)
+        .then(|| std::env::var_os("MARMOT_INTEROP_PRE_SUMMARY_BUILD")).flatten().map(PathBuf::from);
+    let (legacy_import, sender_class, legacy_flag) = if let Some(baseline) = &pre_summary_worker {
+        assert_eq!(fs::read_to_string(baseline.join("source-revision")).unwrap().trim(),
+            "8eeba1d8c1c7ab34f51caf1c75ea1e08d0d333e6");
+        let shim = baseline.join("worker/shim.mjs").canonicalize().unwrap();
+        let path = serde_json::to_string(shim.to_str().unwrap()).unwrap();
+        (format!("import {{ MarmotSender as LegacySender }} from {path};"),
+            r#"env.FIXTURE_PRE_SUMMARY === "1" ? LegacySender : Sender"#, "1")
+    } else { (String::new(), "Sender", "0") };
     fs::write(&entry, format!(r#"
 import production, {{ MarmotSender as Sender }} from {module};
+{legacy_import}
 export class MarmotSender {{
   constructor(state, env) {{
-    this.sender = new Sender(state, env);
+    const SelectedSender = {sender_class};
+    this.sender = new SelectedSender(state, env);
     this.storage = state.storage;
     this.dropRecoveryResponse = env.DROP_RECOVERY_RESPONSE === "1";
     this.dropSettlementResponse = env.DROP_RECOVERY_RESPONSE === "2";
@@ -233,6 +245,7 @@ MARMOT_ALLOW_LOOPBACK = "1"
 MARMOT_BOOTSTRAP_RELAYS = "{relay}"
 DROP_RECOVERY_RESPONSE = "1"
 FIXTURE_TRACE_SYNC = "{trace_sync}"
+FIXTURE_PRE_SUMMARY = "{legacy_flag}"
 [[durable_objects.bindings]]
 name = "MARMOT_SENDER"
 class_name = "MarmotSender"
@@ -574,13 +587,42 @@ new_sqlite_classes = ["MarmotSender"]
                     let mut inputs: Vec<(String, Value, TransportMessage)> = Vec::new();
                     let mut expected_outputs = Vec::new();
                     let mut maximum_message_reads = 0;
-                    for index in 0..259 {
+                    for index in 0..if pre_summary_worker.is_some() { 66 } else { 259 } {
                         let operation = format!("native-ring-{index}");
                         let input = second.send_chat(&operation, &second_group_id,
                             &format!("native removed copy input {index}")).await.unwrap();
                         let id = marmot_worker_runtime::Session::message_id_hex(&input);
                         let mut request = json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
                             "message":{"action":"ingest","transport":input,"verifyReplayInput":true}});
+                        if pre_summary_worker.is_some() && index == 65 {
+                            let before = inspect()["revision"].clone();
+                            let prefix = post(request.clone());
+                            assert_eq!(prefix["selectorPending"], true, "{prefix}");
+                            let mut retry = request.clone();
+                            retry["message"]["selectorContinuation"] = prefix["selectorContinuation"].clone();
+                            let (status, error) = post_status(retry);
+                            assert_eq!(status, 400, "{error}");
+                            assert!(error.contains("complete MDK selector exceeds its operation envelope"), "{error}");
+                            assert_eq!(inspect()["revision"], before);
+                            assert!(arrival(&id)["ordinal"].is_null());
+                            stop_child(&mut worker.0);
+                            fs::write(&config, config_text.replace("FIXTURE_PRE_SUMMARY = \"1\"", "FIXTURE_PRE_SUMMARY = \"0\"")).unwrap();
+                            worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+                            let first = post(request.clone());
+                            assert_eq!(first["selectorPending"], true, "{first}");
+                            assert!(first["examinedThrough"].is_u64(), "{first}");
+                            assert_eq!(inspect()["revision"], before);
+                            request["message"]["selectorContinuation"] = first["selectorContinuation"].clone();
+                            let continued = post(request);
+                            assert_eq!(continued["retainedRaw"], true, "{continued}");
+                            assert_eq!(arrival(&inputs[0].0)["ordinal"], inputs[0].1);
+                            assert!(arrival(&id)["ordinal"].is_u64());
+                            println!("phase3_legacy_removed_ring {}", json!({"baselineRetained":65,
+                                "candidateRetained":66,"sameDatabase":true,"selectorNodes":first["selectorNodes"],
+                                "examinedThrough":first["examinedThrough"],"olderOrdinalsUnchanged":true}));
+                            stop_child(&mut worker.0);
+                            return;
+                        }
                         if index == 256 {
                             let revision = inspect()["revision"].clone();
                             request["fault"] = json!("before_head");
