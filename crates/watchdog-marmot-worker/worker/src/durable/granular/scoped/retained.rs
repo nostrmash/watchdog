@@ -247,7 +247,7 @@ pub(in crate::durable) async fn retained_rehearsal(
         )?;
         return Ok(json!({"imported":true,"trace":trace}));
     }
-    if !row.sealed.starts_with(LIVE_REHEARSAL_MAGIC) {
+    if retained_envelope(&row.sealed).is_none() {
         return Err("retained image rehearsal is inactive".into());
     }
     let mut store = Store::new(sql, &key, project, &row)?;

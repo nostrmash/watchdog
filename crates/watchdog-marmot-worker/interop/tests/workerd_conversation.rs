@@ -6434,16 +6434,38 @@ async fn scoped_founding_preserves_the_full_admitted_welcome_fanout() {
     let prepared = establish(Some("before_welcome_publish"));
     let original = prepared["welcomes"].as_array().expect("founding must durably prepare its Welcome fanout");
     assert_eq!(original.len(), 40);
+    let active_group = prepared["groupIdHex"].as_str().unwrap();
+    let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":active_group,
+        "message":{"action":"inspect"}}));
+    let prepared_revision = inspect()["revision"].as_u64().unwrap();
     for relay in &relays {
         assert!(query_relay(&worker_dir, &relay.url, &json!({"kinds":[1059]})).is_empty());
     }
     stop_child(&mut server);
+    if let Some(bundle) = std::env::var_os("MARMOT_INTEROP_PRE_SEGMENT_BUNDLE") {
+        let bundle = PathBuf::from(bundle).canonicalize().unwrap();
+        let revision = fs::read_to_string(bundle.join("source-revision")).unwrap();
+        assert_eq!(revision.trim(), "bda02e2a8672720308db8ea9cc63595784f3df47");
+        let old_worker = TestDirectory::new();
+        std::os::unix::fs::symlink(bundle, old_worker.0.join("build")).unwrap();
+        std::os::unix::fs::symlink(worker_dir.join("node_modules").canonicalize().unwrap(),
+            old_worker.0.join("node_modules")).unwrap();
+        fs::copy(worker_dir.join("wrangler.toml"), old_worker.0.join("wrangler.toml")).unwrap();
+        write_dev_vars(&old_worker.0);
+        let mut old = start_phase2a(&old_worker.0, &persist.0, false);
+        let (status, response) = post_raw(standalone_port(), project,
+            &serde_json::to_vec(&json!({"op":"readiness","conversation":profile})).unwrap(), true);
+        stop_child(&mut old);
+        assert!((400..600).contains(&status), "older selected reader accepted the authority: {response}");
+        println!("phase3_old_selected_refusal {}", json!({"oldRevision":revision.trim(),"httpStatus":status}));
+    }
     server = start_phase2a(&worker_dir, &persist.0, false);
     guard.0 = server.id();
+    assert_eq!(inspect()["revision"], prepared_revision);
     let retried = establish(None);
     assert_eq!(retried["welcomes"].as_array(), Some(original));
     assert_eq!(retried["messagePhase"], "relay_accepted");
-    let group = group_from_hex(prepared["groupIdHex"].as_str().unwrap());
+    let group = group_from_hex(active_group);
     for (account, account_devices) in roster.iter().zip(&devices) {
         let published = query_relay(&worker_dir, &relays[0].url, &json!({"kinds":[1059],"#p":[account]}));
         assert_eq!(published.len(), account_devices.len());
@@ -6462,6 +6484,7 @@ async fn scoped_founding_preserves_the_full_admitted_welcome_fanout() {
         "preparedJsonBytes":serde_json::to_vec(original).unwrap().len(),"elapsedMs":started.elapsed().as_millis(),
         "exactRetry":true,"allDevicesJoined":true}));
     stop_child(&mut server);
+    profile_phase3_sqlite(&persist.0, "segmented-founding", false);
     for relay in &mut relays {
         stop_child(&mut relay.child);
     }
