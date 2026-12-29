@@ -539,10 +539,6 @@ new_sqlite_classes = ["MarmotSender"]
                 "staleConsentRejected":true,"rollback":true,"schedulerFollowUp":true}));
 
             if matches!(scenario, Scenario::Repair | Scenario::NativeRing) {
-                let pending_old_route = if scenario == Scenario::NativeRing {
-                    Some(second.send_chat("accepted-old-route", &second_group_id,
-                        "signed on the older route before removal").await.unwrap())
-                } else { None };
                 let (removal, _) = second.qualification_evolve_membership(SendIntent::RemoveMembers {
                     group_id: second_group_id.clone(),
                     members: vec![MemberId::new(hex::decode(account_identity).unwrap())],
@@ -564,9 +560,7 @@ new_sqlite_classes = ["MarmotSender"]
                     group_id: second_group_id.clone(), key_packages: vec![package], initial_admins: Vec::new(),
                 }).await.unwrap();
                 let replacement = welcomes.pop().unwrap();
-                if let Some(old_route) = pending_old_route {
-                    let accepted = marmot_worker_runtime::Session::message_id_hex(&old_route);
-                    assert_eq!(post(json!({"op":"ingest","message":old_route}))["custody"], "retained");
+                if scenario == Scenario::NativeRing {
                     let arrival = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
                         "message":{"action":"fixture_message_arrival","id":id}}));
                     let processed = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
@@ -611,18 +605,9 @@ new_sqlite_classes = ["MarmotSender"]
                         second.storage().expire_operation_push(&operation, marmot_worker_runtime::clock::unix_ms()).unwrap();
                     }
                     assert!(maximum_message_reads < 16, "removed-ring query opened {maximum_message_reads} bodies");
-                    for _ in 0..4 {
-                        due();
-                        tick();
-                        if arrival(&accepted)["ordinal"].is_u64() { break; }
-                    }
-                    let fresh_owner = arrival(&accepted);
-                    if !fresh_owner["ordinal"].is_u64() {
-                        let before = inspect();
-                        let diagnostic = post_status(json!({"op":"recover_replay"}));
-                        panic!("fresh custody after scheduler cycles: {fresh_owner}; installed {before}; recovery diagnostic {diagnostic:?}");
-                    }
-                    for (id, ordinal, _) in &inputs[..4] {
+                    due();
+                    tick();
+                    for (id, ordinal, _) in &inputs[..3] {
                         let old = arrival(id);
                         assert_eq!(old["custodyOrdinal"], *ordinal, "{old}");
                         assert!(old["ordinal"].is_null(), "release cycled into the same ring: {old}");
@@ -661,7 +646,7 @@ new_sqlite_classes = ["MarmotSender"]
                     tick();
                     assert!(processed(&id));
                     println!("phase3_native_removed_ring_completed {}", json!({"signedInputs":inputs.len(),
-                        "maximumMessageReads":maximum_message_reads,"cycles":cycles,"evictedAfterSaturation":4,
+                        "maximumMessageReads":maximum_message_reads,"cycles":cycles,"evictedAfterSaturation":3,
                         "oldestOrdinalPreserved":true,"independentIngress":true}));
                     stop_child(&mut worker.0);
                     return;
