@@ -387,6 +387,9 @@ impl State {
         {
             return Err(StorageError::Backend("retained image belongs to a different installation".into()));
         }
+        if self.floors.get(group_id).is_some_and(|floor| image.group.epoch.0 < *floor) {
+            return Err(StorageError::Backend("retained image predates the committed epoch floor".into()));
+        }
         Ok(())
     }
 

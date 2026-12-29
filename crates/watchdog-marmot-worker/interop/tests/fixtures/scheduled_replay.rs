@@ -1374,7 +1374,29 @@ new_sqlite_classes = ["MarmotSender"]
         assert_eq!(primary["lifecycle"]["imageRestore"], false, "{primary}");
         assert_eq!(primary["lifecycle"]["restoreCleanup"], false, "{primary}");
 
-        let before_forget = primary["databaseBytes"].as_u64().unwrap();
+        // A genuine later epoch must not become unreadable by restoring an
+        // earlier image. Native consent is the existing floor-change authority.
+        let (advance, _) = second.qualification_evolve_membership(cgka_traits::SendIntent::SelfUpdate {
+            group_id: second_group_id.clone(),
+        }).await.unwrap();
+        publish_value(&worker_dir, &relay.url, &scratch.0,
+            &marmot_worker_runtime::Session::transport_json(&advance).unwrap());
+        let later_epoch = second.epoch(&second_group_id).unwrap();
+        for _ in 0..8 {
+            due();
+            tick();
+            if inspect()["epoch"] == later_epoch { break; }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let before_stale = inspect();
+        assert_eq!(before_stale["epoch"], later_epoch);
+        let (code, reply) = post_status(image("restore_full", "watchdog-full-large-earlier", true));
+        assert_eq!(code, 400, "{reply}");
+        assert!(reply.contains("predates the committed epoch floor"), "{reply}");
+        assert_eq!(inspect()["revision"], before_stale["revision"]);
+        assert_eq!(inspect()["epoch"], later_epoch);
+
+        let before_forget = primary_status()["databaseBytes"].as_u64().unwrap();
         let forgotten = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"forget_local"}}));
         assert_eq!(forgotten["forgotten"], true);
