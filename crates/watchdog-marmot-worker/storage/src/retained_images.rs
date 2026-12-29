@@ -650,8 +650,8 @@ impl MemoryMdkStorage {
     pub fn capture_partitioned_image(&self, group: &GroupId, name: &str) -> StorageResult<RetainedImageRecord> {
         let mut bag = self.lock()?;
         bag.require_image_scope(group)?;
-        if bag.state.message_overlay.is_none() || !name.starts_with("watchdog-full-") {
-            return Err(StorageError::Backend("partitioned image requires a scoped snapshot name".into()));
+        if bag.state.message_overlay.is_none() {
+            return Err(StorageError::Backend("partitioned image requires a scoped message view".into()));
         }
         let key = SnapKey { group: group.clone(), name: name.into() };
         if !bag.state.snapshots.contains_key(&key)

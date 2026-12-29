@@ -219,6 +219,20 @@ struct DetachedGroup {
     identities: Option<IdIndex>,
 }
 
+#[cfg(mdk_selected_queries)]
+impl DetachedGroup {
+    fn valid_identity_scope(&self) -> bool {
+        // A drained index has a transparent null root after cold reopen.
+        // The ledger namespace still distinguishes it from the legacy index.
+        if self.ledger.namespace() == 0 {
+            self.identities.is_none()
+        } else {
+            self.ledger.len() == 0 || self.identities.is_some()
+        }
+    }
+}
+
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MessageRoot {
@@ -293,7 +307,9 @@ impl MessageRoot {
                 return Err(corrupt());
             }
             for (group, detached) in &self.detached {
-                if tags.contains(group) || detached.revision == 0 || detached.revision > revision {
+                if tags.contains(group) || detached.revision == 0 || detached.revision > revision
+                    || !detached.valid_identity_scope()
+                {
                     return Err(corrupt());
                 }
                 detached.ledger.validate_live(self.last, revision, group)?;
@@ -301,7 +317,7 @@ impl MessageRoot {
             for (group, retired) in &self.retired {
                 if retired.revision == 0 || retired.revision > revision
                     || retired.transport_after.is_some()
-                    || (retired.ledger.namespace() != 0) != retired.identities.is_some()
+                    || !retired.valid_identity_scope()
                     || self.groups.get(group).is_some_and(|active| active.namespace() == retired.ledger.namespace())
                 {
                     return Err(corrupt());
