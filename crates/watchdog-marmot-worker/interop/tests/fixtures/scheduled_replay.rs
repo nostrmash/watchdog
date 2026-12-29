@@ -1762,9 +1762,13 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(post(settled("capture_full"))["capturePending"], true);
             cycle();
             assert_eq!(inspect()["lifecycle"]["imageCapture"], false);
+            let image_log = scratch.0.join("watchdog-wrangler.log");
+            let before_switch = fs::metadata(&image_log).unwrap().len() as usize;
             assert_eq!(post(settled("restore_full"))["restorePending"], true);
             cycle();
             assert_eq!(inspect()["lifecycle"]["imageRestore"], false);
+            let image_log = fs::read(image_log).unwrap();
+            assert!(String::from_utf8_lossy(&image_log[before_switch..]).contains("fixtureImageAuthoritySwitched"));
             assert_eq!(inspect()["epoch"], epoch);
             assert_eq!(usage()["rows"], 0);
             let text = "native traffic after settled full image restoration";
