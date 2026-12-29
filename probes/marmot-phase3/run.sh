@@ -245,6 +245,7 @@ if [ "$mode" = workerd-selected ]; then
     qualify_workerd scheduled_replay::replacement_refuses_a_group_with_an_unsettled_publication
     qualify_workerd scheduled_replay::ordinary_mwil_establishment_reuses_the_committed_welcome_after_restart
     qualify_workerd scheduled_replay::removed_copy_releases_previously_accepted_inputs_to_autonomous_custody
+    qualify_workerd scheduled_replay::native_removed_ring_evicts_oldest_and_resumes_released_inputs_after_rejoin
     MARMOT_INTEROP_REJOIN_AFTER_FORGET=1 qualify_workerd scheduled_replay::terminal_forget_commits_without_history_and_recovers_cleanup_after_restart
     qualify_workerd scheduled_replay::recovery_proof_survives_lost_response_and_unrelated_commit
     MARMOT_INTEROP_REPLAY_ROWS=65 qualify_workerd scheduled_replay::repeated_output_commit_failures_preserve_order_and_independent_progress

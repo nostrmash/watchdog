@@ -997,15 +997,24 @@ DROP_TERMINAL_RESPONSE = "1""#;
                 &package_event["event"], account_identity,
             ).unwrap();
             let (_, mut welcomes) = second.qualification_evolve_membership(SendIntent::Invite {
-                group_id: second_group_id.clone(), key_packages: vec![package], initial_admins: Vec::new(),
+                group_id: second_group_id.clone(), key_packages: vec![package.clone()], initial_admins: Vec::new(),
             }).await.unwrap();
             let welcome = welcomes.pop().unwrap();
             let id = marmot_worker_runtime::Session::message_id_hex(&welcome);
             assert_eq!(post(json!({"op":"ingest","message":welcome}))["custody"], "retained");
-            assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[id]})).is_empty());
+            let (competing_group, mut competing) = second.create_group(
+                "shared-key-package-welcome", "independent invitation using the same KeyPackage",
+                vec![package], vec![relay.url.clone()],
+            ).await.unwrap();
+            let competing_group = hex::encode(competing_group.as_slice());
+            let competing = competing.pop().unwrap();
+            let competing_id = marmot_worker_runtime::Session::message_id_hex(&competing);
+            assert_eq!(post(json!({"op":"ingest","message":competing}))["custody"], "retained");
+            assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[id,competing_id]})).is_empty());
             assert_eq!(post(inspect_request(&group))["terminalCleanup"], true);
             assert_eq!(post_status(inspect_request(&second_group)).0, 400);
-            Some(second.epoch(&second_group_id).unwrap())
+            assert_eq!(post_status(inspect_request(&competing_group)).0, 400);
+            Some((second.epoch(&second_group_id).unwrap(), competing_group, competing))
         } else {
             None
         };
@@ -1031,7 +1040,8 @@ DROP_TERMINAL_RESPONSE = "1""#;
         assert_eq!(final_state["terminalCleanup"], false, "{final_state}");
         assert_eq!(final_state["processedTransport"], true, "{final_state}");
         let cleanup_ms = started.elapsed().as_millis();
-        if let Some(epoch) = reinstall {
+        let reinstalled = reinstall.is_some();
+        if let Some((epoch, competing_group, competing)) = reinstall {
             use cgka_traits::{MemberId, SendIntent};
             let mut installed = None;
             for _ in 0..5 {
@@ -1044,6 +1054,22 @@ DROP_TERMINAL_RESPONSE = "1""#;
                 }
             }
             assert_eq!(installed.expect("retained Welcome must install after cleanup")["epoch"], epoch);
+            // The initially blocked head consumes this one-time KeyPackage.
+            // The later genuine Welcome must settle without installing a
+            // second conversation with the consumed private bundle.
+            let mut settled_competing = false;
+            for _ in 0..5 {
+                due();
+                tick();
+                assert_eq!(post_status(inspect_request(&competing_group)).0, 400);
+                if post(json!({"op":"ingest","message":competing}))["custody"] == "canonical" {
+                    settled_competing = true;
+                    break;
+                }
+            }
+            assert!(settled_competing, "shared-KeyPackage Welcome still owns inbox custody");
+            println!("phase3_shared_key_package_inbox {}", json!({"blockedHeadInstalledFirst":true,
+                "dependentWelcomeSettled":true,"duplicateGroupInstalled":false,"relayCopies":0}));
             let fresh = second.send_chat("after-same-id-reinstall", &second_group_id,
                 "same group ID after terminal cleanup").await.unwrap();
             let id = marmot_worker_runtime::Session::message_id_hex(&fresh);
@@ -1130,7 +1156,7 @@ DROP_TERMINAL_RESPONSE = "1""#;
             assert_eq!(post_status(inspect_request(&second_group)).0, 400);
         }
         println!("phase3_terminal_forget {}", json!({"signedHistoryRows":rows,"cycles":cycles,
-            "reinstalled":reinstall.is_some(),"cleanupMs":cleanup_ms,
+            "reinstalled":reinstalled,"cleanupMs":cleanup_ms,
             "transitionTrace":forgotten["trace"],"beforeBytes":before["databaseBytes"],"afterBytes":final_state["databaseBytes"]}));
         stop_child(&mut worker.0);
         return;
