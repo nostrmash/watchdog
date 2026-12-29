@@ -2103,6 +2103,29 @@ new_sqlite_classes = ["MarmotSender"]
                 }
             };
             assert_retired_rows();
+            let queued_rejoin = if prove_pending_cutover
+                && std::env::var("MARMOT_INTEROP_REJOIN_DURING_RETIREMENT").as_deref() == Ok("1")
+            {
+                let package_event = post(json!({"op":"key_package"}));
+                let package = marmot_worker_runtime::Session::key_package_from_relay_event(
+                    &package_event["event"], account_identity,
+                ).unwrap();
+                let (_, mut welcomes) = second.qualification_evolve_membership(SendIntent::Invite {
+                    group_id: second_group_id.clone(), key_packages: vec![package], initial_admins: Vec::new(),
+                }).await.unwrap();
+                let welcome = welcomes.pop().unwrap();
+                let welcome_id = marmot_worker_runtime::Session::message_id_hex(&welcome);
+                let removed_epoch = inspect()["epoch"].clone();
+                assert_eq!(post(json!({"op":"ingest","message":welcome}))["custody"], "retained");
+                assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[welcome_id]})).is_empty());
+                assert_eq!(inspect()["epoch"], removed_epoch);
+                assert_eq!(inspect()["lifecycle"]["supersession"], true);
+                let independent = orders.send_chat(&group_id, "independent ingress before terminal cleanup").await.unwrap();
+                assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+                    "message":{"action":"ingest","transport":independent}}))["chats"],
+                    json!(["independent ingress before terminal cleanup"]));
+                Some((welcome_id, second.epoch(&second_group_id).unwrap()))
+            } else { None };
             stop_child(&mut worker.0);
             worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
             if prove_pending_cutover {
@@ -2117,7 +2140,29 @@ new_sqlite_classes = ["MarmotSender"]
                 }
                 assert_eq!(inspect()["lifecycle"]["supersession"], false, "native removal cutover did not materialize");
             }
-            assert_retired_rows();
+            if let Some((welcome_id, reopened_epoch)) = queued_rejoin {
+                for _ in 0..8 {
+                    if inspect()["epoch"] == reopened_epoch { break; }
+                    query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+                    tick();
+                    scheduler_cycles += 1;
+                }
+                assert_eq!(inspect()["epoch"], reopened_epoch);
+                assert_eq!(inspect()["lifecycle"]["removed"], false);
+                assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[welcome_id]})).is_empty());
+                assert_eq!(usage()["bytes"], 0);
+                let fresh = second.send_chat("post-retirement-rejoin", &second_group_id, "native chat after terminal cleanup").await.unwrap();
+                publish_value(&worker_dir, &relay.url, &scratch.0,
+                    &marmot_worker_runtime::Session::transport_json(&fresh).unwrap());
+                query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+                tick();
+                assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                    "message":{"action":"inspect","transportId":marmot_worker_runtime::Session::message_id_hex(&fresh)}}))["processedTransport"], true);
+                println!("phase3_terminal_rejoin_after_cutover {}", json!({"heldDuringCutover":true,"coldRestart":true,
+                    "nativePeer":true,"restoredEpoch":reopened_epoch,"schedulerCycles":scheduler_cycles}));
+            } else {
+                assert_retired_rows();
+            }
             let active = orders.send_chat(&group_id, "independent chat after native removal").await.unwrap();
             let received = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
                 "message":{"action":"ingest","transport":active}}));
