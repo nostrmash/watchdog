@@ -539,22 +539,15 @@ new_sqlite_classes = ["MarmotSender"]
                 "staleConsentRejected":true,"rollback":true,"schedulerFollowUp":true}));
 
             if matches!(scenario, Scenario::Repair | Scenario::NativeRing) {
-                let accepted_before_removal = if scenario == Scenario::NativeRing {
-                    let input = second.send_chat("accepted-before-removal", &second_group_id,
-                        "accepted before canonical removal").await.unwrap();
-                    assert_eq!(post(json!({"op":"ingest","message":input}))["custody"], "retained");
-                    Some(marmot_worker_runtime::Session::message_id_hex(&input))
+                let pending_old_route = if scenario == Scenario::NativeRing {
+                    Some(second.send_chat("accepted-old-route", &second_group_id,
+                        "signed on the older route before removal").await.unwrap())
                 } else { None };
                 let (removal, _) = second.qualification_evolve_membership(SendIntent::RemoveMembers {
                     group_id: second_group_id.clone(),
                     members: vec![MemberId::new(hex::decode(account_identity).unwrap())],
                 }).await.unwrap();
-                if accepted_before_removal.is_some() {
-                    // Settle the signed removal without running the scheduler
-                    // first so an already accepted input spans the boundary.
-                    post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
-                        "message":{"action":"ingest","transport":removal}}));
-                } else { publish(&removal); }
+                publish(&removal);
                 for _ in 0..5 {
                     if inspect()["lifecycle"]["removed"] == true { break; }
                     due();
@@ -571,7 +564,9 @@ new_sqlite_classes = ["MarmotSender"]
                     group_id: second_group_id.clone(), key_packages: vec![package], initial_admins: Vec::new(),
                 }).await.unwrap();
                 let replacement = welcomes.pop().unwrap();
-                if let Some(accepted) = accepted_before_removal {
+                if let Some(old_route) = pending_old_route {
+                    let accepted = marmot_worker_runtime::Session::message_id_hex(&old_route);
+                    assert_eq!(post(json!({"op":"ingest","message":old_route}))["custody"], "retained");
                     let arrival = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
                         "message":{"action":"fixture_message_arrival","id":id}}));
                     let processed = |id: &str| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
