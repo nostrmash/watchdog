@@ -6263,13 +6263,14 @@ async fn sync_cursor_ignores_invalid_relay_timestamp_after_restart() {
     let _upper_guard = KillProcess(upper.child.id());
     let route = first["tags"].as_array().unwrap().iter()
         .find(|tag| tag[0] == "h").unwrap()[1].as_str().unwrap();
-    let gossip = |stamp, sequence| {
-        let event = EventBuilder::new(Kind::Custom(447), format!("cursor fixture {sequence}"))
+    let signed_gossip = |stamp, content: String| {
+        let event = EventBuilder::new(Kind::Custom(447), content)
             .tag(Tag::custom("h", [route]))
             .custom_created_at(Timestamp::from_secs(stamp))
             .finalize(peer.keys()).unwrap();
         serde_json::to_value(event).unwrap()
     };
+    let gossip = |stamp, sequence| signed_gossip(stamp, format!("cursor fixture {sequence}"));
     let publish_page = |relay: &str, events: Vec<Value>| {
         let path = persist.0.join("sync-batch.json");
         fs::write(&path, serde_json::to_vec(&events).unwrap()).unwrap();
@@ -6355,6 +6356,19 @@ async fn sync_cursor_ignores_invalid_relay_timestamp_after_restart() {
     let partial = multi_sync();
     assert_eq!(page_for(&partial, "group-gossip")["hold"], "relay_unavailable");
     assert_eq!(page_for(&partial, "group-gossip")["until"], 260);
+
+    let mut large = start_relay(&worker_dir);
+    let _large_guard = KillProcess(large.child.id());
+    publish_page(&large.url, (0..21).map(|sequence| signed_gossip(240,
+        format!("{sequence}{}", "x".repeat(6_500)))).collect());
+    publish_page(&large.url, vec![gossip(239, 239)]);
+    let large_sync = || post(json!({"op":"sync","relays":[large.url]}));
+    assert_eq!(page_for(&large_sync(), "group-gossip")["until"], 240);
+    let over_budget = page_for(&large_sync(), "group-gossip");
+    assert_eq!(over_budget["hold"], "timestamp_saturated", "{over_budget}");
+    assert_eq!(over_budget["since"], 200, "{over_budget}");
+    assert_eq!(over_budget["until"], 240, "{over_budget}");
+    stop_child(&mut large.child);
     stop_child(&mut burst.child);
     stop_child(&mut lower.child);
     stop_child(&mut server);
@@ -6370,6 +6384,88 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
 #[cfg(mdk_selected_queries)]
 #[path = "fixtures/scheduled_replay.rs"]
 mod scheduled_replay;
+
+#[cfg(mdk_selected_queries)]
+#[tokio::test]
+#[ignore = "qualifies the existing ordinary founding envelope on the selected Worker"]
+async fn scoped_founding_preserves_the_full_admitted_welcome_fanout() {
+    let _standalone = choose_standalone_port();
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    let persist = TestDirectory::new();
+    write_dev_vars(&worker_dir);
+    let mut server = start_phase2a(&worker_dir, &persist.0, false);
+    let mut guard = KillProcess(server.id());
+    let mut relays = [start_relay(&worker_dir), start_relay(&worker_dir)];
+    let _relay_guards = relays.each_ref().map(|relay| KillProcess(relay.child.id()));
+    let project = "phase3-founding";
+    let profile = json!({"mode":"group","name":"Native scoped founding fanout"});
+    let mut devices = Vec::new();
+    for account_index in 0..8 {
+        let account = OfficialRecipient::generate().unwrap();
+        let mut account_devices = (1..5).map(|_| account.second_device().unwrap()).collect::<Vec<_>>();
+        account_devices.insert(0, account);
+        for (index, device) in account_devices.iter().enumerate() {
+            publish_device_key_package(&worker_dir, &relays[account_index / 4].url, &persist.0, device,
+                &format!("founding-device-{index}")).await;
+        }
+        devices.push(account_devices);
+    }
+    let roster = devices.iter().map(|account| account[0].public_key_hex()).collect::<Vec<_>>();
+    let endpoints = relays.each_ref().map(|relay| relay.url.clone());
+    let post = |body| post_to(project, body);
+    assert_eq!(post(json!({"op":"onboard","generateTestIdentity":true,"operationId":"setup",
+        "recipient":roster[0],"extraRecipients":roster[1..],"relays":endpoints,"conversation":profile}))["ok"], true);
+    let migrate = |step| post(json!({"op":"phase2a_migration","text":step}));
+    assert_eq!(migrate("stage")["staged"], true);
+    assert!((0..96).any(|_| migrate("validate_history")["historyReady"] == true));
+    assert_eq!(migrate("promote")["format"], "granular");
+    assert!((0..96).any(|_| post(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true));
+    assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
+        "segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true
+    }}))["active"], true);
+    let retained = |message| post(json!({"op":"phase3_retained_rehearsal","message":message}));
+    let source = retained(json!({"action":"preflight"}));
+    assert_eq!(retained(json!({"action":"import","sourceRevision":source["sourceRevision"],
+        "sourceGeneration":source["sourceGeneration"]}))["imported"], true);
+
+    let establish = |fault| post(json!({"op":"establish","operationId":"founding-fanout",
+        "relays":endpoints,"conversation":profile,"fault":fault}));
+    let started = Instant::now();
+    let prepared = establish(Some("before_welcome_publish"));
+    let original = prepared["welcomes"].as_array().expect("founding must durably prepare its Welcome fanout");
+    assert_eq!(original.len(), 40);
+    for relay in &relays {
+        assert!(query_relay(&worker_dir, &relay.url, &json!({"kinds":[1059]})).is_empty());
+    }
+    stop_child(&mut server);
+    server = start_phase2a(&worker_dir, &persist.0, false);
+    guard.0 = server.id();
+    let retried = establish(None);
+    assert_eq!(retried["welcomes"].as_array(), Some(original));
+    assert_eq!(retried["messagePhase"], "relay_accepted");
+    let group = group_from_hex(prepared["groupIdHex"].as_str().unwrap());
+    for (account, account_devices) in roster.iter().zip(&devices) {
+        let published = query_relay(&worker_dir, &relays[0].url, &json!({"kinds":[1059],"#p":[account]}));
+        assert_eq!(published.len(), account_devices.len());
+        for device in account_devices {
+            let mut joined = false;
+            for welcome in &published {
+                if device.join_welcome(retrieved_transport(welcome.clone())).await.is_ok_and(|id| id == group) {
+                    joined = true;
+                    break;
+                }
+            }
+            assert!(joined, "a founding device received no usable Welcome");
+        }
+    }
+    println!("phase3_scoped_founding_welcome_fanout {}", json!({"accounts":roster.len(),"welcomes":original.len(),
+        "preparedJsonBytes":serde_json::to_vec(original).unwrap().len(),"elapsedMs":started.elapsed().as_millis(),
+        "exactRetry":true,"allDevicesJoined":true}));
+    stop_child(&mut server);
+    for relay in &mut relays {
+        stop_child(&mut relay.child);
+    }
+}
 
 #[cfg(mdk_selected_queries)]
 #[tokio::test]
