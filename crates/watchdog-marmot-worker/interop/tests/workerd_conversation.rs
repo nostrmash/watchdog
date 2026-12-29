@@ -7059,13 +7059,37 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
         if cfg!(mdk_selected_queries) {
             // The raw receipt fixture never runs push delivery. Advance only
             // this isolated copy through the existing push settlement window.
-            let now = marmot_worker_runtime::clock::unix_ms() + 910_000;
-            for _ in 0..8 {
-                let settlement = post(json!({"op":"phase2a_settle_due","message":{"nowMs":now}}));
-                if settlement["moreDue"] != true && settlement["pushExpired"] == 0 {
-                    break;
+            let settle_push = || {
+                let now = marmot_worker_runtime::clock::unix_ms() + 910_000;
+                for _ in 0..8 {
+                    let settlement = post(json!({"op":"phase2a_settle_due","message":{"nowMs":now}}));
+                    if settlement["moreDue"] != true && settlement["pushExpired"] == 0 {
+                        break;
+                    }
                 }
-            }
+            };
+            settle_push();
+            let chat = json!({"op":"send","groupIdHex":group,"operationId":"terminal-ordinary-chat",
+                "text":"ordinary publication pending at terminal transition"});
+            let prepared = post(chat.clone());
+            let revision = post(inspect())["revision"].clone();
+            let (status, error) = post_status(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+                "message":{"action":"forget_local"}}));
+            assert_eq!(status, 400);
+            assert!(error.contains("unsettled publication"), "{error}");
+            assert_eq!(post(inspect())["revision"], revision);
+            stop_child(&mut server);
+            server = start_phase2a(&worker_dir, &surviving.0, false);
+            guard.0 = server.id();
+            let retry = post(chat);
+            assert_eq!(retry["messageEventId"], prepared["messageEventId"]);
+            assert_eq!(retry["message"], prepared["message"]);
+            let receipt = post(acknowledgement("terminal-ordinary-chat", &prepared["messageEventId"], "terminal-chat-accepted"));
+            assert_eq!(receipt["phase"], "relay_accepted");
+            assert_eq!(receipt["trace"]["protocolHydrations"], 0);
+            assert_eq!(receipt["trace"]["protocolWrites"], 0);
+            settle_push();
+            println!("phase3_terminal_chat_fence {{\"preservedRevision\":true,\"exactRetryAfterRestart\":true,\"receiptProtocolIO\":0}}");
         }
         assert_eq!(post(json!({
             "op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"forget_local"}
