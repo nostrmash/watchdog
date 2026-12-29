@@ -251,6 +251,8 @@ if [ "$mode" = workerd-selected ]; then
     MARMOT_INTEROP_REPLACEMENT_IMAGE_FENCE=1 qualify_workerd scheduled_replay::replacement_consent_reopens_the_installed_epoch_on_the_scheduler_route
     qualify_workerd scheduled_replay::replacement_refuses_a_group_with_an_unsettled_publication
     qualify_workerd scheduled_replay::ordinary_mwil_establishment_reuses_the_committed_welcome_after_restart
+    qualify_workerd scoped_founding_preserves_the_full_admitted_welcome_fanout
+    qualify_workerd sync_cursor_ignores_invalid_relay_timestamp_after_restart
     qualify_workerd scheduled_replay::removed_copy_releases_previously_accepted_inputs_to_autonomous_custody
     MARMOT_INTEROP_RING_REPEAT_REMOVAL=1 qualify_workerd scheduled_replay::native_removed_ring_evicts_oldest_and_resumes_released_inputs_after_rejoin
     qualify_workerd scheduled_replay::confirmation_skips_sent_chats_when_selecting_staged_welcomes
@@ -260,17 +262,18 @@ if [ "$mode" = workerd-selected ]; then
     qualify_workerd scheduled_replay::scheduler_recovers_large_staged_welcome_receipt_after_lost_reply
     MARMOT_INTEROP_DEFERRED_ROWS=65 qualify_workerd scheduled_replay::active_deferred_quota_tracks_signed_input_across_rollback_and_restart
     qualify_workerd scheduled_replay::full_images_capture_and_restore_distinct_large_histories
-    MARMOT_INTEROP_DEFERRED_ROWS=65 qualify_workerd scheduled_replay::full_image_preserves_owned_deferred_inputs_until_protocol_progress
+    MARMOT_INTEROP_DEFERRED_ROWS=129 qualify_workerd scheduled_replay::full_image_preserves_owned_deferred_inputs_until_protocol_progress
     MARMOT_INTEROP_IMAGE_CAPACITY_COMPARISON=1 MARMOT_INTEROP_MATCHING_WELCOMES=65 \
       qualify_workerd scheduled_replay::full_image_preserves_the_typed_state_of_a_large_native_invite
     MARMOT_INTEROP_DEFERRED_ROWS=65 qualify_workerd scheduled_replay::incoming_native_removal_retires_deferred_rows_atomically
-    MARMOT_INTEROP_DEFERRED_ROWS=129 qualify_workerd scheduled_replay::incoming_native_removal_retires_deferred_rows_atomically
+    MARMOT_INTEROP_DEFERRED_ROWS=129 MARMOT_INTEROP_REJOIN_DURING_RETIREMENT=1 \
+      qualify_workerd scheduled_replay::incoming_native_removal_retires_deferred_rows_atomically
     qualify_workerd scheduled_replay::second_native_removal_remains_owned_during_incomplete_refused_repair
     MARMOT_INTEROP_REJOIN_AFTER_FORGET=1 MARMOT_INTEROP_TERMINAL_ROWS=256 \
       qualify_workerd scheduled_replay::terminal_forget_commits_without_history_and_recovers_cleanup_after_restart
     qualify_workerd scheduled_replay::recovery_proof_survives_lost_response_and_unrelated_commit
     qualify_workerd scheduled_replay::contested_native_fork_after_65_processed_application_witnesses
-    MARMOT_INTEROP_DENSE_COMMITS=32 qualify_workerd scheduled_replay::dense_competing_commit_graph_reaches_a_canonical_disposition
+    MARMOT_INTEROP_DENSE_COMMITS=65 qualify_workerd scheduled_replay::dense_competing_commit_graph_reaches_a_canonical_disposition
     MARMOT_INTEROP_REPLAY_ROWS=65 qualify_workerd scheduled_replay::repeated_output_commit_failures_preserve_order_and_independent_progress
   fi
 fi
