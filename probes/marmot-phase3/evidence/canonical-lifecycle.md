@@ -604,9 +604,9 @@ images and a small inline image by their original arrival ordinals. The test
 checked staging across a lost response and restart, rollback at the final
 commit, old-ledger cleanup, a selected-source change during capture, genuine
 independent conversation ingress, and native chat after restoration. Workerd
-reported 4,071,424 SQLite bytes with the two committed images and after all
-four restores. Those are allocated bytes and include reusable pages and the
-archived source. The complete fixture took 31.20 seconds.
+reported 4,071,424 occupied SQLite bytes with the two committed images and
+after all four restores. The Workerd size excludes reusable free pages and
+includes the archived source. The complete fixture took 31.20 seconds.
 
 The native membership-removal Workerd test accepted 65 genuine future-epoch
 commits and charged 78,000 encoded deferred bytes. The delayed native removal
@@ -619,7 +619,7 @@ The same optimized Worker settled the exact ordered 1,031-output sequence
 after 1,024 primary signed inputs plus four inputs in the independent group.
 Recovery took 13.053 seconds in eight accelerated scheduler cycles on local
 Workerd. The measured fresh-alert relay latency was 666 ms and reported
-SQLite allocation was 4,968,448 bytes. These measurements do not include
+Workerd SQLite occupancy was 4,968,448 bytes. These measurements do not include
 hosted resource use. Large canonical proposal, staged-Welcome and contested
 graph processing continue to block Phase 3A.
 
@@ -630,3 +630,47 @@ export WATCHDOG_PHASE3_WORKERD_TEST='scheduled_replay::full_images_capture_and_r
 MARMOT_INTEROP_DEFERRED_ROWS=65 MARMOT_INTEROP_SQLITE_PROFILE=1 \
   sh probes/marmot-phase3/run.sh workerd-selected
 ```
+
+### Independent reproduction and storage accounting
+
+The independent reviewer archived exact
+`d575930066557f40cdac792d52878f77e310e543` and verified the selected
+Wasm (`52cb08d218271a08e97b41c99c609c118d3bcbd27f5ce0786cfab8c52b6f742f`)
+and ordinary monitoring manifests. On fresh local Workerd and D1, the image
+case passed in 30.57 seconds, the 65-input native removal in 12.99 seconds,
+and the standard autonomous replay fixture in 12.49 seconds.
+
+| Isolated image fixture point | SQLite page allocation | Reusable free pages | Sealed `mdk-message` records |
+| --- | ---: | ---: | ---: |
+| Before second capture | 2,777,088 B | 4,096 B | 221 rows / 2,252,954 B |
+| Two committed split images | 4,079,616 B | 0 B | 395 rows / 3,430,761 B |
+| First restore prepared | 5,206,016 B | 0 B | 440 rows / 4,498,273 B |
+| Final restore and old-ledger cleanup complete | 5,210,112 B | 1,130,496 B | 395 rows / 3,430,761 B |
+
+The second immutable copy added 174 sealed message rows. The first restore's
+shadow added 45 rows and 1,067,512 sealed message bytes until activation and
+cleanup. The archived MWG5 source was unchanged at one record with 29,653
+sealed bytes. Independent tracing attributed 142 steps, 7,852 record reads,
+4,151 writes, 18,970,231 sealed bytes read and 7,842,493 written to eight D1
+cycles. Deliberately lost replies and hand-driven setup and rollback requests
+are excluded from the scheduler totals. This is one local sample.
+
+The reviewed code reuses the authenticated arrival tree, exact ID index,
+selected typed MLS view, deferral counters, SQLite transaction and D1 lease.
+A retained-image root binds immutable messages to a directory entry. During a
+restore, the new namespace owns the temporary message tree and exact IDs
+until the same account commit selects it. Ledger namespaces distinguish live,
+retained and staging copies. Current message IDs in the one active ledger
+remain authoritative. The existing terminal drain reclaims the old copy.
+No additional upstream patch or D1 table was introduced.
+
+The reviewer approved the focused tested inactive image and terminal
+increment. Review found and reproduced an empty retired identity index
+reopening as `null`. The fix derives the identity mode from the retired
+ledger namespace and requires an index while any rows remain. The reviewer
+also checked the current native invitation-admission witness, the dedicated
+`watchdog-full-` image namespace, exact conflict reservation and bounded
+discard. Consolidated Phase 3A approval and activation were withheld. The
+remaining blockers include large genuine canonical proposal and Welcome
+transitions including notification delivery, an oversized contested graph,
+released old-route disposition and broader restore and terminal cases.
