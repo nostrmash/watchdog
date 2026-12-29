@@ -1244,7 +1244,9 @@ new_sqlite_classes = ["MarmotSender"]
         }
         let deadline = Instant::now();
         let mut cycle_states = Vec::new();
-        for cycle in 0..8 {
+        // Relay intake and native cutoff can each span several leases as later
+        // commits enter the selected graph. Finish only after the actual work drains.
+        for cycle in 0..ids.len() + 16 {
             if cycle == 1 {
                 stop_child(&mut worker.0);
                 worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
@@ -1252,7 +1254,13 @@ new_sqlite_classes = ["MarmotSender"]
             tokio::time::sleep(Duration::from_millis(350)).await;
             due();
             tick();
-            cycle_states.push(inspect()["replay"].clone());
+            let state = inspect();
+            cycle_states.push(state["replay"].clone());
+            if state["replay"].is_null() && state["lifecycle"]["custody"] == false
+                && ids.iter().all(|id| !row(id)["state"].is_null())
+            {
+                break;
+            }
         }
         let mut counts = std::collections::BTreeMap::new();
         for id in &ids {
@@ -1265,6 +1273,8 @@ new_sqlite_classes = ["MarmotSender"]
             "cycles":cycle_states,"elapsedMs":deadline.elapsed().as_millis()}));
         assert_eq!(counts.get("absent").copied().unwrap_or(0), 0);
         assert_eq!(counts.get("Created").copied().unwrap_or(0), 0);
+        assert_eq!(counts.get("Retryable").copied().unwrap_or(0), 0);
+        assert_eq!(counts.get("PeelDeferred").copied().unwrap_or(0), 0);
         assert_eq!(inspect()["epoch"], epoch + 1);
         stop_child(&mut worker.0);
         return;
