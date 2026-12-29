@@ -645,6 +645,13 @@ impl MessageRoot {
         Self::deferred_rows(db, tag, namespace, pointer)
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn has_deferred(&self, tag: &str) -> bool {
+        // Both pointer formats remove the authenticated entry when its last
+        // deferred row leaves the ledger.
+        self.deferred.contains_key(tag)
+    }
+
     fn deferred_key(cipher: &RecordCipher, tag: &str, namespace: u64) -> Result<String> {
         let label = if namespace == 0 { format!("live-deferred/{tag}") }
             else { format!("live-deferred/{tag}/{namespace}") };

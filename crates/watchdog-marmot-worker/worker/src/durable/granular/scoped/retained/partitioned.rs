@@ -101,6 +101,7 @@ pub(super) fn settled(scope: &mut ScopedAccount<'_>, root: &live::Root, group: &
     let tag = hex::encode(group.as_slice());
     Ok(!root.messages.is_detached(group) && !root.custody.contains(&tag)
         && !root.repairs.contains_key(&tag) && !root.replay.contains_key(&tag)
+        && !root.messages.has_deferred(&tag)
         && !root.messages.cutovers().any(|(_, group)| group == tag)
         && !root.has_pending_output(group, revision)? && !scope.has_unsettled_group_publication(&tag)?)
 }

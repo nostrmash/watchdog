@@ -145,8 +145,14 @@ async fn dense_competing_commit_graph_reaches_a_canonical_disposition() {
     scheduled_fixture(Scenario::DenseCommitGraph).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn full_image_preserves_the_typed_state_of_a_large_native_invite() {
+    scheduled_fixture(Scenario::LargeTypedImages).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, RepeatedRemoval, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, FullDeferred, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, MatchingWelcomesAuto, ContestedWitnesses, DenseCommitGraph, FullImages }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, RepeatedRemoval, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, FullDeferred, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, MatchingWelcomesAuto, LargeTypedImages, ContestedWitnesses, DenseCommitGraph, FullImages }
 
 async fn signed_qualification_package(peer: &OfficialRecipient) -> Value {
     use base64::Engine as _;
@@ -389,12 +395,18 @@ new_sqlite_classes = ["MarmotSender"]
         let migrate = |step| post(json!({"op":"phase2a_migration","text":step}));
         let readiness = post(json!({"op":"readiness"}));
         if readiness["storageFormat"] != "granular_publications_v5_outcomes" {
+            // Compare the standard admission refusal with an isolated budget
+            // for the measured live image, retained image, restore copy and
+            // unchanged settlement reserve. Keep the default diagnostic.
+            let budget = if scenario == Scenario::LargeTypedImages
+                && std::env::var("MARMOT_INTEROP_IMAGE_CAPACITY_COMPARISON").as_deref() == Ok("1")
+            { 32_000_000 } else { 27_500_000 };
             assert_eq!(migrate("stage")["staged"], true);
             assert!((0..96).any(|_| migrate("validate_history")["historyReady"] == true));
             assert_eq!(migrate("promote")["format"], "granular");
             assert!((0..96).any(|_| post(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true));
             assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
-                "segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true,"admissionBudgetBytes":27_500_000
+                "segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true,"admissionBudgetBytes":budget
             }}))["active"], true);
         }
     };
@@ -562,6 +574,17 @@ new_sqlite_classes = ["MarmotSender"]
                 tick();
             }
             assert_eq!(inspect()["epoch"], 5);
+            let verify_prior_image = scenario == Scenario::Replacement
+                && std::env::var("MARMOT_INTEROP_REPLACEMENT_IMAGE_FENCE").as_deref() == Ok("1");
+            let original_image = |action, partitioned| json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                "message":{"action":action,"image":if partitioned {"watchdog-full-original-installation"} else {"inline-original-installation"},"partitioned":partitioned}});
+            if verify_prior_image {
+                assert_eq!(post(original_image("capture_full", false))["captured"], true);
+                assert_eq!(post(original_image("capture_full", true))["capturePending"], true);
+                due();
+                tick();
+                assert!(inspect()["snapshots"].as_array().unwrap().iter().any(|entry| entry == "watchdog-full-original-installation"));
+            }
             publish(&replacement);
             // Exercise consent after a durable direct handoff. The ordinary
             // D1 scheduler owns work after that handoff.
@@ -642,6 +665,21 @@ new_sqlite_classes = ["MarmotSender"]
             let current_state = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
                 "message":{"action":"inspect","transportId":marmot_worker_runtime::Session::message_id_hex(&current)}}));
             assert_eq!(current_state["processedTransport"], true, "{current_state}");
+            if verify_prior_image {
+                due();
+                tick();
+                let authoritative = inspect();
+                assert_eq!(authoritative["epoch"], 4);
+                for partitioned in [false, true] {
+                    let (code, response) = post_status(original_image("restore_full", partitioned));
+                    assert_eq!(code, 400, "partitioned={partitioned}: {response}");
+                    // The pinned explicit replacement reducer releases the prior copy's snapshots.
+                    assert!(response.contains("not found"), "partitioned={partitioned}: {response}");
+                    assert_eq!(inspect()["revision"], authoritative["revision"]);
+                }
+                println!("phase3_cross_installation_image_fence {}", json!({"before":5,"installed":3,"after":4,
+                    "inlineRejected":true,"partitionedRejected":true,"authorityPreserved":true}));
+            }
             println!("phase3_live_replacement_consent {}", json!({"before":5,"installed":3,"after":4,
                 "staleConsentRejected":true,"rollback":true,"schedulerFollowUp":true}));
 
@@ -769,12 +807,45 @@ new_sqlite_classes = ["MarmotSender"]
                     stop_child(&mut worker.0);
                     worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
                     let recovery_started = Instant::now();
+                    let repeat_removal = std::env::var("MARMOT_INTEROP_RING_REPEAT_REMOVAL").as_deref() == Ok("1");
+                    let mut queued_removal = None;
+                    let mut recovery_log = String::new();
                     let mut cycles = 0;
                     for _ in 0..12 {
                         due();
                         tick();
                         cycles += 1;
                         let progress = inspect();
+                        if let Some((removed_epoch, _, _)) = &queued_removal {
+                            if progress["lifecycle"]["removed"] == true && progress["epoch"] == *removed_epoch {
+                                break;
+                            }
+                            continue;
+                        }
+                        if repeat_removal && progress["lifecycle"]["removed"] == false {
+                            let pending = inputs.iter().filter(|(id, _, _)| !processed(id)).count();
+                            assert!(pending > 0, "genuine ring replay drained before the second removal: {progress}");
+                            let installed_epoch = progress["epoch"].clone();
+                            let (second_removal, _) = second.qualification_evolve_membership(SendIntent::RemoveMembers {
+                                group_id: second_group_id.clone(),
+                                members: vec![MemberId::new(hex::decode(account_identity).unwrap())],
+                            }).await.unwrap();
+                            let removal_id = marmot_worker_runtime::Session::message_id_hex(&second_removal);
+                            assert_eq!(post(json!({"op":"ingest","message":second_removal}))["custody"], "retained");
+                            assert_eq!(inspect()["epoch"], installed_epoch);
+                            assert!(query_relay(&worker_dir, &relay.url, &json!({"ids":[removal_id]})).is_empty());
+                            let independent = orders.send_chat(&group_id, "independent during genuine ring replay").await.unwrap();
+                            assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+                                "message":{"action":"ingest","transport":independent}}))["chats"],
+                                json!(["independent during genuine ring replay"]));
+                            queued_removal = Some((second.epoch(&second_group_id).unwrap(), removal_id, pending));
+                            stop_child(&mut worker.0);
+                            // The Workerd launcher truncates its log on reopen.
+                            // Keep earlier confirmed outputs in the ordering proof.
+                            recovery_log = fs::read_to_string(scratch.0.join("watchdog-wrangler.log")).unwrap();
+                            worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+                            continue;
+                        }
                         if progress["lifecycle"]["removed"] == false && progress["lifecycle"]["custody"] == false
                             && progress["replay"].is_null()
                             && post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
@@ -784,6 +855,8 @@ new_sqlite_classes = ["MarmotSender"]
                         }
                     }
                     let installed = inspect();
+                    assert_eq!(queued_removal.is_some(), repeat_removal);
+                    assert_eq!(installed["lifecycle"]["removed"], repeat_removal, "{installed}");
                     assert_eq!(installed["epoch"], second.epoch(&second_group_id).unwrap(), "{installed}");
                     assert_eq!(installed["lifecycle"]["custody"], false, "{installed}");
                     for (id, ordinal, _) in &inputs {
@@ -795,7 +868,7 @@ new_sqlite_classes = ["MarmotSender"]
                             assert_eq!(final_row["state"], "Processed", "{final_row}");
                         }
                     }
-                    let recovery_log = fs::read_to_string(scratch.0.join("watchdog-wrangler.log")).unwrap();
+                    recovery_log.push_str(&fs::read_to_string(scratch.0.join("watchdog-wrangler.log")).unwrap());
                     let settled = recovery_log.lines().filter_map(|line| {
                         let (_, json) = line.split_once("{\"fixtureOutput\":")?;
                         let row: Value = serde_json::from_str(json.strip_suffix('}')?).ok()?;
@@ -804,6 +877,29 @@ new_sqlite_classes = ["MarmotSender"]
                         .filter(|id| expected_outputs.contains(id)).collect::<Vec<_>>();
                     assert_eq!(settled.len(), expected_outputs.len(), "native application outputs were missing or duplicated");
                     assert!(settled.iter().eq(&expected_outputs), "native application outputs changed arrival order");
+                    if let Some((removed_epoch, removal_id, pending)) = queued_removal {
+                        assert!(processed(&removal_id));
+                        let package_event = post(json!({"op":"key_package"}));
+                        let package = marmot_worker_runtime::Session::key_package_from_relay_event(
+                            &package_event["event"], account_identity,
+                        ).unwrap();
+                        let (_, mut welcomes) = second.qualification_evolve_membership(SendIntent::Invite {
+                            group_id: second_group_id.clone(), key_packages: vec![package], initial_admins: Vec::new(),
+                        }).await.unwrap();
+                        let welcome = welcomes.pop().unwrap();
+                        assert_eq!(post(json!({"op":"ingest","message":welcome}))["custody"], "retained");
+                        let reopened_epoch = second.epoch(&second_group_id).unwrap();
+                        for _ in 0..12 {
+                            due();
+                            tick();
+                            let state = inspect();
+                            if state["epoch"] == reopened_epoch && state["lifecycle"]["removed"] == false { break; }
+                        }
+                        assert_eq!(inspect()["epoch"], reopened_epoch);
+                        assert_eq!(inspect()["lifecycle"]["removed"], false);
+                        println!("phase3_genuine_ring_repeat_removal {}", json!({"remainingAtSecondRemoval":pending,
+                            "removedEpoch":removed_epoch,"reopenedEpoch":reopened_epoch,"relayCopy":false,"restart":true}));
+                    }
                     let fresh = second.send_chat("after-native-ring", &second_group_id, "peer progress after native ring").await.unwrap();
                     let id = marmot_worker_runtime::Session::message_id_hex(&fresh);
                     publish(&fresh);
@@ -1381,7 +1477,7 @@ new_sqlite_classes = ["MarmotSender"]
         stop_child(&mut worker.0);
         return;
     }
-    if matches!(scenario, Scenario::MatchingWelcomes | Scenario::MatchingWelcomesAuto) {
+    if matches!(scenario, Scenario::MatchingWelcomes | Scenario::MatchingWelcomesAuto | Scenario::LargeTypedImages) {
         let autonomous = scenario == Scenario::MatchingWelcomesAuto;
         let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
         let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"inspect"}}));
@@ -1517,6 +1613,46 @@ new_sqlite_classes = ["MarmotSender"]
         assert_eq!(inspect()["lifecycle"]["supersession"], false);
         for (id, original) in ids.iter().zip(&staged) {
             assert_promoted(id, original);
+        }
+        if scenario == Scenario::LargeTypedImages {
+            let name = "watchdog-full-after-65-native-invites";
+            let image = |action| json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+                "message":{"action":action,"image":name,"partitioned":true}});
+            let visible = || inspect()["snapshots"].as_array().unwrap().iter().any(|entry| entry == name);
+            let before_capture = inspect()["databaseBytes"].clone();
+            assert_eq!(post(image("capture_full"))["capturePending"], true);
+            for _ in 0..8 {
+                due();
+                tick();
+                if visible() { break; }
+            }
+            let diagnostic = if visible() { None } else { Some(post_status(json!({"op":"recover_replay"}))) };
+            assert!(visible(), "selected 65-member image failed: {diagnostic:?}");
+            let after_capture = inspect()["databaseBytes"].clone();
+            let path = scratch.0.join("watchdog-wrangler.log");
+            let offset = fs::metadata(&path).unwrap().len() as usize;
+            assert_eq!(post(image("restore_full"))["restorePending"], true);
+            for _ in 0..8 {
+                due();
+                tick();
+                if inspect()["lifecycle"]["imageRestore"] == false { break; }
+            }
+            let log = fs::read(&path).unwrap();
+            let diagnostics = String::from_utf8_lossy(&log[offset..]);
+            assert!(diagnostics.contains("fixtureImageAuthoritySwitched"), "{}", diagnostics.lines()
+                .filter(|line| line.contains("marmot_recovery_cycle")).collect::<Vec<_>>().join("\n"));
+            assert_eq!(inspect()["epoch"], epoch + 1);
+            let after_restore = inspect()["databaseBytes"].clone();
+            for (id, original) in ids.iter().zip(&staged) {
+                assert_promoted(id, original);
+            }
+            let text = "native traffic after restoring the 65-member image";
+            let input = recipients[0].send_chat(&group_id, text).await.unwrap();
+            assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+                "message":{"action":"ingest","transport":input}}))["chats"], json!([text]));
+            println!("phase3_large_typed_image {}", json!({"invitedPeers":ids.len(),"beforeCaptureBytes":before_capture,
+                "afterCaptureBytes":after_capture,"afterRestoreBytes":after_restore,
+                "authoritySwitched":true,"nativePeer":true}));
         }
         println!("phase3_matching_origin_welcomes {}", json!({"welcomes":ids.len(),"encodedBytes":encoded_bytes,
             "validationPages":pages,"maximumValidationReadBytes":peak_validation_bytes,

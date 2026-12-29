@@ -247,11 +247,11 @@ if [ "$mode" = workerd-selected ]; then
   if [ "${WATCHDOG_PHASE3_ORDINARY_MWIL:-0}" = 1 ]; then
     qualify_workerd scheduled_replay::ordinary_mwil_alert_publishes_chat_and_push_through_d1
     qualify_workerd scheduled_replay::account_inbox_welcome_survives_relay_loss_and_restart
-    qualify_workerd scheduled_replay::replacement_consent_reopens_the_installed_epoch_on_the_scheduler_route
+    MARMOT_INTEROP_REPLACEMENT_IMAGE_FENCE=1 qualify_workerd scheduled_replay::replacement_consent_reopens_the_installed_epoch_on_the_scheduler_route
     qualify_workerd scheduled_replay::replacement_refuses_a_group_with_an_unsettled_publication
     qualify_workerd scheduled_replay::ordinary_mwil_establishment_reuses_the_committed_welcome_after_restart
     qualify_workerd scheduled_replay::removed_copy_releases_previously_accepted_inputs_to_autonomous_custody
-    qualify_workerd scheduled_replay::native_removed_ring_evicts_oldest_and_resumes_released_inputs_after_rejoin
+    MARMOT_INTEROP_RING_REPEAT_REMOVAL=1 qualify_workerd scheduled_replay::native_removed_ring_evicts_oldest_and_resumes_released_inputs_after_rejoin
     qualify_workerd scheduled_replay::confirmation_skips_sent_chats_when_selecting_staged_welcomes
     qualify_workerd scheduled_replay::confirmation_retires_more_than_128_native_staged_welcomes
     MARMOT_INTEROP_MATCHING_WELCOMES=65 qualify_workerd scheduled_replay::confirmation_promotes_matching_origin_native_welcomes_over_byte_limit
@@ -260,6 +260,8 @@ if [ "$mode" = workerd-selected ]; then
     MARMOT_INTEROP_DEFERRED_ROWS=65 qualify_workerd scheduled_replay::active_deferred_quota_tracks_signed_input_across_rollback_and_restart
     qualify_workerd scheduled_replay::full_images_capture_and_restore_distinct_large_histories
     MARMOT_INTEROP_DEFERRED_ROWS=65 qualify_workerd scheduled_replay::full_image_preserves_owned_deferred_inputs_until_protocol_progress
+    MARMOT_INTEROP_IMAGE_CAPACITY_COMPARISON=1 MARMOT_INTEROP_MATCHING_WELCOMES=65 \
+      qualify_workerd scheduled_replay::full_image_preserves_the_typed_state_of_a_large_native_invite
     MARMOT_INTEROP_DEFERRED_ROWS=65 qualify_workerd scheduled_replay::incoming_native_removal_retires_deferred_rows_atomically
     MARMOT_INTEROP_DEFERRED_ROWS=129 qualify_workerd scheduled_replay::incoming_native_removal_retires_deferred_rows_atomically
     qualify_workerd scheduled_replay::second_native_removal_remains_owned_during_incomplete_refused_repair
