@@ -1801,7 +1801,7 @@ impl MemoryMdkStorage {
         let slot = retained_images::slots(&bag.state, kind).get(&key)
             .ok_or_else(|| StorageError::SnapshotMissing(name.to_owned()))?;
         let Some(image) = slot.image.clone() else { return Err(bag.unloaded_image()); };
-        if messages && image.full_messages && image.messages.is_none() {
+        if image.full_messages && image.messages.is_none() {
             return Err(StorageError::Backend("partitioned image requires an authoritative message switch".into()));
         }
         if messages && image.full_messages && bag.state.message_overlay.is_some() {

@@ -678,7 +678,8 @@ impl MemoryMdkStorage {
         let current = bag.state.groups.get(group).ok_or(StorageError::NotFound)?;
         if !image.full_messages
             || current.local_copy_install_epoch != image.group.local_copy_install_epoch
-            || image.installation.as_ref() != Some(&bag.state.image_installation(group))
+            || image.installation.is_none()
+            || image.installation != bag.state.image_installation(group)
         {
             return Err(StorageError::Backend("partitioned rollback requires an image bound to the current installation".into()));
         }

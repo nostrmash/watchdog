@@ -121,10 +121,11 @@ pub(crate) struct SnapKey {
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ImageInstallation {
-    LocalCreation,
-    Welcome(MessageId),
+#[serde(deny_unknown_fields)]
+pub(crate) struct ImageInstallation {
+    generation: [u8; 32],
+    created_locally: bool,
+    via_welcome: Option<MessageId>,
 }
 
 #[derive(Clone)]
@@ -371,9 +372,12 @@ impl State {
             .collect()
     }
 
-    pub(crate) fn image_installation(&self, group_id: &GroupId) -> ImageInstallation {
-        self.admissions.get(group_id).and_then(|admission| admission.via_welcome.clone())
-            .map_or(ImageInstallation::LocalCreation, ImageInstallation::Welcome)
+    pub(crate) fn image_installation(&self, group_id: &GroupId) -> Option<ImageInstallation> {
+        self.admissions.get(group_id).map(|admission| ImageInstallation {
+            generation: admission.generation,
+            created_locally: admission.created_locally,
+            via_welcome: admission.via_welcome.clone(),
+        })
     }
 
     pub(crate) fn capture_image(
@@ -391,7 +395,7 @@ impl State {
         Ok(GroupImage {
             full_messages,
             installation: (full_messages && self.message_overlay.is_some())
-                .then(|| self.image_installation(group_id)),
+                .then(|| self.image_installation(group_id)).flatten(),
             policy: include_policy.then(|| self.policies.get(group_id).cloned()),
             marker: Some(self.markers.get(group_id).cloned()),
             group,
