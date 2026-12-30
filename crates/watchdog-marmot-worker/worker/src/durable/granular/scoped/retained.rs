@@ -770,6 +770,10 @@ pub(in crate::durable) async fn retained_rehearsal(
     }
     }).await;
     if let Some(progress) = reader.pending_selectors()? {
+        #[cfg(mdk_selected_queries)]
+        if progress["convergenceSeed"] == true {
+            return Err("multi-page native convergence seed belongs to scheduled recovery".into());
+        }
         return Ok(progress);
     }
     result

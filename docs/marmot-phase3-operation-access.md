@@ -342,7 +342,9 @@ record family, publication queue, or scheduler is needed.
 | Apply the administrator Commit | The native reducer applies the selected result with the original proposal references. Selectors in the same transaction count effective rows by excluding the physical versions superseded by the overlay. | Authoritative states, outputs and custody remain behind the existing `ScopedAccount` commit. The genuine 65-proposal case passes lost response, cold reopen, final rollback, identical redelivery and subsequent native chat. |
 | Advance native convergence | The D1 lease still selects the group and the Durable Object still owns its durable frozen pass and exact inputs. The operation-scoped engine can take back its native speculative search from the same isolate when the source still matches. | On a native yield the live state is restored, the group can run again within the current lease, and its existing order moves behind older runnable work. Cold recovery may repeat discarded speculative probes before making further progress. The 65-commit fixture checks actual yields, restart, accumulated work and ordinary peer traffic. |
 
-Both additions reuse existing durable records. The selector token carries a
-bounded projection for the current seed. Native scratch is process-local and
+Both additions reuse existing durable records. The recovery checkpoint carries
+bounded projections under the existing selected application-record ceiling. The
+ordinary selector token and unrelated recovery proofs keep their small limits.
+A multi-page native seed runs through scheduled recovery. Native scratch is process-local and
 used only in the selected scheduler path. Hosted sizing and compatible-build
 rollback while work is pending belong to Phase 3B.

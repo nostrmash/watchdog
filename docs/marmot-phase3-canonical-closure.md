@@ -115,7 +115,9 @@ canonical owner throughout these paths.
 The existing selector proof pages the native convergence seed without persisting
 another copy of the message bodies. The engine classifies each verified page with
 its own projector. The provider merges the current transaction's overlay and
-uses the native arrival order. Rows superseded in the transaction do not consume
+uses the native arrival order. Prepared projections share the exact work owner's
+existing sealed recovery checkpoint. The separate generic selector token keeps
+its original 12 KiB limit. Rows superseded in the transaction do not consume
 a second selector's sealed read allowance. The native frozen pass revalidates the
 original inputs before canonical apply. Custody transfer, canonical effects, and
 publication and output authority continue to use `ScopedAccount`.
