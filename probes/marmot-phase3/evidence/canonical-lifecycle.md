@@ -1531,6 +1531,18 @@ CI runs the combined profile with both migration options and the two
 reader artifacts. These results establish local overlap and recovery for
 the measured account shape.
 
+CI merge `34d626c7b7c0a0aaa1894ec06e81e8710a315124` executed the same
+profile and selected the deferred group's replay first. The output settled
+once across the two calls. Promotion matched 1,319 sealed output bytes,
+cold recovery released the separate 1,048-byte quota charge, and the distinct
+reader advanced revision 427 to 432 while settling the exact pending event.
+The compound native run consumed 129 proposals and retired 65 deferred inputs,
+releasing 69,640 encoded bytes. The job reached 37 passing selected runs before
+GitHub cancelled it at 70 minutes, before the final four cases and packaging.
+The job allowance increases to 80 minutes for the added release builds and
+qualification cases. Individual fixtures and their bounds remain in place.
+[Executed CI regressions](https://github.com/nostrmash/watchdog/actions/runs/52767743203/job/163324583101)
+
 The matched-history case was repeated at `a07b6ec` with 65 signed inputs
 in each of the selected and unrelated groups. It passed in 45.68 seconds
 on local Workerd. These are individual cold-send samples at the same
