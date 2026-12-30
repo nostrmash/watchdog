@@ -7191,14 +7191,14 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
             let update = post(json!({"op":"self_update","operationId":"migration-output-update","groupIdHex":group}));
             let message: TransportMessage = serde_json::from_value(update["message"].clone()).unwrap();
             let event_id = marmot_worker_runtime::Session::message_id_hex(&message);
+            peer.ingest(message).await.unwrap();
+            peer.settle(&group_id).await.unwrap();
             let input = peer.send_chat(&group_id, "application retained for staged migration").await.unwrap();
             assert_eq!(post(json!({"op":"ingest","message":input}))["chats"], json!([]));
             let confirmed = post(json!({"op":"phase2a_receipt","operationId":"migration-output-update",
                 "message":{"eventId":event_id,"role":"message","outcome":"relay_accepted",
                     "attemptId":"migration-output-update","relay":configured_relay}}));
             assert_eq!(confirmed["phase"], "relay_accepted");
-            peer.ingest(message).await.unwrap();
-            peer.settle(&group_id).await.unwrap();
         }
         let deferred = if let Some(target) = target {
             use cgka_traits::message::StoredMessagePayload;

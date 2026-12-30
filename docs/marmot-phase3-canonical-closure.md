@@ -240,7 +240,7 @@ signed event without a duplicate admission, obtained matching acceptance
 through the ordinary relay and receipt path, recovered the existing ingress
 and advanced to revision 88. The native peer decrypted original and successor
 chat. The rehearsal used a synthetic loopback relay. It establishes local
-compatibility with the `e097d3f` reader; the deployed rollback floor requires
+compatibility with the `e097d3f` reader. The deployed rollback floor requires
 the published, independently qualified compatible artifact.
 [Artifact matrix and commands](../probes/marmot-phase3/evidence/canonical-lifecycle.md#near-ceiling-source-and-release-reader-rollback)
 
