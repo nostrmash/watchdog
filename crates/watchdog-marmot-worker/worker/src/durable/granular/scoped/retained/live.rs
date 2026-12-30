@@ -65,6 +65,8 @@ pub(super) struct View {
 
 pub(super) enum Edit {
     Import(LiveProtocolRecords),
+    #[cfg(mdk_selected_queries)]
+    PromoteImport(Root, LiveProtocolRecords),
     Update {
         view: View,
         last: u64,
@@ -111,8 +113,9 @@ fn key(cipher: &RecordCipher, row: &LiveOpenMlsRecord) -> Result<(String, String
 pub(super) fn check_import(
     groups: impl Iterator<Item = GroupId>,
     records: &LiveProtocolRecords,
+    staged: bool,
 ) -> Result<()> {
-    if records.messages.len() > MAX_IMPORT_MESSAGES {
+    if !staged && records.messages.len() > MAX_IMPORT_MESSAGES {
         return Err("live import requires bounded staging".into());
     }
     let groups = groups.collect::<HashSet<_>>();
@@ -123,8 +126,8 @@ pub(super) fn check_import(
             return Err(corrupt());
         }
     }
-    if records.processed.len() > MAX_IMPORT_MESSAGES
-        || serde_json::to_vec(&records.processed).map_err(|_| corrupt())?.len() > 512 * 1024
+    if !staged && (records.processed.len() > MAX_IMPORT_MESSAGES
+        || serde_json::to_vec(&records.processed).map_err(|_| corrupt())?.len() > 512 * 1024)
     {
         return Err("processed transport import requires bounded staging".into());
     }
@@ -154,7 +157,22 @@ pub(super) fn check_import(
     Ok(())
 }
 
+fn import_replay_groups(records: &LiveProtocolRecords) -> HashSet<GroupId> {
+    if cfg!(mdk_selected_queries) {
+        records.messages.iter().filter(|row| replay::raw(row)).map(|row| row.group_id.clone()).collect()
+    } else {
+        HashSet::new()
+    }
+}
+
 impl Root {
+    fn import_replay(&mut self, revision: u64, groups: HashSet<GroupId>) {
+        self.replay.extend(groups.into_iter().map(|group| {
+            let through = self.messages.group_last(&group);
+            (hex::encode(group.as_slice()), replay::Pass::new(0, through, revision))
+        }));
+    }
+
     pub(super) fn open(scope: &mut ScopedAccount<'_>) -> Result<Self> {
         let revision = u64::try_from(scope.row.revision).map_err(|_| corrupt())?;
         let pointer = scope.head.live_protocol.as_ref().ok_or_else(corrupt)?;
@@ -475,18 +493,17 @@ impl Edit {
         let (mut root, mut before, openmls, importing, mut changed) = match self {
             Self::Import(records) => {
                 let mut root = Root::default();
-                let replay_groups = if cfg!(mdk_selected_queries) {
-                    records.messages.iter().filter(|row| replay::raw(row))
-                        .map(|row| row.group_id.clone()).collect::<HashSet<_>>()
-                } else {
-                    HashSet::new()
-                };
+                let replay_groups = import_replay_groups(&records);
                 root.messages.import(store, revision, records.messages)?;
-                root.replay.extend(replay_groups.into_iter().map(|group| {
-                    let through = root.messages.group_last(&group);
-                    (hex::encode(group.as_slice()), replay::Pass::new(0, through, revision))
-                }));
+                root.import_replay(revision, replay_groups);
                 root.messages.commit_processed(store, revision, &records.processed, &HashSet::new())?;
+                root.messages.commit_ingress(store, revision, &records.ingress)?;
+                root.outputs.import(store, revision, records.outputs)?;
+                (root, BTreeMap::new(), records.openmls, true, true)
+            }
+            #[cfg(mdk_selected_queries)]
+            Self::PromoteImport(mut root, records) => {
+                root.import_replay(revision, import_replay_groups(&records));
                 root.messages.commit_ingress(store, revision, &records.ingress)?;
                 root.outputs.import(store, revision, records.outputs)?;
                 (root, BTreeMap::new(), records.openmls, true, true)

@@ -883,15 +883,16 @@ impl MessageRoot {
         revision: u64,
         rows: Vec<MessageRecord>,
     ) -> Result<()> {
+        let last = self.last.checked_add(rows.len() as u64).ok_or_else(corrupt)?;
         let changes = rows
             .into_iter()
-            .zip(1_u64..)
+            .zip(self.last.checked_add(1).ok_or_else(corrupt)?..)
             .map(|(row, ordinal)| MessageMutation {
                 previous: None,
                 current: Some((ordinal, row)),
             })
             .collect::<Vec<_>>();
-        self.commit(store, revision, changes.len() as u64, &changes, None)
+        self.commit(store, revision, last, &changes, None)
     }
 }
 

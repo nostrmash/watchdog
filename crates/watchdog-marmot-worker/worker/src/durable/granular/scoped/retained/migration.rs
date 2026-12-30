@@ -1,0 +1,154 @@
+//! Prepare the large MWG5 ledger rows while the MWG5 head remains authoritative.
+use super::*;
+use marmot_worker_runtime::LiveProtocolRecords;
+
+pub(super) const STAGE: &str = "retained_import_stage";
+const MESSAGE_BATCH: usize = 16;
+const TRANSPORT_BATCH: usize = 32;
+const BATCH_BYTES: usize = 256 * 1024;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::durable::granular::scoped) struct Prepared {
+    source: String,
+    material: String,
+    processed: usize,
+    root: live::Root,
+    aborting: bool,
+    pub(super) budget: u64,
+}
+
+impl Prepared {
+    pub(super) fn finish(self, mut records: LiveProtocolRecords) -> Result<live::Edit> {
+        if self.aborting || self.root.messages.last() != records.messages.len() as u64
+            || self.processed != records.processed.len() || material_digest(&mut records)? != self.material
+        {
+            return Err("migration source or preparation changed".into());
+        }
+        Ok(live::Edit::PromoteImport(self.root, records))
+    }
+}
+
+fn material_digest(records: &mut LiveProtocolRecords) -> Result<String> {
+    // Messages carry the legacy order. Processed transport ownership is a map.
+    records.processed.sort_unstable_by(|(left, _), (right, _)| left.as_slice().cmp(right.as_slice()));
+    serde_json::to_vec(&(&records.messages, &records.processed)).map(|encoded| digest(&encoded)).map_err(|_| corrupt())
+}
+
+fn load_stage(store: &mut Store<'_>) -> Result<Option<(u64, Prepared)>> {
+    let Some((revision, bytes)) = store.raw(STAGE, ACCOUNT, RECORD_LIMIT + 30)? else { return Ok(None) };
+    let prepared = store.cipher.open(Store::scope(STAGE, ACCOUNT, revision), &bytes, RECORD_LIMIT)
+        .map_err(|_| corrupt())?;
+    Ok(Some((revision, prepared)))
+}
+
+fn fence(sql: &AccountSql, source: &Row) -> Result<()> {
+    let current = load(sql)?.ok_or("account is not initialized")?;
+    if current.revision != source.revision || current.writer != source.writer || current.sealed != source.sealed {
+        return Err("revision_conflict".into());
+    }
+    verify_history_hold(sql)
+}
+
+pub(in crate::durable) fn retained_migration(
+    sql: &AccountSql, key: [u8; 32], project: &str, action: &str, budget: u64, expected_revision: u64,
+) -> Result<Value> {
+    let source = load(sql)?.ok_or("account is not initialized")?;
+    if source.revision as u64 != expected_revision || !is_outcomes(&source) {
+        return Err("revision_conflict".into());
+    }
+    let mut scope = ScopedAccount::open(sql, key, project, &source)?.ok_or_else(corrupt)?;
+    let budget = scope.head.admission_budget.map_or(budget, |stored| stored.min(budget));
+    let previous = load_stage(&mut scope.store)?;
+    if action == "preflight" {
+        let mut result = preflight(&mut scope, true)?;
+        result["approvedBudgetBytes"] = json!(budget);
+        result["stagingPending"] = json!(previous.is_some());
+        if let Some((revision, prepared)) = &previous {
+            result["stagedMessages"] = json!(prepared.root.messages.last());
+            result["stagedProcessedTransport"] = json!(prepared.processed);
+            result["stagingStale"] = json!(*revision != next_revision(&source)? || prepared.source != digest(&source.sealed));
+            result["stagingAborting"] = json!(prepared.aborting);
+        }
+        return Ok(result);
+    }
+    if action == "abort" {
+        let Some((revision, mut stage)) = previous else { return Ok(json!({"abortPending":false})) };
+        return sql.transaction(|| {
+            fence(sql, &source)?;
+            // These families are written by ledger preparation only. MWG5
+            // has no active root for them. The phase flag fences promotion
+            // after a partial sweep, including a lost response.
+            let deleted = sql.exec("DELETE FROM marmot_granular WHERE generation = ? AND revision = ?
+                AND (family,name) IN (SELECT family,name FROM marmot_granular WHERE generation = ? AND revision = ?
+                AND family IN ('mdk-message','mdk-message-id','mdk-selector','retained_live_deferred','retained_live_processed_transport')
+                ORDER BY family,name LIMIT 64)", vec![(GENERATION as i64).into(), (revision as i64).into(),
+                (GENERATION as i64).into(), (revision as i64).into()]).map_err(|error| error.to_string())?.rows_written();
+            if deleted < 64 {
+                live::remove(&scope.store, STAGE, ACCOUNT)?;
+            } else {
+                stage.aborting = true;
+                scope.store.write(STAGE, ACCOUNT, revision, &stage, RECORD_LIMIT)?;
+            }
+            Ok(json!({"abortPending":deleted == 64,"deleted":deleted}))
+        });
+    }
+
+    let next = next_revision(&source)?;
+    let source_digest = digest(&source.sealed);
+    let session = scope.protocol()?;
+    let binding = SealBinding { project_id: project, account_hex: &source.account_hex };
+    let (mut base, images) = session.retained_image_import(binding).map_err(|error| error.to_string())?;
+    let mut records = base.detach_live_records();
+    if previous.is_none() {
+        live::check_import(base.groups().cloned(), &records, true)?;
+        check_envelope(base.groups().count(), images.len())?;
+        for image in &images { seal_body(&scope.store.cipher, next, image)?; }
+    }
+    let material = material_digest(&mut records)?;
+    let mut stage = match previous {
+        None if action == "stage" => Prepared {
+            source: source_digest, material, processed: 0, root: live::Root::default(), aborting: false, budget,
+        },
+        Some((revision, stage)) if revision == next && stage.source == source_digest && stage.material == material && !stage.aborting => stage,
+        None => return Err("staging generation is incomplete".into()),
+        Some(_) => return Err("revision_conflict".into()),
+    };
+    let offset = usize::try_from(stage.root.messages.last()).map_err(|_| corrupt())?;
+    let complete = offset == records.messages.len() && stage.processed == records.processed.len();
+    if action == "promote" {
+        if !complete { return Err("staging generation is incomplete".into()); }
+        let source = scope.head.protocol.clone();
+        let sealed = scope.store.bytes("protocol", ACCOUNT, &source, PROTOCOL_LIMIT)?;
+        stage.budget = budget;
+        let trace = scope.commit_protocol_change(Some(&session), None, None,
+            Some(ProtocolWrite::Import { source, sealed, prepared: Some(stage) }))?;
+        return Ok(json!({"format":"MWIL","revision":next,"trace":trace}));
+    }
+    if action != "stage" { return Err("unsupported migration action".into()); }
+    if complete && offset != 0 { return Ok(json!({"ready":true,"messages":offset,"processedTransport":stage.processed})); }
+    sql.transaction(|| {
+        fence(sql, &source)?;
+        let pending = records.messages.get(offset..).ok_or_else(corrupt)?;
+        if !pending.is_empty() {
+            let mut bytes = 0;
+            let mut count = 0;
+            for row in pending.iter().take(MESSAGE_BATCH) {
+                if count != 0 && bytes + row.payload.len() > BATCH_BYTES { break; }
+                bytes += row.payload.len();
+                count += 1;
+            }
+            stage.root.messages.import(&mut scope.store, next, pending[..count].to_vec())?;
+        } else {
+            let pending = records.processed.get(stage.processed..).ok_or_else(corrupt)?;
+            let count = pending.len().min(TRANSPORT_BATCH);
+            stage.root.messages.commit_processed(&mut scope.store, next, &pending[..count], &Default::default())?;
+            stage.processed += count;
+        }
+        let messages = stage.root.messages.last();
+        let ready = messages == records.messages.len() as u64 && stage.processed == records.processed.len();
+        scope.store.write(STAGE, ACCOUNT, next, &stage, RECORD_LIMIT)?;
+        migration_room(sql, Some(budget), scope.head.unresolved, PROMOTION_ALLOWANCE)?;
+        Ok(json!({"ready":ready,"messages":messages,"processedTransport":stage.processed,"trace":scope.store.trace}))
+    })
+}

@@ -58,6 +58,24 @@ impl Activation {
         {
             return Err("source_drift");
         }
+        #[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
+        if evidence.source == "MWG5" && evidence.target == "MWIL" && evidence.expected_generation == 1 {
+            let action = evidence.action.as_str();
+            if !matches!(action, "preflight" | "stage" | "promote" | "abort") {
+                return Err("unsupported_action");
+            }
+            if !self.may_stage_or_promote && action != "preflight" {
+                return Err("preflight_only");
+            }
+            let result = granular::retained_migration(sql, key, project, action, self.budget, evidence.expected_revision);
+            let outcome = match &result { Ok(_) => "ok", Err(error) => migration_error(error) };
+            console_log!("{}", json!({
+                "event":"marmot_persistence_activation", "approvalId":evidence.approval_id,
+                "projectId":project, "source":evidence.source, "target":evidence.target,
+                "revision":evidence.expected_revision, "action":action, "outcome":outcome
+            }));
+            return result.map_err(|_| outcome);
+        }
         let legacy = match (
             evidence.source.as_str(),
             evidence.target.as_str(),

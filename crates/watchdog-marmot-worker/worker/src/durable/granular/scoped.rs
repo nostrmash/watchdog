@@ -7,7 +7,7 @@ use super::*;
 mod live_messages;
 mod retained;
 #[cfg(mdk_selected_queries)]
-pub(in crate::durable) use retained::{ingest_direct, ingest_sync, recover, rejoin, retained_sync_metadata};
+pub(in crate::durable) use retained::{ingest_direct, ingest_sync, recover, rejoin, retained_migration, retained_sync_metadata};
 pub(in crate::durable) use retained::retained_rehearsal;
 use marmot_worker_runtime::{
     apply_message_receipt, apply_network_attempt, apply_trigger_receipt, set_push_outcome,
@@ -1276,6 +1276,10 @@ impl<'a> ScopedAccount<'a> {
         let needs_admission_reserve = false;
         let admission = matches!(change, Some(PublicationChange::Admit(_)));
         let importing = matches!(&retained, Some(retained::ProtocolWrite::Import { .. }));
+        #[cfg(mdk_selected_queries)]
+        let import_budget = retained.as_ref().and_then(retained::ProtocolWrite::approved_import_budget);
+        #[cfg(not(mdk_selected_queries))]
+        let import_budget: Option<u64> = None;
         let (next, update) = if let Some(session) = protocol {
             // Constructing the engine for readiness can recover upstream
             // checkpoints and pending work. Project it before capturing the
@@ -1422,7 +1426,11 @@ impl<'a> ScopedAccount<'a> {
                 return Err("revision_conflict".into());
             }
             self.store.set_head(self.row, next, &floors, &self.head)?;
-            if let Some(budget) = self.head.admission_budget.filter(|_| new_elective || importing || needs_admission_reserve) {
+            let budget = match (self.head.admission_budget, import_budget) {
+                (Some(stored), Some(approved)) => Some(stored.min(approved)),
+                (stored, approved) => stored.or(approved),
+            };
+            if let Some(budget) = budget.filter(|_| new_elective || importing || needs_admission_reserve) {
                 let (used, reserve) = resources(sql, &self.head)?;
                 if used.saturating_add(reserve) > budget {
                     return Err(ELECTIVE_CAPACITY.into());

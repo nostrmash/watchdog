@@ -4,6 +4,8 @@
 use super::*;
 use cgka_traits::storage::MessageStorage;
 mod live;
+#[cfg(mdk_selected_queries)]
+mod migration;
 mod output;
 mod replay;
 #[cfg(mdk_selected_queries)]
@@ -18,6 +20,8 @@ mod recovery;
 mod repair;
 #[cfg(mdk_selected_queries)]
 pub(in crate::durable) use recovery::{ingest_direct, ingest_sync, recover, rejoin, retained_sync_metadata};
+#[cfg(mdk_selected_queries)]
+pub(in crate::durable) use migration::retained_migration;
 use marmot_worker_runtime::{
     RetainedImageAuthority, RetainedImageBase, RetainedImageDirectory, RetainedImageEdit,
     RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
@@ -85,7 +89,12 @@ struct ImageRoot {
 }
 
 pub(super) enum ProtocolWrite {
-    Import { source: Pointer, sealed: Vec<u8> },
+    Import {
+        source: Pointer,
+        sealed: Vec<u8>,
+        #[cfg(mdk_selected_queries)]
+        prepared: Option<migration::Prepared>,
+    },
     Update(ImageDirectories),
     #[cfg(mdk_selected_queries)]
     Live(LiveWrite),
@@ -200,6 +209,8 @@ pub(super) struct PreparedImageWrite {
     removed: Vec<cgka_traits::GroupId>,
     source: Option<Vec<u8>>,
     live: live::Edit,
+    #[cfg(mdk_selected_queries)]
+    staged_import: bool,
 }
 
 impl ImageDirectories {
@@ -230,7 +241,7 @@ pub(in crate::durable) async fn retained_rehearsal(
             return Err("retained image rehearsal requires MWG5".into());
         }
         if action == "preflight" {
-            return preflight(&mut scope);
+                return preflight(&mut scope, false);
         }
         let revision = u64::try_from(row.revision).map_err(|_| corrupt())?;
         if input.get("sourceRevision").and_then(Value::as_u64) != Some(revision)
@@ -247,7 +258,11 @@ pub(in crate::durable) async fn retained_rehearsal(
             Some(&session),
             None,
             command.fault.as_deref(),
-            Some(ProtocolWrite::Import { source, sealed }),
+            Some(ProtocolWrite::Import {
+                source, sealed,
+                #[cfg(mdk_selected_queries)]
+                prepared: None,
+            }),
         )?;
         return Ok(json!({"imported":true,"trace":trace}));
     }
@@ -851,7 +866,7 @@ async fn advance_replay(
     Ok((false, None))
 }
 
-fn preflight(scope: &mut ScopedAccount<'_>) -> Result<Value> {
+fn preflight(scope: &mut ScopedAccount<'_>, staged: bool) -> Result<Value> {
     let next = next_revision(scope.row)?;
     let session = scope.protocol()?;
     let (mut base, records) = session
@@ -863,7 +878,7 @@ fn preflight(scope: &mut ScopedAccount<'_>) -> Result<Value> {
     let groups = base.groups().count();
     check_envelope(groups, records.len())?;
     let live_records = base.detach_live_records();
-    live::check_import(base.groups().cloned(), &live_records)?;
+    live::check_import(base.groups().cloned(), &live_records, staged)?;
     let base_bytes = base
         .seal(&scope.store.cipher, GENERATION, next)
         .map_err(|error| error.to_string())?
@@ -885,6 +900,8 @@ fn preflight(scope: &mut ScopedAccount<'_>) -> Result<Value> {
         "sourceSealedBytes":scope.head.protocol.sealed_bytes,
         "groupCount":groups,
         "imageCount":records.len(),
+        "liveMessageCount":live_records.messages.len(),
+        "processedTransportCount":live_records.processed.len(),
         "baseSealedBytes":base_bytes,
         "imageSealedBytes":image_bytes,
         "largestSealedImageBytes":largest_image,
@@ -1135,6 +1152,14 @@ fn open_with_images(
 
 impl ProtocolWrite {
     #[cfg(mdk_selected_queries)]
+    pub(super) fn approved_import_budget(&self) -> Option<u64> {
+        match self {
+            Self::Import { prepared: Some(prepared), .. } => Some(prepared.budget),
+            _ => None,
+        }
+    }
+
+    #[cfg(mdk_selected_queries)]
     pub(super) fn uses_admission_reserve(&self) -> bool {
         match self {
             Self::Live(LiveWrite(LiveChange::Custody(..))) => true,
@@ -1157,7 +1182,7 @@ impl ProtocolWrite {
         let (base, writes) = match self {
             #[cfg(mdk_selected_queries)]
             Self::Live(_) => return Err(corrupt()),
-            Self::Import { source, sealed } => {
+            Self::Import { source, sealed, #[cfg(mdk_selected_queries)] prepared } => {
                 let (mut base, records) = session
                     .retained_image_import(binding)
                     .map_err(|error| error.to_string())?;
@@ -1188,7 +1213,17 @@ impl ProtocolWrite {
                     .map(|record| RetainedImageEdit::Put(Box::new(record)))
                     .collect();
                 let live_records = base.detach_live_records();
-                live::check_import(base.groups().cloned(), &live_records)?;
+                #[cfg(mdk_selected_queries)]
+                let staged_import = prepared.is_some();
+                #[cfg(not(mdk_selected_queries))]
+                let staged_import = false;
+                live::check_import(base.groups().cloned(), &live_records, staged_import)?;
+                #[cfg(mdk_selected_queries)]
+                let live = match prepared {
+                    Some(prepared) => prepared.finish(live_records)?,
+                    None => live::Edit::Import(live_records),
+                };
+                #[cfg(not(mdk_selected_queries))]
                 let live = live::Edit::Import(live_records);
                 (
                     base,
@@ -1198,6 +1233,8 @@ impl ProtocolWrite {
                         removed: Vec::new(),
                         source: Some(sealed),
                         live,
+                        #[cfg(mdk_selected_queries)]
+                        staged_import,
                     },
                 )
             }
@@ -1325,6 +1362,8 @@ impl ProtocolWrite {
                         removed,
                         source: None,
                         live,
+                        #[cfg(mdk_selected_queries)]
+                        staged_import: false,
                     },
                 )
             }
@@ -1358,6 +1397,10 @@ impl PreparedImageWrite {
                 "DELETE FROM marmot_granular WHERE generation = ? AND family = 'protocol' AND name = ?",
                 vec![(GENERATION as i64).into(), ACCOUNT.into()],
             ).map_err(|error| error.to_string())?;
+            #[cfg(mdk_selected_queries)]
+            if self.staged_import {
+                live::remove(store, migration::STAGE, ACCOUNT)?;
+            }
         }
         let mut changed = std::collections::HashSet::new();
         for group in self.directories.loaded.keys() {

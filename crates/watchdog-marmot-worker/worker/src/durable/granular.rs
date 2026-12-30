@@ -17,7 +17,7 @@ pub(super) use settlement::{settle_due, settled_preparation};
 
 pub(super) use scoped::{mutate_attempt, retained_rehearsal, ScopedAccount, ScopedPush};
 #[cfg(mdk_selected_queries)]
-pub(super) use scoped::{ingest_direct, ingest_sync, recover, rejoin, retained_sync_metadata};
+pub(super) use scoped::{ingest_direct, ingest_sync, recover, rejoin, retained_migration, retained_sync_metadata};
 
 const MAGIC: &[u8] = b"MWGP";
 const ADAPTIVE_MAGIC: &[u8] = b"MWG2";
