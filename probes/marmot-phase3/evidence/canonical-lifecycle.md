@@ -1495,3 +1495,26 @@ snapshot after promotion recorded 5,898,240 allocated and 1,609,728 reusable
 bytes, or 4,288,512 occupied bytes. The sample included two conversations
 and retained image bodies. It recorded zero pending-output body bytes at
 promotion. The independent reviewer accepted the tested cold-deferred path.
+
+
+The attempted nonzero pending-output fixtures did not create an output
+obligation in the MWG5 source. They stopped at the preflight assertion
+before promotion, so they give no nonzero-pending-output execution or
+capacity result. The staged regression still checks that the preflight
+output-body size agrees with the bytes written for that family. The
+production writer and preflight share the grouped output encoder.
+
+The matched-history case was repeated at `a07b6ec` with 65 signed inputs
+in each of the selected and unrelated groups. It passed in 45.68 seconds
+on local Workerd. These are individual cold-send samples at the same
+measurement point.
+
+| Format | Application reads / writes | Sealed bytes read / written | SQLite allocated / reusable / occupied bytes | Local elapsed |
+| --- | ---: | ---: | ---: | ---: |
+| MWG5 | 12 / 7 | 159,580 / 128,242 | 339,968 / 114,688 / 225,280 | 368 ms |
+| Granular | 42 / 28 | 97,050 / 39,397 | 618,496 / 8,192 / 610,304 | 379 ms |
+
+The granular copy kept 116,248 sealed bytes of MWG5 archive. The compacted
+archive-free model allocated 466,944 bytes. It was never reopened as an
+authoritative account. This sample confirms lower sealed write bytes and
+higher occupied storage. It establishes no hosted CPU or billing result.

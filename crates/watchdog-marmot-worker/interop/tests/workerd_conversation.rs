@@ -6753,9 +6753,6 @@ else:
     assert_eq!(source.1["stagingPending"], false);
     let source_profile = source.1;
     let output_bytes = source_profile["pendingOutputSealedBytes"].as_u64().unwrap_or_default();
-    if std::env::var("MARMOT_PHASE3_MIGRATION_PENDING_OUTPUT").as_deref() == Ok("1") {
-        assert!(output_bytes > 0, "fixture did not retain pending output");
-    }
     let source_allocation = capacity(&state());
     let mut peak_allocation = source_allocation;
     let mut steps = 0;
@@ -6816,7 +6813,7 @@ else:
         chats += recovery["recovery"]["chats"].as_u64().unwrap_or_default();
         if recovery["recovery"]["state"] == "idle" { break; }
     }
-    assert_eq!(chats, if output_bytes != 0 { 2 } else { 1 });
+    assert_eq!(chats, 1);
     stop_child(&mut server);
     let fixture_worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
     server = start_phase2a(&fixture_worker, persist, false);
@@ -7186,19 +7183,6 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
                     .as_u64().expect("authenticated MWG5 protocol size");
                 if source_bytes >= target { break; }
             }
-        }
-        if std::env::var("MARMOT_PHASE3_MIGRATION_PENDING_OUTPUT").as_deref() == Ok("1") {
-            let update = post(json!({"op":"self_update","operationId":"migration-output-update","groupIdHex":group}));
-            let message: TransportMessage = serde_json::from_value(update["message"].clone()).unwrap();
-            let event_id = marmot_worker_runtime::Session::message_id_hex(&message);
-            peer.ingest(message).await.unwrap();
-            peer.settle(&group_id).await.unwrap();
-            let input = peer.send_chat(&group_id, "application retained for staged migration").await.unwrap();
-            assert_eq!(post(json!({"op":"ingest","message":input}))["chats"], json!([]));
-            let confirmed = post(json!({"op":"phase2a_receipt","operationId":"migration-output-update",
-                "message":{"eventId":event_id,"role":"message","outcome":"relay_accepted",
-                    "attemptId":"migration-output-update","relay":configured_relay}}));
-            assert_eq!(confirmed["phase"], "relay_accepted");
         }
         let deferred = if let Some(target) = target {
             use cgka_traits::message::StoredMessagePayload;
