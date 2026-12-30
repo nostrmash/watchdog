@@ -199,6 +199,8 @@ pub(in crate::durable) async fn recover(
         .and_then(|input| input["qualificationOutputFailure"].as_str()) == Some(tag.as_str());
     let qualify_convergence_rollback = !output && qualify_output && command.message.as_ref()
         .is_some_and(|input| input["qualificationConvergenceFailure"] == true);
+    let probe_limit = (qualify_output && command.message.as_ref()
+        .is_some_and(|input| input["qualificationSingleReplayProbe"] == true)).then_some(1);
     let work = if output {
         None
     } else {
@@ -233,7 +235,7 @@ pub(in crate::durable) async fn recover(
                 }
             }
             (convergence_pending, native_probes) = advance_replay(
-                &session, &group, &mut directories, row.revision, Some(&mut native_replay),
+                &session, &group, &mut directories, row.revision, Some(&mut native_replay), probe_limit,
             ).await?;
             (0, 0)
         };

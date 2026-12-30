@@ -918,23 +918,26 @@ impl Session {
 
     #[cfg(mdk_selected_queries)]
     pub async fn advance_scoped_convergence(&self, group: &GroupId) -> Result<ConvergenceStep, SessionError> {
-        self.advance_scoped_convergence_inner(group, None).await
+        self.advance_scoped_convergence_inner(group, None, None).await
     }
 
     #[cfg(mdk_selected_queries)]
     pub async fn advance_scoped_replay(
-        &self, group: &GroupId, replay: &mut Option<ReplayContinuation>,
+        &self, group: &GroupId, replay: &mut Option<ReplayContinuation>, probe_limit: Option<usize>,
     ) -> Result<ConvergenceStep, SessionError> {
-        self.advance_scoped_convergence_inner(group, Some(replay)).await
+        self.advance_scoped_convergence_inner(group, Some(replay), probe_limit).await
     }
 
     #[cfg(mdk_selected_queries)]
     async fn advance_scoped_convergence_inner(
-        &self, group: &GroupId, replay: Option<&mut Option<ReplayContinuation>>,
+        &self, group: &GroupId, replay: Option<&mut Option<ReplayContinuation>>, probe_limit: Option<usize>,
     ) -> Result<ConvergenceStep, SessionError> {
         let prior_epoch = self.epoch(group)?;
         let storage = replay.as_ref().map(|_| self.storage.scoped_group_startup(group).scoped_replay_slices());
         let mut engine = self.engine_for_with(group, storage)?;
+        if let Some(probes) = probe_limit {
+            engine.limit_background_replay_probes(probes);
+        }
         match engine.prepare_convergence_cutoff_delay_ms(group).map_err(map_engine)? {
             Some(0) => {},
             Some(_) => return Ok(ConvergenceStep::Continue),

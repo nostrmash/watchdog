@@ -319,6 +319,7 @@ export class MarmotSender {{
     }}
     if (body?.op === "recover_replay") {{
       body.message = {{...body.message, qualificationOutputIds:true}};
+      if ({verify_native_yield}) body.message.qualificationSingleReplayProbe = true;
       if ({qualify_native} && await this.storage.get("fixture:convergence-failure") === "prepared") {{
         body.message.qualificationConvergenceFailure = true;
       }}
@@ -1926,7 +1927,12 @@ new_sqlite_classes = ["MarmotSender"]
                 if row(&follow_id)["state"] == "Processed" { break; }
             }
             assert_eq!(row(&follow_id)["state"], "Processed");
-            println!("phase3_native_execution_yield {}", json!({"yields":observed_yields,
+            let peak = |key| observed_yields.iter().filter_map(|row| row[key].as_u64()).max().unwrap();
+            assert!(peak("qualificationNativeReplayProbes") > 1, "native warm slices must accumulate work after cold recovery");
+            println!("phase3_native_execution_yield {}", json!({"yields":observed_yields.len(),
+                "maximumAccumulatedProbes":peak("qualificationNativeReplayProbes"),
+                "maximumReads":peak("reads"),"maximumReadBytes":peak("readBytes"),
+                "maximumWrites":peak("writes"),"maximumWrittenBytes":peak("writtenBytes"),
                 "coldRestart":true,"peerTraffic":true,"databaseBytes":inspect()["databaseBytes"],
                 "cycles":cycles,"elapsedMs":deadline.elapsed().as_millis()}));
         }

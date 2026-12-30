@@ -418,3 +418,20 @@ index e13b4654..585b5101 100644
      /// Where `group_id`'s durable answer inputs stand, when the backend
      /// counts its own writes; see [`GroupWriteGeneration`]. `None` means the
      /// backend does not count, and every answer must be treated as changed.
+diff --git a/crates/cgka-engine/src/engine.rs b/crates/cgka-engine/src/engine.rs
+index fa7da0a5..7e518c01 100644
+--- a/crates/cgka-engine/src/engine.rs
++++ b/crates/cgka-engine/src/engine.rs
+@@ -916,6 +916,12 @@ impl<S: StorageProvider> EngineBuilder<S> {
+ }
+
+ impl<S: StorageProvider> Engine<S> {
++    /// Let a host request a smaller background scheduling quantum. The
++    /// cumulative native replay budget and default remain unchanged.
++    pub fn limit_background_replay_probes(&mut self, probes: usize) {
++        self.replay_slice_probe_limit = self.replay_slice_probe_limit.min(probes.max(1));
++    }
++
+     /// Restore speculative native replay work when the host reopens an
+     /// operation-scoped engine. The replay slice revalidates its own source.
+     pub fn resume_background_replay(
