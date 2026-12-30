@@ -7,7 +7,9 @@ use super::*;
 mod live_messages;
 mod retained;
 #[cfg(mdk_selected_queries)]
-pub(in crate::durable) use retained::{ingest_direct, ingest_sync, recover, rejoin, retained_migration, retained_sync_metadata};
+pub(in crate::durable) use retained::{ingest_direct, ingest_sync, recover, rejoin, retained_sync_metadata};
+#[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
+pub(in crate::durable) use retained::retained_migration;
 pub(in crate::durable) use retained::retained_rehearsal;
 use marmot_worker_runtime::{
     apply_message_receipt, apply_network_attempt, apply_trigger_receipt, set_push_outcome,
@@ -1276,9 +1278,9 @@ impl<'a> ScopedAccount<'a> {
         let needs_admission_reserve = false;
         let admission = matches!(change, Some(PublicationChange::Admit(_)));
         let importing = matches!(&retained, Some(retained::ProtocolWrite::Import { .. }));
-        #[cfg(mdk_selected_queries)]
+        #[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
         let import_budget = retained.as_ref().and_then(retained::ProtocolWrite::approved_import_budget);
-        #[cfg(not(mdk_selected_queries))]
+        #[cfg(not(all(mdk_selected_queries, marmot_compatible_reader)))]
         let import_budget: Option<u64> = None;
         let (next, update) = if let Some(session) = protocol {
             // Constructing the engine for readiness can recover upstream

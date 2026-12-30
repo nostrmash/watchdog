@@ -65,7 +65,7 @@ pub(super) struct View {
 
 pub(super) enum Edit {
     Import(LiveProtocolRecords),
-    #[cfg(mdk_selected_queries)]
+    #[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
     PromoteImport(Root, LiveProtocolRecords),
     Update {
         view: View,
@@ -165,7 +165,7 @@ fn import_replay_groups(records: &LiveProtocolRecords) -> HashSet<GroupId> {
     }
 }
 
-#[cfg(mdk_selected_queries)]
+#[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
 pub(super) fn import_typed_bytes(cipher: &RecordCipher, revision: u64, records: &LiveProtocolRecords) -> Result<u64> {
     records.openmls.iter().try_fold(0_u64, |total, row| {
         let (_, name) = key(cipher, row)?;
@@ -510,7 +510,7 @@ impl Edit {
                 root.outputs.import(store, revision, records.outputs)?;
                 (root, BTreeMap::new(), records.openmls, true, true)
             }
-            #[cfg(mdk_selected_queries)]
+            #[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
             Self::PromoteImport(mut root, records) => {
                 root.import_replay(revision, import_replay_groups(&records));
                 root.messages.commit_ingress(store, revision, &records.ingress)?;

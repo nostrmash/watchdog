@@ -895,7 +895,7 @@ impl MessageRoot {
         self.commit(store, revision, last, &changes, None)
     }
 
-    #[cfg(mdk_selected_queries)]
+    #[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
     pub(super) fn import_body_bytes(cipher: &RecordCipher, revision: u64, messages: &[MessageRecord]) -> Result<u64> {
         // Use the live encoding for the preflight without writing a body.
         messages.iter().try_fold(0_u64, |total, message| {
@@ -906,7 +906,7 @@ impl MessageRoot {
         })
     }
 
-    #[cfg(mdk_selected_queries)]
+    #[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
     pub(super) fn verify_import_page(
         &self, store: &mut super::super::Store<'_>, revision: u64, offset: usize, messages: &[MessageRecord],
         processed: &[(MessageId, GroupId)],
