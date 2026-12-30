@@ -15,6 +15,8 @@ use identities::{IdIndex, IndexKind, Location};
 #[cfg(mdk_selected_queries)]
 pub(super) use image::{ImageMessages, ImagePage, RESTORE_CONFLICT, RestoreMessages};
 use ledger::Ledger;
+#[cfg(mdk_selected_queries)]
+pub(super) use ledger::proposal_source_state;
 use selector_progress::SelectorProgress;
 #[cfg(mdk_selected_queries)]
 pub(super) use selector_progress::ConvergenceSeed;
@@ -420,18 +422,35 @@ impl MessageRoot {
     }
 
     #[cfg(mdk_selected_queries)]
-    fn begin_deferred_retirement(&mut self, revision: i64, group: &GroupId) -> Result<u64> {
-        let tag = hex::encode(group.as_slice());
-        let ledger = self.groups.get_mut(&tag).ok_or_else(corrupt)?;
-        ledger.begin_deferred_retirement(revision, group.clone())?;
-        self.deferred.remove(&tag).ok_or_else(corrupt)?;
-        Ok(ledger.namespace())
+    pub(super) fn begin_processed_proposals(
+        &mut self, revision: i64, group: GroupId, ordinals: BTreeSet<u64>, terminal_deferred: bool,
+    ) -> Result<()> {
+        let ledger = self.groups.get_mut(&hex::encode(group.as_slice())).ok_or_else(corrupt)?;
+        ledger.begin_processed_proposals(revision, group, ordinals, terminal_deferred)
     }
 
     #[cfg(mdk_selected_queries)]
-    pub(super) fn commit_deferred_retirement(&mut self, store: &mut super::super::Store<'_>, source_revision: i64, group: &GroupId) -> Result<()> {
-        let namespace = self.begin_deferred_retirement(source_revision, group)?;
-        let key = Self::deferred_key(&store.cipher, &hex::encode(group.as_slice()), namespace)?;
+    fn begin_deferred_retirement(&mut self, revision: i64, group: &GroupId) -> Result<u64> {
+        let tag = hex::encode(group.as_slice());
+        self.groups.get_mut(&tag).ok_or_else(corrupt)?.begin_deferred_retirement(revision, group.clone())?;
+        self.remove_deferred_directory(&tag)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn remove_deferred_directory(&mut self, tag: &str) -> Result<u64> {
+        let namespace = self.groups.get(tag).ok_or_else(corrupt)?.namespace();
+        self.deferred.remove(tag).ok_or_else(corrupt)?;
+        Ok(namespace)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn commit_deferred_retirement(&mut self, store: &mut super::super::Store<'_>, source_revision: i64,
+        group: &GroupId, already_projected: bool,
+    ) -> Result<()> {
+        let tag = hex::encode(group.as_slice());
+        let namespace = if already_projected { self.remove_deferred_directory(&tag)? }
+            else { self.begin_deferred_retirement(source_revision, group)? };
+        let key = Self::deferred_key(&store.cipher, &tag, namespace)?;
         let revision = u64::try_from(source_revision).map_err(|_| corrupt())?;
         Store { inner: store.scoped_records(), revision, remaining: None, cache: None, selected_group: None }
             .remove_ledger_row(&format!("{DEFERRED}/{key}"))

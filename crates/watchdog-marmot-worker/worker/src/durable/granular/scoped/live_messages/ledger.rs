@@ -100,6 +100,13 @@ enum CutoverIntent {
     Welcome(StagedWelcomeTransition),
     #[cfg(mdk_selected_queries)]
     TerminalDeferred { terminal_group: GroupId },
+    #[cfg(mdk_selected_queries)]
+    ProcessedProposals {
+        proposal_group: GroupId,
+        ordinals: BTreeSet<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        terminal_deferred: bool,
+    },
 }
 
 impl CutoverIntent {
@@ -107,12 +114,12 @@ impl CutoverIntent {
         match self {
             Self::Replacement(draft) => Some(draft),
             #[cfg(mdk_selected_queries)]
-            Self::Welcome(_) | Self::TerminalDeferred { .. } => None,
+            Self::Welcome(_) | Self::TerminalDeferred { .. } | Self::ProcessedProposals { .. } => None,
         }
     }
 
     #[cfg(not(archive_ledger))]
-    fn valid(&self, group: &str) -> bool {
+    fn valid(&self, group: &str, _through: u64) -> bool {
         match self {
             Self::Replacement(draft) => draft.group.as_ref().is_some_and(|id| hex::encode(id.as_slice()) == group)
                 && draft.welcome.as_slice().len() == 32
@@ -123,6 +130,10 @@ impl CutoverIntent {
                 && draft.origin_commit_id.as_ref().is_none_or(|id| id.as_slice().len() == 32),
             #[cfg(mdk_selected_queries)]
             Self::TerminalDeferred { terminal_group } => hex::encode(terminal_group.as_slice()) == group,
+            #[cfg(mdk_selected_queries)]
+            Self::ProcessedProposals { proposal_group, ordinals, .. } => hex::encode(proposal_group.as_slice()) == group
+                && ordinals.first().is_some_and(|ordinal| *ordinal != 0)
+                && ordinals.last().is_some_and(|ordinal| *ordinal <= _through),
         }
     }
 }
@@ -149,6 +160,15 @@ impl Cutover {
         ordinal > self.examined && ordinal <= self.through && revision <= self.source_revision
     }
 
+    fn intersects(&self, from: u64, through: u64) -> bool {
+        #[cfg(mdk_selected_queries)]
+        if let CutoverIntent::ProcessedProposals { ordinals, terminal_deferred: false, .. } = &self.intent {
+            return ordinals.range(from..=through).next().is_some();
+        }
+        let _ = (from, through);
+        true
+    }
+
     fn source_epoch(&self, ordinal: u64, revision: i64, row: &MessageRecord) -> Option<u64> {
         if !self.includes(ordinal, revision) {
             return None;
@@ -173,6 +193,26 @@ impl Cutover {
                 }
                 return Ok(false);
             }
+            CutoverIntent::ProcessedProposals { proposal_group, ordinals, terminal_deferred } => {
+                if !self.includes(ordinal, revision) {
+                    return Ok(false);
+                }
+                if *terminal_deferred && &row.group_id == proposal_group && row.state == MessageState::PeelDeferred {
+                    row.state = MessageState::Failed;
+                    row.deferred_peel = None;
+                    return Ok(true);
+                }
+                if !ordinals.contains(&ordinal) {
+                    return Ok(false);
+                }
+                if &row.group_id != proposal_group || !proposal_source_state(row.state)
+                    || row.deferred_peel.is_some() || message_content(row).0 != MessageContent::Proposal
+                {
+                    return Err("processed proposal cutover does not match the live record".into());
+                }
+                row.state = MessageState::Processed;
+                return Ok(true);
+            }
             CutoverIntent::Replacement(_) => {}
         }
         if self.source_epoch(ordinal, revision, row).is_some() {
@@ -190,6 +230,12 @@ impl Cutover {
             CutoverIntent::Welcome(draft) => summary.could_match(&welcome_query(draft), None, false),
             #[cfg(mdk_selected_queries)]
             CutoverIntent::TerminalDeferred { .. } => summary.state_epochs[MessageState::PeelDeferred as usize].is_some(),
+            #[cfg(mdk_selected_queries)]
+            CutoverIntent::ProcessedProposals { terminal_deferred, .. } =>
+                (*terminal_deferred && summary.state_epochs[MessageState::PeelDeferred as usize].is_some())
+                || PROPOSAL_SOURCE_STATES.iter().any(|state| {
+                    summary.state_content[*state as usize] & (1 << MessageContent::Proposal as u8) != 0
+                }),
         }
     }
 
@@ -202,18 +248,38 @@ impl Cutover {
                     query.could_match(state, epoch, epoch, MessageContent::Other, 0, 0)
                 })
             }
-            CutoverIntent::TerminalDeferred { .. } => {
-                let index = MessageState::PeelDeferred as usize;
-                summary.state_epochs[index].is_some_and(|(from, through)| {
-                    CONTENTS.into_iter().any(|content| {
-                        summary.state_content[index] & (1 << (content as u8)) != 0
-                            && query.could_match(MessageState::Failed, through, from, content, 0, u64::MAX)
+            CutoverIntent::TerminalDeferred { .. } => terminal_deferred_might_project(summary, query),
+            CutoverIntent::ProcessedProposals { terminal_deferred, .. } =>
+                (*terminal_deferred && terminal_deferred_might_project(summary, query))
+                || PROPOSAL_SOURCE_STATES.iter().any(|state| {
+                    summary.state_epochs[*state as usize].is_some_and(|(from, through)| {
+                        query.could_match(MessageState::Processed, through, from, MessageContent::Proposal, 0, u64::MAX)
                     })
-                })
-            }
+                }),
             CutoverIntent::Replacement(_) => false,
         }
     }
+}
+
+#[cfg(mdk_selected_queries)]
+fn terminal_deferred_might_project(summary: &Summary, query: &MessageQuery) -> bool {
+    let index = MessageState::PeelDeferred as usize;
+    summary.state_epochs[index].is_some_and(|(from, through)| {
+        CONTENTS.into_iter().any(|content| {
+            summary.state_content[index] & (1 << (content as u8)) != 0
+                && query.could_match(MessageState::Failed, through, from, content, 0, u64::MAX)
+        })
+    })
+}
+
+#[cfg(mdk_selected_queries)]
+const PROPOSAL_SOURCE_STATES: [MessageState; 3] = [
+    MessageState::Created, MessageState::Retryable, MessageState::ConvergenceDeferred,
+];
+
+#[cfg(mdk_selected_queries)]
+pub(in super::super) fn proposal_source_state(state: MessageState) -> bool {
+    PROPOSAL_SOURCE_STATES.contains(&state)
 }
 
 #[cfg(mdk_selected_queries)]
@@ -666,7 +732,7 @@ impl Ledger {
             || self.cutover.as_ref().is_some_and(|cutover| {
                 u64::try_from(cutover.source_revision).map_or(true, |source| source >= revision)
                     || cutover.examined > cutover.through || cutover.through > self.last
-                    || !cutover.intent.valid(group)
+                    || !cutover.intent.valid(group, cutover.through)
             })
         {
             return Err("unsupported live message ledger state".into());
@@ -729,6 +795,20 @@ impl Ledger {
     #[cfg(mdk_selected_queries)]
     pub(super) fn begin_deferred_retirement(&mut self, source_revision: i64, terminal_group: GroupId) -> Fallible<()> {
         self.begin_projection(source_revision, CutoverIntent::TerminalDeferred { terminal_group })
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn begin_processed_proposals(
+        &mut self, source_revision: i64, group: GroupId, ordinals: BTreeSet<u64>, terminal_deferred: bool,
+    ) -> Fallible<()> {
+        if ordinals.first().is_none_or(|ordinal| *ordinal == 0)
+            || ordinals.last().is_some_and(|ordinal| *ordinal > self.last)
+        {
+            return Err("invalid processed proposal cutover ordinals".into());
+        }
+        self.begin_projection(source_revision, CutoverIntent::ProcessedProposals {
+            proposal_group: group, ordinals, terminal_deferred,
+        })
     }
 
     #[cfg(mdk_selected_queries)]
@@ -1615,6 +1695,7 @@ impl<'a> Query<'a> {
             base <= cutover.through
                 && through > cutover.examined
                 && (depth != DEPTH || cutover.includes(base, link.point.revision))
+                && cutover.intersects(base, through)
                 && cutover.might_change(&link.summary)
         });
         let fully_covered = self.cutover.is_some_and(|cutover| {

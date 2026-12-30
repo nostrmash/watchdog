@@ -399,6 +399,10 @@ export class MarmotSender {{
         }}
         if (phase === "rolled_back" && result.recovery?.qualificationConvergenceApplied) {{
           console.log(JSON.stringify({{fixtureConvergenceApplied:result.recovery}}));
+          if ({qualify_proposal_cutover}) {{
+            await this.storage.put("fixture:convergence-failure", "applied");
+            return new Response(null, {{status:503}});
+          }}
         }}
       }}
       if (result.recovery?.qualificationOutputRolledBack) {{
@@ -447,8 +451,9 @@ export default {{
 }};
 "#, verify_native_yield = scenario == Scenario::NativeYield,
         qualify_native = scenario == Scenario::IncomingRemovals
-            && matches!(std::env::var("MARMOT_INTEROP_REFERENCE_REMOVALS").as_deref(), Ok("65" | "126")),
-        minimum_seed_bytes = if std::env::var("MARMOT_INTEROP_REFERENCE_REMOVALS").as_deref() == Ok("126") {
+            && matches!(std::env::var("MARMOT_INTEROP_REFERENCE_REMOVALS").as_deref(), Ok("65" | "126" | "129")),
+        qualify_proposal_cutover = std::env::var("MARMOT_INTEROP_REFERENCE_REMOVALS").as_deref() == Ok("129"),
+        minimum_seed_bytes = if matches!(std::env::var("MARMOT_INTEROP_REFERENCE_REMOVALS").as_deref(), Ok("126" | "129")) {
             12 * 1024
         } else {
             0
@@ -1616,7 +1621,7 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(observer.storage().get_message(&id).unwrap().state, MessageState::Processed);
         }
         let signed = marmot_worker_runtime::Session::transport_json(&commit).unwrap();
-        let qualify = matches!(count, 65 | 126);
+        let qualify = matches!(count, 65 | 126 | 129);
         if qualify {
             assert_eq!(post(json!({"op":"fixture_arm_convergence_failure"}))["armed"], true);
         }
@@ -1636,7 +1641,7 @@ new_sqlite_classes = ["MarmotSender"]
                         assert_eq!(inspect()["epoch"], source);
                         assert_eq!(preparation["state"], "selector_pending");
                         assert!(preparation["matchedRows"].as_u64().unwrap() > 0);
-                        if count == 126 {
+                        if count >= 126 {
                             // The retained committed edges and these native proposals
                             // jointly span more rows than the old token could carry.
                             assert!(preparation["matchedRows"].as_u64().unwrap() >= 128);
@@ -1671,18 +1676,47 @@ new_sqlite_classes = ["MarmotSender"]
         let installed = inspect()["epoch"].clone();
         let blocked = (installed != source + 1).then(|| post_status(json!({"op":"recover_replay"})));
         assert_eq!(installed, source + 1, "by-reference native commit remains unresolved: {blocked:?}");
+        if count == 129 {
+            // Effective native states must already be visible before the
+            // scheduled writer materializes the older proposal bodies.
+            assert_eq!(inspect()["lifecycle"]["supersession"], true);
+            for (id, previous) in &before {
+                let current = row(id);
+                assert_eq!(current["state"], "Processed");
+                assert_eq!(current["ordinal"], previous["ordinal"]);
+                assert_eq!(current["payloadDigest"], previous["payloadDigest"]);
+            }
+        }
         if qualify {
             assert!(rollback, "the large canonical transaction was never rolled back");
             let trace = fixture_recovery(&fs::read_to_string(&recovery_log).unwrap(), "fixtureConvergenceApplied").unwrap();
             println!("phase3_large_native_seed {}", json!({"preparation":seed.unwrap(),"apply":trace,
                 "restarted":true,"rollback":true,"databaseBytes":inspect()["databaseBytes"]}));
             let original = inspect()["epoch"].clone();
+            if count == 129 {
+                stop_child(&mut worker.0);
+                worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+                assert_eq!(inspect()["epoch"], original);
+                assert_eq!(inspect()["lifecycle"]["supersession"], true);
+                assert_eq!(row(before.keys().next().unwrap())["state"], "Processed");
+            }
             let duplicate = post(json!({"op":"ingest","message":commit}));
             assert_eq!(duplicate["custody"], "canonical");
             assert_eq!(duplicate["chats"], json!([]));
             due();
             tick();
             assert_eq!(inspect()["epoch"], original);
+            if count == 129 {
+                let mut sweeps = 1;
+                while inspect()["lifecycle"]["supersession"] == true && sweeps < 8 {
+                    due();
+                    tick();
+                    sweeps += 1;
+                }
+                assert_eq!(inspect()["lifecycle"]["supersession"], false);
+                println!("phase3_native_proposal_cutover {}", json!({"proposals":count,"sweepCycles":sweeps,
+                    "exactAfterRestart":true,"databaseBytes":inspect()["databaseBytes"]}));
+            }
         }
         for (id, previous) in &before {
             let current = row(id);

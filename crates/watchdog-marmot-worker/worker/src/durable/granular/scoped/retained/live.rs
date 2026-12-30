@@ -325,6 +325,20 @@ impl Root {
     }
 }
 
+#[cfg(mdk_selected_queries)]
+fn processed_proposal_ordinal(change: &marmot_worker_runtime::MessageMutation, group: &GroupId) -> Option<u64> {
+    use cgka_traits::message::MessageState;
+    use marmot_worker_runtime::{MessageContent, message_content};
+    let (ordinal, old) = change.previous.as_ref()?;
+    let (current_ordinal, new) = change.current.as_ref()?;
+    (ordinal == current_ordinal && &old.group_id == group && new.group_id == old.group_id
+        && old.id == new.id && old.epoch == new.epoch && old.payload == new.payload
+        && old.deferred_peel.is_none() && new.deferred_peel.is_none()
+        && super::super::live_messages::proposal_source_state(old.state)
+        && new.state == MessageState::Processed && message_content(old).0 == MessageContent::Proposal)
+        .then_some(*ordinal)
+}
+
 impl View {
     pub(super) fn open(
         scope: &mut ScopedAccount<'_>,
@@ -501,6 +515,26 @@ impl Edit {
                 releases,
             } => {
                 view.reader.collect(&mut store.trace);
+                // The native reducer already authenticated and selected the
+                // exact proposal dispositions. If they exceed the physical
+                // transaction budget, persist just their committed ordinals
+                // under the existing logical cutover and materialize later.
+                #[cfg(mdk_selected_queries)]
+                let (messages, proposal_cutover) = if messages.len() > 128 {
+                    let group = parse_group_hex(&view.reader.selected_group())?;
+                    let mut ordinals = BTreeSet::new();
+                    let ordinary = messages.into_iter().filter(|change| {
+                        if let Some(ordinal) = processed_proposal_ordinal(change, &group) {
+                            ordinals.insert(ordinal);
+                            false
+                        } else {
+                            true
+                        }
+                    }).collect::<Vec<_>>();
+                    (ordinary, (!ordinals.is_empty()).then_some((group, ordinals)))
+                } else {
+                    (messages, None)
+                };
                 if messages.len() > 128 {
                     return Err("granular message delta exceeds its transaction envelope".into());
                 }
@@ -535,6 +569,15 @@ impl Edit {
                 } else {
                     changed
                 };
+                #[cfg(mdk_selected_queries)]
+                let compound_retirement = proposal_cutover.as_ref().is_some_and(|(group, _)| retire_deferred.as_ref() == Some(group));
+                #[cfg(mdk_selected_queries)]
+                let changed = if let Some((group, ordinals)) = proposal_cutover {
+                    view.root.messages.begin_processed_proposals(view.reader.revision(), group, ordinals, compound_retirement)?;
+                    true
+                } else {
+                    changed
+                };
                 if changed {
                     view.root.messages.commit(
                         store,
@@ -551,7 +594,7 @@ impl Edit {
                     })) {
                         return Err("terminal group acquired new deferred ownership".into());
                     }
-                    view.root.messages.commit_deferred_retirement(store, view.reader.revision(), &group)?;
+                    view.root.messages.commit_deferred_retirement(store, view.reader.revision(), &group, compound_retirement)?;
                     true
                 } else {
                     changed
