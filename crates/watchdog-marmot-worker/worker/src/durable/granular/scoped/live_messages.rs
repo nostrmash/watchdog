@@ -896,6 +896,17 @@ impl MessageRoot {
     }
 
     #[cfg(mdk_selected_queries)]
+    pub(super) fn import_body_bytes(cipher: &RecordCipher, revision: u64, messages: &[MessageRecord]) -> Result<u64> {
+        // Use the live encoding for the preflight without writing a body.
+        messages.iter().try_fold(0_u64, |total, message| {
+            let scope = super::super::Store::scope("mdk-message", "storage-import-preflight", revision);
+            cipher.seal_compact(scope, message, LIMIT)
+                .map(|body| total + body.len() as u64)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    #[cfg(mdk_selected_queries)]
     pub(super) fn verify_import_page(
         &self, store: &mut super::super::Store<'_>, revision: u64, offset: usize, messages: &[MessageRecord],
         processed: &[(MessageId, GroupId)],

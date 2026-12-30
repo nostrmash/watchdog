@@ -165,6 +165,15 @@ fn import_replay_groups(records: &LiveProtocolRecords) -> HashSet<GroupId> {
     }
 }
 
+#[cfg(mdk_selected_queries)]
+pub(super) fn import_typed_bytes(cipher: &RecordCipher, revision: u64, records: &LiveProtocolRecords) -> Result<u64> {
+    records.openmls.iter().try_fold(0_u64, |total, row| {
+        let (_, name) = key(cipher, row)?;
+        row.seal_scoped(cipher, Store::scope(MLS, &name, revision), RECORD_LIMIT)
+            .map(|(body, _)| total + body.len() as u64).map_err(|error| error.to_string())
+    })
+}
+
 impl Root {
     fn import_replay(&mut self, revision: u64, groups: HashSet<GroupId>) {
         self.replay.extend(groups.into_iter().map(|group| {

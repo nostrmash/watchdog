@@ -18,6 +18,7 @@ pub(in crate::durable::granular::scoped) struct Prepared {
     root: live::Root,
     aborting: bool,
     pub(super) budget: u64,
+    promotion_body_bytes: u64,
 }
 
 impl Prepared {
@@ -77,6 +78,9 @@ pub(in crate::durable) fn retained_migration(
     if action == "preflight" {
         let mut result = preflight(&mut scope, true)?;
         result["approvedBudgetBytes"] = json!(budget);
+        let promotion_body_bytes = ["sourceSealedBytes", "baseSealedBytes", "imageSealedBytes", "typedOpenMlsSealedBytes"]
+            .iter().filter_map(|field| result[*field].as_u64()).sum::<u64>();
+        result["promotionBodyBytes"] = json!(promotion_body_bytes);
         result["stagingPending"] = json!(previous.is_some());
         if let Some((revision, prepared)) = &previous {
             result["stagedMessages"] = json!(prepared.root.messages.last());
@@ -116,22 +120,27 @@ pub(in crate::durable) fn retained_migration(
     let binding = SealBinding { project_id: project, account_hex: &source.account_hex };
     let (mut base, images) = session.retained_image_import(binding).map_err(|error| error.to_string())?;
     let mut records = base.detach_live_records();
-    if previous.is_none() {
+    let promotion_body_bytes = if previous.is_none() {
         live::check_import(base.groups().cloned(), &records, true)?;
         check_envelope(base.groups().count(), images.len())?;
-        for image in &images { seal_body(&scope.store.cipher, next, image)?; }
-    }
-    let material = material_digest(&mut records)?;
+        let mut bytes = scope.head.protocol.sealed_bytes as u64 + live::import_typed_bytes(&scope.store.cipher, next, &records)?;
+        let base_bytes = base.seal(&scope.store.cipher, GENERATION, next).map_err(|error| error.to_string())?.len();
+        if base_bytes > PROTOCOL_LIMIT { return Err("granular protocol capacity exhausted".into()); }
+        bytes += base_bytes as u64;
+        for image in &images { bytes += seal_body(&scope.store.cipher, next, image)?.len() as u64; }
+        bytes
+    } else { 0 };
     let has_preparation = previous.is_some();
     let mut stage = match previous {
         None if action == "stage" => Prepared {
-            source: source_digest, material, processed: 0, verified_messages: 0, verified_processed: 0,
-            root: live::Root::default(), aborting: false, budget,
+            source: source_digest, material: material_digest(&mut records)?, processed: 0,
+            verified_messages: 0, verified_processed: 0, root: live::Root::default(), aborting: false, budget, promotion_body_bytes,
         },
-        Some((revision, stage)) if revision == next && stage.source == source_digest && stage.material == material && !stage.aborting => stage,
+        Some((revision, stage)) if revision == next && stage.source == source_digest && !stage.aborting => stage,
         None => return Err("staging generation is incomplete".into()),
         Some(_) => return Err("revision_conflict".into()),
     };
+    records.processed.sort_unstable_by(|(left, _), (right, _)| left.as_slice().cmp(right.as_slice()));
     let offset = usize::try_from(stage.root.messages.last()).map_err(|_| corrupt())?;
     let verified = stage.verified_messages == records.messages.len() && stage.verified_processed == records.processed.len();
     if action == "promote" {
@@ -169,7 +178,7 @@ pub(in crate::durable) fn retained_migration(
         let messages = stage.root.messages.last();
         let ready = stage.verified_messages == records.messages.len() && stage.verified_processed == records.processed.len();
         scope.store.write(STAGE, ACCOUNT, next, &stage, RECORD_LIMIT)?;
-        migration_room(sql, Some(budget), scope.head.unresolved, PROMOTION_ALLOWANCE)?;
+        migration_room(sql, Some(budget), scope.head.unresolved, PROMOTION_ALLOWANCE.saturating_add(stage.promotion_body_bytes))?;
         Ok(json!({"ready":ready,"messages":messages,"processedTransport":stage.processed,"trace":scope.store.trace}))
     })
 }

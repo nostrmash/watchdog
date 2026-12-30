@@ -894,7 +894,7 @@ fn preflight(scope: &mut ScopedAccount<'_>, staged: bool) -> Result<Value> {
         largest_image = largest_image.max(size);
     }
     let (allocated, reserve) = resources(scope.store.sql, &scope.head)?;
-    Ok(json!({
+    let result = json!({
         "sourceRevision":scope.row.revision,
         "sourceGeneration":scope.head.generation,
         "sourceSealedBytes":scope.head.protocol.sealed_bytes,
@@ -908,7 +908,15 @@ fn preflight(scope: &mut ScopedAccount<'_>, staged: bool) -> Result<Value> {
         "sqliteDatabaseBytes":allocated,
         "settlementReserveBytes":reserve,
         "trace":scope.store.trace,
-    }))
+    });
+    #[cfg(mdk_selected_queries)]
+    let result = if staged {
+        let mut result = result;
+        result["liveMessageSealedBytes"] = json!(super::live_messages::MessageRoot::import_body_bytes(&scope.store.cipher, next, &live_records.messages)?);
+        result["typedOpenMlsSealedBytes"] = json!(live::import_typed_bytes(&scope.store.cipher, next, &live_records)?);
+        result
+    } else { result };
+    Ok(result)
 }
 
 fn check_envelope(groups: usize, edits: usize) -> Result<()> {
