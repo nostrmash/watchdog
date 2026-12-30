@@ -185,7 +185,7 @@ impl SelectorProgress {
             self.welcome = Some(scan);
             return Ok(matched);
         }
-        let page = ledger.typed_page(db, &query, scan.through, None)?;
+        let page = ledger.typed_page(db, &query, scan.through, None, false)?;
         verify(db, &page.selection.records)?;
         for (_, mut row) in page.selection.records {
             if draft.apply(&mut row).map_err(super::display)? {
@@ -255,7 +255,7 @@ impl SelectorProgress {
             }
         }
         let mut scan = scan.unwrap_or(RingScan {query: identity, source: [0; 32], through: 0, count: 0, oldest: None});
-        let page = ledger.typed_page(db, &query, scan.through, None)?;
+        let page = ledger.typed_page(db, &query, scan.through, None, false)?;
         for (ordinal, row) in page.selection.records {
             if !excluded.contains(&ordinal) && removed_ring_candidate(&row) {
                 scan.count += 1;
@@ -310,7 +310,7 @@ impl SelectorProgress {
         let mut scan = scan.unwrap_or(ConvergenceSeed {
             query: identity, source: [0; 32], through: 0, rows: Vec::new(),
         });
-        let page = ledger.typed_page(db, query, scan.through, None)?;
+        let page = ledger.typed_page(db, query, scan.through, Some(excluded), false)?;
         verify(db, &page.selection.records)?;
         for (ordinal, row) in page.selection.records {
             if !excluded.contains(&ordinal) {
@@ -385,14 +385,18 @@ impl SelectorProgress {
         db: &mut Store<'_>,
         ledger: &Ledger,
         query: &MessageQuery,
-        excluded: Option<&BTreeSet<u64>>,
+        excluded: &BTreeSet<u64>,
+        exists: bool,
     ) -> Result<Vec<OrderedMessage>> {
         if self.next.is_some() {
             return Err("complete selector awaits another request".into());
         }
         // Debug encoding is internal to this token version. The query contains
         // the group, exact stored-epoch interval, states and wire predicate.
-        let key = hex::encode(Sha256::digest(format!("{query:?}/{excluded:?}").as_bytes()));
+        // Preserve the previous continuation key when there is no overlay.
+        let exclusions = (exists || !excluded.is_empty()).then_some(excluded);
+        let suffix = if exists { "" } else if excluded.is_empty() { "" } else { "/overlay" };
+        let key = hex::encode(Sha256::digest(format!("{query:?}/{exclusions:?}{suffix}").as_bytes()));
         let previous = self.scans.get(&key);
         let mut proof_nodes = 0;
         if let Some(previous) = previous {
@@ -410,7 +414,7 @@ impl SelectorProgress {
                 self.scans.remove(&key);
             } else if previous.complete
                 && (previous.through == ledger.last()
-                    || excluded.is_some() && !previous.matches.is_empty())
+                    || exists && !previous.matches.is_empty())
             {
                 return previous.materialize(db, ledger, query);
             }
@@ -418,8 +422,8 @@ impl SelectorProgress {
         let previous = self.scans.get(&key);
         let after = previous.map_or(0, |previous| previous.through);
         let ready_prefix = previous.is_some_and(|previous| previous.complete);
-        let page = ledger.typed_page(db, query, after, excluded)?;
-        if excluded.is_some() && !page.selection.records.is_empty() {
+        let page = ledger.typed_page(db, query, after, exclusions, exists)?;
+        if exists && !page.selection.records.is_empty() {
             // One authenticated current match proves existence. If this
             // needed continuation, reuse that witness on subsequent retries.
             if let Some(scan) = self.scans.get_mut(&key) {

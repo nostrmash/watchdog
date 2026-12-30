@@ -1230,6 +1230,7 @@ impl Ledger {
         query: &MessageQuery,
         after: u64,
         excluded: Option<&BTreeSet<u64>>,
+        exists: bool,
     ) -> Fallible<SelectorPage> {
         if after > self.last {
             return Err("selector checkpoint exceeds its arrival ceiling".into());
@@ -1238,7 +1239,7 @@ impl Ledger {
         let mut walk = Query::new(&owner, &query.group, QueryBounds {
             first: after.saturating_add(1),
             last: self.last,
-            rows: if excluded.is_some() { 1 } else { 64 },
+            rows: if exists { 1 } else { 64 },
             bytes: 512 * 1024 + SEAL_OVERHEAD,
             refused_floor: None,
             refused_source_revision: None,

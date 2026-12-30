@@ -24,7 +24,7 @@ pub type OrderedMessage = (u64, MessageRecord);
 #[derive(Clone, Debug)]
 pub enum MessageRead {
     Point(MessageId),
-    Select(MessageQuery),
+    Select { query: MessageQuery, excluded: BTreeSet<u64> },
     #[cfg(mdk_selected_queries)]
     ConvergenceSeed {
         query: MessageQuery,
@@ -962,7 +962,17 @@ impl MemoryMdkStorage {
         &self,
         query: MessageQuery,
     ) -> StorageResult<Vec<MessageRecord>> {
-        let read = MessageRead::Select(query.clone());
+        // The native reducer may query again after changing many rows in its
+        // current transaction. Their old values must not consume the sealed
+        // selector allowance. Merge their effective values from the overlay.
+        let excluded = {
+            let bag = self.lock()?;
+            bag.state.message_overlay.as_ref().expect("active message overlay")
+                .changes.values().filter_map(|change| change.previous.as_ref())
+                .filter(|(_, row)| query.matches(row))
+                .map(|(ordinal, _)| *ordinal).collect()
+        };
+        let read = MessageRead::Select {query: query.clone(), excluded};
         Ok(self.scoped_ordered_messages(query, read)?.into_iter().map(|(_, row)| row).collect())
     }
 

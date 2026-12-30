@@ -559,11 +559,11 @@ impl MessageRoot {
                 progress.convergence_seed(db, ledger, &query, &excluded, classify,
                     |db, rows| self.verify(db, rows)).map(MessageReadResult::ConvergenceSeed)
             }
-            MessageRead::Select(query) => {
+            MessageRead::Select {query, excluded} => {
                 let Some(ledger) = self.groups.get(&hex::encode(query.group.as_slice())) else {
                     return Ok(MessageReadResult::Records(Vec::new()));
                 };
-                let records = progress.select(db, ledger, &query, None)?;
+                let records = progress.select(db, ledger, &query, &excluded, false)?;
                 self.verify(db, &records)?;
                 Ok(MessageReadResult::Records(records))
             }
@@ -571,7 +571,7 @@ impl MessageRoot {
                 let Some(ledger) = self.groups.get(&hex::encode(query.group.as_slice())) else {
                     return Ok(MessageReadResult::Records(Vec::new()));
                 };
-                let records = progress.select(db, ledger, &query, Some(&excluded))?;
+                let records = progress.select(db, ledger, &query, &excluded, true)?;
                 self.verify(db, &records)?;
                 Ok(MessageReadResult::Records(records))
             }
