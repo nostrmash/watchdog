@@ -1354,6 +1354,7 @@ impl Ledger {
         &self,
         db: &mut Store<'_>,
         query: &MessageQuery,
+        excluded: &BTreeSet<u64>,
     ) -> Fallible<Vec<(u64, MessageRecord)>> {
         let page = self.select(
             db,
@@ -1366,7 +1367,7 @@ impl Ledger {
                 refused_floor: None,
                 refused_source_revision: None,
                 message_query: Some(query),
-                excluded: None,
+                excluded: Some(excluded),
             },
         )?;
         if page.more {

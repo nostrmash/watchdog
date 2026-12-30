@@ -551,9 +551,12 @@ impl MessageReader {
         draft: Option<SupersessionDraft>,
     ) -> StorageResult<MessageReadResult> {
         let (query, deferred) = match query {
-            MessageRead::Deferred(group) => (MessageRead::Select(MessageQuery {
-                group, states: vec![MessageState::PeelDeferred], after_epoch: EpochId(0), through_epoch: None, content: None,
-            }), true),
+            MessageRead::Deferred(group) => (MessageRead::Select {
+                query: MessageQuery {
+                    group, states: vec![MessageState::PeelDeferred], after_epoch: EpochId(0), through_epoch: None, content: None,
+                },
+                excluded: Default::default(),
+            }, true),
             other => (other, false),
         };
         self.reads += 1;
@@ -609,11 +612,11 @@ impl MessageReader {
                     verify_selected(&self.identities, &mut db, &self.group, &witness)?;
                     Ok(witness)
                 }
-                MessageRead::Select(query) => {
+                MessageRead::Select { query, excluded } => {
                     if query.group != self.group {
                         return Err("message query outside its authenticated scope".into());
                     }
-                    let selected = ledger.complete_selection(&mut db, &query)?;
+                    let selected = ledger.complete_selection(&mut db, &query, &excluded)?;
                     verify_selected(&self.identities, &mut db, &self.group, &selected)?;
                     Ok(selected)
                 }
@@ -1085,7 +1088,7 @@ pub(super) async fn run(
             group: group.clone(), states: vec![MessageState::EpochInvalidated],
             after_epoch: EpochId(epoch), through_epoch: Some(EpochId(epoch)), content: None,
         };
-        let selected = progress.select(db, &control.ledger, &query, None);
+        let selected = progress.select(db, &control.ledger, &query, &Default::default(), false);
         if let Some(mut page) = progress.pending(&cipher, db.generation)? {
             page["trace"] = serde_json::to_value(&db.io).map_err(display)?;
             return Ok(page);
