@@ -6,6 +6,8 @@ revision=$(git -C "$repo" rev-parse HEAD)
 mdk_pin=ca52a04718628f08ed76b777df9c444594074182
 openmls_pin=6100df3fb1d8c3eeab53e349fcbd621f98c44fe2
 scratch=$(mktemp -d)
+scratch=$(CDPATH= cd -- "$scratch" && pwd -P)
+cache=$(CDPATH= cd -- "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)
 trap 'rm -rf -- "$scratch"' EXIT
 
 mkdir "$scratch/source" "$scratch/mdk"
@@ -60,7 +62,7 @@ cp "$workspace/Cargo.lock" "$scratch/baseline.lock"
 python3 probes/marmot-phase3/verify-experiment-lock.py "$scratch/baseline.lock" "$workspace/Cargo.lock"
 
 # Keep compiled source paths stable across disposable build directories.
-export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg mdk_selected_queries --cfg marmot_compatible_reader --remap-path-prefix=$scratch/source=/watchdog --remap-path-prefix=$scratch/mdk=/marmot-mdk"
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg mdk_selected_queries --cfg marmot_compatible_reader --remap-path-prefix=$scratch=/marmot-release --remap-path-prefix=$cache=/cargo"
 sh "$workspace/worker/build-release.sh"
 (
     cd "$workspace/worker/build"
