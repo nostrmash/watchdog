@@ -1477,6 +1477,32 @@ impl MessageStorage for MemoryMdkStorage {
     }
 
     #[cfg(mdk_selected_queries)]
+    fn visit_application_replay_candidates(
+        &self,
+        group: &GroupId,
+        states: &[MessageState],
+        tip: EpochId,
+        visitor: &mut dyn FnMut(MessageRecord) -> bool,
+    ) -> StorageResult<()> {
+        if !self.message_ledger_bound()? {
+            return self.visit_messages_in_states(group, states, EpochId(0), visitor);
+        }
+        if states.is_empty() {
+            return Ok(());
+        }
+        let query = MessageQuery {
+            group: group.clone(), states: states.to_vec(), after_epoch: EpochId(0),
+            through_epoch: None, content: Some(MessageSelection::ApplicationDrain(tip)),
+        };
+        for row in self.scoped_message_select(query)? {
+            if !visitor(row) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(mdk_selected_queries)]
     fn list_staged_welcome_candidates(&self, group: &GroupId, epoch: EpochId) -> StorageResult<Vec<MessageRecord>> {
         if self.message_ledger_bound()? {
             return self.scoped_message_select(MessageQuery {

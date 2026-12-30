@@ -21,6 +21,8 @@ pub enum MessageSelection {
     OpenMls(OpenMlsContentFilter),
     #[cfg(mdk_selected_queries)]
     StagedWelcome,
+    #[cfg(mdk_selected_queries)]
+    ApplicationDrain(EpochId),
 }
 
 impl From<OpenMlsContentFilter> for MessageSelection {
@@ -36,6 +38,8 @@ impl fmt::Debug for MessageSelection {
             Self::OpenMls(filter) => fmt::Debug::fmt(filter, formatter),
             #[cfg(mdk_selected_queries)]
             Self::StagedWelcome => formatter.write_str("StagedWelcome"),
+            #[cfg(mdk_selected_queries)]
+            Self::ApplicationDrain(tip) => formatter.debug_tuple("ApplicationDrain").field(tip).finish(),
         }
     }
 }
@@ -106,6 +110,12 @@ impl MessageQuery {
             Some(MessageSelection::OpenMls(filter)) => filter,
             #[cfg(mdk_selected_queries)]
             Some(MessageSelection::StagedWelcome) => return matches!(content, Other | Unclassified),
+            #[cfg(mdk_selected_queries)]
+            Some(MessageSelection::ApplicationDrain(tip)) => {
+                return content == Unclassified
+                    || (content == Application && from_wire_epoch <= tip.0)
+                    || (content == Commit && state == MessageState::ConvergenceDeferred);
+            }
         };
         match filter {
             _ if content == Unclassified => true,

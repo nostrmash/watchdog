@@ -1,6 +1,6 @@
 --- a/crates/traits/src/storage.rs
 +++ b/crates/traits/src/storage.rs
-@@ -475,6 +475,21 @@
+@@ -475,6 +475,34 @@
              .collect())
      }
  
@@ -17,6 +17,19 @@
 +            .into_iter()
 +            .filter(|record| record.epoch == epoch)
 +            .collect())
++    }
++
++    /// Visit retained candidates for the canonical application drain in original
++    /// order. Backends may omit classified non-candidates. Keep unclassified
++    /// rows, applications through the tip and all parked commit witnesses.
++    fn visit_application_replay_candidates(
++        &self,
++        group: &GroupId,
++        states: &[MessageState],
++        _tip: EpochId,
++        visitor: &mut dyn FnMut(MessageRecord) -> bool,
++    ) -> StorageResult<()> {
++        self.visit_messages_in_states(group, states, EpochId(0), visitor)
 +    }
 +
      /// [`Self::list_messages_in_states`], from which the backend may leave out
@@ -105,3 +118,22 @@
              if record.epoch != source_epoch {
                  continue;
              }
+--- a/crates/cgka-engine/src/message_processor/application_replay.rs
++++ b/crates/cgka-engine/src/message_processor/application_replay.rs
+@@ -60,14 +60,14 @@
+         let mut fresh = Vec::new();
+         let mut parked = Vec::new();
+         let mut rival_branch_parked = false;
+-        self.storage.visit_messages_in_states(
++        self.storage.visit_application_replay_candidates(
+             group_id,
+             &[
+                 MessageState::Created,
+                 MessageState::Retryable,
+                 MessageState::ConvergenceDeferred,
+             ],
+             // Below-anchor applications still require a terminal invalidation;
+             // clipping discovery to the replay horizon would strand those rows.
+-            EpochId(0),
++            EpochId(tip),
+             &mut |record| {
