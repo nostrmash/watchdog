@@ -914,6 +914,7 @@ fn preflight(scope: &mut ScopedAccount<'_>, staged: bool) -> Result<Value> {
         let mut result = result;
         result["liveMessageSealedBytes"] = json!(super::live_messages::MessageRoot::import_body_bytes(&scope.store.cipher, next, &live_records.messages)?);
         result["typedOpenMlsSealedBytes"] = json!(live::import_typed_bytes(&scope.store.cipher, next, &live_records)?);
+        result["pendingOutputSealedBytes"] = json!(output::import_body_bytes(&scope.store.cipher, next, &live_records.outputs)?);
         result
     } else { result };
     Ok(result)

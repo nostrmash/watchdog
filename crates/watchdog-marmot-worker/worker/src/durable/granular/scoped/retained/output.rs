@@ -46,6 +46,29 @@ pub(super) fn check_import(groups: &HashSet<GroupId>, events: &[GroupEvent]) -> 
     Ok(())
 }
 
+fn import_slots(
+    events: impl IntoIterator<Item = GroupEvent>,
+    last: &mut u64,
+) -> Result<BTreeMap<String, Vec<Slot>>> {
+    let mut groups: BTreeMap<String, Vec<Slot>> = BTreeMap::new();
+    for event in events {
+        let (group, _) = pending_output_identity(&event).map_err(|_| corrupt())?;
+        *last = last.checked_add(1).ok_or_else(corrupt)?;
+        groups.entry(owner(&group)).or_default().push(Slot { ordinal: *last, event });
+    }
+    Ok(groups)
+}
+
+#[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
+pub(super) fn import_body_bytes(cipher: &RecordCipher, revision: u64, events: &[GroupEvent]) -> Result<u64> {
+    let mut last = 0;
+    import_slots(events.iter().cloned(), &mut last)?.into_iter().try_fold(0_u64, |total, (tag, slots)| {
+        let name = key(cipher, &tag)?;
+        cipher.seal(Store::scope(FAMILY, &name, revision), &slots, RECORD_LIMIT)
+            .map(|body| total + body.len() as u64).map_err(|error| error.to_string())
+    })
+}
+
 impl Root {
     #[cfg(mdk_selected_queries)]
     pub(super) fn groups(&self) -> impl Iterator<Item = (&str, u64)> {
@@ -110,16 +133,7 @@ impl Root {
         revision: u64,
         events: Vec<GroupEvent>,
     ) -> Result<()> {
-        let mut groups: BTreeMap<String, Vec<Slot>> = BTreeMap::new();
-        for event in events {
-            let (group, _) = pending_output_identity(&event).map_err(|_| corrupt())?;
-            self.last += 1;
-            groups.entry(owner(&group)).or_default().push(Slot {
-                ordinal: self.last,
-                event,
-            });
-        }
-        for (tag, slots) in groups {
+        for (tag, slots) in import_slots(events, &mut self.last)? {
             let pointer = store.write(
                 FAMILY,
                 &key(&store.cipher, &tag)?,

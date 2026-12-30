@@ -78,7 +78,7 @@ pub(in crate::durable) fn retained_migration(
     if action == "preflight" {
         let mut result = preflight(&mut scope, true)?;
         result["approvedBudgetBytes"] = json!(budget);
-        let promotion_body_bytes = ["sourceSealedBytes", "baseSealedBytes", "imageSealedBytes", "typedOpenMlsSealedBytes"]
+        let promotion_body_bytes = ["sourceSealedBytes", "baseSealedBytes", "imageSealedBytes", "typedOpenMlsSealedBytes", "pendingOutputSealedBytes"]
             .iter().filter_map(|field| result[*field].as_u64()).sum::<u64>();
         result["promotionBodyBytes"] = json!(promotion_body_bytes);
         result["stagingPending"] = json!(previous.is_some());
@@ -123,7 +123,9 @@ pub(in crate::durable) fn retained_migration(
     let promotion_body_bytes = if previous.is_none() {
         live::check_import(base.groups().cloned(), &records, true)?;
         check_envelope(base.groups().count(), images.len())?;
-        let mut bytes = scope.head.protocol.sealed_bytes as u64 + live::import_typed_bytes(&scope.store.cipher, next, &records)?;
+        let mut bytes = scope.head.protocol.sealed_bytes as u64
+            + live::import_typed_bytes(&scope.store.cipher, next, &records)?
+            + output::import_body_bytes(&scope.store.cipher, next, &records.outputs)?;
         let base_bytes = base.seal(&scope.store.cipher, GENERATION, next).map_err(|error| error.to_string())?.len();
         if base_bytes > PROTOCOL_LIMIT { return Err("granular protocol capacity exhausted".into()); }
         bytes += base_bytes as u64;
