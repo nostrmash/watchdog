@@ -3,11 +3,12 @@ set -eu
 cd "$(dirname "$0")/.."
 
 install_toolchain=false
-compatible_reader=false
+compatible_reader=true
 for option do
   case "$option" in
     --install-toolchain) install_toolchain=true ;;
     --marmot-compatible) compatible_reader=true ;;
+    --marmot-legacy-fixtures) compatible_reader=false ;;
     *) printf 'Unknown build option: %s\n' "$option" >&2; exit 2 ;;
   esac
 done

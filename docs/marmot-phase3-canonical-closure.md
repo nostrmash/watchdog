@@ -200,16 +200,25 @@ migration and onboarding retry. Hosted mixed workloads, the settlement
 reserve, maximum-profile migration overlap and the final distinct compatible
 rollback floor remain open.
 
-The opt-in compatible build uses the existing Worker packer. It archives the
-committed source, verifies the existing MDK and OpenMLS pins, and applies the
-same 15 MDK patches used in selected qualification. The build carries a
-`reader-build.txt` manifest with the source, compiler, patch and artifact
-identities. The protected release workflow still selects the ordinary reader.
+The protected deployment workflow builds the immutable release checkout with
+`scripts/build-production-workers.sh`. On this candidate the standard build
+selects the compatible reader. The script archives committed source, verifies
+the MDK and OpenMLS pins, and applies the same 15 MDK patches used in selected
+qualification. The existing Worker packer carries `reader-build.txt` with
+source, compiler, patch and artifact identities. MWG5 remains the initial
+format. Migration and activation require the existing purpose-bound grant
+and remain disabled by default.
 
 ```sh
-sh scripts/build-production-workers.sh --marmot-compatible
+sh scripts/build-production-workers.sh
 sh scripts/pack-production-bundles.sh "$PWD" /tmp/watchdog-qualification-bundles.tar
 ```
+
+The existing endpoint fixtures use `--marmot-legacy-fixtures` so coverage
+continues to include test-only MWG5 operations. The CI Marmot job also stages
+an MWG5 account through the intended compatible bundle and records that
+bundle's SHA-256 manifest. The ordinary selected-history and compound native
+removal fixtures run separately from the release migration case.
 
 The focused reader review reproduced the locked build inputs and verified the
 early fault guard, authenticated publication lookup, and exact MWIL format

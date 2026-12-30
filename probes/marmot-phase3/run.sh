@@ -231,6 +231,11 @@ if [ "$mode" = workerd-selected ]; then
 fi
 
 if [ "$mode" = workerd-selected ]; then
+  if [ -n "${WATCHDOG_PHASE3_MIGRATION_READER:-}" ]; then
+    # Keep the ordinary selected-history fixture above and qualify the exact
+    # compatible release reader against its own separate migration fixture.
+    (MARMOT_PHASE3_MIGRATION_READER="$WATCHDOG_PHASE3_MIGRATION_READER" qualify_workerd "$qualified_test")
+  fi
   for pair in ${WATCHDOG_PHASE3_SCHEDULER_CASES:-}; do
     MARMOT_INTEROP_REPLAY_ROWS="${pair%:*}" MARMOT_INTEROP_REPLAY_CONTENT_BYTES="${pair#*:}" \
       qualify_workerd scheduled_replay::scheduled_replay_resumes_and_settles_without_page_commands
@@ -259,6 +264,8 @@ if [ "$mode" = workerd-selected ]; then
       (MARMOT_INTEROP_MIXED_SELF_REMOVE=0 MARMOT_INTEROP_REFERENCE_REMOVALS="$proposals" \
         qualify_workerd scheduled_replay::peer_admin_commit_consumes_authenticated_remove_proposals_by_reference)
     done
+    (MARMOT_INTEROP_MIXED_SELF_REMOVE=0 MARMOT_INTEROP_REFERENCE_REMOVALS=129 MARMOT_INTEROP_COMPOUND_REMOVAL=1 \
+      qualify_workerd scheduled_replay::peer_admin_commit_consumes_authenticated_remove_proposals_by_reference)
     qualify_workerd scheduled_replay::cold_application_ingress_with_65_admitted_native_proposals
     qualify_workerd scheduled_replay::confirmation_retires_more_than_128_native_staged_welcomes
     MARMOT_INTEROP_MATCHING_WELCOMES=65 qualify_workerd scheduled_replay::confirmation_promotes_matching_origin_native_welcomes_over_byte_limit

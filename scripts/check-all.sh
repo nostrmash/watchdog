@@ -118,7 +118,7 @@ if [ "$integration" = 1 ]; then
   if has worker-build; then
     step "workerd: scheduled suite" sh tests/runtime/worker-scheduled.sh
     if [ -x crates/watchdog-marmot-worker/worker/node_modules/.bin/wrangler ]; then
-      step "workerd: build both production bundles" sh scripts/build-production-workers.sh
+      step "workerd: build bundles for legacy Marmot fixtures" sh scripts/build-production-workers.sh --marmot-legacy-fixtures
       step "workerd: Marmot conversation" \
         cargo test --locked --manifest-path "$marmot_worker" -p marmot-worker-interop \
         --test workerd_conversation -- --ignored --test-threads=1 --skip legacy_key_package_repairs_real_retirement_across_distinct_builds --skip public
