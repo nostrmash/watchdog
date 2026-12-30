@@ -263,7 +263,7 @@ records the remaining atomic and boundedness gates.
 | --- | --- | --- |
 | Existing-group native Invite | The ordinary host establishes a new bound conversation via `Session::create_conversation` or reuses the authorized group. The matching staged-Welcome fixture exercises an opt-in native Invite through the loopback rehearsal route. | Persisted admitted artifacts still require canonical handling. Complete matching confirmation above 128 mutations remains unqualified. The fixture establishes promotion and a native join using the stored artifact. Per-recipient relay publication is outside the proof. |
 | Local SelfRemove auto-publication | The ordinary engine uses an empty `FeatureRegistry`. The pinned synthetic peer accepted a standalone SelfRemove proposal, but a stock local leaf refused to author its commit with `UnsupportedProposalType`, before and after reopen. The Watchdog scheduler's inputs-only convergence call also leaves the native timer outside its scope. | In a capable native reference the 129 proposals are genuine. A separate capable native reproduction retained the exact signed auto-commit and projected epoch, then reopened without a recoverable pending publication. A reachable host capable of this transition needs restart-safe exact journal ownership, plus bounded matching and disposition against the pre-transition group. No new capability is enabled by this increment. Required incoming cases still need qualification. |
-| Candidate peeling and contested scoring | Ordinary peer ingress may receive competing commits. Candidate peeling discovers readable branch contexts. The canonical scorer separately uses admitted application witnesses to select and reconcile branches. | A genuine fork with 65 processed application witnesses completed in the pinned native reference and optimized Workerd with the scoped checkpoint and peel changes. The test asserts an evaluated competing disposition and native successor progress after restart. Larger matching commit/proposal graphs and durable progress after an algorithmic yield remain open. |
+| Candidate peeling and contested scoring | Ordinary peer ingress may receive competing commits. Candidate peeling discovers readable branch contexts. The canonical scorer separately uses admitted application witnesses to select and reconcile branches. | A genuine fork with 65 processed application witnesses completed in the pinned native reference and optimized Workerd with the scoped checkpoint and peel changes. The test asserts an evaluated competing disposition and native successor progress after restart. The final selected regressions cover the genuine 65-proposal Commit and the 65-commit graph across an actual native yield and cold reopening. |
 
 ### Inactive build maintenance inventory
 
@@ -292,7 +292,7 @@ the harness's other modes are separate qualification tools.
 | `active-deferred-accounting.patch` | Uses the authoritative scoped aggregate for active startup. Maintain exact native charging and per-record retirement access. |
 | `staged-welcome-selection.patch` | Reuses the native staged-artifact reducer behind bounded host validation. The loopback Invite fixture also uses the existing native restart descriptor to keep preparation with its exact journaled commit. Follow native classification and publication recovery. |
 | `terminal-deferred-retirement.patch` | Lets the host carry a complete terminal deferred retirement in the existing cutover. Native providers retain eager behavior. Recheck lifecycle metadata and the transition that removes quota. |
-| `candidate-peel-commit-selection.patch` | Narrows fork discovery to commits and candidate peel to commits and proposals. Canonical scoring still receives the full applicable application evidence. Keep both paths aligned with the native retained floors. |
+| `candidate-peel-commit-selection.patch` | Narrows fork discovery and candidate peeling while preserving canonically applicable witnesses. The native seed callback lets the selected provider prepare classified dependencies through authenticated selector pages. An opt-in background slice capability and opaque native continuation let the selected provider resume native execution with its existing source validation. Ordinary native providers retain their default scheduling and storage behavior. |
 
 The terminal and image paths add no record family or scheduler. They extend an
 existing ledger cutover with a terminal deferred disposition, journal the native Invite
@@ -333,3 +333,16 @@ evidence. The existing migration reducers read the exact target test and source
 settlement evidence and commit the binding through the same account transaction.
 The ordinary scheduler already discovers the pending target routes. No new
 record family, publication queue, or scheduler is needed.
+
+### Final convergence operations
+
+| Operation | Preparation and authority | Execution boundary |
+| --- | --- | --- |
+| Open the native convergence pass | Use the existing group ledger selector and sealed recovery proof. Verify each page against the current prefix and message identity index. Accumulate the native projection of proposal, commit and applicable application records. Keep original message bodies with the message ledger. | The selected page retains the existing proof-node, row and byte bounds. The native engine receives the complete ordered seed, including effective transaction-overlay rows. Frozen resolution verifies the original records before apply. |
+| Apply the administrator Commit | The native reducer applies the selected result with the original proposal references. Selectors in the same transaction count effective rows by excluding the physical versions superseded by the overlay. | Authoritative states, outputs and custody remain behind the existing `ScopedAccount` commit. The genuine 65-proposal case passes lost response, cold reopen, final rollback, identical redelivery and subsequent native chat. |
+| Advance native convergence | The D1 lease still selects the group and the Durable Object still owns its durable frozen pass and exact inputs. The operation-scoped engine can take back its native speculative search from the same isolate when the source still matches. | On a native yield the live state is restored, the group can run again within the current lease, and its existing order moves behind older runnable work. Cold recovery may repeat discarded speculative probes before making further progress. The 65-commit fixture checks actual yields, restart, accumulated work and ordinary peer traffic. |
+
+Both additions reuse existing durable records. The selector token carries a
+bounded projection for the current seed. Native scratch is process-local and
+used only in the selected scheduler path. Hosted sizing and compatible-build
+rollback while work is pending belong to Phase 3B.

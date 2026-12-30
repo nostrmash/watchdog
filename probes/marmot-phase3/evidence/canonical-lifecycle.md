@@ -1155,11 +1155,62 @@ from exact durable inputs. The earlier harness configuration executed zero
 tests because the integration crate lacked the crash-hook feature. The runner
 requires one passed test.
 
-The selected provider supplies no MLS write generation. At the pin,
+At `7c83033`, the selected provider supplied no MLS write generation. At the pin,
 `canonicalize_stored_slice` and `candidate_peel_slice` fall through to complete
 evaluation for that provider. The 65-commit Workerd run establishes completion
 of its graph and durable input recovery. It does not exercise a native yielded
 frontier. Providing a generation alone would reconstruct the in-memory frontier
 on each selected request. A restart-safe operating bound requires either a
 qualified complete-pass bound over existing admitted work or a native slice
-handoff with authenticated source and progress. Neither is established here.
+handoff with authenticated source and progress. That checkpoint established neither bound.
+
+### Final 65-proposal and native yield qualification
+
+Use the selected `workerd` harness with the pinned MDK checkout and local
+monitoring bundle. The synthetic scheduled cases build the optimized selected
+runtime and execute through isolated D1 and SQLite Durable Objects.
+
+```sh
+WATCHDOG_PHASE3_MDK_SOURCE=/path/to/pinned/mdk \
+WATCHDOG_PHASE3_SCHEDULER_CASES=65:0 \
+WATCHDOG_PHASE3_WORKERD_TEST='scheduled_replay::peer_admin_commit_consumes_authenticated_remove_proposals_by_reference scheduled_replay::native_execution_yield_recovers_frozen_pass_after_cold_reopen' \
+MARMOT_INTEROP_REFERENCE_REMOVALS=65 \
+sh probes/marmot-phase3/run.sh workerd-selected
+```
+
+The first frozen-pass seed now uses authenticated pages of the pinned native
+projection. The selector proof carries the original source prefix and predicate.
+It merges only the effective in-transaction overlay rows. A separate complete
+read later in the native application was charging the old versions of proposals
+already marked `Processed` in the same transaction. The selected ledger now
+excludes those original rows before charging the selector and merges their
+effective versions. The existing complete-result and transaction caps stay in
+place. The fixture's native SQLite observer applies the same signed Commit and
+compares the final epoch and proposal dispositions.
+
+The separate native yield case runs the genuine 65-competing-commit fixture.
+It uses the native reference's one-probe quantum to reach the interruption
+reliably, drops the recovery response after an actual yield, and cold-reopens
+Workerd. It proves new native slices accumulate work after cold reopening and
+then returns to the default quantum. The observed live epoch is unchanged
+across each yielded slice. The settled graph has one `Processed`, 64
+`ConvergenceDeferred`, and recovery `idle`. The winning native peer sends a
+signed chat after cold recovery. The pinned SQLCipher reference independently
+exercised its four crash boundaries in 11.85 seconds in this sprint.
+
+The measurements below are local isolated Workerd samples. SQLite numbers
+measure physical allocation. A preparation's sealed writes include the
+existing checkpoint and authority records. The native search adds no durable
+scratch record.
+
+At `aeb61433671b4b642bccedd69079b4082188c1b6`:
+
+| Case | Local execution | Application I/O and allocation |
+| --- | --- | --- |
+| 65-proposal administrator Commit | 60.53 seconds end to end. Five scheduler cycles and 25.368 seconds from the fixture's recovery boundary. One persisted 64-member preparation page, cold reopen, then final-apply rollback and successful retry. Identical redelivery reported canonical custody. | Preparation 93 reads and 3 writes, with 109,450 sealed bytes read and 20,041 written. Successful apply 342 reads and 215 writes, with 1,073,675 sealed bytes read and 614,208 written. SQLite allocated 1,056,768 bytes. |
+| 65 competing commits across a native execution yield | 50.84 seconds end to end. 25 accelerated scheduler cycles and 30.531 seconds from the recovery measurement through the successor chat. Observed 14 actual yields and up to 64 accumulated native probes, including warm progress after cold reopening. | Peak measured yielded slice read 133 application records and 226,756 sealed bytes. It wrote at most 4 records and 12,872 bytes. SQLite allocated 430,080 bytes. |
+| Selected-group history and charged rewind | The selected receipt proved the incomplete 229-node selector and final rollback at revision 155 in 37.34 seconds. Genuine charged rewind preserved 1,080 encoded bytes at ordinal 70 through cold restart, then processed the rival input and cleared the charge in a 15.86-second fixture. | Existing fixture instrumentation and rollback assertions remained in place. |
+
+The native unpatched workspace passed 68 library tests with one ignored
+binding smoke test. These measurements do not establish hosted capacity or
+reserve limits.

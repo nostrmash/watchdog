@@ -11,7 +11,7 @@ not expand Watchdog's public command surface.
 | Area | Required acceptance | Scope boundary |
 | --- | --- | --- |
 | Welcome and publication | Founding and authorized roster changes must preserve exact staged events and recover publication, receipt and cancel transitions. Previously admitted native artifacts must complete or be explicitly cancelled through the pinned reducer. | Ordinary roster authorization caps accounts at eight. Founding can use several packages per account, so this is not an eight-Welcome storage bound. Large existing-group Invite authoring is currently a loopback qualification path. Establish the reachable package envelope before excluding a synthetic cohort. |
-| Proposals and native commits | Required inbound removals, legitimate consumed proposals and any pending effects the supported host admits must keep native pre-merge classification and exact ownership. | Stock Watchdog leaves do not advertise SelfRemove. Native group creation requiring it refuses the actual Watchdog KeyPackage. A genuine proposal can enter custody in an optional-feature group. A SelfRemove-only peer auto-commit cannot consume it while the stock leaf stays in the group. A mixed administrator Commit removing the stock leaf and consuming a SelfRemove by reference passed separately. The large 65-proposal Commit still blocks. |
+| Proposals and native commits | Required inbound removals, legitimate consumed proposals and any pending effects the supported host admits must keep native pre-merge classification and exact ownership. | Stock Watchdog leaves do not advertise SelfRemove. Native group creation requiring it refuses the actual Watchdog KeyPackage. A genuine proposal can enter custody in an optional-feature group. A SelfRemove-only peer auto-commit cannot consume it while the stock leaf stays in the group. A mixed administrator Commit removing the stock leaf and consuming a SelfRemove by reference passed separately. The 65-proposal administrator Commit now completes with native-equivalent dispositions in the selected fixture. |
 | Convergence | Converge genuine matching forks with the supplied 65-commit workload, with current native dispositions, exact identities, source changes and later peer traffic. Qualify restart at an actual native execution yield. | The provider needs the applicable graph and scheduling evidence. Unrelated terminal histories and unevaluated optional native activity do not justify broad hydration. |
 | Terminal, deferred, and images | Custody, quota and publication obligations survive exact source transitions, restart and cleanup. Younger same-group work completes through serialized native transitions. Rewind and permitted restores preserve exact count, bytes and ordinals. | Simultaneous conflicting installations and arbitrary unsettled restore are outside the surface. Existing fences must permit later eligible work and drain abandoned namespaces. |
 | Relay synchronization | Accepted inputs retain exact ownership. A recovered timestamp boundary makes forward progress, and unproven history remains visible as synchronization debt. | NIP-01 supplies inclusive time filters. A capped relay that declines to reveal an older witness cannot attest completion of a saturated second. |
@@ -22,9 +22,8 @@ native obligations. Founding admits up to eight accounts and up to five fresh
 devices per account. The selected provider now qualifies all 40 Welcomes through
 ordinary establishment and cold retry. The 129-artifact native matching Invite
 is a different workload from founding. The 65-artifact integrated promotion and
-the 129-artifact integrated retirement retain their separate scopes. Incoming
-proposal consumption and progress across a true native algorithmic yield remain
-explicit qualification requirements.
+the 129-artifact integrated retirement retain their separate scopes. The selected provider now exercises both final acceptance cases below. The
+checkpoint and fixture revision are recorded with their qualification results.
 
 Starting draft #192 at `d066b17ed1dd7b9b6e1fd9e37a4152a7d53bd0b1`, main
 `5c32d7353d3858c232e59a9f1b7a1eea22fcad60`, MDK
@@ -66,8 +65,8 @@ The following applies only to the inactive selected runtime.
 | Terminal forget and cleanup | PASS for qualified local forget | Forget detaches the live ledger and invalidates processed-transport ownership atomically. Cleanup drains up to eight messages or eight transport leaves per step and respects the same-group namespace fence. The 256-input fixture crossed a lost cleanup response and reopen. A full account transport-index scan may be needed over multiple bounded steps. A genuine same-ID Welcome stayed in account custody during cleanup, then installed and received ordinary signed traffic. A second forget rejected an older Welcome and accepted a newer one using the same KeyPackage. Genuine native membership removal also retired 129 deferred inputs, released 154,800 encoded quota bytes, and cleared deferred lifecycle metadata. Exact payloads and ordinals survived the logical transition and the physical sweep. A lost sweep response left its durable cutover runnable after cold reopen. A younger signed Welcome remained in account custody during the cutover and installed after cold reopen and four recovery cycles. |
 | Full image | PASS for settled same-installation capture and restore | The selected build captured 44 large signed chats totaling 1,061,318 sealed message-record bytes and additional history. It switched between both immutable images and an inline image across 129 later signed inputs. It preserved the exact arrival sequence through restart, final-commit rollback and source drift, then accepted a genuine native chat. Both inline and partitioned full-image operations refuse while an exact native output is unsettled. Workerd/D1 recovered that output after restart and then restored the image. Both older full images fenced 65 owned deferred inputs. A native wake released the quota, the older image refused below the committed floor, and a newly captured settled image restored before native traffic resumed. Explicit consent retires both previous-installation image formats. See the typed scope and synthetic budget comparison below. |
 | Deferred quota | PASS for scoped initialization and tested recovery | The active engine uses authenticated counts and encoded bytes plus overlay deltas. The eight-row native convergence allowance recovered all 65 signed inputs after rollback, cold restart and duplicate submission. The quota read opens no current-format deferred metadata body. Sweeps and terminal mutations still use per-ID metadata. Genuine terminal removal retired 78,000 encoded bytes across 65 signed inputs with exact original dispositions and ordinals. A state-only restore preserved the exact 65-row, 69,380-byte tally and original ordinals through rollback and reopen. Native recovery subsequently released the tally. The later charged-rewind and 129-row state and full-image fence results are recorded below. |
-| Selector and convergence interruption | PARTIAL | Sparse proof progress survives losing the D1 reply and lease, unrelated revision and a later append. A changed examined row invalidates the proof after restart. An unchanged exhausted window parks and allows new-route delivery. Exact processed redelivery for a parked group no longer reopens the tested convergence loop. A transport marker alone does not establish canonical MLS settlement. A genuine competing fork with 65 processed application witnesses also completed after restart. Recovery opens selected own-commit checkpoints in the retained epoch window, and candidate peel reads commit and proposal dependencies. Canonical scoring continues to receive application witnesses. A separate 32-commit dense graph also completed after transient image deletions stopped consuming the physical mutation allowance. The narrowed cold reads also passed the genuine 65-commit graph after reopen. Cold restart across an actual native algorithmic yield remains unqualified. |
-| Overall Phase 3A | NOT APPROVED | The remaining receive-side proposal and actual algorithmic-yield requirements are recorded below with the current independent scope. The tested old-route input now has an independently reproduced native terminal disposition. |
+| Selector and convergence interruption | PARTIAL | Sparse proof progress survives losing the D1 reply and lease, unrelated revision and a later append. A changed examined row invalidates the proof after restart. An unchanged exhausted window parks and allows new-route delivery. Exact processed redelivery for a parked group no longer reopens the tested convergence loop. A transport marker alone does not establish canonical MLS settlement. A genuine competing fork with 65 processed application witnesses also completed after restart. Recovery opens selected own-commit checkpoints in the retained epoch window, and candidate peel reads commit and proposal dependencies. Canonical scoring continues to receive application witnesses. A separate 32-commit dense graph also completed after transient image deletions stopped consuming the physical mutation allowance. The narrowed cold reads also passed the genuine 65-commit graph after reopen. The selected-provider yield and cold-recovery case now exercises the native replay path below. |
+| Overall Phase 3A | FINAL REVIEW | The two remaining cases have selected-provider coverage. Consolidated independent review and required CI gate the handoff. |
 
 Once canonical closure is approved, Phase 3B still needs reproducible release
 artifacts, hosted envelope and reserve qualification, resumable MWG5 migration,
@@ -80,19 +79,20 @@ and independent implementation approval.
 | --- | --- |
 | Ordinary Welcome preparation and retry | The older provider refused the 40-device founding workload before publishing. The selected journal now commits immutable, individually sealed bodies and their ordered preparation manifest with founding state in one SQLite transaction. Standard establishment returned and retried all 40 exact Welcomes after cold reopen and every device joined. The first segmented write selects the new authenticated inactive envelope. Maximum reply JSON is about 7.42 MB in this fixture. Full pressure and hosted reserve qualification remain separate. |
 | Large native staged artifacts | The operation surface distinguishes actual founding, loopback Invite, and obligations already retained. Exact bounded recovery of 129 previously retained wrong-origin artifacts and matching promotion of 65 genuine Invite artifacts are separately qualified. The 129 matching native reference remains outside the demonstrated selected promotion envelope. |
-| Genuine competing commits | Optimized Workerd settled the 65-commit graph after reopen with one `Processed`, 64 `ConvergenceDeferred`, and recovery `idle`. The cold reader keeps correlated wake discovery in one native read snapshot. Durable progress following an actual native execution yield remains a separate requirement. |
+| Genuine competing commits | Optimized Workerd settled the 65-commit graph after reopen with one `Processed`, 64 `ConvergenceDeferred`, and recovery `idle`. The cold reader keeps correlated wake discovery in one native read snapshot. The cold-yield regression below interrupts a native slice and then drains the same 65-commit workload to idle. |
 | Saturated relay synchronization | One wider discovery attempt at an applicable inclusive boundary shares the existing 5-second, 256 KiB and 64-frame budget. It must include the same exact verified events. A page that gives no earlier witness, a hard-capped relay, or an exhausted transport budget leaves the cursor held and the stream under `timestamp_saturated` debt. Other streams can progress independently. |
 | Same-group terminal overlap | A genuine second native removal entered custody while 104 of 259 genuine ring inputs awaited settlement. All 259 settled in order and a subsequent Welcome and peer chat succeeded. A separate 129-deferred-input case held a younger signed Welcome during the terminal cutover, cold-reopened, and installed it after four scheduler cycles. |
 | Deferred usage and images | State-only restore preserved 129 exact deferred rows and 137,732 encoded bytes through rollback and reopen. Full restore waited for ownership to settle, refused an image below the retained floor and restored the eligible image. A genuine rival application held 1,080 encoded bytes at ordinal 70 across restart, then processed after its native commit replaced the incumbent and released all charges. Replacement consent retired prior-installation images of both formats. The large typed same-installation case restored at a separately labeled synthetic 32 MB budget and safely refused at the standard synthetic 27.5 MB. |
 | Conversation migration | The selected host qualified a new target's interrupted Welcome and exact cold retry, target test chat and push, cutover, and reuse of the earlier conversation. It fenced cancellation while the exact test was pending, cancelled after settlement, and refused a changed target profile. |
-| Overall decision | Phase 3A remains unapproved. The 65-proposal administrator fixture admitted all inputs and cold application traffic now completes. Selected recovery still reports `custody_blocked` on the peer Commit that advanced pinned native SQLite from epoch 6 to 7. The selected engine also uses the complete-pass fallback where native SQLite can yield. Bounded execution of the complete applicable graph and final independent review are still required. |
+| 65 native proposal dependencies | The selected provider pages the native seed projection behind the existing authenticated prefix and exact custody owner. A successful scoped commit advances epoch 6 to 7 and gives all 65 proposals the pinned disposition with their original payloads and ordinals. The fixture drops a preparation response, cold-reopens the provider, injects a final transaction rollback and submits the identical transport again after completion. |
+| Native execution yield | The actual selected native reducer yields with live state restored. Warm slices reuse the native search only after source validation. The durable frozen pass and exact inputs support the same cold recovery as native SQLite. The existing D1 lease continues runnable slices and rotates the group through its existing revision ordering. |
 
 The [canonical lifecycle evidence](../probes/marmot-phase3/evidence/canonical-lifecycle.md),
 [ring overlap evidence](../probes/marmot-phase3/evidence/genuine-ring-repeat-removal.md),
 and [typed image evidence](../probes/marmot-phase3/evidence/large-typed-image-diagnostic.md)
 record the fixture revisions and measured scopes.
 
-## Independent decision
+## Previous independent decision
 
 The independent reviewer withheld Phase 3A approval for material `04b3401`
 and withheld the Phase 3B handoff. Independent optimized Workerd reproduction at
@@ -104,9 +104,30 @@ recorded migration results. The tested charged rewind started after reopen.
 An interruption inside a transient selected rewind remains part of the unqualified
 native yield boundary.
 
-Material blockers are the complete bounded seed and apply path for the real
-administrator Commit consuming 65 native proposals, and native algorithmic yield
-and recovery in the selected provider. A subsequent local `f5905fc` fixture
+At that revision the reviewer withheld approval on the complete native proposal
+seed and apply path, and on selected-provider native yield and cold recovery. A subsequent local `f5905fc` fixture
 qualified the previously open mixed administrator removal and SelfRemove case.
 It adds qualification code only. The SQLite Durable Object remains the
 canonical owner throughout these paths.
+
+## Final selected-provider qualification
+
+The existing selector proof pages the native convergence seed without persisting
+another copy of the message bodies. The engine classifies each verified page with
+its own projector. The provider merges the current transaction's overlay and
+uses the native arrival order. Rows superseded in the transaction do not consume
+a second selector's sealed read allowance. The native frozen pass revalidates the
+original inputs before canonical apply. Custody transfer, canonical effects, and
+publication and output authority continue to use `ScopedAccount`.
+
+The selected provider opts into native background slices only for scheduler
+recovery. The native engine's speculative continuation stays in the current
+Durable Object isolate. The native source check binds reuse to the exact frozen
+inputs, live group state, typed MLS values and replayable retained images. A
+cold isolate starts the unfinished native search from the already durable frozen
+pass and exact inputs. The existing lease can keep serving yielded work on the
+same isolate, with a yielded group rotating behind older runnable work. This
+follows the pinned native restart contract. There is no serialized replay
+frontier or additional durable work owner.
+
+[Reproduction commands and measurements](../probes/marmot-phase3/evidence/canonical-lifecycle.md#final-65-proposal-and-native-yield-qualification)
