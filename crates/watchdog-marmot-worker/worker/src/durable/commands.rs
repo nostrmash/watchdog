@@ -34,7 +34,7 @@ pub(super) async fn dispatch(
         "ingest" => op_ingest(session, command).await,
         "migrate_cancel" => op_migrate_cancel(session, command, &mut LegacyMigrationEvidence),
         "migrate_commit" => op_migrate_commit(session, command, &mut LegacyMigrationEvidence),
-        "roster_prepare" => op_roster_prepare(session, allow_loopback, command, operation_id, None).await,
+        "roster_prepare" => op_roster_prepare(session, allow_loopback, command, operation_id, None, None).await,
         "roster_commit" => op_roster_commit(session, operation_id),
         "roster_cancel" => op_roster_cancel(session, operation_id, None),
         "roster_test" => op_roster_test(session, command, operation_id).await,
@@ -266,6 +266,7 @@ pub(super) async fn op_roster_prepare(
     command: &Command,
     operation_id: Option<String>,
     presence: Option<PublicationPresence<'_>>,
+    _scoped: Option<(&GroupId, &str, bool)>,
 ) -> std::result::Result<Value, String> {
     let operation = operation_id.ok_or("operationId is required")?;
     relay::validate_relays(&command.relays, allow_loopback)?;
@@ -274,6 +275,14 @@ pub(super) async fn op_roster_prepare(
     }
     let members = decode_members(&command.members)?;
     let name = command.name.clone().unwrap_or_else(|| "watchdog".into());
+    #[cfg(mdk_selected_queries)]
+    if let Some((target, source, direct)) = _scoped {
+        let presence = presence.ok_or("scoped roster publication evidence is required")?;
+        let (group, welcomes) = session.prepare_scoped_roster(
+            &operation, &name, &command.roster, members, command.relays.clone(), presence, target, source, direct,
+        ).await.map_err(|error| error.to_string())?;
+        return Ok(roster_prepared(operation, group, welcomes));
+    }
     let (group_id, welcomes) = match presence {
         Some(presence) => session
             .prepare_roster_with_presence(&operation, &name, &command.roster, members, command.relays.clone(), presence)
@@ -282,13 +291,17 @@ pub(super) async fn op_roster_prepare(
             .prepare_roster_transition(&operation, &name, &command.roster, members, command.relays.clone())
             .await,
     }.map_err(|error| error.to_string())?;
-    Ok(json!({
+    Ok(roster_prepared(operation, group_id, welcomes))
+}
+
+fn roster_prepared(operation: String, group_id: GroupId, welcomes: Vec<TransportMessage>) -> Value {
+    json!({
         "ok": true,
         "operationId": operation,
         "groupIdHex": hex::encode(group_id.as_slice()),
         "welcomes": welcomes,
         "removalRevokesDecryptedMessages": false
-    }))
+    })
 }
 
 fn op_roster_commit(session: &Session, operation_id: Option<String>) -> std::result::Result<Value, String> {

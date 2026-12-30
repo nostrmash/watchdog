@@ -925,7 +925,7 @@ async fn execute(
     let stored_publication = command.op == "publication" && !allow_loopback;
     if (roster || migration_control || create_group || stored_publication) && imports_existing {
         if let Some(row) = &loaded {
-            let scope = if migration_control || stored_publication {
+            let scope = if migration_control || stored_publication || roster {
                 granular::ScopedAccount::open_operational(sql, storage_key, project, row, allow_loopback)
             } else {
                 granular::ScopedAccount::open(sql, storage_key, project, row)

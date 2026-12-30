@@ -91,21 +91,29 @@ impl MarmotSender {
         let sql = self.sql.clone();
         let allow_loopback = self.allow_loopback;
         let plan = self.state.block_concurrency_while(async move {
-            let plan = (|| {
+            let plan = async {
                 let row = load(&sql)?.ok_or("account is not initialized")?;
+                if sender.as_ref().is_some_and(|sender| sender != &row.account_hex) {
+                    return Err("sender identity mismatch".into());
+                }
+                #[cfg(mdk_selected_queries)]
+                if granular::retained_runtime(&row, allow_loopback) {
+                    let mut scope = granular::ScopedAccount::open_operational(&sql, key, &project, &row, allow_loopback)?
+                        .ok_or("scoped roster is unavailable")?;
+                    let (recipients, relays) = scope.retained_roster_targets(&operation, &roster).await?;
+                    relay::validate_relays(&relays, allow_loopback)?;
+                    return Ok((recipients, relays));
+                }
                 let session = match granular::ScopedAccount::open(&sql, key, &project, &row)? {
                     Some(mut scope) => scope.protocol()?,
                     None => open_committed(&sql, key, &project, &row)?,
                 };
-                if sender.as_ref().is_some_and(|sender| sender != &row.account_hex) {
-                    return Err("sender identity mismatch".into());
-                }
                 let recipients = session.roster_package_recipients(&operation, &roster)
                     .map_err(|error| error.to_string())?;
                 let relays = session.binding().map_err(|error| error.to_string())?.relays;
                 relay::validate_relays(&relays, allow_loopback)?;
                 Ok::<_, String>((recipients, relays))
-            })();
+            }.await;
             Ok(plan)
         }).await.map_err(|error| error.to_string())??;
         let (recipients, relays) = plan;

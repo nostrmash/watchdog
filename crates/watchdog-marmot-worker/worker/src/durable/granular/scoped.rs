@@ -510,6 +510,19 @@ impl<'a> ScopedAccount<'a> {
     /// Roster transitions require either the retained Welcome or the target
     /// test preparation. Canonical intent changes use authenticated directory
     /// presence, independently of this read-only selected publication view.
+    #[cfg(mdk_selected_queries)]
+    pub(in crate::durable) async fn retained_roster_targets(
+        &mut self, operation: &str, roster: &[String],
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let binding = self.store.retained_sync_state(self.row, &self.head)?.binding;
+        let group = decode_group(binding.group_id_hex)?;
+        let (session, directories) = retained::open_view(self, &group)?;
+        let recipients = directories.reader()?.run(&session, async {
+            session.roster_package_recipients(operation, roster).map_err(|error| error.to_string())
+        }).await?;
+        Ok((recipients, binding.relays))
+    }
+
     pub(in crate::durable) async fn roster(
         mut self, command: &Command, allow_loopback: bool,
     ) -> std::result::Result<Gate, GateFailure> {
@@ -522,19 +535,52 @@ impl<'a> ScopedAccount<'a> {
             "roster_cancel" => (None, "", false),
             _ => return Err(corrupt().into()),
         };
-        let (session, _, _) = self.open_control(command, &operation, selected.as_deref(), kind, None)?;
+        #[cfg(mdk_selected_queries)]
+        let (group, creation) = if self.head.retained_images.is_some() {
+            let state = retained::sync_metadata(&mut self, command)?;
+            let source = state.binding.group_id_hex.ok_or("no active roster conversation")?;
+            let source_id = decode_group(Some(source.clone()))?;
+            if command.op == "roster_prepare" && !state.binding.roster_transitions.contains_key(&operation) {
+                let (view, directories) = retained::open_view(&mut self, &source_id)?;
+                let profile = directories.reader()?.run(&view, async {
+                    view.conversation_profile(&source_id).map_err(|error| error.to_string())?
+                        .ok_or("conversation projection is unavailable".into())
+                }).await?;
+                let mut id = [0; 32];
+                getrandom::getrandom(&mut id).map_err(|_| "randomness failed")?;
+                (Some(GroupId::new(id)), Some((source, profile.mode == marmot_worker_runtime::MarmotConversationMode::Direct)))
+            } else if matches!(command.op.as_str(), "roster_test" | "roster_commit") {
+                let transition = state.binding.roster_transitions.get(&operation).ok_or("roster transition is absent")?;
+                (Some(decode_group(Some(transition.target_group.clone()))?), None)
+            } else {
+                (Some(source_id), None)
+            }
+        } else { (None, None) };
+        #[cfg(not(mdk_selected_queries))]
+        let (group, creation): (Option<GroupId>, Option<(String, bool)>) = (None, None);
+        let (session, _, directories) = self.open_control(command, &operation, selected.as_deref(), kind,
+            group.as_ref().map(|group| (group, creation.is_some())))?;
+        let reader = directories.as_ref().map(retained::ImageDirectories::reader).transpose()?;
         let directory = self.store.directory(&self.head)?;
+        let cipher = self.store.cipher.clone();
         let present = |operation: &str| {
-            let identity = self.store.cipher.operation_key(operation)
+            let identity = cipher.operation_key(operation)
                 .map_err(|_| marmot_worker_runtime::SessionError::Storage(corrupt()))?;
             Ok(directory.slots.contains_key(&identity))
         };
-        let response = match command.op.as_str() {
-            "roster_prepare" => commands::op_roster_prepare(&session, allow_loopback, command, Some(operation), Some(&present)).await?,
-            "roster_cancel" => commands::op_roster_cancel(&session, Some(operation), Some(&present))?,
-            _ => dispatch(&session, self.project, allow_loopback, command).await?,
+        let apply = async {
+            let scoped = creation.as_ref().zip(group.as_ref()).map(|((source, direct), target)| (target, source.as_str(), *direct));
+            let response = match command.op.as_str() {
+                "roster_prepare" => commands::op_roster_prepare(&session, allow_loopback, command, Some(operation), Some(&present), scoped).await?,
+                "roster_cancel" => commands::op_roster_cancel(&session, Some(operation), Some(&present))?,
+                _ => dispatch(&session, self.project, allow_loopback, command).await?,
+            };
+            self.commit_control(&session, command, allow_loopback, selected.as_deref().filter(|_| may_admit), kind, response, directories)
         };
-        self.commit_control(&session, command, allow_loopback, selected.as_deref().filter(|_| may_admit), kind, response, None)
+        match reader {
+            Some(reader) => reader.enter(&session, apply).await?,
+            None => apply.await,
+        }
     }
 
     pub(in crate::durable) async fn migration_control(
@@ -547,7 +593,7 @@ impl<'a> ScopedAccount<'a> {
             let saved = binding.migrations.get(operation).ok_or("migration has not been prepared")?;
             Some(decode_group(Some(saved.target_group.clone()))?)
         } else { None };
-        let (session, test_pending, directories) = self.open_control(command, operation, Some(&selected), "chat", group.as_ref())?;
+        let (session, test_pending, directories) = self.open_control(command, operation, Some(&selected), "chat", group.as_ref().map(|group| (group, false)))?;
         let reader = directories.as_ref().map(retained::ImageDirectories::reader).transpose()?;
         let project = self.project;
         let apply = async {
@@ -570,7 +616,7 @@ impl<'a> ScopedAccount<'a> {
     }
 
     fn open_control(
-        &mut self, command: &Command, operation: &str, selected: Option<&str>, kind: &str, group: Option<&GroupId>,
+        &mut self, command: &Command, operation: &str, selected: Option<&str>, kind: &str, group: Option<(&GroupId, bool)>,
     ) -> std::result::Result<(Session, Option<bool>, Option<retained::ImageDirectories>), GateFailure> {
         let (_, raw_fact) = find_operation(
             &mut self.store, self.row, &self.head, self.project, &self.key, operation,
@@ -595,8 +641,15 @@ impl<'a> ScopedAccount<'a> {
             history = Some((selected, retired));
         }
         let (session, directories) = match group {
-            Some(group) => {
-                let fresh = command.op == "migrate_test" && existing.is_empty();
+            #[cfg(mdk_selected_queries)]
+            Some((group, true)) => {
+                if !existing.is_empty() { return Err("existing roster publication has no target".into()); }
+                let (session, directories) = retained::open_new_conversation(self, group)
+                    .map_err(GateFailure::at(Stage::OpenAccount))?;
+                (session, Some(directories))
+            }
+            Some((group, _)) => {
+                let fresh = matches!(command.op.as_str(), "migrate_test" | "roster_test") && existing.is_empty();
                 let (session, directories) = retained::open_publication_view(self, group, existing, fresh)
                     .map_err(GateFailure::at(Stage::OpenAccount))?;
                 (session, Some(directories))

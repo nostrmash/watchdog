@@ -5005,6 +5005,14 @@ async fn alternate_admission_routes_cannot_bypass_settlement_reserve() {
     assert_eq!(candidate["messagePhase"], "relay_accepted", "{candidate}");
     let cancelled_migration = post_to(scoped, json!({"op":"migrate_cancel","operationId":"scoped-migration","fault":"trace"}));
     assert_eq!(cancelled_migration["migrationStatus"], "cancelled");
+    let retained = cfg!(mdk_selected_queries) && std::env::var_os("MARMOT_PHASE3_RETAINED_ROSTER").is_some();
+    if retained {
+        let source = post_to(scoped, json!({"op":"phase3_retained_rehearsal","message":{"action":"preflight"}}));
+        let imported = post_to(scoped, json!({"op":"phase3_retained_rehearsal","message":{
+            "action":"import","sourceRevision":source["sourceRevision"],"sourceGeneration":source["sourceGeneration"]
+        }}));
+        assert_eq!(imported["imported"], true);
+    }
     let package = replacement.fresh_key_package().await.unwrap();
     let roster = json!({"op":"roster_prepare","operationId":"scoped-roster","fault":"trace",
         "name":"replacement roster","relays":[relay.url],"roster":[replacement.public_key_hex()],
@@ -5042,7 +5050,7 @@ async fn alternate_admission_routes_cannot_bypass_settlement_reserve() {
         assert_eq!(sweep["trace"]["readsByFamily"].get("attempt_page"), None, "{sweep}");
         let hydrations = sweep["trace"]["protocolHydrations"].as_u64().unwrap();
         assert!(hydrations <= 1, "{sweep}");
-        checked_transition |= hydrations == 1;
+        checked_transition |= hydrations == 1 || (retained && sweep["trace"]["selectedOpenmlsReads"].as_u64().unwrap_or_default() > 0);
         if sweep["moreDue"] == false { break; }
     }
     assert!(checked_transition, "scheduler did not reach the roster qualification");
@@ -5051,6 +5059,20 @@ async fn alternate_admission_routes_cannot_bypass_settlement_reserve() {
     let committed = post_to(scoped, json!({"op":"roster_commit","operationId":"delayed-roster","fault":"trace"}));
     assert_eq!(committed["groupIdHex"], delayed["groupIdHex"]);
     assert_eq!(committed["messageEventId"], Value::Null);
+    if retained {
+        let ready = post_to(scoped, json!({"op":"readiness"}));
+        assert_eq!(ready["groupIdHex"], delayed["groupIdHex"]);
+        assert_eq!(ready["storageFormatVersion"], 5);
+        for sample in [&first, &retry, &cancelled, &proof, &committed] {
+            assert_eq!(sample["trace"]["protocolHydrations"], 0, "{sample}");
+            assert_eq!(sample["trace"]["unrelatedAttemptReads"], 0, "{sample}");
+        }
+        println!("phase3b_retained_roster {}", json!({"unrelatedAttempts":1024,
+            "prepared":first["trace"],"test":proof["trace"],"committed":committed["trace"]}));
+        stop_child(&mut server);
+        stop_child(&mut relay.child);
+        return;
+    }
     let additional = peer.fresh_key_package().await.unwrap();
     let retained = replacement.fresh_key_package().await.unwrap();
     let mut multiple = json!({"op":"roster_prepare","operationId":"two-welcomes", "name":"Expanded roster",
