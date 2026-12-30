@@ -6752,6 +6752,10 @@ else:
     assert_eq!(source.0, 200);
     assert_eq!(source.1["stagingPending"], false);
     let source_profile = source.1;
+    let output_bytes = source_profile["pendingOutputSealedBytes"].as_u64().unwrap_or_default();
+    if std::env::var("MARMOT_PHASE3_MIGRATION_PENDING_OUTPUT").as_deref() == Ok("1") {
+        assert!(output_bytes > 0, "fixture did not retain pending output");
+    }
     let source_allocation = capacity(&state());
     let mut peak_allocation = source_allocation;
     let mut steps = 0;
@@ -6779,6 +6783,10 @@ else:
     let promoted = call("promote", current);
     assert_eq!(promoted.0, 200, "{promoted:?}");
     assert_eq!(promoted.1["revision"], current + 1);
+    assert_eq!(
+        promoted.1["trace"]["writeBytesByFamily"]["retained_live_output"].as_u64().unwrap_or_default(),
+        output_bytes,
+    );
     assert_eq!(call("promote", current).1["error"], "source_drift");
     assert!(steps > 1);
     peak_allocation = peak_allocation.max(capacity(&state()));
@@ -6829,7 +6837,7 @@ else:
         "databaseBytesAfterPromotion":reopened["storageCapacity"]["sqliteDatabaseBytes"],
         "sourceBytes":source_profile["sourceSealedBytes"],"orderedSignedMessages":ids.len(),
         "sourceReportedDatabaseBytes":source_allocation, "peakReportedDatabaseBytes":peak_allocation,
-        "retainedImageBytes":source_profile["imageSealedBytes"]}));
+        "retainedImageBytes":source_profile["imageSealedBytes"],"pendingOutputBodyBytes":output_bytes}));
     stop_child(&mut server);
     profile_phase3_sqlite(persist, "mwil-after-staged-promotion", false);
 }
@@ -7179,6 +7187,19 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
                 if source_bytes >= target { break; }
             }
         }
+        if std::env::var("MARMOT_PHASE3_MIGRATION_PENDING_OUTPUT").as_deref() == Ok("1") {
+            let update = post(json!({"op":"self_update","operationId":"migration-output-update","groupIdHex":group}));
+            let message: TransportMessage = serde_json::from_value(update["message"].clone()).unwrap();
+            let event_id = marmot_worker_runtime::Session::message_id_hex(&message);
+            let input = peer.send_app(&group_id, 447, "optional notification for migration fixture").await.unwrap();
+            assert_eq!(post(json!({"op":"ingest","message":input}))["chats"], json!([]));
+            let confirmed = post(json!({"op":"phase2a_receipt","operationId":"migration-output-update",
+                "message":{"eventId":event_id,"role":"message","outcome":"relay_accepted",
+                    "attemptId":"migration-output-update","relay":configured_relay}}));
+            assert_eq!(confirmed["phase"], "relay_accepted");
+            peer.ingest(message).await.unwrap();
+            peer.settle(&group_id).await.unwrap();
+        }
         let deferred = if let Some(target) = target {
             use cgka_traits::message::StoredMessagePayload;
             assert!(source_bytes >= target, "MWG5 fixture did not reach the requested source size");
@@ -7219,14 +7240,21 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
                 response
             };
             assert_eq!(ingest(commit)["custody"], "retained");
+            stop_child(&mut server);
+            server = start_phase2a(reader, &persist.0, true);
+            guard.0 = server.id();
             let mut delivered = 0;
+            let mut states = Vec::new();
             for _ in 0..16 {
                 let (code, response) = phase2a_https_for(project, json!({"op":"recover_replay"}));
                 assert_eq!(code, 200);
-                delivered += response["recovery"]["chats"].as_u64().unwrap_or_default();
-                if response["recovery"]["state"] == "idle" { break; }
+                let progress = &response["recovery"];
+                delivered += progress["chats"].as_u64().unwrap_or_default();
+                states.push(progress["state"].clone());
+                if progress["state"] == "idle" { break; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            assert_eq!(delivered, 1);
+            assert_eq!(delivered, 1, "cold migrated recovery states: {states:?}");
             assert_eq!(ingest(future)["custody"], "canonical");
             stop_child(&mut server);
             server = start_phase2a(&worker_dir, &persist.0, false);
@@ -7234,7 +7262,7 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
             assert_eq!(usage()["rows"], 0);
             assert_eq!(usage()["bytes"], 0);
             assert_eq!(original_row()["ordinal"], migrated["ordinal"]);
-            println!("phase3b_migrated_deferred_recovery {}", json!({"releasedBytes":charge,"nativeOutput":delivered,"originalOrdinal":true}));
+            println!("phase3b_migrated_deferred_recovery {}", json!({"releasedBytes":charge,"nativeOutput":delivered,"originalOrdinal":true,"coldCustodyRecovery":true,"states":states}));
             stop_child(&mut server);
         }
         if let Some(source) = legacy_source {
