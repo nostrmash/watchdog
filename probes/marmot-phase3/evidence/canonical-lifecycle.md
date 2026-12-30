@@ -1286,3 +1286,15 @@ on some shells. The CI runner isolates the plain, mixed, 65- and 129-proposal
 invocations and sets the relevant scale explicitly. The reviewer verified
 the four environments under both `/bin/sh` and `/bin/bash`. Each optimized
 Workerd run reports the actual tested count.
+
+#### Archived adapter regression
+
+The first hosted run found three obsolete shared-selector calls in the
+archived qualification adapter. That adapter is compiled by `workerd-buffered`.
+The archive-only correction at `20bdc22` forwards exact overlay exclusions
+and preserves empty exclusions for the historical deferred and epoch probes.
+The independent reviewer inspected the correction and reaffirmed the
+selected-provider approval. The full local archived harness passed all 13
+Workerd runs. The selected harness separately passed all 39 local runs at
+`93ada77`. Its source and fixture inputs are equivalent after the archive-only
+correction. [Initial hosted job](https://github.com/nostrmash/watchdog/actions/runs/52712138449/job/163136776403)
