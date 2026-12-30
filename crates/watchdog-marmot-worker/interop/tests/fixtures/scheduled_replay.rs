@@ -1656,7 +1656,9 @@ new_sqlite_classes = ["MarmotSender"]
             println!("phase3_large_native_seed {}", json!({"preparation":seed.unwrap(),"apply":trace,
                 "restarted":true,"rollback":true,"databaseBytes":inspect()["databaseBytes"]}));
             let original = inspect()["epoch"].clone();
-            post(json!({"op":"ingest","message":signed}));
+            let duplicate = post(json!({"op":"ingest","message":commit}));
+            assert_eq!(duplicate["custody"], "canonical");
+            assert_eq!(duplicate["chats"], json!([]));
             due();
             tick();
             assert_eq!(inspect()["epoch"], original);
