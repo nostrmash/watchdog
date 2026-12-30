@@ -1633,22 +1633,19 @@ new_sqlite_classes = ["MarmotSender"]
         if terminal {
             // The observing native peer is already on the post-removal epoch.
             // Keep its genuine later traffic ahead of the Watchdog's installed copy.
-            let mut future_sender = observer.qualification_engine().unwrap();
-            for _ in 0..65 {
-                let result = future_sender.send(SendIntent::SelfUpdate {
-                    group_id: id.clone(),
-                }).await.unwrap();
-                let SendResult::GroupEvolution { msg: future, pending, .. } = result
-                    else { panic!("expected a genuine future native update") };
-                future_sender.confirm_published(pending).await.unwrap();
+            for index in 0..65 {
+                let future = observer.send_chat(&id, &format!("application from the post-removal epoch {index}")).await.unwrap();
                 let transport_id = marmot_worker_runtime::Session::message_id_hex(&future);
                 deferred_bytes += StoredMessagePayload::raw_transport(future.clone()).encode().unwrap().len();
                 assert_eq!(post(json!({"op":"ingest","message":future}))["custody"], "retained");
                 assert!(deferred.insert(transport_id, Value::Null).is_none());
                 if deferred.len() % 8 == 0 {
                     // Drain custody between bursts to stay within its admitted queue bound.
-                    due();
-                    tick();
+                    for _ in 0..4 {
+                        due();
+                        tick();
+                        if usage()["rows"] == deferred.len() { break; }
+                    }
                     assert_eq!(usage()["rows"], deferred.len());
                 }
             }

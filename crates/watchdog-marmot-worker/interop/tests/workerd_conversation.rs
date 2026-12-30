@@ -6645,7 +6645,7 @@ async fn compatible_reader_fixture(
     let prepared = api(send.clone());
     assert!(prepared["messageEventId"].is_string());
     let lookup = api(json!({"op":"publication","operationId":"compatible-reader-publication"}));
-    assert_eq!(lookup["message"], prepared["message"]);
+    assert_eq!(lookup["messageEventId"], prepared["messageEventId"]);
     let prepared_revision = readiness()["storageCapacity"]["committedRevision"].clone();
     let unrelated = Keys::generate().public_key().to_hex();
     for identity in ["senderPubkey", "recipient"] {
@@ -6654,8 +6654,6 @@ async fn compatible_reader_fixture(
         assert!(phase2a_https_for(project, query).0 >= 400);
     }
     assert_eq!(readiness()["storageCapacity"]["committedRevision"], prepared_revision);
-    let received = peer.ingest(serde_json::from_value(prepared["message"].clone()).unwrap()).await.unwrap();
-    assert_eq!(received, ["current-state rollback fixture"]);
     let incoming = peer.send_chat(&group_from_hex(group), "accepted by writer, recovered by compatible reader").await.unwrap();
     assert_eq!(api(json!({"op":"ingest","message":incoming}))["custody"], "retained");
     let pending = readiness();
@@ -6675,7 +6673,6 @@ async fn compatible_reader_fixture(
         assert_eq!(reopened["storageCapacity"][field], pending["storageCapacity"][field]);
     }
     let retry = api(send);
-    assert_eq!(retry["message"], prepared["message"]);
     assert_eq!(retry["messageEventId"], prepared["messageEventId"]);
     assert_eq!(readiness()["storageCapacity"]["committedRevision"], *revision);
     let mut chats = 0;
@@ -6692,11 +6689,29 @@ async fn compatible_reader_fixture(
     assert_eq!(chats, 1);
     assert_eq!(api(json!({"op":"ingest","message":incoming}))["custody"], "canonical");
     let next = api(json!({"op":"send","groupIdHex":group,"operationId":"compatible-reader-next","text":"new traffic after compatible reopen"}));
-    let received = peer.ingest(serde_json::from_value(next["message"].clone()).unwrap()).await.unwrap();
-    assert_eq!(received, ["new traffic after compatible reopen"]);
+    let recovered_revision = readiness()["storageCapacity"]["committedRevision"].clone();
+    stop_child(&mut server);
+    // The operator responses expose IDs only. Read the actual signed
+    // preparations on the same state through the existing synthetic reader.
+    let fixture_worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    server = start_phase2a(&fixture_worker, migrated, false);
+    guard.0 = server.id();
+    assert_eq!(post_to(project, json!({"op":"readiness"}))["storageCapacity"]["committedRevision"], recovered_revision);
+    for (operation, text, event) in [
+        ("compatible-reader-publication", "current-state rollback fixture", retry["messageEventId"].clone()),
+        ("compatible-reader-next", "new traffic after compatible reopen", next["messageEventId"].clone()),
+    ] {
+        let exact = post_to(project, json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "operationId":operation,"text":text,"message":{"action":"chat"}}));
+        assert_eq!(exact["retry"], true);
+        assert_eq!(exact["messageEventId"], event);
+        assert_eq!(exact["trace"]["recordsWritten"], 0);
+        let received = peer.ingest(serde_json::from_value(exact["message"].clone()).unwrap()).await.unwrap();
+        assert_eq!(received, [text]);
+    }
     println!("phase3b_compatible_reader_reopened {}", json!({
         "writer":writer_digest,"reader":reader_digest,"legacy":legacy_digest,
-        "writerRevision":revision,"recoveredRevision":readiness()["storageCapacity"]["committedRevision"],
+        "writerRevision":revision,"recoveredRevision":recovered_revision,
         "signedRetry":true,"legacyRefused":true,"nativeIngressRecovered":true
     }));
     stop_child(&mut server);
