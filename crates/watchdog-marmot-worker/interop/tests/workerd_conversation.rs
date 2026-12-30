@@ -6689,11 +6689,6 @@ async fn staged_storage_migration_fixture(
     assert_eq!(call("promote", stale).1["error"], "incomplete_stage");
     stop_child(&mut server);
     profile_phase3_sqlite(persist, "mwg5-source-before-promotion", false);
-    let legacy_source = std::env::var_os("MARMOT_PHASE3_ROLLBACK_READER").map(|_| {
-        let source = TestDirectory::new();
-        copy_fixture(persist, &source.0);
-        source
-    });
     for family in ["mdk-message", "mdk-message-id"] {
         let damaged = TestDirectory::new();
         copy_fixture(persist, &damaged.0);
@@ -6824,13 +6819,45 @@ else:
         "retainedImageBytes":source_profile["imageSealedBytes"]}));
     stop_child(&mut server);
     profile_phase3_sqlite(persist, "mwil-after-staged-promotion", false);
-    if let Some(source) = legacy_source {
-        compatible_reader_fixture(reader, persist, &source.0, project, group, peer).await;
-    }
+}
+
+// Only the rehearsal's frontend fetch maps this reserved test hostname to
+// its exact loopback relay. The copied WASM and its runtime policy stay intact.
+const ROLLBACK_RELAY: &str = "wss://marmot-qualification.invalid";
+
+fn rollback_network_fixture(reader: &Path, relay: &Relay) -> TestDirectory {
+    assert!(relay.http.starts_with("http://127.0.0.1:"));
+    let fixture = TestDirectory::new();
+    let bundle = fixture.0.join("build");
+    fs::create_dir(&bundle).unwrap();
+    copy_fixture(&reader.join("build"), &bundle);
+    let config = fs::read_to_string(reader.join("wrangler.toml")).unwrap();
+    let original = "main = \"build/worker/shim.mjs\"";
+    assert!(config.contains(original));
+    fs::write(fixture.0.join("wrangler.toml"), config.replace(original, "main = \"rollback-fixture.mjs\"")).unwrap();
+    std::os::unix::fs::symlink(
+        fs::canonicalize(reader.join("node_modules")).unwrap(),
+        fixture.0.join("node_modules"),
+    ).unwrap();
+    fs::write(fixture.0.join("rollback-fixture.mjs"), format!(r#"
+export * from './build/worker/shim.mjs';
+export {{ default }} from './build/worker/shim.mjs';
+const direct = globalThis.fetch.bind(globalThis);
+globalThis.fetch = (input, init) => {{
+  const request = new Request(input, init);
+  if (request.url === 'https://marmot-qualification.invalid/' &&
+      request.headers.get('upgrade')?.toLowerCase() === 'websocket') {{
+    return direct(new Request({}, request));
+  }}
+  return direct(input, init);
+}};
+"#, json!(relay.http))).unwrap();
+    fixture
 }
 
 async fn compatible_reader_fixture(
-    writer: &Path, migrated: &Path, legacy_source: &Path, project: &str, group: &str, peer: &OfficialRecipient,
+    writer: &Path, migrated: &Path, legacy_source: &Path, project: &str, group: &str,
+    peer: &OfficialRecipient, relay: Option<&Relay>,
 ) {
     use sha2::{Digest, Sha256};
     let reader = PathBuf::from(std::env::var_os("MARMOT_PHASE3_ROLLBACK_READER").unwrap());
@@ -6842,7 +6869,9 @@ async fn compatible_reader_fixture(
     assert_ne!(writer_digest, reader_digest);
     assert_ne!(reader_digest, legacy_digest);
     assert_ne!(writer_digest, legacy_digest);
-    for dir in [writer, &reader, &legacy] {
+    let network = relay.map(|relay| rollback_network_fixture(&reader, relay));
+    let reader = network.as_ref().map_or(reader.as_path(), |fixture| fixture.0.as_path());
+    for dir in [writer, reader, &legacy] {
         write_dev_vars(dir);
     }
     let api = |command: Value| {
@@ -6897,16 +6926,25 @@ async fn compatible_reader_fixture(
     assert_eq!(phase2a_https_for(project, json!({"op":"readiness"})).0, 400);
     assert_eq!(phase2a_https_for(project, send.clone()).0, 400);
     stop_child(&mut server);
-    server = start_phase2a(&reader, migrated, true);
+    server = start_phase2a(reader, migrated, true);
     guard.0 = server.id();
     let reopened = readiness();
     assert_eq!(reopened["pubkey"], pending["pubkey"]);
     for field in ["activeGeneration", "committedRevision", "unresolvedJournal"] {
         assert_eq!(reopened["storageCapacity"][field], pending["storageCapacity"][field]);
     }
-    let retry = api(send);
+    let retry = api(send.clone());
     assert_eq!(retry["messageEventId"], prepared["messageEventId"]);
     assert_eq!(readiness()["storageCapacity"]["committedRevision"], *revision);
+    if relay.is_some() {
+        let mut publish = send;
+        publish["publish"] = json!(true);
+        let settled = api(publish);
+        assert_eq!(settled["messagePhase"], "relay_accepted", "{settled}");
+        assert_eq!(settled["messageEventId"], retry["messageEventId"]);
+        let journal = api(json!({"op":"inspect_operation","operationId":"compatible-reader-publication"}));
+        assert_eq!(journal["messagePhase"], "relay_accepted");
+    }
     let mut chats = 0;
     let mut idle = false;
     for _ in 0..8 {
@@ -6926,6 +6964,11 @@ async fn compatible_reader_fixture(
     // The operator responses expose IDs only. Read the actual signed
     // preparations on the same state through the existing synthetic reader.
     let fixture_worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    if let Some(relay) = relay {
+        let events = query_relay(&fixture_worker, &relay.url, &json!({"ids":[retry["messageEventId"]]}));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["id"], retry["messageEventId"]);
+    }
     server = start_phase2a(&fixture_worker, migrated, false);
     guard.0 = server.id();
     assert_eq!(post_to(project, json!({"op":"readiness"}))["storageCapacity"]["committedRevision"], recovered_revision);
@@ -6944,7 +6987,7 @@ async fn compatible_reader_fixture(
     println!("phase3b_compatible_reader_reopened {}", json!({
         "writer":writer_digest,"reader":reader_digest,"legacy":legacy_digest,
         "writerRevision":revision,"recoveredRevision":recovered_revision,
-        "signedRetry":true,"legacyRefused":true,"nativeIngressRecovered":true
+        "signedRetry":true,"settledThroughNativePublication":relay.is_some(),"legacyRefused":true,"nativeIngressRecovered":true
     }));
     stop_child(&mut server);
 }
@@ -6969,9 +7012,15 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
     let migration_reader = std::env::var_os("MARMOT_PHASE3_MIGRATION_READER").map(PathBuf::from);
     #[cfg(mdk_selected_queries)]
     let migration_sender = migration_reader.as_ref().map(|_| Keys::generate());
+    let configured_relay = if std::env::var_os("MARMOT_PHASE3_MIGRATION_READER").is_some()
+        && std::env::var_os("MARMOT_PHASE3_ROLLBACK_READER").is_some() {
+        ROLLBACK_RELAY
+    } else {
+        &relay.url
+    };
     let onboard = json!({
         "op":"onboard","generateTestIdentity":true,"operationId":"retained-onboard",
-        "recipient":peer.public_key_hex(),"relays":[relay.url]
+        "recipient":peer.public_key_hex(),"relays":[configured_relay]
     });
     #[cfg(mdk_selected_queries)]
     let onboard = match &migration_sender {
@@ -6986,7 +7035,7 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
     let onboard = post(onboard);
     assert_eq!(onboard["ok"], true);
     let created = post(json!({
-        "op":"create_group","operationId":"retained-welcome","relays":[relay.url],
+        "op":"create_group","operationId":"retained-welcome","relays":[configured_relay],
         "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"58".repeat(32)}]
     }));
     let group = created["groupIdHex"].as_str().unwrap();
@@ -7121,7 +7170,15 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
             assert!(source_bytes >= target, "MWG5 fixture did not reach the requested source size");
         }
         stop_child(&mut server);
+        let legacy_source = std::env::var_os("MARMOT_PHASE3_ROLLBACK_READER").map(|_| {
+            let source = TestDirectory::new();
+            copy_fixture(&persist.0, &source.0);
+            source
+        });
         staged_storage_migration_fixture(reader, &persist.0, project, group, &ids, &peer, sender).await;
+        if let Some(source) = legacy_source {
+            compatible_reader_fixture(reader, &persist.0, &source.0, project, group, &peer, Some(&relay)).await;
+        }
         return;
     }
     let compatibility = TestDirectory::new();
@@ -7174,7 +7231,7 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
     assert_eq!(imported["trace"]["writesByFamily"]["retained_mwg5_source_rehearsal"], 1);
     if let Some(writer) = std::env::var_os("MARMOT_PHASE3_COMPATIBLE_WRITER").map(PathBuf::from) {
         stop_child(&mut server);
-        compatible_reader_fixture(&writer, &persist.0, &compatibility.0, project, group, &peer).await;
+        compatible_reader_fixture(&writer, &persist.0, &compatibility.0, project, group, &peer, None).await;
         return;
     }
     if let Some(rows) = replay_rows {
