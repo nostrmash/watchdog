@@ -281,6 +281,7 @@ pub(in crate::durable) async fn recover(
                 if let Some(probes) = native_probes {
                     result["qualificationNativeReplayProbes"] = json!(probes);
                     result["qualificationNativeReplayEpochs"] = json!(epochs);
+                    result["qualificationNativeReplayGroup"] = json!(tag);
                 }
                 if epochs.is_some_and(|(source, epoch)| source != epoch) {
                     result["qualificationConvergenceApplied"] = json!(epochs);

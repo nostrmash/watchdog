@@ -319,7 +319,9 @@ export class MarmotSender {{
     }}
     if (body?.op === "recover_replay") {{
       body.message = {{...body.message, qualificationOutputIds:true}};
-      if ({verify_native_yield}) body.message.qualificationSingleReplayProbe = true;
+      if ({verify_native_yield} && await this.storage.get("fixture:native-yield-response") !== "resumed") {{
+        body.message.qualificationSingleReplayProbe = true;
+      }}
       if ({qualify_native} && await this.storage.get("fixture:convergence-failure") === "prepared") {{
         body.message.qualificationConvergenceFailure = true;
       }}
@@ -372,9 +374,15 @@ export class MarmotSender {{
       }}
       if (result.recovery?.qualificationNativeReplayProbes) {{
         console.log(JSON.stringify({{fixtureNativeYield:result.recovery}}));
-        if ({verify_native_yield} && !await this.storage.get("fixture:native-yield-response")) {{
-          await this.storage.put("fixture:native-yield-response", true);
-          return new Response(null, {{status:503}});
+        if ({verify_native_yield}) {{
+          const stage = await this.storage.get("fixture:native-yield-response");
+          if (!stage) {{
+            await this.storage.put("fixture:native-yield-response", "interrupted");
+            return new Response(null, {{status:503}});
+          }}
+          if (stage === "interrupted" && result.recovery.qualificationNativeReplayProbes > 1) {{
+            await this.storage.put("fixture:native-yield-response", "resumed");
+          }}
         }}
       }}
       if ({qualify_native}) {{
@@ -1866,7 +1874,7 @@ new_sqlite_classes = ["MarmotSender"]
                 let mut yielded = false;
                 for line in String::from_utf8_lossy(&lines[offset..]).lines() {
                     if let Some(event) = fixture_recovery(line, "fixtureNativeYield") {
-                        if event["skip"] == second_group {
+                        if event["qualificationNativeReplayGroup"] == second_group {
                             let epochs = &event["qualificationNativeReplayEpochs"];
                             assert_eq!(epochs[0], epochs[1], "native yield made a speculative epoch authoritative");
                             observed_yields.push(event);
