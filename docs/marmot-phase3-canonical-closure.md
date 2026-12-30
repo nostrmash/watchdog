@@ -66,7 +66,7 @@ The following applies only to the inactive selected runtime.
 | Full image | PASS for settled same-installation capture and restore | The selected build captured 44 large signed chats totaling 1,061,318 sealed message-record bytes and additional history. It switched between both immutable images and an inline image across 129 later signed inputs. It preserved the exact arrival sequence through restart, final-commit rollback and source drift, then accepted a genuine native chat. Both inline and partitioned full-image operations refuse while an exact native output is unsettled. Workerd/D1 recovered that output after restart and then restored the image. Both older full images fenced 65 owned deferred inputs. A native wake released the quota, the older image refused below the committed floor, and a newly captured settled image restored before native traffic resumed. Explicit consent retires both previous-installation image formats. See the typed scope and synthetic budget comparison below. |
 | Deferred quota | PASS for scoped initialization and tested recovery | The active engine uses authenticated counts and encoded bytes plus overlay deltas. The eight-row native convergence allowance recovered all 65 signed inputs after rollback, cold restart and duplicate submission. The quota read opens no current-format deferred metadata body. Sweeps and terminal mutations still use per-ID metadata. Genuine terminal removal retired 78,000 encoded bytes across 65 signed inputs with exact original dispositions and ordinals. A state-only restore preserved the exact 65-row, 69,380-byte tally and original ordinals through rollback and reopen. Native recovery subsequently released the tally. The later charged-rewind and 129-row state and full-image fence results are recorded below. |
 | Selector and convergence interruption | PASS for the selected native yield and cold recovery | Sparse proof progress survives losing the D1 reply and lease, unrelated revision and a later append. A changed examined row invalidates the proof after restart. An unchanged exhausted window parks and allows new-route delivery. Exact processed redelivery for a parked group no longer reopens the tested convergence loop. A transport marker alone does not establish canonical MLS settlement. A genuine competing fork with 65 processed application witnesses also completed after restart. Recovery opens selected own-commit checkpoints in the retained epoch window, and candidate peel reads commit and proposal dependencies. Canonical scoring continues to receive application witnesses. A separate 32-commit dense graph also completed after transient image deletions stopped consuming the physical mutation allowance. The narrowed cold reads also passed the genuine 65-commit graph after reopen. The selected-provider yield and cold-recovery case now exercises the native replay path below. |
-| Overall Phase 3A | INDEPENDENTLY APPROVED | Consolidated approval covers the finite inactive operation surface at material revision `8481d52` and the corrected qualification runner at `b3c7814`. Exact-head CI is the remaining handoff check. Its tested merge and results are recorded on PR #192. |
+| Overall Phase 3A | CLOSED | Consolidated approval covers the finite inactive operation surface at material revision `8481d52`. The dependency-remediated head `e16fdb6` passed all required CI checks with the approved Worker runtime and fixtures. |
 
 Once canonical closure is approved, Phase 3B still needs reproducible release
 artifacts, hosted envelope and reserve qualification, resumable MWG5 migration,
@@ -166,6 +166,20 @@ The 129-proposal fixture exercises a member-preserving Commit.
 
 ## Phase 3B qualification handoff
 
+Phase 3A closed on PR #192 at `e16fdb648750676e26fb7809005000beb480f1e3`, with
+base `0e3a4b9e2b6da8da1cb50ac4eb17cd0f77e0cdec` and CI merge
+`47ebe5869151cbc21c203a83e683c77f3e5cc939`. All 11 CI jobs and Gitleaks passed.
+The Marmot job executed and passed 39 selected and 13 archived Workerd cases,
+including both oversized administrator proposal fixtures and native cold-yield
+recovery. The native job reopened Linux Secret Service credentials across the
+`zbus` update. The reconciliation carries only main's dependency baseline and
+the compatible `minimatch` and `zbus` maintenance changes. The selected Worker
+runtime and Phase 3A fixtures did not change from `2920b075`.
+[Repository CI](https://github.com/nostrmash/watchdog/actions/runs/52737266573)
+· [Marmot regressions](https://github.com/nostrmash/watchdog/actions/runs/52737266573/job/163221388025)
+· [Gitleaks](https://github.com/nostrmash/watchdog/actions/runs/52737266627)
+· [Dependency maintenance](https://github.com/nostrmash/watchdog/pull/207)
+
 1. Build the intended release artifact reproducibly with the selected provider.
    Record its pinned dependencies, patch set and older-reader refusal.
 2. Measure the hosted CPU, storage and request envelope under concurrent
@@ -176,3 +190,90 @@ The 129-proposal fixture exercises a member-preserving Commit.
    from the latest committed state with pending publication and recovery work.
 4. Obtain independent implementation and operational approval for the tested
    release artifact.
+
+### Phase 3B qualification checkpoint
+
+The opt-in compatible build uses the existing Worker packer. It archives the
+committed source, verifies the existing MDK and OpenMLS pins, and applies the
+same 15 MDK patches used in selected qualification. The build carries a
+`reader-build.txt` manifest with the source, compiler, patch and artifact
+identities. The protected release workflow still selects the ordinary reader.
+
+```sh
+sh scripts/build-production-workers.sh --marmot-compatible
+sh scripts/pack-production-bundles.sh "$PWD" /tmp/watchdog-qualification-bundles.tar
+```
+
+The focused reader review reproduced the locked build inputs and verified the
+early fault guard, authenticated publication lookup, and exact MWIL format
+version. The reviewer approved the roster cursor correction at `ba7d095`.
+The selected Workerd run authenticated the roster targets, reused the exact
+Welcome, checked the aged test through retained metadata, decrypted the test
+on a native peer, and kept the target's route-qualified cursor after commit.
+The old source cursor never serves the new target. Historical terminal roster
+facts reconcile matching old route aliases when opened.
+
+A local current-state rehearsal at fixture revision `443205d` used compatible
+writer `f838d3f`, distinct compatible reader `46b80c3` and the unselected MWG5
+reader `e6bd178`. The writer advanced the authoritative account to revision 13
+with an unsettled publication and exact owned ingress. The unselected reader
+refused ordinary access. The compatible reader reopened revision 13, returned
+the original prepared event ID without writing, recovered the native ingress,
+and advanced the account to revision 16. The native peer decrypted the
+original and successor preparations when read through the synthetic fixture.
+This establishes local code replacement and recovery on the latest state. The
+compatible rollback floor and live relay settlement still need final release
+qualification.
+
+Two clean builds of `443205d` on the same host used Rust 1.100.0, Node 26.13.1 and
+`worker-build` 0.9.0. Both produced Marmot WASM SHA-256
+`62e5ba3c2279718ae48eb79608f623f733eae2de02fcc616763db562bd52838a`
+and JavaScript SHA-256
+`c0936bdcd122224622be2f091d33edaa80571a3ddbea5ba09402f6b77b059257`.
+The existing packer produced a local full bundle at
+`c93550eefe30dc9bb88efcf49427d6d702a750caefce2094b2928a21bce34344`.
+That digest identifies the measured tar. Byte equivalence was checked for the
+Marmot build outputs. Linux release packaging and hosted artifact identity
+remain gates.
+
+The earlier storage promotion path writes the MWIL ledger in one transaction.
+The compatible migration candidate adds a source-bound staged ledger behind
+the existing activation grant. The MWG5 head remains authoritative during
+preparation, validation and bounded abort. Message and processed transport
+rows are staged separately from the visible switch. Promotion attaches the
+existing retained roots, archives the original source and keeps the existing
+journal. Each step still reads the authenticated monolithic source. Its cost,
+the typed-state and image writes at promotion, and the total SQLite overlap
+remain subject to maximum-profile qualification.
+
+For an isolated eligibility check, use a purpose-bound grant and record the
+authenticated account format, generation, and revision alongside the
+preflight's source, live-body, typed-state, and image sizes. Read allocation
+and settlement usage on the same state. Keep the approved resource budget
+within the qualified envelope and check existing publication and recovery
+work before staging. A source change fences promotion. Abandon stale staging
+through the existing bounded abort and preflight the current source again.
+Watch for migration progress, runnable recovery, publication debt, and
+synchronization debt through the existing authenticated status paths.
+Stop qualification after a persistent capacity refusal, a source or format
+mismatch, incomplete validation, or failed exact settlement. A compatible
+rollback rehearsal reopens the latest committed revision and resumes its
+pending obligations on a separately built reader.
+
+The disposable hosted MWG5 runner passed Wrangler's dry-run packaging step.
+Wrangler stopped before upload because the non-interactive runner lacked
+Cloudflare authentication. The Cloudflare API returned `10007` for that
+disposable script, confirming no Worker was created. No hosted artifact, hosted
+resource measurement, or hosted recovery result was produced by this attempt.
+
+Cloudflare currently documents a 10 GB SQLite limit per object on Workers Paid,
+an 8 MB SQL row limit, and 100 bound parameters per statement. The default
+Durable Object CPU allowance is 30 seconds. The Worker isolate memory limit is
+128 MB, shared by concurrent invocations. These are platform limits. Measure
+per-invocation CPU and wall time through Workers Logs on the isolated workload,
+using exceeded-memory outcomes as an error signal. Preserve the difference
+between occupied pages, the reusable freelist and file allocation. The tested
+local admission budgets cannot establish a hosted settlement reserve.
+[Durable Object limits](https://developers.cloudflare.com/durable-objects/platform/limits/)
+· [Worker limits and observability](https://developers.cloudflare.com/workers/platform/limits/)
+· [SQLite-backed billing](https://developers.cloudflare.com/durable-objects/platform/pricing/)

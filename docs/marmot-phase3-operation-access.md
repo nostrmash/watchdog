@@ -348,3 +348,12 @@ ordinary selector token and unrelated recovery proofs keep their small limits.
 A multi-page native seed runs through scheduled recovery. Native scratch is process-local and
 used only in the selected scheduler path. Hosted sizing and compatible-build
 rollback while work is pending belong to Phase 3B.
+
+
+### Phase 3B release and migration candidate
+
+| Operation | Preparation and authority | Qualified execution boundary |
+| --- | --- | --- |
+| Open an existing account in the compatible Worker | The release profile uses the same scoped provider, typed storage, and journal. Format and reader compatibility come from the authenticated account marker. | The local compatible artifact read the latest MWIL state across code replacement. The independently built MWG5 reader refused. The published release build and the compatible rollback floor require final qualification. |
+| Prepare existing MWG5 storage for promotion | The existing activation grant binds the complete source revision and writer. The MWG5 head remains authoritative. Stage pages write the new live ledger, processed transport ownership, and applicable deferred data, then validate the exact staged rows. | The local fixture resumes after cold reopen and refuses missing staged rows on validation. Each page still decodes the bounded MWG5 source. Typed state, retained images and source overlap remain part of the final promotion resource envelope. |
+| Promote or abort migration | The source is rechecked before the visible transaction. Promotion attaches the prepared root, preserves the publication journal, archives the original source, and advances the same account head. Abort is fenced to the prepared revision and deletes up to 64 rows per step. | The local fixture checks stale rejection, bounded abort, repeated promotion refusal, native peer continuity and preservation of the prepared publication. Peak hosted allocation and settlement headroom remain unqualified. |

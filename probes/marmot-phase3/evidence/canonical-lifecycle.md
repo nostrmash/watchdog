@@ -1298,3 +1298,69 @@ selected-provider approval. The full local archived harness passed all 13
 Workerd runs. The selected harness separately passed all 39 local runs at
 `93ada77`. Its source and fixture inputs are equivalent after the archive-only
 correction. [Initial hosted job](https://github.com/nostrmash/watchdog/actions/runs/52712138449/job/163136776403)
+## Phase 3B local release and capacity samples
+
+`443205d` ran the existing selected-provider matched-history fixture on local
+Workerd with the SQLite profiler enabled. The two formats used the same
+signed history and prepared the same cold chat on independent copies of each
+source. The elapsed values are individual local wall-clock samples.
+
+| Signed history per group | Format | Application reads / writes | Sealed bytes read / written | SQLite allocated / reusable / occupied bytes | Elapsed |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 16 selected + 16 unrelated | MWG5 | 12 / 7 | 102,855 / 70,740 | 225,280 / 57,344 / 167,936 | 219 ms |
+| 16 selected + 16 unrelated | Granular | 42 / 20 | 92,151 / 34,724 | 401,408 / 8,192 / 393,216 | 199 ms |
+| 65 selected + 65 unrelated | MWG5 | 12 / 7 | 159,380 / 127,799 | 339,968 / 114,688 / 225,280 | 490 ms |
+| 65 selected + 65 unrelated | Granular | 42 / 20 | 94,854 / 36,669 | 614,400 / 8,192 / 606,208 | 182 ms |
+
+The granular copies carried 59,514 and 116,173 sealed bytes of MWG5 source.
+The isolated compacted allocation model without those archives was 319,488
+and 462,848 bytes. The model copies were discarded without reopening them
+as canonical accounts. The selected provider writes fewer sealed bytes per
+chat and uses more records and occupied SQLite space. The samples give no
+hosted CPU, reserve, storage reclamation or billing result.
+
+```sh
+MARMOT_INTEROP_SQLITE_PROFILE=1 WATCHDOG_PHASE3_HISTORY_CASES='16:16 65:65' \
+  sh probes/marmot-phase3/run.sh workerd-selected
+
+MARMOT_PHASE3_RETAINED_ROSTER=1 \
+  WATCHDOG_PHASE3_WORKERD_TEST=alternate_admission_routes_cannot_bypass_settlement_reserve \
+  sh probes/marmot-phase3/run.sh workerd-selected
+```
+
+For the distinct-build fixture, set `MARMOT_PHASE3_COMPATIBLE_WRITER`,
+`MARMOT_PHASE3_ROLLBACK_READER` and `MARMOT_PHASE3_MWG5_READER` to isolated Worker
+directories containing the three standalone builds. Use
+`WATCHDOG_PHASE3_WORKERD_TEST=scoped_retained_images_and_prepared_chat_share_authority_commit`
+with `run.sh workerd-selected`. The fixture verifies three different WASM
+digests and uses the same durable state through the older-reader refusal and
+the compatible rollback. Use the same named test with
+`MARMOT_PHASE3_MIGRATION_READER` and a compatible build that includes staged
+storage promotion to exercise the separate activation path.
+
+
+The compatible migration sample used source and fixture revision `fd0767a`.
+The release Marmot WASM SHA-256 was
+`46709c20868f39658a2e2a8d1deef3508cd6e24be64e3defa96e0db73d5ce2df`.
+The source contained two groups, 65 signed messages, and a pending ordinary
+publication. A cold reopen resumed preparation. A subsequent source change
+fenced promotion and bounded abort removed 21 staged records. Separate fixture
+copies with a missing staged message or identity row failed page validation
+with the MWG5 source still authoritative. After successful promotion, a native
+peer message advanced the latest state, and the original signed retry remained
+available. A repeated promotion at the older revision refused.
+
+| Local staged migration measurement | Observed |
+| --- | ---: |
+| Source record | 72,151 sealed bytes |
+| Reported staging steps | 16 |
+| Largest staging write | 63,966 sealed bytes |
+| Promotion application reads / writes | 13 / 42 |
+| Promotion sealed bytes read / written | 192,639 / 155,522 |
+| SQLite allocation after promotion | 421,888 bytes |
+| Preparation through recovery | 5,649 ms wall time |
+
+The sample covers restart, staged-write interruption, source changes and the
+transactional authority switch. The fixture injects missing rows before their
+validation page. The source decode cost, promotion footprint, and reserve at
+the proposed account limit still require qualification.
