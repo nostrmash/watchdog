@@ -131,10 +131,18 @@ def wrangler_env():
 
 
 def deploy_command(directory, log, *args):
-    with log.open('wb') as output:
-        result = subprocess.run([WRANGLER, *args], env=wrangler_env(), cwd=directory,
-            stdout=output, stderr=subprocess.STDOUT, timeout=240)
-    require(result.returncode == 0, f'Wrangler {args[0]} failed. See {log.name}.')
+    for attempt in range(3):
+        with log.open('wb' if attempt == 0 else 'ab') as output:
+            result = subprocess.run([WRANGLER, *args], env=wrangler_env(), cwd=directory,
+                stdout=output, stderr=subprocess.STDOUT, timeout=240)
+        if result.returncode == 0:
+            return
+        if args[0] != 'deploy' or not re.search(r'code: 10007|429 Too Many Requests',
+                                              log.read_text(errors='replace')):
+            break
+        time.sleep(3 * (attempt + 1))
+    raise RuntimeError(f'Wrangler {args[0]} failed. See {log.name}.')
+
 
 
 def api(path, method='GET', payload=None, expected=(200,)):
@@ -180,10 +188,16 @@ def call(origin, path, token=None, body=None, grant=None):
 
 
 def cleanup_verified(path):
-    status, data = request(PREFIX + path, 'DELETE')
-    if status != 404 and not (status == 200 and data.get('success')):
-        return False
-    return request(PREFIX + path)[0] == 404
+    for attempt in range(5):
+        status, data = request(PREFIX + path, 'DELETE')
+        if status == 404 or (status == 200 and data.get('success')):
+            if request(PREFIX + path)[0] == 404:
+                return True
+        elif status not in (429, 500, 502, 503, 504):
+            return False
+        time.sleep(1 + attempt)
+    return False
+
 
 
 def remove_worker(path):
@@ -222,7 +236,7 @@ def cleanup_resources(summary, worker_paths, database_id):
             summary['databaseRemoved'] = False
 
 
-def unpack(archive, work):
+def unpack(archive, work, wasm_hash=WASM_HASH):
     with tarfile.open(archive) as bundle:
         for member in bundle:
             relative = Path(member.name)
@@ -237,7 +251,7 @@ def unpack(archive, work):
             else:
                 raise RuntimeError('Unexpected release artifact member type')
     wasm = work / 'crates/watchdog-marmot-worker/worker/build/index_bg.wasm'
-    require(digest(wasm) == WASM_HASH, 'CI release WASM hash mismatch')
+    require(digest(wasm) == wasm_hash, 'Intended release WASM hash mismatch')
     preexisting = set(work.glob('wrangler.*'))
     require(not preexisting, 'Unexpected config in release archive')
     (work / 'crates/watchdog-worker/production.mjs').write_bytes(tracked('crates/watchdog-worker/production.mjs'))

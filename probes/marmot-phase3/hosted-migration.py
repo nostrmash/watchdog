@@ -18,6 +18,11 @@ from hosted_qualification import (
 )
 
 PROJECT = 'phase3b-hosted-smoke'
+FOREGROUND = 'qualification-foreground'
+DIAGNOSTIC_SOURCE = '287402b6ff322460927885ba0a36ebc21e391d10'
+DIAGNOSTIC_ARCHIVE = '52042ef90706bed651921a1622a8ebd9ec1a132c069d946b54af2a17f4059292'
+DIAGNOSTIC_WASM = 'dcab8a0fd57e872427fd8c04d387b303e2f0ed7838a2ac63eab352b25a82195e'
+DIAGNOSTIC_MONITOR_WASM = '7be93c0ebc169a00575757c5f8807fb98c10d9ca4150d2c46c25601d795174d0'
 READER_HASHES = {
     'incompatible': 'c5a7882451db43f0b3b5b24c550097af2a698eb00e50461a417ee57caa68454c',
     'compatible': 'bcb358bc1e093812b1136f50b796caa354e29715c973eb40d9d7b82122606d5a',
@@ -27,7 +32,7 @@ READER_GLUE_HASHES = {
     'compatible': '337f40431c065503656e34a283b5d835a4292b31246f2eab56bc9d2ab881fe1d',
 }
 READER_SHIM_HASH = 'ac99177861405a6046923cbacabbd6adfa1853a56d0c679b9f5e09097c2f4728'
-OPERATIONS = ['onboard','create_group','ingest','send','deliver','reconcile','publication','status','readiness','recover_replay','key_package','join_welcome']
+OPERATIONS = ['onboard','create_group','ingest','send','deliver','reconcile','publication','status','readiness','recover_replay','key_package','join_welcome','self_update','settle_due']
 
 
 def entry(role, project):
@@ -49,6 +54,14 @@ def entry(role, project):
     wrapper = wrapper.replace("    if (path === '/qualification-version')",
         "    if (path === '/qualification-object-version') return stub.fetch('https://qualification.internal/qualification-object-version');\n"
         "    if (path === '/qualification-version')")
+    wrapper = wrapper.replace('    const stub = env.MARMOT_SENDER.getByName(sender);', '''
+    const defaultSender = sender;
+    const selected = new URL(request.url).searchParams.get('project') ?? defaultSender;
+    if (selected !== defaultSender && selected !== 'qualification-foreground') {
+      return new Response('denied', {status:403});
+    }
+    const stub = env.MARMOT_SENDER.getByName(selected);''')
+    wrapper = wrapper.replace('sender=${sender}', 'sender=${selected}')
     wrapper = wrapper.replace('16384','128000')
     wrapper = wrapper.replace("body.publish || (body.relays ?? []).length", "(body.relays ?? []).some(relay => relay !== env.QUALIFICATION_RELAY)")
     if role == 'scheduled':
@@ -62,10 +75,20 @@ def entry(role, project):
     }
     if (path === '/qualification-d1') {
       const row = await env.DB.prepare("SELECT COUNT(*) AS leases FROM scheduler_leases WHERE job_name='marmot-sync:orders'").first();
+      const leases = await env.DB.prepare("SELECT job_name, lease_until FROM scheduler_leases WHERE job_name IN ('marmot-sync:orders','marmot-sync:qualification-foreground') ORDER BY job_name").all();
+      const foreground = await env.DB.prepare("SELECT id, monitor_id, state, created_at, updated_at, attempt_count FROM alert_outbox WHERE project_id='qualification-foreground' AND destination='marmot' ORDER BY created_at,id").all();
       const scheduled = await env.DB.prepare("SELECT state, COUNT(*) AS count FROM alert_outbox WHERE project_id='orders' AND destination='marmot' GROUP BY state").all();
-      return Response.json({leases:row.leases, states:scheduled.results});
+      return Response.json({leases:row.leases, states:scheduled.results, projects:leases.results, foreground:foreground.results});
     }
     if (path === '/qualification-activation')''')
+    elif role == 'inspection':
+        wrapper = wrapper.replace("    const headers = {'content-type':", '''
+    if (body.op !== 'status' && !(body.op === 'phase3_retained_rehearsal'
+      && ['inspect','fixture_message_arrival','fixture_deferred_usage'].includes(body.message?.action))) {
+      return new Response('read-only observation', {status:403});
+    }
+    const headers = {'content-type':''')
+        wrapper = wrapper.replace(json.dumps(OPERATIONS),json.dumps(['status','phase3_retained_rehearsal']))
     elif role != 'writer':
         wrapper = wrapper.replace('./crates/watchdog-marmot-worker/worker/build/worker/shim.mjs', f'./{role}/worker/shim.mjs')
     return wrapper
@@ -154,7 +177,7 @@ def tail_summary(path):
     if not path.exists(): return {'sampleCount':0}
     data=path.read_text(errors='replace')
     decoder=json.JSONDecoder()
-    cpu=[]; wall=[]; events=0
+    cpu=[]; wall=[]; events=0; replay=[]; scheduled=[]
     index=0
     while (start:=data.find('{',index))!=-1:
         try: event,index=decoder.raw_decode(data,start)
@@ -165,8 +188,24 @@ def tail_summary(path):
             events += 1
             if isinstance(event.get('cpuTimeMs'),(int,float)): cpu.append(event['cpuTimeMs'])
             if isinstance(event.get('wallTimeMs'),(int,float)): wall.append(event['wallTimeMs'])
+            timestamp = event.get('eventTimestamp')
+            if isinstance(event.get('event'),dict) and 'scheduledTime' in event['event']:
+                scheduled.append({'timestamp':timestamp,'outcome':event['outcome']})
+            for record in event.get('logs',[]):
+                for message in record.get('message',[]):
+                    if not isinstance(message,str) or not message.startswith('{'):
+                        continue
+                    try:
+                        parsed = json.loads(message)
+                    except ValueError:
+                        continue
+                    if parsed.get('event')=='marmot_recovery_cycle':
+                        replay.append({'timestamp':timestamp,**{key:parsed.get(key) for key in
+                            ('projectId','state','steps','batches','settledOutputs','settledChats',
+                             'custodyTransferred','elapsedMs','reads','writes','readBytes','writtenBytes',
+                             'nativeYields','maxNativeYieldProbes')}})
     return {'eventCount':events,'cpuSampleCount':len(cpu),'cpuMaxMs':max(cpu,default=None),
-        'wallSampleCount':len(wall),'wallMaxMs':max(wall,default=None)}
+        'wallSampleCount':len(wall),'wallMaxMs':max(wall,default=None),'recoveryCycles':replay,'scheduled':scheduled}
 
 
 def relay_events(relay, filter):
@@ -209,10 +248,11 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
             result=json.loads(native.stdout.readline())
             require('error' not in result, f'Native peer {action} failed')
             return result
-        def op(action,expected=200,**fields):
+        def op(action,expected=200,project=None,**fields):
             body={'op':action,**fields}
             for attempt in range(5):
-                code,data,elapsed=call(origin,'/qualification',operator,body)
+                route = '/qualification' + (f'?project={project}' if project else '')
+                code,data,elapsed=call(origin,route,operator,body)
                 if data or code not in (404,500,502,503,504) or action=='recover_replay':
                     break
                 print(f'Retrying exact {action} after unstructured HTTP {code}', flush=True)
@@ -262,6 +302,7 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                 time.sleep(2)
             raise RuntimeError(f'Hosted Durable Object restart was not confirmed: HTTP {status}')
         package=peer('package')
+        background_recipient = package['pubkey']
         op('onboard',senderSecretHex=sender['secret'],recipient=package['pubkey'],relays=[relay],operationId='hosted-onboard')
         welcome=op('create_group',relays=[relay],operationId='hosted-welcome',publish=True,
             members=[{'bytesHex':package['bytesHex'],'protocolProfile':'current','eventIdHex':secrets.token_hex(32)}])
@@ -302,7 +343,7 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
         activate('MWGP','MWG5',1,current,'promote')
         print('MWG5 installed in the disposable account', flush=True)
         require(op('readiness').get('storageFormat')=='granular_publications_v5_outcomes','Hosted MWG5 source was not installed')
-        if args.near_profile or args.combined:
+        if args.near_profile or args.combined or args.combined_pressure:
             # Match the local near-ceiling fixture's signed application payload.
             target = 1_710_000
             for index in range(768):
@@ -321,7 +362,7 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
             count += index + 1
             summary.update({'nativeMessagesBeforeMigration':count, 'sourcedHistoryTarget':target})
             print(f'{count} signed chats at {size} sealed source bytes', flush=True)
-        if args.combined:
+        if args.combined or args.fairness or args.combined_pressure or args.dense:
             package = op('key_package')
             secondary = peer('create_secondary', event=package['event'], recipient=sender['pubkey'], relay=relay)
             require(op('join_welcome', welcome=secondary['welcome']).get('joined'),
@@ -329,16 +370,47 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
             secondary_group = secondary['group']
             require(group != secondary_group and op('status').get('groups') == 2,
                     'Combined profile requires two installed conversations')
-            future = peer('secondary_update', group=secondary_group, text='deferred through hosted migration')
-            require(op('ingest', message=future['message']).get('chats') == [],
-                    'Future-epoch input became visible before the enabling commit')
+            if not args.dense:
+                future = peer('secondary_update', group=secondary_group, text='deferred through hosted migration')
+                require(op('ingest', message=future['message']).get('chats') == [],
+                        'Future-epoch input became visible before the enabling commit')
+        if args.combined_pressure:
+            control = peer('create_control',event=package['event'],recipient=sender['pubkey'],relay=relay)
+            require(op('join_welcome',welcome=control['welcome']).get('joined'),
+                    'Settled capacity control did not install its native Welcome')
+            control_group = control['group']
+            require(len({group,secondary_group,control_group})==3 and op('status').get('groups')==3,
+                    'Combined pressure needs two obligated conversations and a settled control')
         params={'groupIdHex':group,'operationId':'hosted-pending','text':'exact hosted pending chat'}
         prepared=op('send',**params)
         event_id=prepared['messageEventId']
+        if args.combined_pressure:
+            registration = peer('register_push', group=group, relay=relay)['message']
+            op('ingest',message=registration)
+            require(op('readiness').get('recipientTokenCount')==1,'Combined pressure push token missing')
+            op('key_package',publish=True)
+            held_chats = [(params,event_id)]
+            for index in (1, 2):
+                chat = {'groupIdHex':group,'operationId':f'combined-held-{index}','text':f'held chat {index}'}
+                held_chats.append((chat,op('send',**chat)['messageEventId']))
+            update = {'groupIdHex':group,'operationId':'combined-output-update'}
+            staged_update = op('self_update',**update)
+            inbound = peer('send',group=group,text='projected output under migration pressure')['message']
+            require(op('ingest',message=inbound).get('chats')==[],
+                    'Pending SelfUpdate did not hold the native chat')
+            published_update = op('self_update',publish=True,**update)
+            require(published_update['messageEventId']==staged_update['messageEventId']
+                    and published_update['messagePhase']=='relay_accepted',
+                    'Exact SelfUpdate did not publish and confirm')
+            peer('ingest',message=relay_event(relay,published_update['messageEventId']))
+            peer('settle',group=group)
+
         stable=revision()
         info=activate('MWG5','MWIL',1,stable,'preflight')
         require(info['liveMessageCount']>=count,'Hosted migration preflight lost native messages')
         summary['migrationPreflight']={k:info.get(k) for k in ('sourceSealedBytes','liveMessageCount','liveMessageSealedBytes','sqliteDatabaseBytes','settlementReserveBytes','pendingOutputSealedBytes','imageSealedBytes','typedOpenMlsSealedBytes')}
+        if args.combined_pressure:
+            require(info.get('pendingOutputSealedBytes',0)>0,'MWG5 source did not hold a genuine projected output')
         activate('MWG5','MWIL',1,stable,'stage')
         refused=activate('MWG5','MWIL',1,stable,'promote',409)
         require(refused.get('error')=='incomplete_stage','Hosted stage fence did not recognize an incomplete import')
@@ -350,6 +422,8 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
         steps=1
         maximum_write=0
         peak=info.get('sqliteDatabaseBytes',0)
+        if args.combined_pressure:
+            summary['pressureStageSamples'] = []
         while steps<128:
             progress=activate('MWG5','MWIL',1,stable,'stage')
             steps+=1
@@ -357,6 +431,11 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
             check=op('readiness')['storageCapacity']
             require(check['committedRevision']==stable,'Migration exposed staged authority')
             peak=max(peak,check.get('sqliteDatabaseBytes',0))
+            if args.combined_pressure:
+                summary['pressureStageSamples'].append({
+                    'step':steps, 'sqliteBytes':check['sqliteDatabaseBytes'],
+                    'sealedWriteBytes':progress.get('trace',{}).get('payloadWritten',0),
+                    'stagedRows':progress.get('stagedMessages')})
             if progress.get('ready'): break
         else: raise RuntimeError('Hosted staged migration did not finish within bounded fixture')
         promoted=activate('MWG5','MWIL',1,stable,'promote')
@@ -368,6 +447,208 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
             'promotedDatabaseBytes':settled_format['storageCapacity'].get('sqliteDatabaseBytes'),
             'promotionTrace':promoted.get('trace'), 'promotedRevision':promoted['revision']})
         print(f'Promoted {count} signed inputs to MWIL in {steps} staging steps', flush=True)
+        if args.dense:
+            dense = peer('competing_commits', group=secondary_group)
+            commits = dense['commits']
+            require(len(commits)==65 and len({item['id'] for item in commits})==65,
+                    'Expected 65 genuinely distinct native competing commits')
+            results = []
+            progress = {'candidates':65,'sourceEpoch':dense['epoch'],'stepsBeforeCold':results,'owned':0}
+            summary['denseGraph'] = progress
+            def step():
+                result = op('recover_replay')['recovery']
+                results.append({key:result[key] for key in ('state','nativeYieldProbes','custody','reads','writes',
+                    'readBytes','writtenBytes','chats') if key in result})
+                if result.get('state')=='convergence_pending':
+                    time.sleep(0.35)
+                return result
+            def cron_recovery():
+                for _ in range(76):
+                    called, metadata, _=call(origin,'/qualification-d1',operator,{})
+                    if called==200 and metadata.get('leases')==1 and op('status').get('recoveryRunnable') is False:
+                        return
+                    time.sleep(15)
+                raise RuntimeError('Hosted scheduler did not finish cold native recovery')
+
+            def cold_reopen(result):
+                at_yield=op('status')
+                require(at_yield.get('recoveryRunnable') is True, 'Yield had no remaining canonical recovery work')
+                require(op('publication',operationId=params['operationId'])['messageEventId']==event_id,
+                        'Native yield lost the independent pending publication')
+                restart()
+                after_abort=op('status')
+                require(after_abort['revision']==at_yield['revision'] and after_abort.get('recoveryRunnable') is True,
+                        'Cold abort lost the committed native yield checkpoint')
+                accepted = op('send',publish=True,**params)
+                require(accepted['messageEventId']==event_id and accepted['messagePhase']=='relay_accepted'
+                        and peer('ingest',message=relay_event(relay,event_id))['chats']==[params['text']],
+                        'Exact independent publication did not settle during native recovery')
+                progress.update({'ownedAtYield':progress['owned'],'probesAtYield':result['nativeYieldProbes'],
+                    'abortedRevision':after_abort['revision'],'abortedAtMs':round(time.time()*1000),
+                    'independentPendingEventSettled':True})
+                deploy('scheduled',(sender,{'pubkey':background_recipient}))
+                for _ in range(8):
+                    mode, answer, _ = call(origin,'/v1/diagnostics/marmot/onboard',operator,
+                        {'projectId':'orders','operationId':'cron-dense-onboard'})
+                    if mode in (200,202) and answer.get('connected'):
+                        break
+                    time.sleep(2)
+                else:
+                    raise RuntimeError('Hosted dense scheduler failed to onboard')
+                cron_recovery()
+                progress['coldCohortSettledRevision']=revision()
+                progress['coldCohortSettledAtMs']=round(time.time()*1000)
+
+            for item in commits:
+                for _ in range(24):
+                    code, response, _ = call(origin,'/qualification',operator,{'op':'ingest','message':item['transport']})
+                    if code==200:
+                        require(response.get('custody')=='retained','Native Commit did not enter durable custody')
+                        progress['owned'] += 1
+                        break
+                    if code in (404,500,502,503,504) and not response:
+                        time.sleep(2)
+                        continue
+                    require(code==400 and (response.get('failure') or {}).get('code')=='storage_capacity_exhausted',
+                            'Unexpected native Commit admission refusal')
+                    progress['boundedCustodyDeferral'] = True
+                    if 'ownedAtYield' in progress:
+                        cron_recovery()
+                    else:
+                        result=step()
+                        if result.get('nativeYieldProbes'):
+                            cold_reopen(result)
+                else:
+                    raise RuntimeError('Native custody did not free a slot within the bounded drive')
+            if 'ownedAtYield' not in progress:
+                for _ in range(140):
+                    result=step()
+                    if result.get('nativeYieldProbes',0)>0:
+                        cold_reopen(result)
+                        break
+                    require(result.get('state')!='idle','65 admitted candidates completed without a native yield')
+                else:
+                    raise RuntimeError('No ordinary-budget native yield within the hosted fixture')
+            cron_recovery()
+            text='whose native branch did hosted convergence select'
+            selected=op('send',groupIdHex=secondary_group,operationId='hosted-dense-final',text=text,publish=True)
+            require(selected['messagePhase']=='relay_accepted','Hosted winner could not send native traffic')
+            winner=peer('check_canonical_branch',group=secondary_group,text=text,
+                        message=relay_event(relay,selected['messageEventId']))
+            require(winner['epoch']==dense['epoch']+1,'Hosted state did not agree with the canonical native branch')
+            require(op('ingest',message=winner['reply']).get('custody')=='retained','Winning native peer reply was refused')
+            for _ in range(14):
+                coded, state, _ = call(origin,'/qualification',operator,{'op':'status'})
+                if coded==200 and state.get('recoveryRunnable') is False:
+                    break
+                time.sleep(10)
+            else:
+                raise RuntimeError('Hosted scheduler did not settle the winning peer reply')
+            final_revision = revision()
+            deploy('inspection')
+            require(revision()==final_revision,'Read-only inspection changed authority')
+            observed = {}
+            rows = []
+            for item in commits:
+                record=op('phase3_retained_rehearsal',groupIdHex=secondary_group,
+                          message={'action':'fixture_message_arrival','id':item['id']})
+                state=record['state']
+                rows.append(state)
+                observed[state]=observed.get(state,0)+1
+            require(observed=={'Processed':1,'ConvergenceDeferred':64},
+                    f'Hosted competing Commit dispositions diverged: {observed}')
+            require(rows[winner['winningBranch']]=='Processed','Winning native branch disagreed with the persisted Commit')
+            source=op('phase3_retained_rehearsal',groupIdHex=secondary_group,message={'action':'inspect'})
+            require(source['epoch']==winner['epoch'],'Hosted final epoch disagreed with the native branch')
+            require(revision()==final_revision,'Read-only ledger inspection changed the account revision')
+            summary['denseGraph'].update({'winningBranch':winner['winningBranch'],'winningEpoch':winner['epoch'],
+                'finalRevision':final_revision,'replyRecovered':True,'dispositions':observed})
+
+        if args.combined_pressure:
+            measure = {'fixtureBudget':27_500_000,'sealedOutputBefore':info['pendingOutputSealedBytes']}
+            summary['combinedPressure'] = measure
+            output_written = promoted.get('trace',{}).get('writeBytesByFamily',{}).get('retained_live_output')
+            require(output_written == info['pendingOutputSealedBytes'],'Promotion did not preserve the authentic output body')
+            measure['sealedOutputWritten'] = output_written
+
+            def sample():
+                current=op('readiness')['storageCapacity']
+                return {key:current.get(key) for key in ('sqliteDatabaseBytes','settlementReserveBytes',
+                    'remainingElectiveBytes','settlementReserveDeficitBytes','unresolvedJournal')}
+
+            measure['beforePressure']=sample()
+            for index in range(3):
+                probe={'groupIdHex':control_group, 'operationId':f'combined-pressure-{index}',
+                       'text':f'pressure probe {index}'}
+                before=revision()
+                relay_before={event['id'] for event in relay_events(relay,{'kinds':[445,1059]})}
+                response_code,data,_=call(origin,'/qualification',operator,{'op':'send',**probe})
+                if response_code==400:
+                    require((data.get('failure') or {}).get('code')=='storage_capacity_exhausted',
+                            f'Unexpected refusal {(data.get("failure") or {}).get("code")}')
+                    refused=op('send',expected=400,publish=True,**probe)
+                    require((refused.get('failure') or {}).get('code')=='storage_capacity_exhausted',
+                            'Publication did not face the same capacity fence')
+                    require(revision()==before,'Denied pressure probe changed authority')
+                    relay_after={event['id'] for event in relay_events(relay,{'kinds':[445,1059]})}
+                    require(relay_before==relay_after,'Denied pressure probe affected the isolated relay')
+                    measure['atRefusal']=sample()
+                    break
+                require(response_code==200 and data.get('messageEventId'),'Elective probe did not prepare')
+                held_chats.append((probe,data['messageEventId']))
+            else:
+                raise RuntimeError('Combined profile did not reach elective refusal')
+
+            restart()
+            measure['recoverySamples']=[]
+            chats = 0
+            imported = 0
+            for stage in ('projected','deferred'):
+                if stage=='deferred':
+                    require(op('ingest',message=future['commit']).get('custody')=='retained',
+                            'Native enabling commit did not enter custody under pressure')
+                    restart()
+                stage_count = 0
+                for _ in range(24):
+                    result=op('recover_replay')['recovery']
+                    measure['recoverySamples'].append({'stage':stage,'state':result['state'],
+                        'chats':result.get('chats',0),'outputPages':result.get('outputPages',0),
+                        'outputReadBytes':result.get('outputReadBytes',0),**sample()})
+                    stage_count+=result.get('chats',0)
+                    if stage=='projected':
+                        imported+=result.get('outputReadBytes',0)
+                    if (stage=='projected' and result['state'] in ('idle','parked')) or (
+                            stage=='deferred' and result['state']=='idle' and stage_count):
+                        break
+                    time.sleep(0.35)
+                require(stage_count==1 and result['state'] in ('idle','parked'),
+                        f'{stage} work did not settle once')
+                chats+=stage_count
+            require(chats==2 and imported>=output_written,'Imported output was not observed under recovery')
+
+            measure['afterSettlements']=[]
+            for chat, exact in held_chats:
+                primary = chat['groupIdHex']==group
+                response=op('reconcile', operationId=chat['operationId'], publish=True)
+                require(response['messageEventId']==exact and response['messagePhase']=='relay_accepted',
+                        'Previously admitted exact event did not settle')
+                if primary:
+                    require(response['pushPhase']=='relay_accepted', 'Previously admitted push did not settle')
+                    require(peer('inspect_trigger',message=relay_event(relay,response['pushEventId']))['kind']==446,
+                            'Synthetic push server did not verify exact trigger')
+                recipient='ingest' if primary else 'control_ingest'
+                require(peer(recipient,message=relay_event(relay,exact))['chats']==[chat['text']],
+                        'Native peer could not decrypt the exact settled chat')
+                measure['afterSettlements'].append(sample())
+            resumed=op('send',publish=True,**probe)
+            require(resumed['messagePhase']=='relay_accepted','Previously refused elective work did not resume')
+            require(peer('control_ingest',message=relay_event(relay,resumed['messageEventId']))['chats']==[probe['text']],
+                    'Secondary peer did not decrypt the resumed elective message')
+            op('reconcile',operationId=probe['operationId'])
+            measure.update({'verifiedExactPublications':len(held_chats),'projectedAndDeferredChats':chats,
+                'resumedAfterSettlement':True,'final':sample()})
+            print('Combined migration pressure and cold settlement passed',flush=True)
+
         if args.combined:
             restart()
             require(revision() == promoted['revision'], 'Combined fixture changed authority after reopen')
@@ -407,6 +688,108 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                     raise RuntimeError('Hosted push registration did not settle')
             require(op('readiness').get('recipientTokenCount') == 1,
                     'Hosted account did not register the signed synthetic token')
+        if args.fairness:
+            with subprocess.Popen([str(args.peer.resolve())], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  text=True, bufsize=1) as foreground_native:
+                def foreground_peer(action, **fields):
+                    foreground_native.stdin.write(json.dumps({'op':action, **fields})+'\n')
+                    foreground_native.stdin.flush()
+                    result = json.loads(foreground_native.stdout.readline())
+                    require('error' not in result, f'Foreground native peer {action} failed')
+                    return result
+
+                foreground_sender = make_keys()
+                foreground_package = foreground_peer('package')
+                op('onboard', project=FOREGROUND, senderSecretHex=foreground_sender['secret'],
+                   recipient=foreground_package['pubkey'], relays=[relay], operationId='foreground-onboard')
+                welcome = op('create_group', project=FOREGROUND, relays=[relay], operationId='foreground-welcome',
+                             publish=True, members=[{'bytesHex':foreground_package['bytesHex'],
+                             'protocolProfile':'current', 'eventIdHex':secrets.token_hex(32)}])
+                foreground_group = foreground_peer('join', message=relay_event(relay, welcome['messageEventId']))['group']
+                op('ingest', project=FOREGROUND, message=foreground_peer('register_push', group=foreground_group, relay=relay)['message'])
+                require(op('readiness',project=FOREGROUND).get('recipientTokenCount')==1,
+                        'Foreground service did not register its signed token')
+
+                def status(path, body=None):
+                    for _ in range(6):
+                        code, value, _ = call(origin, path, operator, body or {})
+                        if code in (200, 202):
+                            return value
+                        if value or code not in (404, 500, 502, 503, 504):
+                            break
+                        time.sleep(2)
+                    raise RuntimeError(f'Hosted fairness route {path} returned HTTP {code}')
+
+                baseline_wraps = {event['id'] for event in relay_events(relay, {'kinds':[1059]})}
+                baseline_chats = {event['id'] for event in relay_events(relay, {'kinds':[445]})}
+                deploy('scheduled', (sender, {'pubkey':background_recipient},
+                       foreground_sender, foreground_package))
+                for project in ('orders', FOREGROUND):
+                    require(status('/v1/diagnostics/marmot/onboard',
+                        {'projectId':project, 'operationId':f'cron-onboard-{project}'}).get('connected'),
+                        f'Hosted scheduler did not onboard {project}')
+                print('Waiting for the real Cron trigger before arming independent probes', flush=True)
+                for _ in range(72):
+                    sample = status('/qualification-d1')
+                    if len(sample['projects']) == 2:
+                        break
+                    time.sleep(15)
+                else:
+                    raise RuntimeError('Cloudflare did not acquire both project leases')
+
+                cycles = []
+                summary['fairnessCycles'] = cycles
+                for slot in (1, 2, 3):
+                    initial = status('/qualification-d1')
+                    owned = peer('send',group=group,text=f'background owned input {slot}')['message']
+                    require(op('ingest',message=owned).get('custody') == 'retained',
+                            'Background input did not enter durable custody')
+                    if slot == 3:
+                        require(op('ingest', message=future['commit']).get('custody')=='retained',
+                                'Background enabling commit did not enter custody')
+                        restart()
+                    url = 'https' + relay[3:] + f'/qualification-monitor-{slot}'
+                    for _ in range(5):
+                        arm = subprocess.run(
+                            ['curl','--noproxy','*','--max-time','20','-sS','--fail','--config','-'],
+                            input=f'url = "{url}"\nrequest = "POST"\n', text=True, capture_output=True)
+                        if arm.returncode == 0 and json.loads(arm.stdout).get('slot')==slot:
+                            break
+                        time.sleep(2)
+                    else:
+                        raise RuntimeError('Could not arm the isolated monitor')
+                    armed_ms = round(time.time()*1000)
+                    for _ in range(26):
+                        sample = status('/qualification-d1')
+                        row = next((row for row in sample['foreground']
+                                    if row['monitor_id']==f'foreground-{slot}' and row['state']=='relay_accepted'), None)
+                        if row and len(sample['projects'])==2 and all(
+                                now['lease_until'] > before['lease_until']
+                                for now,before in zip(sample['projects'],initial['projects'])):
+                            break
+                        time.sleep(5)
+                    else:
+                        raise RuntimeError(f'Both real scheduler leases and foreground alert {slot} did not complete')
+                    new_chats = [event for event in relay_events(relay, {'kinds':[445]})
+                                 if event['id'] not in baseline_chats]
+                    new_wraps = [event for event in relay_events(relay, {'kinds':[1059]})
+                                 if event['id'] not in baseline_wraps]
+                    require(len(new_chats)==1 and len(new_wraps)==1, 'Expected one new native chat and push per cycle')
+                    require(len(foreground_peer('ingest',message=new_chats[0])['chats'])==1,
+                            'Foreground peer could not decrypt the alert')
+                    require(foreground_peer('inspect_trigger',message=new_wraps[0])['kind']==446,
+                            'Foreground push server did not unwrap the signed trigger')
+                    baseline_chats.add(new_chats[0]['id'])
+                    baseline_wraps.add(new_wraps[0]['id'])
+                    cycles.append({'slot':slot,'attempts':row['attempt_count'],
+                        'armedAtMs':armed_ms,'queuedAtMs':row['created_at'],
+                        'acceptedAtMs':row['updated_at'],
+                        'queueToAcceptanceMs':row['updated_at']-row['created_at'],
+                        'leases':sample['projects'],'recoveryProjectRevision':revision(),
+                        'foreground':True,'exactPush':True,'enablingCommitAdmitted':slot==3})
+                    print(f'Independent scheduled cycle {slot} settled its observed foreground alert',flush=True)
+                foreground_native.stdin.close()
+
         if args.scheduled or args.cron:
             owned_input = peer('send', group=group, text='scheduler owned cold input')['message']
             require(op('ingest', message=owned_input).get('custody') == 'retained',
@@ -563,11 +946,14 @@ def main(args):
     os.umask(0o077)
     require(re.fullmatch(r'[a-f0-9]{32}', ACCOUNT_ID), 'Select the authorized qualification account explicitly.')
     credentials()
-    require(digest(args.archive) == ARCHIVE_HASH, 'CI release archive hash mismatch')
+    archive_hash = digest(args.archive)
+    require(archive_hash in (ARCHIVE_HASH, DIAGNOSTIC_ARCHIVE), 'Unknown intended release archive')
+    require(not args.dense or archive_hash==DIAGNOSTIC_ARCHIVE, 'Dense qualification needs the reviewed yield diagnostic')
+    writer_hash = DIAGNOSTIC_WASM if archive_hash == DIAGNOSTIC_ARCHIVE else WASM_HASH
     require(args.peer.is_file(),'Run the official SQLite peer build first')
     versions = tool_versions()
-    args.project = 'orders' if args.scheduled or args.cron else PROJECT
-    args.rollback = not (args.pressure or args.scheduled or args.cron or args.near_profile or args.combined)
+    args.project = 'orders' if args.scheduled or args.cron or args.fairness or args.dense else PROJECT
+    args.rollback = not (args.pressure or args.scheduled or args.cron or args.near_profile or args.combined or args.fairness or args.combined_pressure or args.dense)
     readers = {'compatible': args.compatible, 'incompatible': args.incompatible}
     for role, reader in (readers.items() if args.rollback else []):
         require(digest(reader/'index_bg.wasm')==READER_HASHES[role],f'Unexpected {role} reader WASM')
@@ -588,7 +974,7 @@ def main(args):
     secret_path=secrets.token_hex(24)
     relay=f'wss://{relay_name}.{subdomain}.workers.dev/{secret_path}'
     operator,grant=secrets.token_hex(32),secrets.token_hex(32)
-    summary={'worker':name,'relayWorker':relay_name,'writerWasmSha256':WASM_HASH,'readers':READER_HASHES,
+    summary={'worker':name,'relayWorker':relay_name,'writerWasmSha256':writer_hash,'writerArchiveSha256':archive_hash,'readers':READER_HASHES,
         'nativePeerSha256':digest(args.peer), 'toolVersions':versions}
     if not args.rollback:
         summary.pop('readers')
@@ -598,7 +984,14 @@ def main(args):
         work=Path(scratch)
         tails=[]
         try:
-            unpack(args.archive, work)
+            unpack(args.archive, work, writer_hash)
+            if archive_hash == DIAGNOSTIC_ARCHIVE:
+                identity = work/'crates/watchdog-marmot-worker/worker/build/reader-build.txt'
+                require(f'watchdog_source={DIAGNOSTIC_SOURCE}' in identity.read_text().splitlines(),
+                        'Unexpected diagnostic release source')
+                require(digest(work/'crates/watchdog-worker/build/index_bg.wasm') == DIAGNOSTIC_MONITOR_WASM,
+                        'Unexpected diagnostic release scheduler')
+                summary['writerSource'] = DIAGNOSTIC_SOURCE
             for role, reader in (readers.items() if args.rollback else []):
                 (work/role).mkdir()
                 for file in ('index.js','index_bg.wasm','worker/shim.mjs'):
@@ -623,7 +1016,7 @@ def main(args):
             def deploy(role, synthetic_catalog=None):
                 nonlocal worker_attempted
                 if synthetic_catalog:
-                    sender, package = synthetic_catalog
+                    sender, package, *foreground = synthetic_catalog
                     catalog = json.loads(tracked('examples/orders/catalog.json'))
                     catalog['monitors'][0]['http']['path'] = '/qualification-synthetic-monitor'
                     config = worker_config(name, database_id, relay)
@@ -633,7 +1026,20 @@ def main(args):
                     flags = dict(ENABLE_MARMOT='true', ENABLE_ORDERS_API='true',
                                  WATCHDOG_CATALOG=json.dumps(catalog), MARMOT_BOOTSTRAP_RELAYS=relay,
                                  ORDERS_READY_URL=monitor, FAILURE_THRESHOLD='1')
-                    if args.cron:
+                    if foreground:
+                        catalog['monitors'] = []
+                        catalog['projects'].append({'id':FOREGROUND,'name':'Synthetic foreground',
+                            'senderSecret':'QUALIFICATION_FOREGROUND_NSEC'})
+                        for slot in (1, 2, 3):
+                            catalog['monitors'].append({'id':f'foreground-{slot}','project':FOREGROUND,
+                                'name':f'Synthetic probe {slot}','kind':'http_json','enableVar':f'ENABLE_FOREGROUND_{slot}',
+                                'severity':'critical','http':{'urlVar':'QUALIFICATION_MONITOR_ORIGIN',
+                                    'path':urlsplit(relay).path+f'/qualification-monitor-{slot}',
+                                    'predicates':[{'pointer':'/status','equals':'ready'}]}})
+                            flags[f'ENABLE_FOREGROUND_{slot}']='true'
+                        flags['WATCHDOG_CATALOG']=json.dumps(catalog)
+                        flags['QUALIFICATION_MONITOR_ORIGIN']=monitor
+                    if args.cron or args.fairness or args.dense:
                         flags['QUALIFICATION_CRON'] = 'true'
                         config += '\n[triggers]\ncrons = ["* * * * *"]\n'
                     else:
@@ -643,8 +1049,16 @@ def main(args):
                     (work / 'wrangler.toml').write_text(config)
                     settings = json.loads((work / 'secrets.json').read_text())
                     settings['ORDERS_BOT_NSEC'] = sender['secret']
-                    settings['PROJECT_RECIPIENTS'] = json.dumps({'orders':package['pubkey']})
+                    recipients = {'orders':package['pubkey']}
+                    if foreground:
+                        settings['QUALIFICATION_FOREGROUND_NSEC'] = foreground[0]['secret']
+                        recipients[FOREGROUND] = foreground[1]['pubkey']
+                    settings['PROJECT_RECIPIENTS'] = json.dumps(recipients)
                     (work / 'secrets.json').write_text(json.dumps(settings))
+                if role == 'inspection':
+                    config = worker_config(name,database_id,relay).replace('MARMOT_ALLOW_LOOPBACK = "0"',
+                                                                          'MARMOT_ALLOW_LOOPBACK = "1"')
+                    (work/'wrangler.toml').write_text(config + '\n[triggers]\ncrons = []\n')
                 (work/'qualification.mjs').write_text(entry(role, args.project))
                 worker_attempted=True
                 deploy_command(work,out/(role+'-deploy.log'),'deploy','--config','wrangler.toml','--secrets-file','secrets.json',
@@ -686,7 +1100,7 @@ def main(args):
             wall=summary.pop('clientWallMs',{})
             summary['clientWallMs']={label:{'samples':len(values),'max':max(values),
                 'median':sorted(values)[len(values)//2]} for label,values in wall.items()}
-            if args.cron and worker_attempted:
+            if (args.cron or args.fairness or args.dense) and worker_attempted:
                 try:
                     summary['cronScheduleRemoved'] = request(PREFIX + worker_path + '/schedules')[0] == 404
                 except Exception:
@@ -694,7 +1108,7 @@ def main(args):
             (out/'measurements.json').write_text(json.dumps(summary,indent=2)+'\n')
             print('Hosted migration evidence:',out.name,flush=True)
             print(json.dumps({key:summary[key] for key in ('workerRemoved','relayRemoved','databaseRemoved',
-                'nativeMessagesBeforeMigration','migrationSteps','exactRollbackSettlement','pressure','scheduledPilot','cloudflareCronPilot','combinedProfile','timing') if key in summary}),flush=True)
+                'nativeMessagesBeforeMigration','migrationSteps','exactRollbackSettlement','pressure','scheduledPilot','cloudflareCronPilot','combinedProfile','combinedPressure','fairnessCycles','denseGraph','timing') if key in summary}),flush=True)
             require(all(value for key, value in summary.items() if key.endswith('Removed')),
                     'Disposable cleanup did not verify')
 
@@ -714,6 +1128,9 @@ if __name__=='__main__':
     mode.add_argument('--pressure', action='store_true', help='qualify the isolated admission budget instead of code replacement')
     mode.add_argument('--scheduled', action='store_true', help='manually invoke the hosted production scheduler instead of code replacement')
     mode.add_argument('--cron', action='store_true', help='wait for a real Cloudflare Cron event instead of manually invoking the handler')
+    mode.add_argument('--fairness', action='store_true', help='observe two independent projects across real Cron cycles')
+    mode.add_argument('--dense', action='store_true', help='observe actual native hosted yield and cold replay recovery')
     mode.add_argument('--near-profile', action='store_true', help='measure migration overlap on near-ceiling signed MWG5 history')
+    mode.add_argument('--combined-pressure', action='store_true', help='qualify near-limit migration with stored output and pressure')
     mode.add_argument('--combined', action='store_true', help='include a second conversation with a genuine deferred input and recover after promotion')
     main(parser.parse_args())
