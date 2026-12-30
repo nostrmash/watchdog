@@ -1468,15 +1468,18 @@ new_sqlite_classes = ["MarmotSender"]
         use cgka_traits::app_components::{AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, encode_nostr_routing_v1};
         use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
         use cgka_traits::engine::{CgkaEngine, CreateGroupRequest};
-        use cgka_traits::message::MessageState;
+        use cgka_traits::message::{MessageState, StoredMessagePayload};
         use cgka_traits::{SendIntent, SendResult};
         let mixed = scenario == Scenario::IncomingRemovals
             && std::env::var("MARMOT_INTEROP_MIXED_SELF_REMOVE").as_deref() == Ok("1");
+        let terminal = scenario == Scenario::IncomingRemovals
+            && std::env::var("MARMOT_INTEROP_COMPOUND_REMOVAL").as_deref() == Ok("1");
         let count = if mixed { 2 } else if scenario == Scenario::ProposalHydration {
             65
         } else {
             std::env::var("MARMOT_INTEROP_REFERENCE_REMOVALS").map_or(1, |value| value.parse::<usize>().unwrap())
         };
+        assert!(!terminal || count == 129, "compound terminal fixture must cross the proposal mutation envelope");
         let mut features = cgka_engine::FeatureRegistry::new();
         if mixed {
             features.register(Feature("self-remove"), CapabilityRequirement {
@@ -1499,7 +1502,10 @@ new_sqlite_classes = ["MarmotSender"]
             packages.push(native_package(&signed_qualification_package(leaver).await, &leaver.public_key_hex()));
             removed.push(hex::decode(account_identity).unwrap());
         } else {
-            for _ in 0..count {
+            if terminal {
+                removed.push(hex::decode(account_identity).unwrap());
+            }
+            for _ in removed.len()..count {
                 let peer = OfficialRecipient::generate().unwrap();
                 added.push(native_package(&signed_qualification_package(&peer).await, &peer.public_key_hex()));
                 removed.push(peer.keys().public_key().to_bytes().to_vec());
@@ -1620,6 +1626,44 @@ new_sqlite_classes = ["MarmotSender"]
             let id = MessageId::new(hex::decode(proposal_id).unwrap());
             assert_eq!(observer.storage().get_message(&id).unwrap().state, MessageState::Processed);
         }
+        let usage = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":"fixture_deferred_usage"}}));
+        let mut deferred = std::collections::BTreeMap::new();
+        let mut deferred_bytes = 0;
+        if terminal {
+            // The observing native peer is already on the post-removal epoch.
+            // Keep its genuine later traffic ahead of the Watchdog's installed copy.
+            for _ in 0..65 {
+                let (future, _) = observer.qualification_evolve_membership(SendIntent::SelfUpdate {
+                    group_id: id.clone(),
+                }).await.unwrap();
+                let transport_id = marmot_worker_runtime::Session::message_id_hex(&future);
+                deferred_bytes += StoredMessagePayload::raw_transport(future.clone()).encode().unwrap().len();
+                assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+                    "message":{"action":"ingest","transport":future,"deferProjection":true,
+                        "verifyReplayInput":true}}))["retainedRaw"], true);
+                let original = row(&transport_id);
+                assert_eq!(original["state"], "PeelDeferred");
+                assert_eq!(original["hasDeferredPeel"], true);
+                assert!(deferred.insert(transport_id, original).is_none());
+            }
+            assert_eq!(usage()["rows"], deferred.len());
+            assert_eq!(usage()["bytes"], deferred_bytes);
+        }
+        let verify_terminal = |completed: bool| {
+            if terminal {
+                assert_eq!(inspect()["lifecycle"]["removed"], completed);
+                assert_eq!(usage()["rows"], if completed { 0 } else { deferred.len() });
+                assert_eq!(usage()["bytes"], if completed { 0 } else { deferred_bytes });
+                for (id, original) in &deferred {
+                    let current = row(id);
+                    assert_eq!(current["state"], if completed { "Failed" } else { "PeelDeferred" });
+                    assert_eq!(current["hasDeferredPeel"], !completed);
+                    assert_eq!(current["ordinal"], original["ordinal"]);
+                    assert_eq!(current["payloadDigest"], original["payloadDigest"]);
+                }
+            }
+        };
         let signed = marmot_worker_runtime::Session::transport_json(&commit).unwrap();
         let qualify = matches!(count, 65 | 126 | 129);
         if qualify {
@@ -1661,6 +1705,7 @@ new_sqlite_classes = ["MarmotSender"]
                 }
                 if !rollback && log.contains("fixtureConvergenceRolledBack") {
                     assert_eq!(inspect()["epoch"], source);
+                    verify_terminal(false);
                     for (id, previous) in &before {
                         let current = row(id);
                         for field in ["state", "ordinal", "payloadDigest"] {
@@ -1676,6 +1721,7 @@ new_sqlite_classes = ["MarmotSender"]
         let installed = inspect()["epoch"].clone();
         let blocked = (installed != source + 1).then(|| post_status(json!({"op":"recover_replay"})));
         assert_eq!(installed, source + 1, "by-reference native commit remains unresolved: {blocked:?}");
+        verify_terminal(true);
         if count == 129 {
             // Effective native states must already be visible before the
             // scheduled writer materializes the older proposal bodies.
@@ -1699,6 +1745,7 @@ new_sqlite_classes = ["MarmotSender"]
                 assert_eq!(inspect()["epoch"], original);
                 assert_eq!(inspect()["lifecycle"]["supersession"], true);
                 assert_eq!(row(before.keys().next().unwrap())["state"], "Processed");
+                verify_terminal(true);
             }
             let duplicate = post(json!({"op":"ingest","message":commit}));
             assert_eq!(duplicate["custody"], "canonical");
@@ -1714,6 +1761,7 @@ new_sqlite_classes = ["MarmotSender"]
                     sweeps += 1;
                 }
                 assert_eq!(inspect()["lifecycle"]["supersession"], false);
+                verify_terminal(true);
                 println!("phase3_native_proposal_cutover {}", json!({"proposals":count,"sweepCycles":sweeps,
                     "exactAfterRestart":true,"databaseBytes":inspect()["databaseBytes"]}));
             }
@@ -1724,7 +1772,7 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(current["ordinal"], previous["ordinal"]);
             assert_eq!(current["payloadDigest"], previous["payloadDigest"]);
         }
-        let (follow_peer, follow_group) = if mixed { (&orders, &group_id) } else { (observer, &id) };
+        let (follow_peer, follow_group) = if mixed || terminal { (&orders, &group_id) } else { (observer, &id) };
         if mixed { assert_eq!(inspect()["lifecycle"]["removed"], true); }
         let follow = follow_peer.send_chat(follow_group, "native peer after by-reference removal").await.unwrap();
         let follow_id = native_output_id(follow_peer.storage(), &follow);
@@ -1739,7 +1787,8 @@ new_sqlite_classes = ["MarmotSender"]
         }
         assert_eq!(follow_row()["state"], "Processed");
         println!("phase3_native_removals_by_reference {}", json!({"proposals":count,"originalOrdinals":true,
-            "mixedSelfRemove":mixed,"nativePeerAgreement":true,"coldReopen":true,"schedulerCycles":cycles,"elapsedMs":started.elapsed().as_millis()}));
+            "mixedSelfRemove":mixed,"nativePeerAgreement":true,"coldReopen":true,"schedulerCycles":cycles,"elapsedMs":started.elapsed().as_millis(),
+            "deferredRowsRetired":deferred.len(),"deferredBytesReleased":deferred_bytes}));
         stop_child(&mut worker.0);
         return;
     }
