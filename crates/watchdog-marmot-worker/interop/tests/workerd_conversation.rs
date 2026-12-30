@@ -6637,6 +6637,124 @@ async fn canonical_receipt_drains_large_buffered_backlog() {
     scoped_retained_images_fixture(Some(rows)).await;
 }
 
+#[cfg(mdk_selected_queries)]
+async fn staged_storage_migration_fixture(
+    reader: &Path, persist: &Path, project: &str, group: &str, ids: &[String], peer: &OfficialRecipient,
+) {
+    let token = "39".repeat(32);
+    write_dev_vars(reader);
+    let grant = json!({"token":token,"project":project,"budget":27_500_000,"mayStageOrPromote":true});
+    use std::io::Write as _;
+    writeln!(fs::OpenOptions::new().append(true).open(reader.join(".dev.vars")).unwrap(),
+        "MARMOT_PERSISTENCE_ACTIVATION_GRANT='{grant}'").unwrap();
+    let mut server = start_phase2a(reader, persist, true);
+    let mut guard = KillProcess(server.id());
+    let api = |command: Value| {
+        let (code, response) = phase2a_https_for(project, command.clone());
+        assert_eq!(code, 200, "{}: {response}", command["op"]);
+        response
+    };
+    let state = || api(json!({"op":"readiness"}));
+    let revision = || state()["storageCapacity"]["committedRevision"].as_u64().unwrap();
+    let original = state();
+    assert_eq!(original["storageFormat"], "granular_publications_v5_outcomes");
+    let call = |action, source| {
+        let request = json!({"project":project,"accountHex":original["pubkey"],"expectedGeneration":1,
+            "expectedRevision":source,"source":"MWG5","target":"MWIL","action":action,"approvalId":"synthetic-storage-migration"});
+        let address = format!("https://127.0.0.1:{}/marmot/persistence-activation?sender={project}", standalone_port());
+        let output = Command::new("curl").args(["-ksS","--max-time","10","-w","\n%{http_code}",
+            "-H",&format!("Authorization: Bearer {TOKEN}"),"-H",&format!("X-Watchdog-Persistence-Authorization: Bearer {token}"),
+            "-H","content-type: application/json","--data-binary",&request.to_string(),&address]).output().unwrap();
+        assert!(output.status.success());
+        let response = std::str::from_utf8(&output.stdout).unwrap();
+        let (body, code) = response.rsplit_once('\n').unwrap();
+        (code.parse::<u16>().unwrap(), serde_json::from_str::<Value>(body).unwrap())
+    };
+    let started = Instant::now();
+    let stale = revision();
+    let before = call("preflight", stale);
+    assert_eq!(before.0, 200, "{before:?}");
+    assert!(before.1["liveMessageCount"].as_u64().unwrap() >= ids.len() as u64);
+    let first = call("stage", stale);
+    assert_eq!(first.0, 200, "{first:?}");
+    assert_eq!(first.1["messages"], 16);
+    assert_eq!(revision(), stale);
+    assert_eq!(call("promote", stale).1["error"], "incomplete_stage");
+    stop_child(&mut server);
+    server = start_phase2a(reader, persist, true);
+    guard.0 = server.id();
+    assert_eq!(call("preflight", stale).1["stagedMessages"], first.1["messages"]);
+    let preparation = json!({"op":"send","operationId":"migration-source-pending","groupIdHex":group,
+        "text":"pending exact publication during storage migration"});
+    let pending = api(preparation.clone())["messageEventId"].clone();
+    assert!(pending.is_string());
+    let current = revision();
+    assert!(current > stale);
+    assert_eq!(call("stage", stale).1["error"], "source_drift");
+    assert_eq!(call("preflight", current).1["stagingStale"], true);
+    let mut aborted = 0;
+    for _ in 0..8 {
+        let result = call("abort", current);
+        assert_eq!(result.0, 200, "{result:?}");
+        aborted += result.1["deleted"].as_u64().unwrap_or_default();
+        if result.1["abortPending"] == false { break; }
+    }
+    assert!(aborted > 0);
+    assert_eq!(call("preflight", current).1["stagingPending"], false);
+
+    let mut steps = 0;
+    let mut largest_write = 0;
+    for _ in 0..32 {
+        let result = call("stage", current);
+        assert_eq!(result.0, 200, "{result:?}");
+        steps += 1;
+        largest_write = largest_write.max(result.1["trace"]["payloadWritten"].as_u64().unwrap());
+        assert_eq!(revision(), current);
+        if result.1["ready"] == true { break; }
+    }
+    let promoted = call("promote", current);
+    assert_eq!(promoted.0, 200, "{promoted:?}");
+    assert_eq!(promoted.1["revision"], current + 1);
+    assert_eq!(call("promote", current).1["error"], "source_drift");
+    assert!(steps > 1);
+    stop_child(&mut server);
+    server = start_phase2a(reader, persist, true);
+    guard.0 = server.id();
+    let reopened = state();
+    assert_eq!(reopened["storageFormatVersion"], 5);
+    assert_eq!(reopened["groupIdHex"], group);
+    assert_eq!(reopened["pubkey"], original["pubkey"]);
+    assert_eq!(api(preparation)["messageEventId"], pending);
+    let incoming = peer.send_chat(&group_from_hex(group), "native ingress after staged storage migration").await.unwrap();
+    assert_eq!(api(json!({"op":"ingest","message":incoming}))["custody"], "retained");
+    let mut chats = 0;
+    for _ in 0..8 {
+        let recovery = api(json!({"op":"recover_replay"}));
+        chats += recovery["recovery"]["chats"].as_u64().unwrap_or_default();
+        if recovery["recovery"]["state"] == "idle" { break; }
+    }
+    assert_eq!(chats, 1);
+    stop_child(&mut server);
+    let fixture_worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    server = start_phase2a(&fixture_worker, persist, false);
+    guard.0 = server.id();
+    let mut last = 0;
+    for id in ids {
+        let row = post_to(project, json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":"fixture_message_arrival","id":id}}));
+        assert_eq!(row["state"], "Processed");
+        let ordinal = row["ordinal"].as_u64().unwrap();
+        assert!(ordinal > last);
+        last = ordinal;
+    }
+    println!("phase3b_staged_storage_migration {}", json!({"steps":steps,"abortedRows":aborted,
+        "largestStagedWriteBytes":largest_write,"promotion":promoted.1["trace"],
+        "preparationThroughRecoveryMs":started.elapsed().as_millis(),
+        "databaseBytesAfterPromotion":reopened["storageCapacity"]["sqliteDatabaseBytes"],
+        "sourceBytes":before.1["sourceSealedBytes"],"orderedSignedMessages":ids.len()}));
+    stop_child(&mut server);
+}
+
 async fn compatible_reader_fixture(
     writer: &Path, migrated: &Path, legacy_source: &Path, project: &str, group: &str, peer: &OfficialRecipient,
 ) {
@@ -6886,6 +7004,20 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
     assert_eq!(source["storageFormat"], "granular_publications_v5_outcomes");
     let source_capacity = &source["storageCapacity"];
     assert_eq!(source_capacity["committedRevision"], current["sourceRevision"]);
+    #[cfg(mdk_selected_queries)]
+    if let Some(reader) = std::env::var_os("MARMOT_PHASE3_MIGRATION_READER").map(PathBuf::from) {
+        let group_id = group_from_hex(group);
+        let mut ids = Vec::new();
+        for index in 0..65 {
+            let text = format!("legacy signed history {index}");
+            let message = peer.send_chat(&group_id, &text).await.unwrap();
+            ids.push(scheduled_replay::native_output_id(peer.storage(), &message));
+            assert_eq!(post(json!({"op":"ingest","message":message}))["chats"], json!([text]));
+        }
+        stop_child(&mut server);
+        staged_storage_migration_fixture(&reader, &persist.0, project, group, &ids, &peer).await;
+        return;
+    }
     let compatibility = TestDirectory::new();
     stop_child(&mut server);
     copy_fixture(&persist.0, &compatibility.0);

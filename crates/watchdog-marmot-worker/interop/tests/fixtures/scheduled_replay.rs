@@ -1,7 +1,7 @@
 use super::*;
 use cgka_traits::storage::MessageStorage;
 
-fn native_output_id(storage: &impl MessageStorage, input: &TransportMessage) -> String {
+pub(super) fn native_output_id(storage: &impl MessageStorage, input: &TransportMessage) -> String {
     let row = storage.get_message(&input.id).unwrap();
     let wire = cgka_traits::message::StoredMessagePayload::decode(&row.payload).unwrap();
     hex::encode(sha2::Sha256::digest(&wire.as_openmls_wire().unwrap().payload))
