@@ -6640,6 +6640,7 @@ async fn canonical_receipt_drains_large_buffered_backlog() {
 #[cfg(mdk_selected_queries)]
 async fn staged_storage_migration_fixture(
     reader: &Path, persist: &Path, project: &str, group: &str, ids: &[String], peer: &OfficialRecipient, sender: &Keys,
+    relay: &str,
 ) {
     let token = "39".repeat(32);
     write_dev_vars(reader);
@@ -6748,11 +6749,37 @@ else:
         if result.1["abortPending"] == false { break; }
     }
     assert!(aborted > 0);
+    let qualify_pending_output = std::env::var_os("MARMOT_PHASE3_MIGRATION_PENDING_OUTPUT").is_some();
+    let fixture_worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    if qualify_pending_output {
+        stop_child(&mut server);
+        server = start_phase2a(&fixture_worker, persist, false);
+        guard.0 = server.id();
+        let update = post_to(project, json!({"op":"self_update","operationId":"migration-output-update","groupIdHex":group}));
+        let message: TransportMessage = serde_json::from_value(update["message"].clone()).unwrap();
+        let event_id = marmot_worker_runtime::Session::message_id_hex(&message);
+        let group_id = group_from_hex(group);
+        let input = peer.send_chat(&group_id, "application retained for staged migration").await.unwrap();
+        assert_eq!(post_to(project, json!({"op":"ingest","message":input}))["chats"], json!([]));
+        let confirmed = post_to(project, json!({"op":"phase2a_receipt","operationId":"migration-output-update",
+            "message":{"eventId":event_id,"role":"message","outcome":"relay_accepted",
+                "attemptId":"migration-output-update","relay":relay}}));
+        assert_eq!(confirmed["phase"], "relay_accepted");
+        peer.ingest(message).await.unwrap();
+        peer.settle(&group_id).await.unwrap();
+        stop_child(&mut server);
+        server = start_phase2a(reader, persist, true);
+        guard.0 = server.id();
+    }
+    let current = revision();
     let source = call("preflight", current);
     assert_eq!(source.0, 200);
     assert_eq!(source.1["stagingPending"], false);
     let source_profile = source.1;
     let output_bytes = source_profile["pendingOutputSealedBytes"].as_u64().unwrap_or_default();
+    if qualify_pending_output {
+        assert!(output_bytes > 0, "confirmed MWG5 revision did not retain pending output");
+    }
     let source_allocation = capacity(&state());
     let mut peak_allocation = source_allocation;
     let mut steps = 0;
@@ -6794,6 +6821,11 @@ else:
     assert_eq!(reopened["storageFormatVersion"], 5);
     assert_eq!(reopened["groupIdHex"], group);
     assert_eq!(reopened["pubkey"], original["pubkey"]);
+    if qualify_pending_output {
+        let recovery = || api(json!({"op":"recover_replay"}));
+        assert_eq!(recovery()["recovery"]["chats"], 1);
+        assert_eq!(recovery()["recovery"]["state"], "idle");
+    }
     let mut onboard = json!({"op":"onboard","operationId":"retained-onboard","recipient":peer.public_key_hex(),
         "senderSecretHex":Keys::generate().secret_key().to_secret_hex()});
     let prior = revision();
@@ -6815,7 +6847,6 @@ else:
     }
     assert_eq!(chats, 1);
     stop_child(&mut server);
-    let fixture_worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
     server = start_phase2a(&fixture_worker, persist, false);
     guard.0 = server.id();
     let mut last = 0;
@@ -7203,7 +7234,7 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
             copy_fixture(&persist.0, &source.0);
             source
         });
-        staged_storage_migration_fixture(reader, &persist.0, project, group, &ids, &peer, sender).await;
+        staged_storage_migration_fixture(reader, &persist.0, project, group, &ids, &peer, sender, configured_relay).await;
         if let Some((commit, future, event_id, charge)) = deferred {
             let usage = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
                 "message":{"action":"fixture_deferred_usage"}}));
