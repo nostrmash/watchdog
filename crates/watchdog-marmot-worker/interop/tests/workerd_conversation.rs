@@ -2917,6 +2917,8 @@ fn start_watchdog_workerd(
                 operational,
                 "--port",
                 &port.to_string(),
+                "--inspector-port",
+                "0",
                 "--ip",
                 "127.0.0.1",
                 "--persist-to",
