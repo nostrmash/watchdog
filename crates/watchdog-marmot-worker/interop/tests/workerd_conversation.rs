@@ -6656,6 +6656,7 @@ async fn staged_storage_migration_fixture(
     };
     let state = || api(json!({"op":"readiness"}));
     let revision = || state()["storageCapacity"]["committedRevision"].as_u64().unwrap();
+    let capacity = |ready: &Value| ready["storageCapacity"]["sqliteDatabaseBytes"].as_u64().unwrap();
     let original = state();
     assert_eq!(original["storageFormat"], "granular_publications_v5_outcomes");
     let call = |action, source| {
@@ -6675,12 +6676,24 @@ async fn staged_storage_migration_fixture(
     let before = call("preflight", stale);
     assert_eq!(before.0, 200, "{before:?}");
     assert!(before.1["liveMessageCount"].as_u64().unwrap() >= ids.len() as u64);
+    let stage_attempts = |check: &Value| {
+        let messages = check["liveMessageCount"].as_u64().unwrap();
+        let processed = check["processedTransportCount"].as_u64().unwrap();
+        // Every successful nonfinal step writes or verifies at least one row.
+        2 * (messages + processed) + 1
+    };
     let first = call("stage", stale);
     assert_eq!(first.0, 200, "{first:?}");
     assert_eq!(first.1["messages"], 16);
     assert_eq!(revision(), stale);
     assert_eq!(call("promote", stale).1["error"], "incomplete_stage");
     stop_child(&mut server);
+    profile_phase3_sqlite(persist, "mwg5-source-before-promotion", false);
+    let legacy_source = std::env::var_os("MARMOT_PHASE3_ROLLBACK_READER").map(|_| {
+        let source = TestDirectory::new();
+        copy_fixture(persist, &source.0);
+        source
+    });
     for family in ["mdk-message", "mdk-message-id"] {
         let damaged = TestDirectory::new();
         copy_fixture(persist, &damaged.0);
@@ -6700,7 +6713,7 @@ else:
         server = start_phase2a(reader, &damaged.0, true);
         guard.0 = server.id();
         let mut rejected = false;
-        for _ in 0..32 {
+        for _ in 0..stage_attempts(&before.1) {
             let result = call("stage", stale);
             if result.0 == 409 {
                 assert_eq!(result.1["error"], "integrity_or_storage_rejected");
@@ -6734,23 +6747,33 @@ else:
         if result.1["abortPending"] == false { break; }
     }
     assert!(aborted > 0);
-    assert_eq!(call("preflight", current).1["stagingPending"], false);
-
+    let source = call("preflight", current);
+    assert_eq!(source.0, 200);
+    assert_eq!(source.1["stagingPending"], false);
+    let source_profile = source.1;
+    let source_allocation = capacity(&state());
+    let mut peak_allocation = source_allocation;
     let mut steps = 0;
     let mut largest_write = 0;
-    for _ in 0..32 {
+    let mut ready = false;
+    for _ in 0..stage_attempts(&source_profile) {
         let result = call("stage", current);
         assert_eq!(result.0, 200, "{result:?}");
         steps += 1;
         largest_write = largest_write.max(result.1["trace"]["payloadWritten"].as_u64().unwrap());
-        assert_eq!(revision(), current);
-        if result.1["ready"] == true { break; }
+        let current_state = state();
+        assert_eq!(current_state["storageCapacity"]["committedRevision"], current);
+        peak_allocation = peak_allocation.max(capacity(&current_state));
+        ready = result.1["ready"] == true;
+        if ready { break; }
     }
+    assert!(ready, "bounded staging did not finish");
     let promoted = call("promote", current);
     assert_eq!(promoted.0, 200, "{promoted:?}");
     assert_eq!(promoted.1["revision"], current + 1);
     assert_eq!(call("promote", current).1["error"], "source_drift");
     assert!(steps > 1);
+    peak_allocation = peak_allocation.max(capacity(&state()));
     stop_child(&mut server);
     server = start_phase2a(reader, persist, true);
     guard.0 = server.id();
@@ -6796,8 +6819,14 @@ else:
         "largestStagedWriteBytes":largest_write,"promotion":promoted.1["trace"],
         "preparationThroughRecoveryMs":started.elapsed().as_millis(),
         "databaseBytesAfterPromotion":reopened["storageCapacity"]["sqliteDatabaseBytes"],
-        "sourceBytes":before.1["sourceSealedBytes"],"orderedSignedMessages":ids.len()}));
+        "sourceBytes":source_profile["sourceSealedBytes"],"orderedSignedMessages":ids.len(),
+        "sourceAllocationBytes":source_allocation, "peakAllocationBytes":peak_allocation,
+        "retainedImageBytes":source_profile["imageSealedBytes"]}));
     stop_child(&mut server);
+    profile_phase3_sqlite(persist, "mwil-after-staged-promotion", false);
+    if let Some(source) = legacy_source {
+        compatible_reader_fixture(reader, persist, &source.0, project, group, peer).await;
+    }
 }
 
 async fn compatible_reader_fixture(
@@ -7068,11 +7097,28 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
     if let (Some(reader), Some(sender)) = (&migration_reader, &migration_sender) {
         let group_id = group_from_hex(group);
         let mut ids = Vec::new();
-        for index in 0..65 {
-            let text = format!("legacy signed history {index}");
+        let target = std::env::var("MARMOT_PHASE3_MIGRATION_SOURCE_BYTES").ok().map(|value| {
+            let bytes = value.parse::<u64>().expect("migration source byte target");
+            assert!((200_000..=1_750_000).contains(&bytes), "fixture needs headroom below the MWG5 record limit");
+            bytes
+        });
+        let mut source_bytes = 0;
+        for index in 0..if target.is_some() { 1_024 } else { 65 } {
+            let mut text = format!("legacy signed history {index}");
+            if target.is_some() {
+                text.push_str(&" phase-3 migration fixture".repeat(100));
+            }
             let message = peer.send_chat(&group_id, &text).await.unwrap();
             ids.push(scheduled_replay::native_output_id(peer.storage(), &message));
             assert_eq!(post(json!({"op":"ingest","message":message}))["chats"], json!([text]));
+            if let Some(target) = target {
+                source_bytes = post(json!({"op":"readiness"}))["storageCapacity"]["granularProtocolSealedBytes"]["used"]
+                    .as_u64().expect("authenticated MWG5 protocol size");
+                if source_bytes >= target { break; }
+            }
+        }
+        if let Some(target) = target {
+            assert!(source_bytes >= target, "MWG5 fixture did not reach the requested source size");
         }
         stop_child(&mut server);
         staged_storage_migration_fixture(reader, &persist.0, project, group, &ids, &peer, sender).await;
