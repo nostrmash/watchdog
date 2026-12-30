@@ -1633,10 +1633,14 @@ new_sqlite_classes = ["MarmotSender"]
         if terminal {
             // The observing native peer is already on the post-removal epoch.
             // Keep its genuine later traffic ahead of the Watchdog's installed copy.
+            let mut future_sender = observer.qualification_engine().unwrap();
             for _ in 0..65 {
-                let (future, _) = observer.qualification_evolve_membership(SendIntent::SelfUpdate {
+                let result = future_sender.send(SendIntent::SelfUpdate {
                     group_id: id.clone(),
                 }).await.unwrap();
+                let SendResult::GroupEvolution { msg: future, pending, .. } = result
+                    else { panic!("expected a genuine future native update") };
+                future_sender.confirm_published(pending).await.unwrap();
                 let transport_id = marmot_worker_runtime::Session::message_id_hex(&future);
                 deferred_bytes += StoredMessagePayload::raw_transport(future.clone()).encode().unwrap().len();
                 assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
