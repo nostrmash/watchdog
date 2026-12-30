@@ -1510,6 +1510,27 @@ and wrote 45 (197,483 bytes). The local run passed in 14.75 seconds.
 Set `MARMOT_PHASE3_MIGRATION_PENDING_OUTPUT=1` with the release reader
 fixture command above to exercise this case.
 
+Fixture `91b5d53` combined the output case, the near-limit source and the
+distinct reader on the same synthetic account. With the `69d555b` writer,
+it migrated 391 signed inputs from a 1,729,938-byte sealed MWG5 source in
+78 steps. Preflight and promotion agreed on 1,316 sealed output bytes.
+A cold recovery call settled exactly one output. The next call advanced
+the other group's deferred work and delivered zero chats. After ingress of
+the enabling native Commit and a cold reopen, that group delivered its own
+chat and reached idle in 11 calls. Its original ordinal survived and its
+1,048-byte quota charge was released. The distinct reader then settled the
+exact pending publication and advanced revision 427 to 432. The older
+reader refused the migrated state.
+
+The local combined run passed in 77.46 seconds. The largest stage wrote
+159,402 sealed bytes. Promotion read 13 application records (3,504,488
+bytes) and wrote 45 (1,835,296 bytes). Offline SQLite allocated 4,214,784
+bytes with the validated MWG5 stage and 5,947,392 bytes after promotion,
+including 1,593,344 reusable bytes in the latter measurement. The release
+CI runs the combined profile with both migration options and the two
+reader artifacts. These results establish local overlap and recovery for
+the measured account shape.
+
 The matched-history case was repeated at `a07b6ec` with 65 signed inputs
 in each of the selected and unrelated groups. It passed in 45.68 seconds
 on local Workerd. These are individual cold-send samples at the same

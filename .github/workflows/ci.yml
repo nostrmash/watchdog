@@ -885,6 +885,7 @@ jobs:
             WATCHDOG_PHASE3_ORDINARY_MWIL=1 MARMOT_INTEROP_REPLAY_RELAY_LOSS=required \
             WATCHDOG_PHASE3_MIGRATION_READER="$marmot_workspace/worker" \
             MARMOT_PHASE3_MIGRATION_PENDING_OUTPUT=1 \
+            MARMOT_PHASE3_MIGRATION_SOURCE_BYTES=1710000 \
             WATCHDOG_PHASE3_ROLLBACK_READER="$RUNNER_TEMP/marmot-rollback/crates/watchdog-marmot-worker/worker" \
             WATCHDOG_PHASE3_MWG5_READER="$RUNNER_TEMP/marmot-mwg5-reader" \
             WATCHDOG_PHASE3_MONITOR_BUNDLE="$PWD/crates/watchdog-worker/build" \
