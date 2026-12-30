@@ -6825,8 +6825,21 @@ else:
     assert_eq!(reopened["pubkey"], original["pubkey"]);
     if qualify_pending_output {
         let recovery = || api(json!({"op":"recover_replay"}));
-        assert_eq!(recovery()["recovery"]["chats"], 1);
-        assert_eq!(recovery()["recovery"]["state"], "idle");
+        let output = recovery();
+        assert_eq!(output["recovery"]["chats"], 1);
+        assert_eq!(output["recovery"]["settled"], 1);
+        assert_eq!(output["recovery"]["outputPages"], 1);
+        let next = recovery();
+        assert_eq!(next["recovery"]["chats"].as_u64().unwrap_or_default(), 0);
+        assert_eq!(next["recovery"]["outputPages"].as_u64().unwrap_or_default(), 0);
+        if std::env::var_os("MARMOT_PHASE3_MIGRATION_SOURCE_BYTES").is_none() {
+            assert_eq!(next["recovery"]["state"], "idle");
+        } else {
+            // The near-limit profile also imports an owned future-epoch
+            // input in another group. This pass can advance its replay.
+            assert_eq!(next["recovery"]["state"], "advanced");
+            assert_eq!(next["recovery"]["batches"], 1);
+        }
     }
     let mut onboard = json!({"op":"onboard","operationId":"retained-onboard","recipient":peer.public_key_hex(),
         "senderSecretHex":Keys::generate().secret_key().to_secret_hex()});
@@ -7272,6 +7285,7 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             assert_eq!(delivered, 1, "cold migrated recovery states: {states:?}");
+            assert_eq!(states.last(), Some(&json!("idle")));
             assert_eq!(ingest(future)["custody"], "canonical");
             stop_child(&mut server);
             server = start_phase2a(&worker_dir, &persist.0, false);
