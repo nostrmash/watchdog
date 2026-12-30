@@ -290,11 +290,24 @@ mismatch, incomplete validation, or failed exact settlement. A compatible
 rollback rehearsal reopens the latest committed revision and resumes its
 pending obligations on a separately built reader.
 
-The disposable hosted MWG5 runner passed Wrangler's dry-run packaging step.
-Wrangler stopped before upload because the non-interactive runner lacked
-Cloudflare authentication. The Cloudflare API returned `10007` for that
-disposable script, confirming no Worker was created. No hosted artifact, hosted
-resource measurement, or hosted recovery result was produced by this attempt.
+The authorized disposable hosted runner used the exact CI-packed compatible
+WASM from `bca6847`. After a forced cold restart it returned the same signed
+KeyPackage. An independent hosted case processed 65 signed native inputs,
+resumed MWG5-to-MWIL staging after a forced restart, and promoted in 16 steps.
+The older reader refused the migrated account. A distinct compatible build
+reopened the same committed revision, delivered the original pending event to
+the native peer, and processed new native input. The reviewer approved this
+focused hosted evidence and verified the harness's cleanup checks. Hosted
+scheduler and mixed workload coverage, maximum-profile measurements, and an
+evidence-backed settlement reserve still gate Phase 3B.
+[Hosted evidence and reproduction](../probes/marmot-phase3/evidence/hosted-phase3b.md)
+
+A separate hosted pressure run refused elective admission before any relay
+effect. After restart the writer settled three committed chats and their
+signed pushes, then completed the previously refused work. It measured
+calculated reserve usage and reported SQLite size at each settlement. The
+27,500,000-byte fixture budget constrains the test only. The deployed resource
+envelope and reserve recommendation need representative mixed workload data.
 
 Hosted qualification uses owner-provisioned Wrangler credentials in the
 local isolated runner. For an unattended runner, grant an account-owned
