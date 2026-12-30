@@ -387,7 +387,8 @@ export class MarmotSender {{
       }}
       if ({qualify_native}) {{
         const phase = await this.storage.get("fixture:convergence-failure");
-        if (phase === "armed" && result.recovery?.convergenceSeed === true) {{
+        if (phase === "armed" && result.recovery?.convergenceSeed === true
+            && result.recovery.checkpointBytes > {minimum_seed_bytes}) {{
           await this.storage.put("fixture:convergence-failure", "prepared");
           console.log(JSON.stringify({{fixtureConvergenceSeed:result.recovery}}));
           return new Response(null, {{status:503}});
@@ -446,7 +447,12 @@ export default {{
 }};
 "#, verify_native_yield = scenario == Scenario::NativeYield,
         qualify_native = scenario == Scenario::IncomingRemovals
-        && std::env::var("MARMOT_INTEROP_REFERENCE_REMOVALS").as_deref() == Ok("65")
+            && matches!(std::env::var("MARMOT_INTEROP_REFERENCE_REMOVALS").as_deref(), Ok("65" | "126")),
+        minimum_seed_bytes = if std::env::var("MARMOT_INTEROP_REFERENCE_REMOVALS").as_deref() == Ok("126") {
+            12 * 1024
+        } else {
+            0
+        },
     )).unwrap();
     let mut catalog: Value = serde_json::from_str(include_str!("../../../../../examples/orders/catalog.json")).unwrap();
     catalog["monitors"][0]["http"]["path"] = json!("/healthcheck");
@@ -1610,7 +1616,7 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(observer.storage().get_message(&id).unwrap().state, MessageState::Processed);
         }
         let signed = marmot_worker_runtime::Session::transport_json(&commit).unwrap();
-        let qualify = count == 65;
+        let qualify = matches!(count, 65 | 126);
         if qualify {
             assert_eq!(post(json!({"op":"fixture_arm_convergence_failure"}))["armed"], true);
         }
@@ -1630,6 +1636,12 @@ new_sqlite_classes = ["MarmotSender"]
                         assert_eq!(inspect()["epoch"], source);
                         assert_eq!(preparation["state"], "selector_pending");
                         assert!(preparation["matchedRows"].as_u64().unwrap() > 0);
+                        if count == 126 {
+                            // The retained committed edges and these native proposals
+                            // jointly span more rows than the old token could carry.
+                            assert!(preparation["matchedRows"].as_u64().unwrap() >= 128);
+                            assert!(preparation["checkpointBytes"].as_u64().unwrap() > 12 * 1024);
+                        }
                         seed = Some(preparation);
                         stop_child(&mut worker.0);
                         worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
