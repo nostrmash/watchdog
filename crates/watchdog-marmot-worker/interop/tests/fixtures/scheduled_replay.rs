@@ -375,6 +375,9 @@ export class MarmotSender {{
       if (result.recovery?.qualificationCustodyReason) {{
         console.log(JSON.stringify({{fixtureCustodyReason:result.recovery.qualificationCustodyReason}}));
       }}
+      if (result.recovery?.qualificationRefusal) {{
+        console.log(JSON.stringify({{fixtureReplayRefusal:result.recovery.qualificationRefusal}}));
+      }}
       if (result.recovery?.qualificationNativeReplayProbes) {{
         console.log(JSON.stringify({{fixtureNativeYield:result.recovery}}));
         if ({verify_native_yield}) {{
@@ -1642,7 +1645,8 @@ new_sqlite_classes = ["MarmotSender"]
             if before.values().all(|row| row["ordinal"].is_u64()) { break; }
         }
         let retained = before.values().filter(|row| row["ordinal"].is_u64()).count();
-        assert_eq!(retained, count, "complete native proposal custody must remain processable");
+        let blocked = (retained != count).then(|| post_status(json!({"op":"recover_replay"})));
+        assert_eq!(retained, count, "complete native proposal custody must remain processable: {blocked:?}");
         assert_eq!(inspect()["epoch"], source);
         stop_child(&mut worker.0);
         worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
