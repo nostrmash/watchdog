@@ -795,7 +795,13 @@ async fn advance_replay(
             (session.advance_scoped_convergence(group).await.map_err(|error| error.to_string())?, None)
         };
         if step == ConvergenceStep::Yielded {
-            return Ok((true, probes));
+            // Rotate the runnable group like a completed replay page. The
+            // current lease can take another slice without waiting for a
+            // scheduler tick that might arrive in a cold isolate.
+            let pass = live.root.replay.get_mut(&tag).ok_or_else(corrupt)?;
+            pass.revision = u64::try_from(revision).map_err(|_| corrupt())?.checked_add(1).ok_or_else(corrupt)?;
+            live.replay_dirty = true;
+            return Ok((false, probes));
         }
         if step == ConvergenceStep::Continue {
             return Ok((true, None));

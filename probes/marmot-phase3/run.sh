@@ -266,6 +266,8 @@ if [ "$mode" = workerd-selected ]; then
     qualify_workerd scheduled_replay::peer_admin_commit_consumes_authenticated_remove_proposals_by_reference
     MARMOT_INTEROP_MIXED_SELF_REMOVE=1 \
       qualify_workerd scheduled_replay::peer_admin_commit_consumes_authenticated_remove_proposals_by_reference
+    MARMOT_INTEROP_REFERENCE_REMOVALS=65 \
+      qualify_workerd scheduled_replay::peer_admin_commit_consumes_authenticated_remove_proposals_by_reference
     qualify_workerd scheduled_replay::cold_application_ingress_with_65_admitted_native_proposals
     qualify_workerd scheduled_replay::confirmation_retires_more_than_128_native_staged_welcomes
     MARMOT_INTEROP_MATCHING_WELCOMES=65 qualify_workerd scheduled_replay::confirmation_promotes_matching_origin_native_welcomes_over_byte_limit
@@ -285,7 +287,7 @@ if [ "$mode" = workerd-selected ]; then
     qualify_workerd scheduled_replay::recovery_proof_survives_lost_response_and_unrelated_commit
     MARMOT_INTEROP_REWIND_DEFERRED=1 \
       qualify_workerd scheduled_replay::contested_native_fork_after_65_processed_application_witnesses
-    MARMOT_INTEROP_DENSE_COMMITS=65 qualify_workerd scheduled_replay::dense_competing_commit_graph_reaches_a_canonical_disposition
+    qualify_workerd scheduled_replay::native_execution_yield_recovers_frozen_pass_after_cold_reopen
     MARMOT_INTEROP_REPLAY_ROWS=65 qualify_workerd scheduled_replay::repeated_output_commit_failures_preserve_order_and_independent_progress
   fi
 fi

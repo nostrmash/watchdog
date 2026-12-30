@@ -371,6 +371,10 @@ export class MarmotSender {{
       }}
       if (result.recovery?.qualificationNativeReplayProbes) {{
         console.log(JSON.stringify({{fixtureNativeYield:result.recovery}}));
+        if ({verify_native_yield} && !await this.storage.get("fixture:native-yield-response")) {{
+          await this.storage.put("fixture:native-yield-response", true);
+          return new Response(null, {{status:503}});
+        }}
       }}
       if ({qualify_native}) {{
         const phase = await this.storage.get("fixture:convergence-failure");
@@ -431,7 +435,8 @@ export default {{
     return production.fetch(request, env, ctx);
   }}
 }};
-"#, qualify_native = scenario == Scenario::IncomingRemovals
+"#, verify_native_yield = scenario == Scenario::NativeYield,
+        qualify_native = scenario == Scenario::IncomingRemovals
         && std::env::var("MARMOT_INTEROP_REFERENCE_REMOVALS").as_deref() == Ok("65")
     )).unwrap();
     let mut catalog: Value = serde_json::from_str(include_str!("../../../../../examples/orders/catalog.json")).unwrap();
