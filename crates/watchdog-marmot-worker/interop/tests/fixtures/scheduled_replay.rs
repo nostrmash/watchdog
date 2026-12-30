@@ -175,6 +175,15 @@ async fn full_image_preserves_the_typed_state_of_a_large_native_invite() {
     scheduled_fixture(Scenario::LargeTypedImages).await;
 }
 
+fn fixture_recovery(log: &str, marker: &str) -> Option<Value> {
+    let prefix = format!(r#"{{"{marker}":"#);
+    log.lines().find_map(|line| {
+        let offset = line.find(&prefix)?;
+        let value: Value = serde_json::from_str(line[offset..].trim()).unwrap();
+        value.get(marker).cloned()
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, RepeatedRemoval, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, FullDeferred, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, MatchingWelcomesAuto, LargeTypedImages, ContestedWitnesses, DenseCommitGraph, NativeYield, FullImages, IncomingProposals, IncomingRemovals, ProposalHydration }
 
@@ -304,8 +313,15 @@ export class MarmotSender {{
   }}
   async fetch(request) {{
     const body = await request.clone().json().catch(() => null);
+    if (body?.op === "fixture_arm_convergence_failure" && {qualify_native}) {{
+      await this.storage.put("fixture:convergence-failure", "armed");
+      return Response.json({{armed:true}});
+    }}
     if (body?.op === "recover_replay") {{
       body.message = {{...body.message, qualificationOutputIds:true}};
+      if ({qualify_native} && await this.storage.get("fixture:convergence-failure") === "prepared") {{
+        body.message.qualificationConvergenceFailure = true;
+      }}
       if (this.selectorEpoch && body.projectId === "orders") body.message.qualificationSelectorEpoch = this.selectorEpoch;
       if (this.refuseOutputGroup && (await this.storage.get(`fixture:refused-outputs:${{this.refuseOutputGroup}}`) || 0) < 2) {{
         body.message.qualificationOutputFailure = this.refuseOutputGroup;
@@ -356,6 +372,21 @@ export class MarmotSender {{
       if (result.recovery?.qualificationNativeReplayProbes) {{
         console.log(JSON.stringify({{fixtureNativeYield:result.recovery}}));
       }}
+      if ({qualify_native}) {{
+        const phase = await this.storage.get("fixture:convergence-failure");
+        if (phase === "armed" && result.recovery?.convergenceSeed === true) {{
+          await this.storage.put("fixture:convergence-failure", "prepared");
+          console.log(JSON.stringify({{fixtureConvergenceSeed:result.recovery}}));
+          return new Response(null, {{status:503}});
+        }}
+        if (phase === "prepared" && result.recovery?.qualificationConvergenceRolledBack) {{
+          await this.storage.put("fixture:convergence-failure", "rolled_back");
+          console.log("fixtureConvergenceRolledBack");
+        }}
+        if (phase === "rolled_back" && result.recovery?.qualificationConvergenceApplied) {{
+          console.log(JSON.stringify({{fixtureConvergenceApplied:result.recovery}}));
+        }}
+      }}
       if (result.recovery?.qualificationOutputRolledBack) {{
         const failures = (await this.storage.get(`fixture:refused-outputs:${{this.refuseOutputGroup}}`) || 0) + 1;
         await this.storage.put(`fixture:refused-outputs:${{this.refuseOutputGroup}}`, failures);
@@ -400,7 +431,9 @@ export default {{
     return production.fetch(request, env, ctx);
   }}
 }};
-"#)).unwrap();
+"#, qualify_native = scenario == Scenario::IncomingRemovals
+        && std::env::var("MARMOT_INTEROP_REFERENCE_REMOVALS").as_deref() == Ok("65")
+    )).unwrap();
     let mut catalog: Value = serde_json::from_str(include_str!("../../../../../examples/orders/catalog.json")).unwrap();
     catalog["monitors"][0]["http"]["path"] = json!("/healthcheck");
     catalog["monitors"][0]["http"]["predicates"][0]["equals"] = json!("ok");
@@ -1563,18 +1596,66 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(observer.storage().get_message(&id).unwrap().state, MessageState::Processed);
         }
         let signed = marmot_worker_runtime::Session::transport_json(&commit).unwrap();
+        let qualify = count == 65;
+        if qualify {
+            assert_eq!(post(json!({"op":"fixture_arm_convergence_failure"}))["armed"], true);
+        }
         publish_value(&worker_dir, &relay.url, &scratch.0, &signed);
+        let recovery_log = scratch.0.join("watchdog-wrangler.log");
+        let mut seed = None;
+        let mut rollback = false;
         let mut cycles = 0;
         for _ in 0..12 {
             due();
             tick();
             cycles += 1;
+            if qualify {
+                let log = fs::read_to_string(&recovery_log).unwrap();
+                if seed.is_none() {
+                    if let Some(preparation) = fixture_recovery(&log, "fixtureConvergenceSeed") {
+                        assert_eq!(inspect()["epoch"], source);
+                        assert_eq!(preparation["state"], "selector_pending");
+                        assert!(preparation["matchedRows"].as_u64().unwrap() > 0);
+                        seed = Some(preparation);
+                        stop_child(&mut worker.0);
+                        worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+                        assert_eq!(inspect()["epoch"], source);
+                        let independent = second.send_chat("independent-during-seed", &second_group_id,
+                            "independent chat while the proposal seed is pending").await.unwrap();
+                        assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                            "message":{"action":"ingest","transport":independent}}))["chats"],
+                            json!(["independent chat while the proposal seed is pending"]));
+                        continue;
+                    }
+                }
+                if !rollback && log.contains("fixtureConvergenceRolledBack") {
+                    assert_eq!(inspect()["epoch"], source);
+                    for (id, previous) in &before {
+                        let current = row(id);
+                        for field in ["state", "ordinal", "payloadDigest"] {
+                            assert_eq!(current[field], previous[field]);
+                        }
+                    }
+                    rollback = true;
+                }
+            }
             if inspect()["epoch"] == source + 1 { break; }
             tokio::time::sleep(Duration::from_millis(350)).await;
         }
         let installed = inspect()["epoch"].clone();
         let blocked = (installed != source + 1).then(|| post_status(json!({"op":"recover_replay"})));
         assert_eq!(installed, source + 1, "by-reference native commit remains unresolved: {blocked:?}");
+        if qualify {
+            assert!(rollback, "the large canonical transaction was never rolled back");
+            let trace = fixture_recovery(&fs::read_to_string(&recovery_log).unwrap(), "fixtureConvergenceApplied").unwrap();
+            println!("phase3_large_native_seed {}", json!({"preparation":seed.unwrap(),"apply":trace,
+                "restarted":true,"rollback":true,"databaseBytes":inspect()["databaseBytes"]}));
+            let original = inspect()["epoch"].clone();
+            post(json!({"op":"ingest","message":signed}));
+            due();
+            tick();
+            assert_eq!(inspect()["epoch"], original);
+        }
         for (id, previous) in &before {
             let current = row(id);
             assert_eq!(current["state"], "Processed", "{current}");
@@ -1776,22 +1857,24 @@ new_sqlite_classes = ["MarmotSender"]
                 let lines = fs::read(&log).unwrap();
                 let mut yielded = false;
                 for line in String::from_utf8_lossy(&lines[offset..]).lines() {
-                    if let Some(value) = line.find(r#"{"fixtureNativeYield":"#) {
-                        let event: Value = serde_json::from_str(line[value..].trim()).unwrap();
-                        if event["fixtureNativeYield"]["skip"] == second_group {
-                            observed_yields.push(event["fixtureNativeYield"].clone());
+                    if let Some(event) = fixture_recovery(line, "fixtureNativeYield") {
+                        if event["skip"] == second_group {
+                            let epochs = &event["qualificationNativeReplayEpochs"];
+                            assert_eq!(epochs[0], epochs[1], "native yield made a speculative epoch authoritative");
+                            observed_yields.push(event);
                             yielded = true;
                         }
                     }
                 }
                 offset = lines.len();
                 if yielded && !restarted_at_yield {
-                    assert_eq!(state["epoch"], epoch, "native yield made a speculative epoch authoritative");
+                    let committed_epoch = &observed_yields.last().unwrap()["qualificationNativeReplayEpochs"][1];
+                    assert_eq!(&state["epoch"], committed_epoch);
                     assert_eq!(Some(usage()), initial_usage);
                     stop_child(&mut worker.0);
                     worker = start_watchdog_workerd(&wrangler, config_path, state_path, port, &scratch.0);
                     offset = fs::metadata(&log).unwrap().len() as usize;
-                    assert_eq!(inspect()["epoch"], epoch);
+                    assert_eq!(&inspect()["epoch"], committed_epoch);
                     assert_eq!(Some(usage()), initial_usage);
                     restarted_at_yield = true;
                     continue;
@@ -1820,6 +1903,7 @@ new_sqlite_classes = ["MarmotSender"]
         assert_eq!(inspect()["epoch"], epoch + 1);
         if verify_yield {
             assert!(restarted_at_yield, "the selected native replay never yielded");
+            assert!(observed_yields.len() >= 2, "the native pass never resumed after the cold reopen");
             assert_eq!(Some(usage()), initial_usage);
             let winner = ids.iter().find(|id| row(id)["state"] == "Processed").unwrap();
             let branch = marmot_worker_runtime::Session::open(

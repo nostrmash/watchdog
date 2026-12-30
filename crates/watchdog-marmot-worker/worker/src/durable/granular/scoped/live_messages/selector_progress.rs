@@ -377,7 +377,15 @@ impl SelectorProgress {
             "selectorNodes": report.nodes,
             "proofComplete": report.complete,
             "stagedWelcome": staged_welcome,
+            "convergenceSeed": self.projection_in_progress(),
         })))
+    }
+
+    fn projection_in_progress(&self) -> bool {
+        #[cfg(mdk_selected_queries)]
+        { self.convergence_seed.is_some() }
+        #[cfg(not(mdk_selected_queries))]
+        { false }
     }
 
     pub(super) fn select(

@@ -57,7 +57,8 @@ fn persist_selector_progress(
     match committed {
         Ok(trace) => Ok(Some(json!({"state":"selector_pending","reads":trace.record_reads,"writes":trace.records_written,
             "readBytes":trace.payload_read,"writtenBytes":trace.payload_written,
-            "examinedThrough":progress["examinedThrough"],"selectorNodes":progress["selectorNodes"]}))),
+            "examinedThrough":progress["examinedThrough"],"selectorNodes":progress["selectorNodes"],
+            "convergenceSeed":progress["convergenceSeed"],"matchedRows":progress["matchedRows"]}))),
         Err(error) if recovery_refused(&error) => Ok(Some(json!({"state":"resource_refused","skip":owner}))),
         Err(error) => Err(error),
     }
@@ -196,6 +197,8 @@ pub(in crate::durable) async fn recover(
     let qualify_output = command.message.as_ref().is_some_and(|input| input["qualificationOutputIds"] == true);
     let qualify_rollback = output && qualify_output && command.message.as_ref()
         .and_then(|input| input["qualificationOutputFailure"].as_str()) == Some(tag.as_str());
+    let qualify_convergence_rollback = !output && qualify_output && command.message.as_ref()
+        .is_some_and(|input| input["qualificationConvergenceFailure"] == true);
     let work = if output {
         None
     } else {
@@ -212,6 +215,8 @@ pub(in crate::durable) async fn recover(
         let mut output_ids = Vec::new();
         let mut convergence_pending = false;
         let mut native_probes = None;
+        let source_epoch = (!output && qualify_output)
+            .then(|| session.epoch(&group)).transpose().map_err(|error| error.to_string())?;
         let (settled, chats) = if output {
             session.settle_pending_output(&group, |events| {
                 if qualify_output {
@@ -235,17 +240,20 @@ pub(in crate::durable) async fn recover(
         if reader.pending_selectors()?.is_some() {
             return Err("buffered recovery awaits selector proof".into());
         }
+        let epoch = source_epoch.map(|_| session.epoch(&group)).transpose().map_err(|error| error.to_string())?;
+        let changed_epoch = source_epoch != epoch;
+        let abort = qualify_rollback || qualify_convergence_rollback && changed_epoch;
         let trace = scope.commit_protocol_change(
-            Some(&session), None, qualify_rollback.then_some("before_head"), Some(ProtocolWrite::Update(directories)),
+            Some(&session), None, abort.then_some("before_head"), Some(ProtocolWrite::Update(directories)),
         )?;
-        Ok::<_, String>((settled, chats, trace, output_ids, convergence_pending, native_probes))
+        Ok::<_, String>((settled, chats, trace, output_ids, convergence_pending, native_probes, source_epoch.zip(epoch)))
     }).await;
     if reader.pending_selectors()?.is_some() {
         let scope = open_scope(sql, key, project, row)?;
         return persist_selector_progress(scope, &reader, &tag, work.ok_or_else(corrupt)?)?.ok_or_else(corrupt);
     }
     match action {
-        Ok((settled, chats, trace, output_ids, convergence_pending, native_probes)) => {
+        Ok((settled, chats, trace, output_ids, convergence_pending, native_probes, epochs)) => {
             if let Some(replay) = native_replay {
                 let mut cache = sql.native_replays.borrow_mut();
                 // Detached groups may leave scratch behind. Bound it to the
@@ -270,6 +278,10 @@ pub(in crate::durable) async fn recover(
             if qualify_output {
                 if let Some(probes) = native_probes {
                     result["qualificationNativeReplayProbes"] = json!(probes);
+                    result["qualificationNativeReplayEpochs"] = json!(epochs);
+                }
+                if epochs.is_some_and(|(source, epoch)| source != epoch) {
+                    result["qualificationConvergenceApplied"] = json!(epochs);
                 }
             }
             if qualify_output && output { result["qualificationOutputIds"] = json!({"group":tag,"ids":output_ids}); }
@@ -277,9 +289,11 @@ pub(in crate::durable) async fn recover(
         }
         // Treat refusal as no ownership transfer. Skip this group for this
         // lease cycle so an independent group can still complete work.
-        Err(error) if recovery_refused(&error) || (qualify_rollback && error == "crash_injected:before_head") => Ok(json!({
+        Err(error) if recovery_refused(&error)
+            || ((qualify_rollback || qualify_convergence_rollback) && error == "crash_injected:before_head") => Ok(json!({
             "state":if output {"output_blocked"} else {"resource_refused"},
             "skip":tag, "qualificationOutputRolledBack":qualify_rollback && error == "crash_injected:before_head",
+            "qualificationConvergenceRolledBack":qualify_convergence_rollback && error == "crash_injected:before_head",
             "qualificationRefusal":qualify_output.then_some(error)
         })),
         Err(error) => Err(error),
