@@ -156,7 +156,8 @@ pub(in crate::durable) async fn recover(
         return partitioned::collect(scope, live, group);
     }
     if action == Action::Custody {
-        return recover_custody(scope, live, &group, &tag, metadata.removed_copies.contains(&tag)).await;
+        return recover_custody(scope, live, &group, &tag, metadata.removed_copies.contains(&tag),
+            qualification.is_some_and(|input| input["qualificationOutputIds"] == true)).await;
     }
     if matches!(action, Action::Supersession | Action::Drain) {
         let change = if action == Action::Drain {
@@ -546,13 +547,18 @@ fn unprocessed_group_events(
 
 async fn recover_custody(
     mut scope: ScopedAccount<'_>, live: live::Root, group: &cgka_traits::GroupId, tag: &str,
-    removed: bool,
+    removed: bool, qualification: bool,
 ) -> Result<Value> {
     const WAITING: &str = "canonical ingress has not taken custody";
+    let blocked = |reason: &str| {
+        let mut response = json!({"state":"custody_blocked","skip":tag});
+        if qualification { response["qualificationCustodyReason"] = json!(reason); }
+        response
+    };
     let mut queue = live.custody.open(&mut scope.store, tag)?;
     let Some((index, event)) = queue.first_runnable(removed) else {
         // A legacy queue pointer may predate the released-only projection.
-        return Ok(json!({"state":"custody_blocked","skip":tag}));
+        return Ok(blocked("no runnable custody entry"));
     };
     let event = Session::verify_relay_event(event, &marmot_worker_runtime::RelayFilter::new())
         .ok_or_else(corrupt)?;
@@ -560,7 +566,7 @@ async fn recover_custody(
     let (sql, key, project, row) = (scope.store.sql, scope.key, scope.project, scope.row);
     let opened = open_with_images(&mut scope, group, ImageSelection::ReplayAnchors(live), Vec::new());
     let (session, mut directories) = match opened {
-        Err(error) if recovery_refused(&error) => return Ok(json!({"state":"custody_blocked","skip":tag})),
+        Err(error) if recovery_refused(&error) => return Ok(blocked(&error)),
         opened => opened?,
     };
     let reader = directories.reader()?;
@@ -583,9 +589,7 @@ async fn recover_custody(
         Ok(trace) => Ok(json!({"state":"advanced","custody":1,
             "reads":trace.record_reads,"writes":trace.records_written,
             "readBytes":trace.payload_read,"writtenBytes":trace.payload_written})),
-        Err(error) if error == WAITING || recovery_refused(&error) => {
-            Ok(json!({"state":"custody_blocked","skip":tag}))
-        }
+        Err(error) if error == WAITING || recovery_refused(&error) => Ok(blocked(&error)),
         Err(error) => Err(error),
     }
 }

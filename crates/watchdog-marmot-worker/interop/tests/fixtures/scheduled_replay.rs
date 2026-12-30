@@ -372,6 +372,9 @@ export class MarmotSender {{
       if (result.recovery?.qualificationOutputIds) {{
         console.log(JSON.stringify({{fixtureOutput:result.recovery.qualificationOutputIds}}));
       }}
+      if (result.recovery?.qualificationCustodyReason) {{
+        console.log(JSON.stringify({{fixtureCustodyReason:result.recovery.qualificationCustodyReason}}));
+      }}
       if (result.recovery?.qualificationNativeReplayProbes) {{
         console.log(JSON.stringify({{fixtureNativeYield:result.recovery}}));
         if ({verify_native_yield}) {{
