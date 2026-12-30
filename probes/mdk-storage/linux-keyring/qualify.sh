@@ -29,11 +29,14 @@ python3 - "$repository" "$probe/new/Cargo.toml" <<'PY'
 import json
 from pathlib import Path
 import sys
+import tomllib
 repository, manifest = map(Path, sys.argv[1:])
+with (repository / "crates/watchdog-marmot/Cargo.lock").open("rb") as lockfile:
+    [zbus] = [entry["version"] for entry in tomllib.load(lockfile)["package"] if entry["name"] == "zbus"]
 with manifest.open("a") as out:
-    print('''[target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "=6.9.0", default-features = false }
-secret-service = { version = "=6.0.0", default-features = false }
+    print(f'''[target.'cfg(target_os = "linux")'.dependencies]
+zbus = {{ version = "={zbus}", default-features = false }}
+secret-service = {{ version = "=6.0.0", default-features = false }}
 [patch.crates-io]''', file=out)
     path = json.dumps(str(repository / "crates/watchdog-linux-keyring-compat"))
     print(f'zbus-secret-service-keyring-store = {{ path = {path} }}', file=out)
