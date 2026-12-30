@@ -5,8 +5,11 @@ repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 revision=$(git -C "$repo" rev-parse HEAD)
 mdk_pin=ca52a04718628f08ed76b777df9c444594074182
 openmls_pin=6100df3fb1d8c3eeab53e349fcbd621f98c44fe2
-scratch=$(mktemp -d)
-scratch=$(CDPATH= cd -- "$scratch" && pwd -P)
+temp_root=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)
+scratch="$temp_root/watchdog-marmot-reader-$revision"
+# Cargo keys path dependencies by their location. Serialize builds of the
+# same revision in one temp root and start each one with a fresh directory.
+mkdir -m 700 -- "$scratch"
 cache=$(CDPATH= cd -- "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)
 trap 'rm -rf -- "$scratch"' EXIT
 
