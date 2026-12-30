@@ -147,6 +147,12 @@ async fn dense_competing_commit_graph_reaches_a_canonical_disposition() {
 
 #[tokio::test]
 #[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
+async fn native_execution_yield_recovers_frozen_pass_after_cold_reopen() {
+    scheduled_fixture(Scenario::NativeYield).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the optimized monitoring and selected Marmot Workers with isolated D1"]
 async fn stock_leaf_capabilities_preserve_an_inbound_self_remove_without_authoring() {
     scheduled_fixture(Scenario::IncomingProposals).await;
 }
@@ -170,7 +176,7 @@ async fn full_image_preserves_the_typed_state_of_a_large_native_invite() {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, RepeatedRemoval, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, FullDeferred, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, MatchingWelcomesAuto, LargeTypedImages, ContestedWitnesses, DenseCommitGraph, FullImages, IncomingProposals, IncomingRemovals, ProposalHydration }
+enum Scenario { Replay, Ordinary, Welcome, Replacement, Repair, RepeatedRemoval, NativeRing, PublicationFence, Outbound, Repeated, Terminal, Selector, DeferredQuota, DeferredRemoval, FullDeferred, StagedWelcomeSearch, StagedWelcomeTransition, StagedWelcomeAutonomous, MatchingWelcomes, MatchingWelcomesAuto, LargeTypedImages, ContestedWitnesses, DenseCommitGraph, NativeYield, FullImages, IncomingProposals, IncomingRemovals, ProposalHydration }
 
 async fn signed_qualification_package(peer: &OfficialRecipient) -> Value {
     use base64::Engine as _;
@@ -346,6 +352,9 @@ export class MarmotSender {{
       }}
       if (result.recovery?.qualificationOutputIds) {{
         console.log(JSON.stringify({{fixtureOutput:result.recovery.qualificationOutputIds}}));
+      }}
+      if (result.recovery?.qualificationNativeReplayProbes) {{
+        console.log(JSON.stringify({{fixtureNativeYield:result.recovery}}));
       }}
       if (result.recovery?.qualificationOutputRolledBack) {{
         const failures = (await this.storage.get(`fixture:refused-outputs:${{this.refuseOutputGroup}}`) || 0) + 1;
@@ -1692,7 +1701,8 @@ new_sqlite_classes = ["MarmotSender"]
         stop_child(&mut worker.0);
         return;
     }
-    if scenario == Scenario::DenseCommitGraph {
+    if matches!(scenario, Scenario::DenseCommitGraph | Scenario::NativeYield) {
+        let verify_yield = scenario == Scenario::NativeYield;
         let due = || query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
         let inspect = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
             "message":{"action":"inspect"}}));
@@ -1705,7 +1715,11 @@ new_sqlite_classes = ["MarmotSender"]
         let snapshot_project = "synthetic-competing-commit-source";
         let native_source = second.seal(&snapshot_key, snapshot_project).unwrap();
         let author = second.public_key_hex();
-        let rows = std::env::var("MARMOT_INTEROP_DENSE_COMMITS").map_or(32, |value| value.parse::<usize>().unwrap());
+        let rows = if verify_yield { 65 } else {
+            std::env::var("MARMOT_INTEROP_DENSE_COMMITS").map_or(32, |value| value.parse::<usize>().unwrap())
+        };
+        let state_path = state;
+        let mut branches = std::collections::BTreeMap::new();
         let mut ids = std::collections::BTreeSet::new();
         let mut commits_per_relay_second = std::collections::BTreeMap::<u64, usize>::new();
         const COMMITS_PER_BATCH: usize = 8;
@@ -1724,6 +1738,9 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(native.epoch(&second_group_id).unwrap(), epoch + 1);
             let id = native_output_id(native.storage(), &commit);
             assert!(ids.insert(id.clone()), "duplicate native commit at {index}");
+            if verify_yield {
+                branches.insert(id, native.seal(&snapshot_key, snapshot_project).unwrap());
+            }
             let event = marmot_worker_runtime::Session::transport_json(&commit).unwrap();
             let created_at = event["created_at"].as_u64().unwrap();
             *commits_per_relay_second.entry(created_at).or_default() += 1;
@@ -1733,10 +1750,20 @@ new_sqlite_classes = ["MarmotSender"]
         assert!(max_same_second <= COMMITS_PER_BATCH, "{commits_per_relay_second:?}");
         let deadline = Instant::now();
         let mut cycles = 0;
+        let usage = || {
+            let result = post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                "message":{"action":"fixture_deferred_usage"}}));
+            (result["rows"].as_u64().unwrap(), result["bytes"].as_u64().unwrap())
+        };
+        let initial_usage = verify_yield.then(usage);
+        let log = scratch.0.join("watchdog-wrangler.log");
+        let mut offset = fs::metadata(&log).unwrap().len() as usize;
+        let mut observed_yields = Vec::new();
+        let mut restarted_at_yield = false;
         // Relay intake and native cutoff can each span several leases as later
         // commits enter the selected graph. Finish only after the actual work drains.
         for cycle in 0..ids.len() + 16 {
-            if cycle == 1 {
+            if cycle == 1 && !verify_yield {
                 stop_child(&mut worker.0);
                 worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
             }
@@ -1745,6 +1772,31 @@ new_sqlite_classes = ["MarmotSender"]
             tick();
             let state = inspect();
             cycles += 1;
+            if verify_yield {
+                let lines = fs::read(&log).unwrap();
+                let mut yielded = false;
+                for line in String::from_utf8_lossy(&lines[offset..]).lines() {
+                    if let Some(value) = line.find(r#"{"fixtureNativeYield":"#) {
+                        let event: Value = serde_json::from_str(line[value..].trim()).unwrap();
+                        if event["fixtureNativeYield"]["skip"] == second_group {
+                            observed_yields.push(event["fixtureNativeYield"].clone());
+                            yielded = true;
+                        }
+                    }
+                }
+                offset = lines.len();
+                if yielded && !restarted_at_yield {
+                    assert_eq!(state["epoch"], epoch, "native yield made a speculative epoch authoritative");
+                    assert_eq!(Some(usage()), initial_usage);
+                    stop_child(&mut worker.0);
+                    worker = start_watchdog_workerd(&wrangler, config_path, state_path, port, &scratch.0);
+                    offset = fs::metadata(&log).unwrap().len() as usize;
+                    assert_eq!(inspect()["epoch"], epoch);
+                    assert_eq!(Some(usage()), initial_usage);
+                    restarted_at_yield = true;
+                    continue;
+                }
+            }
             if state["replay"].is_null() && state["lifecycle"]["custody"] == false
                 && ids.iter().all(|id| !row(id)["state"].is_null())
             {
@@ -1766,6 +1818,27 @@ new_sqlite_classes = ["MarmotSender"]
             ("ConvergenceDeferred".to_owned(), rows - 1), ("Processed".to_owned(), 1),
         ]));
         assert_eq!(inspect()["epoch"], epoch + 1);
+        if verify_yield {
+            assert!(restarted_at_yield, "the selected native replay never yielded");
+            assert_eq!(Some(usage()), initial_usage);
+            let winner = ids.iter().find(|id| row(id)["state"] == "Processed").unwrap();
+            let branch = marmot_worker_runtime::Session::open(
+                &snapshot_key, snapshot_project, &author, &branches[winner],
+            ).unwrap();
+            let follow = branch.send_chat("native-after-yield", &second_group_id, "native after cold yield").await.unwrap();
+            let follow_id = native_output_id(branch.storage(), &follow);
+            publish_value(&worker_dir, &relay.url, &scratch.0,
+                &marmot_worker_runtime::Session::transport_json(&follow).unwrap());
+            for _ in 0..8 {
+                due();
+                tick();
+                if row(&follow_id)["state"] == "Processed" { break; }
+            }
+            assert_eq!(row(&follow_id)["state"], "Processed");
+            println!("phase3_native_execution_yield {}", json!({"yields":observed_yields,
+                "coldRestart":true,"peerTraffic":true,"databaseBytes":inspect()["databaseBytes"],
+                "cycles":cycles,"elapsedMs":deadline.elapsed().as_millis()}));
+        }
         stop_child(&mut worker.0);
         return;
     }
