@@ -25,6 +25,9 @@ DIAGNOSTIC_SOURCE = '287402b6ff322460927885ba0a36ebc21e391d10'
 DIAGNOSTIC_CONTENT = 'fdc152ef623680374dd161bb764e85bd5ed57e859a5832ae090b88524ebc058b'
 DIAGNOSTIC_WASM = 'dcab8a0fd57e872427fd8c04d387b303e2f0ed7838a2ac63eab352b25a82195e'
 DIAGNOSTIC_MONITOR_WASM = '7be93c0ebc169a00575757c5f8807fb98c10d9ca4150d2c46c25601d795174d0'
+READER_BUILD = 'crates/watchdog-marmot-worker/worker/build/reader-build.txt'
+WRITER_WASM = 'crates/watchdog-marmot-worker/worker/build/index_bg.wasm'
+MONITOR_WASM = 'crates/watchdog-worker/build/index_bg.wasm'
 READER_HASHES = {
     'incompatible': 'c5a7882451db43f0b3b5b24c550097af2a698eb00e50461a417ee57caa68454c',
     'compatible': 'bcb358bc1e093812b1136f50b796caa354e29715c973eb40d9d7b82122606d5a',
@@ -69,7 +72,9 @@ def entry(role, project):
     if role == 'scheduled':
         wrapper = wrapper.replace('export default {', 'export default { scheduled: production.scheduled,')
         wrapper = wrapper.replace("    if (path === '/qualification-activation')", '''
-    if (path === '/v1/diagnostics/marmot/onboard') return production.fetch(request, env, ctx);
+    if (path === '/v1/diagnostics/marmot/onboard' || path === '/v1/diagnostics/test-alert') {
+      return production.fetch(request, env, ctx);
+    }
     if (path === '/qualification-tick') {
       if (env.QUALIFICATION_CRON === 'true') return new Response('cron configured', {status:403});
       await production.scheduled({cron:'* * * * *', scheduledTime:Date.now(), noRetry(){}}, env, ctx);
@@ -526,21 +531,8 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                 else:
                     raise RuntimeError('No ordinary-budget native yield within the hosted fixture')
             cron_recovery()
-            text='whose native branch did hosted convergence select'
-            selected=op('send',groupIdHex=secondary_group,operationId='hosted-dense-final',text=text,publish=True)
-            require(selected['messagePhase']=='relay_accepted','Hosted winner could not send native traffic')
-            winner=peer('check_canonical_branch',group=secondary_group,text=text,
-                        message=relay_event(relay,selected['messageEventId']))
-            require(winner['epoch']==dense['epoch']+1,'Hosted state did not agree with the canonical native branch')
-            require(op('ingest',message=winner['reply']).get('custody')=='retained','Winning native peer reply was refused')
-            for _ in range(14):
-                coded, state, _ = call(origin,'/qualification',operator,{'op':'status'})
-                if coded==200 and state.get('recoveryRunnable') is False:
-                    break
-                time.sleep(10)
-            else:
-                raise RuntimeError('Hosted scheduler did not settle the winning peer reply')
             final_revision = revision()
+            progress['graphSettledAtMs'] = round(time.time()*1000)
             deploy('inspection')
             require(revision()==final_revision,'Read-only inspection changed authority')
             observed = {}
@@ -553,12 +545,30 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                 observed[state]=observed.get(state,0)+1
             require(observed=={'Processed':1,'ConvergenceDeferred':64},
                     f'Hosted competing Commit dispositions diverged: {observed}')
-            require(rows[winner['winningBranch']]=='Processed','Winning native branch disagreed with the persisted Commit')
+            winning_branch = rows.index('Processed')
+            winner=peer('reply_from_branch',group=secondary_group,branch=winning_branch)
             source=op('phase3_retained_rehearsal',groupIdHex=secondary_group,message={'action':'inspect'})
-            require(source['epoch']==winner['epoch'],'Hosted final epoch disagreed with the native branch')
+            require(source['epoch']==winner['epoch']==dense['epoch']+1,
+                    'Hosted final epoch disagreed with the native branch')
+            usage=op('phase3_retained_rehearsal',groupIdHex=secondary_group,message={'action':'fixture_deferred_usage'})
+            require(usage['rows']==usage['bytes']==0,'Contested commits affected application deferred accounting')
             require(revision()==final_revision,'Read-only ledger inspection changed the account revision')
-            summary['denseGraph'].update({'winningBranch':winner['winningBranch'],'winningEpoch':winner['epoch'],
-                'finalRevision':final_revision,'replyRecovered':True,'dispositions':observed})
+            progress.update({'winningBranch':winning_branch,'winningEpoch':winner['epoch'],
+                'finalRevision':final_revision,'dispositions':observed,'deferredUsageRows':usage['rows']})
+            deploy('scheduled',(sender,{'pubkey':background_recipient}))
+            require(revision()==final_revision,'Switching from inspection changed authority')
+            require(op('ingest',message=winner['reply']).get('custody')=='retained','Winning native peer reply was refused')
+            progress['peerReplyAdmittedAtMs']=round(time.time()*1000)
+            cron_recovery()
+            after_reply=revision()
+            require(after_reply>final_revision,'Hosted scheduler did not advance after the winning peer reply')
+            deploy('inspection')
+            reply=op('phase3_retained_rehearsal',groupIdHex=secondary_group,
+                     message={'action':'fixture_message_arrival','id':winner['replyId']})
+            require(reply['state']=='Processed' and revision()==after_reply,
+                    'Winning native peer reply did not complete canonically before read-only inspection')
+            progress['replyRecovered']=True
+            progress['afterReplyRevision']=after_reply
 
         if args.combined_pressure:
             measure = {'fixtureBudget':27_500_000,'sealedOutputBefore':info['pendingOutputSealedBytes']}
@@ -607,7 +617,9 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                     result=op('recover_replay')['recovery']
                     measure['recoverySamples'].append({'stage':stage,'state':result['state'],
                         'chats':result.get('chats',0),'outputPages':result.get('outputPages',0),
-                        'outputReadBytes':result.get('outputReadBytes',0),**sample()})
+                        'outputReadBytes':result.get('outputReadBytes',0),
+                        **{key:result[key] for key in ('reads','writes','readBytes','writtenBytes') if key in result},
+                        **sample()})
                     stage_count+=result.get('chats',0)
                     if stage=='projected':
                         imported+=result.get('outputReadBytes',0)
@@ -721,7 +733,7 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                     require(status('/v1/diagnostics/marmot/onboard',
                         {'projectId':project, 'operationId':f'cron-onboard-{project}'}).get('connected'),
                         f'Hosted scheduler did not onboard {project}')
-                print('Waiting for the real Cron trigger before arming independent probes', flush=True)
+                print('Waiting for the real Cron trigger before queuing independent alerts', flush=True)
                 for _ in range(72):
                     sample = status('/qualification-d1')
                     if len(sample['projects']) == 2:
@@ -742,21 +754,15 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                         require(op('ingest', message=future['commit']).get('custody')=='retained',
                                 'Background enabling commit did not enter custody')
                         restart()
-                    url = 'https' + relay[3:] + f'/qualification-monitor-{slot}'
-                    for _ in range(5):
-                        arm = subprocess.run(
-                            ['curl','--noproxy','*','--max-time','20','-sS','--fail','--config','-'],
-                            input=f'url = "{url}"\nrequest = "POST"\n', text=True, capture_output=True)
-                        if arm.returncode == 0 and json.loads(arm.stdout).get('slot')==slot:
-                            break
-                        time.sleep(2)
-                    else:
-                        raise RuntimeError('Could not arm the isolated monitor')
-                    armed_ms = round(time.time()*1000)
+                    queued_by_api = status('/v1/diagnostics/test-alert', {
+                        'projectId':FOREGROUND,'transport':'marmot','dispatch':'scheduled'})
+                    alert_id = queued_by_api.get('alertId')
+                    require(alert_id and queued_by_api.get('queued') is True,
+                            'The test alert did not enter the ordinary scheduled outbox')
                     for _ in range(26):
                         sample = status('/qualification-d1')
                         row = next((row for row in sample['foreground']
-                                    if row['monitor_id']==f'foreground-{slot}' and row['state']=='relay_accepted'
+                                    if row['id']==alert_id and row['state']=='relay_accepted'
                                     and row['message_state']==row['push_state']=='relay_accepted'), None)
                         if row and len(sample['projects'])==2 and all(
                                 now['lease_until'] > before['lease_until']
@@ -778,7 +784,7 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                     message_ids.add(message_id)
                     push_ids.add(push_id)
                     cycles.append({'slot':slot,'attempts':row['attempt_count'],
-                        'armedAtMs':armed_ms,'queuedAtMs':row['created_at'],
+                        'queuedAtMs':row['created_at'],
                         'acceptedAtMs':row['updated_at'],
                         'queueToAcceptanceMs':row['updated_at']-row['created_at'],
                         'queueToChatMs':row['message_updated_at']-row['created_at'],
@@ -786,6 +792,25 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                         'leases':sample['projects'],'recoveryProjectRevision':revision(),
                         'foreground':True,'exactPush':True,'enablingCommitAdmitted':slot==3})
                     print(f'Independent scheduled cycle {slot} settled its observed foreground alert',flush=True)
+                last_lease = next(lease['lease_until'] for lease in cycles[-1]['leases']
+                                  if lease['job_name']=='marmot-sync:orders')
+                for _ in range(38):
+                    sample = status('/qualification-d1')
+                    lease = next(row['lease_until'] for row in sample['projects']
+                                 if row['job_name']=='marmot-sync:orders')
+                    if lease>last_lease and op('status').get('recoveryRunnable') is False:
+                        break
+                    time.sleep(10)
+                else:
+                    raise RuntimeError('Background work did not finish through the hosted scheduler')
+                final = revision()
+                deploy('inspection')
+                row=op('phase3_retained_rehearsal',groupIdHex=secondary_group,
+                       message={'action':'fixture_message_arrival','id':future['messageId']})
+                require(row['state']=='Processed' and revision()==final,
+                        'Background native input did not complete canonically before read-only inspection')
+                summary['fairnessBackground']={'revision':final,'deferredDisposition':row['state'],
+                    'originalOrdinal':row['ordinal'],'completionLease':lease}
                 foreground_native.stdin.close()
 
         if args.scheduled or args.cron:
@@ -949,17 +974,34 @@ def diagnostic_release_manifest(archive):
     return hashlib.sha256(json.dumps(sorted(entries), separators=(',',':')).encode()).hexdigest()
 
 
+def release_identity(args, archive_hash):
+    if args.ci_source or args.ci_archive_sha256:
+        require(re.fullmatch(r'[a-f0-9]{40}', args.ci_source or '')
+                and archive_hash==args.ci_archive_sha256,
+                'Provide the verified CI merge revision and production bundle SHA-256 together')
+        with tarfile.open(args.archive) as bundle:
+            manifest = bundle.extractfile(READER_BUILD).read().decode().splitlines()
+            require({f'watchdog_source={args.ci_source}', 'profile=marmot-compatible-reader',
+                     'mdk=ca52a04718628f08ed76b777df9c444594074182',
+                     'openmls=6100df3fb1d8c3eeab53e349fcbd621f98c44fe2'}.issubset(manifest),
+                    'CI release source or reader profile differs from the intended build')
+            writer, monitor = (hashlib.sha256(bundle.extractfile(name).read()).hexdigest()
+                               for name in (WRITER_WASM, MONITOR_WASM))
+        return args.ci_source, writer, monitor
+    if archive_hash==ARCHIVE_HASH:
+        require(not args.dense,'Dense qualification needs the reviewed yield diagnostic')
+        return None, WASM_HASH, None
+    require(diagnostic_release_manifest(args.archive)==DIAGNOSTIC_CONTENT,
+            'Unknown intended diagnostic release contents')
+    return DIAGNOSTIC_SOURCE, DIAGNOSTIC_WASM, DIAGNOSTIC_MONITOR_WASM
+
+
 def main(args):
     os.umask(0o077)
     require(re.fullmatch(r'[a-f0-9]{32}', ACCOUNT_ID), 'Select the authorized qualification account explicitly.')
     credentials()
     archive_hash = digest(args.archive)
-    diagnostic = archive_hash != ARCHIVE_HASH
-    if diagnostic:
-        require(diagnostic_release_manifest(args.archive)==DIAGNOSTIC_CONTENT,
-                'Unknown intended diagnostic release contents')
-    require(not args.dense or diagnostic, 'Dense qualification needs the reviewed yield diagnostic')
-    writer_hash = DIAGNOSTIC_WASM if diagnostic else WASM_HASH
+    writer_source, writer_hash, monitor_hash = release_identity(args, archive_hash)
     require(args.peer.is_file(),'Run the official SQLite peer build first')
     versions = tool_versions()
     args.project = 'orders' if args.scheduled or args.cron or args.fairness or args.dense else PROJECT
@@ -995,13 +1037,11 @@ def main(args):
         tails=[]
         try:
             unpack(args.archive, work, writer_hash)
-            if diagnostic:
-                identity = work/'crates/watchdog-marmot-worker/worker/build/reader-build.txt'
-                require(f'watchdog_source={DIAGNOSTIC_SOURCE}' in identity.read_text().splitlines(),
-                        'Unexpected diagnostic release source')
-                require(digest(work/'crates/watchdog-worker/build/index_bg.wasm') == DIAGNOSTIC_MONITOR_WASM,
-                        'Unexpected diagnostic release scheduler')
-                summary['writerSource'] = DIAGNOSTIC_SOURCE
+            if writer_source:
+                require(f'watchdog_source={writer_source}' in (work/READER_BUILD).read_text().splitlines(),
+                        'Unexpected intended release source')
+                require(digest(work/MONITOR_WASM)==monitor_hash, 'Unexpected intended release scheduler')
+                summary.update({'writerSource':writer_source,'monitorWasmSha256':monitor_hash})
             for role, reader in (readers.items() if args.rollback else []):
                 (work/role).mkdir()
                 for file in ('index.js','index_bg.wasm','worker/shim.mjs'):
@@ -1037,18 +1077,10 @@ def main(args):
                                  WATCHDOG_CATALOG=json.dumps(catalog), MARMOT_BOOTSTRAP_RELAYS=relay,
                                  ORDERS_READY_URL=monitor, FAILURE_THRESHOLD='1')
                     if foreground:
-                        catalog['monitors'] = []
                         catalog['projects'].append({'id':FOREGROUND,'name':'Synthetic foreground',
                             'senderSecret':'QUALIFICATION_FOREGROUND_NSEC'})
-                        for slot in (1, 2, 3):
-                            catalog['monitors'].append({'id':f'foreground-{slot}','project':FOREGROUND,
-                                'name':f'Synthetic probe {slot}','kind':'http_json','enableVar':f'ENABLE_FOREGROUND_{slot}',
-                                'severity':'critical','http':{'urlVar':'QUALIFICATION_MONITOR_ORIGIN',
-                                    'path':urlsplit(relay).path+f'/qualification-monitor-{slot}',
-                                    'predicates':[{'pointer':'/status','equals':'ready'}]}})
-                            flags[f'ENABLE_FOREGROUND_{slot}']='true'
+                        flags['ENABLE_ORDERS_API']='false'
                         flags['WATCHDOG_CATALOG']=json.dumps(catalog)
-                        flags['QUALIFICATION_MONITOR_ORIGIN']=monitor
                     if args.cron or args.fairness or args.dense:
                         flags['QUALIFICATION_CRON'] = 'true'
                         config += '\n[triggers]\ncrons = ["* * * * *"]\n'
@@ -1071,7 +1103,9 @@ def main(args):
                     (work/'wrangler.toml').write_text(config + '\n[triggers]\ncrons = []\n')
                 (work/'qualification.mjs').write_text(entry(role, args.project))
                 worker_attempted=True
-                deploy_command(work,out/(role+'-deploy.log'),'deploy','--config','wrangler.toml','--secrets-file','secrets.json',
+                previous = len(list(out.glob(f'{role}-deploy*.log')))
+                deploy_log = out/(role+'-deploy.log' if not previous else f'{role}-deploy-{previous+1}.log')
+                deploy_command(work,deploy_log,'deploy','--config','wrangler.toml','--secrets-file','secrets.json',
                     '--durable-objects-code-update-mode','immediate')
                 wait_for_role(origin,role,operator)
                 if role != 'writer':
@@ -1133,6 +1167,8 @@ if __name__=='__main__':
     parser.add_argument('incompatible', type=Path, help='e6bd178 older Worker build directory')
     parser.add_argument('peer', type=Path, help='hosted_qualification_peer native example binary')
     parser.add_argument('evidence', type=Path, help='private local evidence directory')
+    parser.add_argument('--ci-source', help='verified intended release CI merge revision')
+    parser.add_argument('--ci-archive-sha256', help='SHA-256 published with that CI release bundle')
     parser.add_argument('--messages', type=int, default=65, choices=(12, 65))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--pressure', action='store_true', help='qualify the isolated admission budget instead of code replacement')

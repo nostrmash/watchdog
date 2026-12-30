@@ -295,6 +295,12 @@ retrieve the sanitized Workers Logs timings and recovery counters after a run:
 python3 probes/marmot-phase3/hosted-observations.py "$PRIVATE_EVIDENCE_DIR/$WORKER_NAME"
 ```
 
+For the intended GitHub release artifact, pass `--ci-source` with the
+exact tested merge revision and `--ci-archive-sha256` from that verified
+workflow artifact. The runner checks both before provisioning and records
+the deployed writer and scheduler WASM digests. The locally reproduced
+archive and the CI-built archive retain separate executable identities.
+
 The first dense fixture filled the 16-entry raw custody queue. Driving the
 ordinary bounded custody handoff admitted 50 distinct signed candidates
 before the first real native yield, with no probe-budget override. The
@@ -302,6 +308,27 @@ committed yield reported 32 probes, 97 application reads, 4 writes, 192,029
 sealed bytes read and 11,033 written. Some admitted inputs were still in raw
 custody. The fixture stopped before abort because it expected 65 already
 admitted candidates. This measurement establishes natural yield only.
+
+A later hosted run admitted all 65 genuine commits and completed both
+cohorts through real Cron. The initial decisive yield reported 32 probes,
+97 reads, 4 writes, 192,342 sealed B read and 11,063 sealed B written. The
+cold reopen preserved revision 155 and the exact unrelated publication,
+which reached the native peer during recovery. In 27 scheduled invocations,
+17 eligible recovery cycles recorded 16 true yields and transferred 31
+raw custody entries. The first and second cohorts each reached scheduler
+completion. Peak scheduled CPU and wall time were 170 and 10,462 ms. The
+fixture then tried an outbound notification to the inbound-only second
+conversation and received `admission_rejected`. The decisive fixture reads
+the exact candidate dispositions at the committed boundary and uses winning
+native peer ingress on that conversation. Outbound retry stays on the
+authorized group that already owns it.
+
+The optimized local `native_execution_yield_recovers_frozen_pass_after_cold_reopen`
+regression also compared the operational probe count with the instrumented
+native fixture count. It observed 16 yields, 64 maximum accumulated probes,
+one Processed and 64 ConvergenceDeferred commits, unchanged deferred usage
+across cold reopen, and subsequent native chat. The run took 58.26 seconds.
+The same build passed `scheduled_replay_resumes_and_settles_without_page_commands`.
 
 The first combined-pressure migration wrote exactly the 1,305 sealed
 pending-output bytes reported in source preflight, alongside three pending
@@ -312,3 +339,69 @@ The corrected pressure fixture accounts for both cases by keeping all pending
 work in the same near-limit account, measuring durable output settlement
 with debt still outstanding, and testing capacity on the authorized active
 conversation after its native output fence clears.
+
+### Combined migration and settlement pressure
+
+The intended writer migrated two conversations with 408 genuine signed
+native chats, 422 live message records, three exact pending chats, a
+future-epoch input, and a 1,323 B sealed native output. The native peer
+sent the output's input while a genuine exact SelfUpdate was pending. The
+output was projected when that update confirmed. The provider preserved the
+stored body through staging, promotion, and cold reopen. All three journal
+debts remained during the import output's single settlement. The unrelated
+future-epoch input remained parked until its enabling Commit arrived.
+The disposable Cloudflare writer version was `6bdf20d2-f3aa-4835-bbec-3e1d62722c67`.
+
+| Hosted checkpoint | Observed value |
+| --- | ---: |
+| MWG5 source and archived source, sealed | 1,772,954 B |
+| Live message bodies, typed OpenMLS, retained images, sealed | 1,909,344 / 64,682 / 25,622 B |
+| SQLite size before staging, sampled staged peak, at promotion | 1,904,640 / 4,345,856 / 4,472,832 B |
+| Bounded stages after incomplete promotion refusal and cold recovery | 80 |
+| Largest sampled stage write, sealed | 154,607 B |
+| Promotion record reads / writes | 13 / 45 |
+| Promotion sealed bytes read / written | 3,596,729 / 1,883,203 B |
+| Staging client wall time, median / max | 390 / 546 ms |
+| Critical recovery client wall time, median / max, nine calls | 227 / 480 ms |
+| Durable Object CPU, median / p95 / max, 784 logged invocations | 142 / 482 / 1,163 ms |
+| Durable Object wall time, median / p95 / max | 169 / 551 / 2,429 ms |
+
+After the output fence cleared, a fourth genuine chat acquired a publication
+slot. A fifth send with publication enabled received `storage_capacity_exhausted`
+with the same authority revision and no new relay events. At refusal, SQLite
+reported 4,489,216 B, the calculated reserve was 22,854,312 B, and elective
+headroom was 156,472 B. The enabling Commit entered custody under this pressure.
+It and the existing deferred input survived another cold reopen. The deferred
+input projected one 1,292 B sealed output and reached idle after five recovery
+calls. SQLite peaked at 4,513,792 B while all four publications were unresolved,
+24,576 B above the refusal sample, with at least 131,896 B of observed elective
+headroom. The fixture settled all four exact chats and signed pushes. SQLite
+reached 4,669,440 B after settlement, and the previously refused chat and push
+then succeeded. SQLite ended at 4,722,688 B with zero unresolved publications
+and no reserve deficit. Both Workers, both namespaces, and D1 were verified
+removed. This is hosted synthetic push verification.
+
+For initial use in this observed profile, retain the tested admission budget
+of 27,500,000 B and the existing `3,808,192 B + 4,761,530 B × unresolved` reserve.
+The shared term covers two bounded protocol/head checkpoints. The per-obligation
+term covers a bounded record, directory page, authority head, and the
+authenticated retirement index mutation allowance. The observed four-debt
+reserve remained available while deferred work settled. Four may be admitted
+only when reported SQLite size and measured transaction capacity leave room.
+Use at most three pre-existing publication debts for initial migration
+eligibility. Apply the existing source-revision preflight and transaction checks
+for remaining staged data, the measured promotion body, and its 131,072 B
+allowance. This profile used 2,568,192 B of additional reported SQLite size at
+promotion. Use 2.6 MB as an initial screening allowance for this profile or
+a smaller characterized state. Require the actual stage and promotion checks
+on each candidate. The archived source already contributes to the
+post-promotion sample. At four debts, the SQLite ceiling is 4,645,688 B. An
+elective admission uses the post-transaction debt count. A fifth debt would
+reserve 27,615,842 B before SQLite use, which exceeds the total budget.
+
+These are application reservations and sampled SQLite-reported sizes.
+Cloudflare Logs do not expose peak isolate memory, physical SQLite high-water
+or freelist occupancy for this deployed fixture. The sample does not establish
+physical-exhaustion behavior or storage billing. No live budget was changed.
+Independent review accepted the combined pressure case and this initial
+operating envelope for the tested profile, subject to per-account preflight.

@@ -309,9 +309,16 @@ writer migrated a 1,745,295-byte sealed MWG5 source across two conversations
 in 78 steps, published the exact pending event, and recovered one deferred
 chat after cold reopening. A separate real Cloudflare Cron invocation
 settled one owned input while delivering a foreground alert and signed push.
-The hosted full combined profile, native execution yield, sustained
-independent-project progress, and a settlement reserve recommendation still
-need evidence.
+The final combined hosted profile imported a 1,323 B projected native
+output with three unsettled publications and deferred ingress. The output
+settled across cold reopening. A fourth publication prepared, the next was
+refused before relay effects, the deferred input and all four publications
+settled, and the refused alert and push were subsequently delivered. Focused
+independent review accepted the existing reserve formula and the 27,500,000 B
+initial admission ceiling for the measured operating profile. Consolidated
+approval still depends on sustained independent-project progress, native
+yield recovery, and final CI.
+[Combined hosted evidence](../probes/marmot-phase3/evidence/hosted-phase3b.md#combined-migration-and-settlement-pressure)
 
 Hosted qualification uses owner-provisioned Wrangler credentials in the
 local isolated runner. For an unattended runner, grant an account-owned
@@ -344,7 +351,13 @@ confirm it can resume the latest granular state.
 Request separate authorization before any account activation. Run fresh
 read-only eligibility checks of format, authoritative revision, allocation,
 unresolved publication and recovery work, and the approved settlement
-margin. Start with the eligible account that has lower measured migration
+margin. The qualified initial profile admits up to three outstanding
+publications at migration. Apply the 27,500,000 B ceiling and use 2.6 MB as
+the screening allowance for migration overlap at the tested source profile.
+Confirm the actual remaining preparation and promotion bytes and the reserve
+of 3,808,192 B plus 4,761,530 B per unresolved publication before proceeding.
+Require a current source revision and sufficient transaction-time headroom.
+Start with the eligible account that has lower measured migration
 and settlement pressure. Activate only that account. Confirm migration
 and identity continuity, native peer traffic, exact retry, settlement,
 scheduler freshness, real alert delivery, and recipient device push at

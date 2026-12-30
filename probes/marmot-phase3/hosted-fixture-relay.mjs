@@ -4,23 +4,11 @@ export class FixtureRelay {
   constructor(state) { this.state = state; }
   fetch(request) {
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
-      return this.monitor(request);
+      return globalThis.Response.json({fixture: true});
     }
     const pair = new globalThis.WebSocketPair();
     this.state.acceptWebSocket(pair[1]);
     return new globalThis.Response(null, {status:101, webSocket:pair[0]});
-  }
-  async monitor(request) {
-    const path = new globalThis.URL(request.url).pathname;
-    const match = /\/qualification-monitor-([1-3])$/.exec(path);
-    if (!match) return globalThis.Response.json({fixture: true});
-    const number = Number(match[1]);
-    if (request.method === 'POST') {
-      await this.state.storage.put('monitor-slot', number);
-      return globalThis.Response.json({slot:number});
-    }
-    const slot = await this.state.storage.get('monitor-slot');
-    return globalThis.Response.json({status:Number(slot) >= number ? 'synthetic_failure' : 'ready'});
   }
   async webSocketMessage(socket, raw) {
     if (typeof raw !== 'string' || raw.length > 2000000) return socket.close(1009, 'fixture frame limit');
@@ -59,10 +47,7 @@ export class FixtureRelay {
 export default {
   fetch(request, env) {
     const path = new globalThis.URL(request.url).pathname;
-    const base = `/${env.FIXTURE_RELAY_PATH}`;
-    if (path !== base && ![1, 2, 3].some(slot => path === `${base}/qualification-monitor-${slot}`)) {
-      return new globalThis.Response('not found', {status:404});
-    }
+    if (path !== `/${env.FIXTURE_RELAY_PATH}`) return new globalThis.Response('not found', {status:404});
     return env.RELAY.getByName('synthetic').fetch(request);
   },
 };

@@ -38,6 +38,19 @@ fn transport(value: &Value) -> Result<TransportMessage, String> {
     serde_json::from_value(value.clone()).map_err(|error| error.to_string())
 }
 
+fn wire_id(session: &Session, input: &TransportMessage) -> Result<String, String> {
+    let record = session
+        .storage()
+        .get_message(&input.id)
+        .map_err(|error| error.to_string())?;
+    let payload =
+        StoredMessagePayload::decode(&record.payload).map_err(|error| error.to_string())?;
+    let wire = payload
+        .as_openmls_wire()
+        .ok_or("native wire body is unavailable")?;
+    Ok(hex::encode(Sha256::digest(&wire.payload)))
+}
+
 async fn run(
     peer: &OfficialRecipient,
     server: &Keys,
@@ -139,7 +152,9 @@ async fn run(
                 .send_chat("hosted-secondary-future", &group, text(command, "text")?)
                 .await
                 .map_err(|error| error.to_string())?;
-            Ok(json!({"commit":commit, "message":message}))
+            Ok(
+                json!({"commit":commit, "message":message, "messageId":wire_id(secondary,&message)?}),
+            )
         }
         "secondary_chat" => {
             let message = secondary
@@ -188,40 +203,16 @@ async fn run(
                 if branch.epoch(&group).map_err(|error| error.to_string())? != epoch + 1 {
                     return Err("native competing commit did not advance one epoch".into());
                 }
-                let record = branch
-                    .storage()
-                    .get_message(&commit.id)
-                    .map_err(|error| error.to_string())?;
-                let payload = StoredMessagePayload::decode(&record.payload)
-                    .map_err(|error| error.to_string())?;
-                let wire = payload
-                    .as_openmls_wire()
-                    .ok_or("native Commit body is unavailable")?;
-                let id = hex::encode(Sha256::digest(&wire.payload));
+                let id = wire_id(&branch, &commit)?;
                 messages.push(json!({"transport":commit,"id":id}));
                 branches.push(branch);
             }
             Ok(json!({"epoch":epoch, "commits":messages}))
         }
-        "check_canonical_branch" => {
-            let event = transport(&command["message"])?;
+        "reply_from_branch" => {
             let group = group(command)?;
-            let expected = text(command, "text")?;
-            let mut winners = Vec::new();
-            for (index, branch) in branches.iter().enumerate() {
-                if branch
-                    .ingest(event.clone())
-                    .await
-                    .ok()
-                    .is_some_and(|chats| chats == [expected])
-                {
-                    winners.push(index);
-                }
-            }
-            if winners.len() != 1 {
-                return Err("expected exactly one native branch to read the hosted chat".into());
-            }
-            let branch = &branches[winners[0]];
+            let index = command["branch"].as_u64().ok_or("branch index required")?;
+            let branch = branches.get(index as usize).ok_or("unknown branch index")?;
             let next = branch
                 .send_chat(
                     "hosted-dense-peer-reply",
@@ -231,8 +222,8 @@ async fn run(
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(
-                json!({"winningBranch":winners[0],"epoch":branch.epoch(&group).map_err(|error|error.to_string())?,
-                "reply":next}),
+                json!({"epoch":branch.epoch(&group).map_err(|error|error.to_string())?,
+                "reply":next,"replyId":wire_id(branch,&next)?}),
             )
         }
         "inspect_trigger" => {
