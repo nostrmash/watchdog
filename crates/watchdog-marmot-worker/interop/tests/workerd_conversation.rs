@@ -6825,21 +6825,27 @@ else:
     assert_eq!(reopened["pubkey"], original["pubkey"]);
     if qualify_pending_output {
         let recovery = || api(json!({"op":"recover_replay"}));
-        let output = recovery();
-        assert_eq!(output["recovery"]["chats"], 1);
-        assert_eq!(output["recovery"]["settled"], 1);
-        assert_eq!(output["recovery"]["outputPages"], 1);
-        let next = recovery();
-        assert_eq!(next["recovery"]["chats"].as_u64().unwrap_or_default(), 0);
-        assert_eq!(next["recovery"]["outputPages"].as_u64().unwrap_or_default(), 0);
+        let first = recovery();
+        let second = recovery();
+        let first = &first["recovery"];
+        let second = &second["recovery"];
+        // The imported output and the other group's replay can share a
+        // revision. Recovery breaks that tie by group identity.
+        let (output, other) = if first["outputPages"] == 1 { (first, second) } else { (second, first) };
+        assert_eq!(output["chats"], 1, "{first} then {second}");
+        assert_eq!(output["settled"], 1);
+        assert_eq!(output["outputPages"], 1);
+        assert_eq!(other["chats"].as_u64().unwrap_or_default(), 0);
+        assert_eq!(other["outputPages"].as_u64().unwrap_or_default(), 0);
         if std::env::var_os("MARMOT_PHASE3_MIGRATION_SOURCE_BYTES").is_none() {
-            assert_eq!(next["recovery"]["state"], "idle");
+            assert_eq!(other["state"], "idle");
         } else {
-            // The near-limit profile also imports an owned future-epoch
-            // input in another group. This pass can advance its replay.
-            assert_eq!(next["recovery"]["state"], "advanced");
-            assert_eq!(next["recovery"]["batches"], 1);
+            assert_eq!(other["state"], "advanced");
+            assert_eq!(other["batches"], 1);
         }
+        println!("phase3b_migrated_output_settlement {}", json!({
+            "outputFirst":first["outputPages"] == 1,"settled":output["settled"],"otherState":other["state"]
+        }));
     }
     let mut onboard = json!({"op":"onboard","operationId":"retained-onboard","recipient":peer.public_key_hex(),
         "senderSecretHex":Keys::generate().secret_key().to_secret_hex()});
