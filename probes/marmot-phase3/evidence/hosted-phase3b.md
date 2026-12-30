@@ -258,3 +258,57 @@ Worker name and `$workers.scriptVersion.id` to the writer deployment. Group by
 documented observability or Worker metadata read permission. Keep the query
 scoped even when the qualification account has other Workers.
 [Query API](https://developers.cloudflare.com/api/observability/telemetry/methods/query/)
+
+## Final hosted qualification build
+
+The runtime-only commit `287402b6ff322460927885ba0a36ebc21e391d10` exposes
+the cumulative native probe count on a committed algorithmic yield and adds
+a yield count and maximum accumulated probes to the existing scheduler log.
+The selected build still disables the fixture-only probe limit. The ordinary
+32-probe budget, reducer, authorization, SQLite authority and recovery state
+format are unchanged. Independent source review approved the diagnostic
+addition.
+
+Two clean checkouts built the same intended release payload using
+`sh scripts/build-production-workers.sh` and
+`sh scripts/pack-production-bundles.sh "$PWD" path/to/production-bundles.tar`
+with Node 26.13.1 and Rust 1.100.0. All packaged file names and contents
+matched. Tar header metadata differed.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Hosted archive | `52042ef90706bed651921a1622a8ebd9ec1a132c069d946b54af2a17f4059292` |
+| Second clean archive | `bb6b01a553911217b815cf658b18cd27dae06b827a8c3e9bdc7ff9ac9d054850` |
+| Marmot writer WASM | `dcab8a0fd57e872427fd8c04d387b303e2f0ed7838a2ac63eab352b25a82195e` |
+| Scheduler WASM | `7be93c0ebc169a00575757c5f8807fb98c10d9ca4150d2c46c25601d795174d0` |
+
+The runner checks the archived file manifest, both WASM digests, and the
+reader-build source record before provisioning either disposable Worker.
+Use the reproduction command above with the diagnostic release archive and
+one of `--messages 12 --fairness`, `--messages 12 --dense`, or
+`--messages 12 --combined-pressure`. The real Cron modes use the ordinary
+one-minute trigger. Propagation and polling time are separate from tick
+latency. Keep the existing scoped credential in the runner environment. To
+retrieve the sanitized Workers Logs timings and recovery counters after a run:
+
+```sh
+python3 probes/marmot-phase3/hosted-observations.py "$PRIVATE_EVIDENCE_DIR/$WORKER_NAME"
+```
+
+The first dense fixture filled the 16-entry raw custody queue. Driving the
+ordinary bounded custody handoff admitted 50 distinct signed candidates
+before the first real native yield, with no probe-budget override. The
+committed yield reported 32 probes, 97 application reads, 4 writes, 192,029
+sealed bytes read and 11,033 written. Some admitted inputs were still in raw
+custody. The fixture stopped before abort because it expected 65 already
+admitted candidates. This measurement establishes natural yield only.
+
+The first combined-pressure migration wrote exactly the 1,305 sealed
+pending-output bytes reported in source preflight, alongside three pending
+exact publications. A new send to the secondary group was refused by its
+unsettled epoch fence. A settled but unauthorized control conversation also
+refused admission in a follow-up fixture. Neither refusal measured capacity.
+The corrected pressure fixture accounts for both cases by keeping all pending
+work in the same near-limit account, measuring durable output settlement
+with debt still outstanding, and testing capacity on the authorized active
+conversation after its native output fence clears.

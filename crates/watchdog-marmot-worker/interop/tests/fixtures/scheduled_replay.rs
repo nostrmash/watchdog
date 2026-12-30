@@ -1999,6 +1999,8 @@ new_sqlite_classes = ["MarmotSender"]
                         if event["qualificationNativeReplayGroup"] == second_group {
                             let epochs = &event["qualificationNativeReplayEpochs"];
                             assert_eq!(epochs[0], epochs[1], "native yield made a speculative epoch authoritative");
+                            assert_eq!(event["nativeYieldProbes"], event["qualificationNativeReplayProbes"],
+                                "operational yield diagnostics diverged from native fixture evidence");
                             observed_yields.push(event);
                             yielded = true;
                         }

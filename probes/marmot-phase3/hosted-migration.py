@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -6,6 +7,7 @@ import secrets
 import shutil
 import signal
 import subprocess
+import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -20,7 +22,7 @@ from hosted_qualification import (
 PROJECT = 'phase3b-hosted-smoke'
 FOREGROUND = 'qualification-foreground'
 DIAGNOSTIC_SOURCE = '287402b6ff322460927885ba0a36ebc21e391d10'
-DIAGNOSTIC_ARCHIVE = '52042ef90706bed651921a1622a8ebd9ec1a132c069d946b54af2a17f4059292'
+DIAGNOSTIC_CONTENT = 'fdc152ef623680374dd161bb764e85bd5ed57e859a5832ae090b88524ebc058b'
 DIAGNOSTIC_WASM = 'dcab8a0fd57e872427fd8c04d387b303e2f0ed7838a2ac63eab352b25a82195e'
 DIAGNOSTIC_MONITOR_WASM = '7be93c0ebc169a00575757c5f8807fb98c10d9ca4150d2c46c25601d795174d0'
 READER_HASHES = {
@@ -32,7 +34,7 @@ READER_GLUE_HASHES = {
     'compatible': '337f40431c065503656e34a283b5d835a4292b31246f2eab56bc9d2ab881fe1d',
 }
 READER_SHIM_HASH = 'ac99177861405a6046923cbacabbd6adfa1853a56d0c679b9f5e09097c2f4728'
-OPERATIONS = ['onboard','create_group','ingest','send','deliver','reconcile','publication','status','readiness','recover_replay','key_package','join_welcome','self_update','settle_due']
+OPERATIONS = ['onboard','create_group','ingest','send','deliver','reconcile','publication','inspect_operation','status','readiness','recover_replay','key_package','join_welcome','self_update','settle_due']
 
 
 def entry(role, project):
@@ -76,7 +78,7 @@ def entry(role, project):
     if (path === '/qualification-d1') {
       const row = await env.DB.prepare("SELECT COUNT(*) AS leases FROM scheduler_leases WHERE job_name='marmot-sync:orders'").first();
       const leases = await env.DB.prepare("SELECT job_name, lease_until FROM scheduler_leases WHERE job_name IN ('marmot-sync:orders','marmot-sync:qualification-foreground') ORDER BY job_name").all();
-      const foreground = await env.DB.prepare("SELECT id, monitor_id, state, created_at, updated_at, attempt_count FROM alert_outbox WHERE project_id='qualification-foreground' AND destination='marmot' ORDER BY created_at,id").all();
+      const foreground = await env.DB.prepare("SELECT id, monitor_id, state, message_state, push_state, message_event_id, created_at, updated_at, message_updated_at, push_updated_at, attempt_count FROM alert_outbox WHERE project_id='qualification-foreground' AND destination='marmot' ORDER BY created_at,id").all();
       const scheduled = await env.DB.prepare("SELECT state, COUNT(*) AS count FROM alert_outbox WHERE project_id='orders' AND destination='marmot' GROUP BY state").all();
       return Response.json({leases:row.leases, states:scheduled.results, projects:leases.results, foreground:foreground.results});
     }
@@ -259,7 +261,8 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                 time.sleep(2)
             failure=data.get('failure') or {}
             reason=failure.get('code') or failure.get('reason') or data.get('error') or data.get('messagePhase')
-            require(code==expected,f'Hosted {action}: HTTP {code}, status {reason}')
+            allowed = (expected,) if isinstance(expected, int) else expected
+            require(code in allowed,f'Hosted {action}: HTTP {code}, status {reason}')
             summary.setdefault('clientWallMs',{}).setdefault(action,[]).append(elapsed)
             return data
         def activate(source, target, gen, revision, action, expected=200):
@@ -374,13 +377,6 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                 future = peer('secondary_update', group=secondary_group, text='deferred through hosted migration')
                 require(op('ingest', message=future['message']).get('chats') == [],
                         'Future-epoch input became visible before the enabling commit')
-        if args.combined_pressure:
-            control = peer('create_control',event=package['event'],recipient=sender['pubkey'],relay=relay)
-            require(op('join_welcome',welcome=control['welcome']).get('joined'),
-                    'Settled capacity control did not install its native Welcome')
-            control_group = control['group']
-            require(len({group,secondary_group,control_group})==3 and op('status').get('groups')==3,
-                    'Combined pressure needs two obligated conversations and a settled control')
         params={'groupIdHex':group,'operationId':'hosted-pending','text':'exact hosted pending chat'}
         prepared=op('send',**params)
         event_id=prepared['messageEventId']
@@ -577,34 +573,32 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                     'remainingElectiveBytes','settlementReserveDeficitBytes','unresolvedJournal')}
 
             measure['beforePressure']=sample()
-            for index in range(3):
-                probe={'groupIdHex':control_group, 'operationId':f'combined-pressure-{index}',
-                       'text':f'pressure probe {index}'}
-                before=revision()
-                relay_before={event['id'] for event in relay_events(relay,{'kinds':[445,1059]})}
-                response_code,data,_=call(origin,'/qualification',operator,{'op':'send',**probe})
-                if response_code==400:
-                    require((data.get('failure') or {}).get('code')=='storage_capacity_exhausted',
-                            f'Unexpected refusal {(data.get("failure") or {}).get("code")}')
-                    refused=op('send',expected=400,publish=True,**probe)
-                    require((refused.get('failure') or {}).get('code')=='storage_capacity_exhausted',
-                            'Publication did not face the same capacity fence')
-                    require(revision()==before,'Denied pressure probe changed authority')
-                    relay_after={event['id'] for event in relay_events(relay,{'kinds':[445,1059]})}
-                    require(relay_before==relay_after,'Denied pressure probe affected the isolated relay')
-                    measure['atRefusal']=sample()
-                    break
-                require(response_code==200 and data.get('messageEventId'),'Elective probe did not prepare')
-                held_chats.append((probe,data['messageEventId']))
-            else:
-                raise RuntimeError('Combined profile did not reach elective refusal')
-
+            require(measure['beforePressure']['unresolvedJournal']['used']==3,
+                    'Combined fixture did not carry all three pending exact publications')
             restart()
             measure['recoverySamples']=[]
             chats = 0
             imported = 0
             for stage in ('projected','deferred'):
                 if stage=='deferred':
+                    fourth={'groupIdHex':group,'operationId':'combined-held-3','text':'held chat 3'}
+                    candidate=op('send',expected=(200,400),**fourth)
+                    if candidate.get('messageEventId'):
+                        held_chats.append((fourth,candidate['messageEventId']))
+                    else:
+                        require((candidate.get('failure') or {}).get('code')=='storage_capacity_exhausted',
+                                'Fourth preparation did not reach the capacity guard')
+                    probe={'groupIdHex':group,'operationId':'combined-pressure-denied',
+                           'text':'elective after combined settlement'}
+                    before=revision()
+                    relay_before={event['id'] for event in relay_events(relay,{'kinds':[445,1059]})}
+                    refused=op('send',expected=400,publish=True,**probe)
+                    require((refused.get('failure') or {}).get('code')=='storage_capacity_exhausted',
+                            f'Unexpected refusal {(refused.get("failure") or {}).get("code")}')
+                    relay_after={event['id'] for event in relay_events(relay,{'kinds':[445,1059]})}
+                    require(revision()==before and relay_before==relay_after,
+                            'Elective refusal changed authority or reached the relay')
+                    measure['atRefusal']=sample()
                     require(op('ingest',message=future['commit']).get('custody')=='retained',
                             'Native enabling commit did not enter custody under pressure')
                     restart()
@@ -628,25 +622,26 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
 
             measure['afterSettlements']=[]
             for chat, exact in held_chats:
-                primary = chat['groupIdHex']==group
                 response=op('reconcile', operationId=chat['operationId'], publish=True)
                 require(response['messageEventId']==exact and response['messagePhase']=='relay_accepted',
                         'Previously admitted exact event did not settle')
-                if primary:
-                    require(response['pushPhase']=='relay_accepted', 'Previously admitted push did not settle')
-                    require(peer('inspect_trigger',message=relay_event(relay,response['pushEventId']))['kind']==446,
-                            'Synthetic push server did not verify exact trigger')
-                recipient='ingest' if primary else 'control_ingest'
-                require(peer(recipient,message=relay_event(relay,exact))['chats']==[chat['text']],
+                require(response['pushPhase']=='relay_accepted','Previously admitted push did not settle')
+                require(peer('inspect_trigger',message=relay_event(relay,response['pushEventId']))['kind']==446,
+                        'Synthetic push server did not verify exact trigger')
+                require(peer('ingest',message=relay_event(relay,exact))['chats']==[chat['text']],
                         'Native peer could not decrypt the exact settled chat')
                 measure['afterSettlements'].append(sample())
-            resumed=op('send',publish=True,**probe)
-            require(resumed['messagePhase']=='relay_accepted','Previously refused elective work did not resume')
-            require(peer('control_ingest',message=relay_event(relay,resumed['messageEventId']))['chats']==[probe['text']],
-                    'Secondary peer did not decrypt the resumed elective message')
-            op('reconcile',operationId=probe['operationId'])
+            resumed=op('deliver',publish=True,operationId=probe['operationId'],text=probe['text'])
+            require(resumed['messagePhase']=='relay_accepted' and resumed['pushPhase']=='relay_accepted',
+                    'Previously refused elective work did not resume and settle')
+            require(peer('ingest',message=relay_event(relay,resumed['messageEventId']))['chats']==[probe['text']],
+                    'Native peer did not decrypt the resumed elective message')
+            require(peer('inspect_trigger',message=relay_event(relay,resumed['pushEventId']))['kind']==446,
+                    'Synthetic push server did not verify the resumed trigger')
             measure.update({'verifiedExactPublications':len(held_chats),'projectedAndDeferredChats':chats,
                 'resumedAfterSettlement':True,'final':sample()})
+            require(measure['final']['unresolvedJournal']['used']==0,
+                    'Combined fixture left a publication obligation unresolved')
             print('Combined migration pressure and cold settlement passed',flush=True)
 
         if args.combined:
@@ -720,8 +715,6 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                         time.sleep(2)
                     raise RuntimeError(f'Hosted fairness route {path} returned HTTP {code}')
 
-                baseline_wraps = {event['id'] for event in relay_events(relay, {'kinds':[1059]})}
-                baseline_chats = {event['id'] for event in relay_events(relay, {'kinds':[445]})}
                 deploy('scheduled', (sender, {'pubkey':background_recipient},
                        foreground_sender, foreground_package))
                 for project in ('orders', FOREGROUND):
@@ -739,6 +732,7 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
 
                 cycles = []
                 summary['fairnessCycles'] = cycles
+                message_ids, push_ids = set(), set()
                 for slot in (1, 2, 3):
                     initial = status('/qualification-d1')
                     owned = peer('send',group=group,text=f'background owned input {slot}')['message']
@@ -762,7 +756,8 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                     for _ in range(26):
                         sample = status('/qualification-d1')
                         row = next((row for row in sample['foreground']
-                                    if row['monitor_id']==f'foreground-{slot}' and row['state']=='relay_accepted'), None)
+                                    if row['monitor_id']==f'foreground-{slot}' and row['state']=='relay_accepted'
+                                    and row['message_state']==row['push_state']=='relay_accepted'), None)
                         if row and len(sample['projects'])==2 and all(
                                 now['lease_until'] > before['lease_until']
                                 for now,before in zip(sample['projects'],initial['projects'])):
@@ -770,21 +765,24 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                         time.sleep(5)
                     else:
                         raise RuntimeError(f'Both real scheduler leases and foreground alert {slot} did not complete')
-                    new_chats = [event for event in relay_events(relay, {'kinds':[445]})
-                                 if event['id'] not in baseline_chats]
-                    new_wraps = [event for event in relay_events(relay, {'kinds':[1059]})
-                                 if event['id'] not in baseline_wraps]
-                    require(len(new_chats)==1 and len(new_wraps)==1, 'Expected one new native chat and push per cycle')
-                    require(len(foreground_peer('ingest',message=new_chats[0])['chats'])==1,
+                    evidence = op('inspect_operation',project=FOREGROUND,operationId=row['id'],
+                                  senderPubkey=foreground_sender['pubkey'])
+                    message_id, push_id = evidence.get('messageEventId'), evidence.get('pushEventId')
+                    require(message_id == row['message_event_id'] and message_id and push_id
+                            and message_id not in message_ids and push_id not in push_ids,
+                            'Foreground outbox and journal did not identify a distinct exact chat and push')
+                    require(len(foreground_peer('ingest',message=relay_event(relay,message_id))['chats'])==1,
                             'Foreground peer could not decrypt the alert')
-                    require(foreground_peer('inspect_trigger',message=new_wraps[0])['kind']==446,
+                    require(foreground_peer('inspect_trigger',message=relay_event(relay,push_id))['kind']==446,
                             'Foreground push server did not unwrap the signed trigger')
-                    baseline_chats.add(new_chats[0]['id'])
-                    baseline_wraps.add(new_wraps[0]['id'])
+                    message_ids.add(message_id)
+                    push_ids.add(push_id)
                     cycles.append({'slot':slot,'attempts':row['attempt_count'],
                         'armedAtMs':armed_ms,'queuedAtMs':row['created_at'],
                         'acceptedAtMs':row['updated_at'],
                         'queueToAcceptanceMs':row['updated_at']-row['created_at'],
+                        'queueToChatMs':row['message_updated_at']-row['created_at'],
+                        'queueToPushMs':row['push_updated_at']-row['created_at'],
                         'leases':sample['projects'],'recoveryProjectRevision':revision(),
                         'foreground':True,'exactPush':True,'enablingCommitAdmitted':slot==3})
                     print(f'Independent scheduled cycle {slot} settled its observed foreground alert',flush=True)
@@ -942,14 +940,26 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
         native.stdin.close()
 
 
+def diagnostic_release_manifest(archive):
+    # Tar headers can differ between clean builds. Bind the full set of
+    # deployed file names and bytes independently of packaging metadata.
+    with tarfile.open(archive) as bundle:
+        entries = [(member.name, hashlib.sha256(bundle.extractfile(member).read()).hexdigest())
+                   for member in bundle if member.isfile()]
+    return hashlib.sha256(json.dumps(sorted(entries), separators=(',',':')).encode()).hexdigest()
+
+
 def main(args):
     os.umask(0o077)
     require(re.fullmatch(r'[a-f0-9]{32}', ACCOUNT_ID), 'Select the authorized qualification account explicitly.')
     credentials()
     archive_hash = digest(args.archive)
-    require(archive_hash in (ARCHIVE_HASH, DIAGNOSTIC_ARCHIVE), 'Unknown intended release archive')
-    require(not args.dense or archive_hash==DIAGNOSTIC_ARCHIVE, 'Dense qualification needs the reviewed yield diagnostic')
-    writer_hash = DIAGNOSTIC_WASM if archive_hash == DIAGNOSTIC_ARCHIVE else WASM_HASH
+    diagnostic = archive_hash != ARCHIVE_HASH
+    if diagnostic:
+        require(diagnostic_release_manifest(args.archive)==DIAGNOSTIC_CONTENT,
+                'Unknown intended diagnostic release contents')
+    require(not args.dense or diagnostic, 'Dense qualification needs the reviewed yield diagnostic')
+    writer_hash = DIAGNOSTIC_WASM if diagnostic else WASM_HASH
     require(args.peer.is_file(),'Run the official SQLite peer build first')
     versions = tool_versions()
     args.project = 'orders' if args.scheduled or args.cron or args.fairness or args.dense else PROJECT
@@ -985,7 +995,7 @@ def main(args):
         tails=[]
         try:
             unpack(args.archive, work, writer_hash)
-            if archive_hash == DIAGNOSTIC_ARCHIVE:
+            if diagnostic:
                 identity = work/'crates/watchdog-marmot-worker/worker/build/reader-build.txt'
                 require(f'watchdog_source={DIAGNOSTIC_SOURCE}' in identity.read_text().splitlines(),
                         'Unexpected diagnostic release source')

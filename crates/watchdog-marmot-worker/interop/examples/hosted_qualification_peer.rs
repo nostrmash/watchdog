@@ -42,7 +42,6 @@ async fn run(
     peer: &OfficialRecipient,
     server: &Keys,
     secondary: &Session,
-    control: &Session,
     branches: &mut Vec<Session>,
     command: &Value,
 ) -> Result<Value, String> {
@@ -99,12 +98,7 @@ async fn run(
                 .await?;
             Ok(json!({"message":message}))
         }
-        "create_secondary" | "create_control" => {
-            let secondary = if text(command, "op")? == "create_control" {
-                control
-            } else {
-                secondary
-            };
+        "create_secondary" => {
             let recipient = text(command, "recipient")?;
             let relay = text(command, "relay")?.to_owned();
             let package = Session::key_package_from_relay_event(&command["event"], recipient)
@@ -162,12 +156,7 @@ async fn run(
             peer.settle(&group(command)?).await?;
             Ok(json!({"settled":true}))
         }
-        "secondary_ingest" | "control_ingest" => {
-            let secondary = if text(command, "op")? == "control_ingest" {
-                control
-            } else {
-                secondary
-            };
+        "secondary_ingest" => {
             let chats = secondary
                 .ingest(transport(&command["message"])?)
                 .await
@@ -263,21 +252,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let peer = OfficialRecipient::generate()?;
     let server = Keys::generate();
     let secondary = Session::generate()?;
-    let control = Session::generate()?;
     let mut branches = Vec::new();
     let mut output = std::io::stdout().lock();
     for input in std::io::stdin().lock().lines() {
         let command = serde_json::from_str::<Value>(&input?)?;
-        let response = run(
-            &peer,
-            &server,
-            &secondary,
-            &control,
-            &mut branches,
-            &command,
-        )
-        .await
-        .unwrap_or_else(|error| json!({"error":error}));
+        let response = run(&peer, &server, &secondary, &mut branches, &command)
+            .await
+            .unwrap_or_else(|error| json!({"error":error}));
         writeln!(output, "{response}")?;
         output.flush()?;
     }

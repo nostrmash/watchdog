@@ -342,6 +342,11 @@ record family, publication queue, or scheduler is needed.
 | Apply the administrator Commit | The native reducer applies the selected result with the original proposal references. Selectors in the same transaction count effective rows by excluding the physical versions superseded by the overlay. If the physical mutation budget is exceeded, only unchanged proposal bodies with native-emitted `Processed` dispositions qualify for the existing ledger cutover. It records their exact original ordinals. | Authoritative states, outputs and custody remain behind the existing `ScopedAccount` commit. Committed proposal dispositions are immediately visible through the ledger. The existing scheduler materializes at most four bodies per cutover step. The genuine 65-proposal case covers a lost response, cold reopen, final rollback, identical redelivery and subsequent native chat. |
 | Advance native convergence | The D1 lease still selects the group and the Durable Object still owns its durable frozen pass and exact inputs. The operation-scoped engine can take back its native speculative search from the same isolate when the source still matches. | On a native yield the live state is restored, the group can run again within the current lease, and its existing order moves behind older runnable work. Cold recovery may repeat discarded speculative probes before making further progress. The 65-commit fixture checks actual yields, restart, accumulated work and ordinary peer traffic. |
 
+The intended release reports `nativeYieldProbes` only after a committed
+`ConvergenceStep::Yielded`. The existing scheduler aggregate counts these
+observations and records the highest accumulated probe count. The count is
+diagnostic and carries no replay authority.
+
 Both additions reuse existing durable records. The recovery checkpoint carries
 bounded projections under the existing selected application-record ceiling. The
 ordinary selector token and unrelated recovery proofs keep their small limits.
