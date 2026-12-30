@@ -681,7 +681,8 @@ jobs:
 
   cloudflare-marmot:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    # The full selected-provider qualification runs after the archive suites.
+    timeout-minutes: 70
     permissions:
       contents: read
       actions: write
