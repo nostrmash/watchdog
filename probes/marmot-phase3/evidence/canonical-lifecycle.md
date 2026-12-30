@@ -1212,5 +1212,77 @@ At `aeb61433671b4b642bccedd69079b4082188c1b6`:
 | Selected-group history and charged rewind | The selected receipt proved the incomplete 229-node selector and final rollback at revision 155 in 37.34 seconds. Genuine charged rewind preserved 1,080 encoded bytes at ordinal 70 through cold restart, then processed the rival input and cleared the charge in a 15.86-second fixture. | Existing fixture instrumentation and rollback assertions remained in place. |
 
 The unpatched workspace passed 68 library tests. Its separately selected large
-native lifecycle fixture is ignored by the default library command. These measurements do not establish hosted capacity or
-reserve limits.
+native lifecycle fixture is ignored by the default library command. These
+isolated measurements do not establish hosted capacity or reserve limits.
+
+#### Larger admitted administrator Commit
+
+Independent review found that 128 native seed projections could not fit the
+12 KiB generic selector token. The projected rows now use the same authenticated
+checkpoint as the scheduled custody operation, subject to the selected record
+bound. The generic token retains its existing bound. Independent optimized
+Workerd on `1ce5642` cold-reopened a 14,842-byte checkpoint containing 128
+projections, rolled back final apply, and then matched native epoch 10 and the
+126 genuine proposal dispositions. It read 101 records and 156,414 sealed
+bytes during the measured preparation, and wrote 3 records and 19,859 bytes.
+Final apply read 590 records and 2,176,470 bytes and wrote 398 records and
+1,206,597 bytes.
+
+The same native fixture at 129 genuine proposals admitted every input and
+accepted signed traffic after a cold reopen, but its final apply at
+`ae190d3` refused the physical mutation limit. Native SQLite advanced from
+epoch 10 to 11. The selected provider remained at epoch 10. Run this exact scale
+with the same fixture:
+
+```sh
+WATCHDOG_PHASE3_MDK_SOURCE=/path/to/pinned/mdk \
+WATCHDOG_PHASE3_SCHEDULER_CASES=65:0 \
+WATCHDOG_PHASE3_WORKERD_TEST=scheduled_replay::peer_admin_commit_consumes_authenticated_remove_proposals_by_reference \
+MARMOT_INTEROP_REFERENCE_REMOVALS=129 \
+sh probes/marmot-phase3/run.sh workerd-selected
+```
+
+The correction records only the affected proposal ordinals and the native
+state update in the existing authenticated ledger cutover. It commits with
+the native epoch and custody release. The fixture checks the resulting
+effective states before the original records are rewritten, then cold-reopens
+and lets the existing scheduler finish physical materialization. The existing
+per-step envelope remains four records and 256 KiB, with the established
+exception for a single valid larger record.
+
+Optimized local Workerd at `8481d529d5ed32f1d086a71511164bb96b82ce83`
+completed the Commit at epoch 11 with all 129 original ordinals and payload
+digests intact. It survived final-apply rollback and duplicate signed input.
+Before the sweep, a second cold reopen still returned all affected rows as
+`Processed`. One scheduler cycle finished the bounded sweep, and native
+signed chat then succeeded. Observed timings are 107.17 seconds end to end
+and 45.418 seconds across the fixture's custody and recovery boundary.
+
+| Measured stage | Record I/O | Sealed bytes |
+| --- | --- | --- |
+| Selected preparation page | 102 reads, 3 writes | 161,411 read, 20,018 written |
+| Successful authoritative apply | 216 reads, 20 writes | 1,796,043 read, 663,683 written |
+
+The measured checkpoint contained 128 projected members in 14,964 bytes.
+SQLite physically allocated 1,785,856 bytes after both commit and sweep
+in this sample. The sweep bound is per operation. The measured scheduler
+lease served enough operations to finish it in one cycle.
+
+#### Independent reproduction of the material candidate
+
+The independent reviewer built `8481d529d5ed32f1d086a71511164bb96b82ce83`
+from a detached source archive. The selected optimized WASM SHA-256 was
+`057746baf154f2eb198ff7fd7d967e5cc002a9c0355b2084d8430e189cb80141`.
+
+| Executed case | Result and measured recovery |
+| --- | --- |
+| 65 native proposals | Pinned native and selected Worker reached epoch 7 and all 65 original proposals were `Processed`. Five scheduler cycles and 21.303 seconds of measured recovery in the first independent run. Final apply read 342 records and 1,071,265 sealed bytes, and wrote 215 records and 612,581 bytes. |
+| 129 native proposals | Pinned native and selected Worker reached epoch 11 and all 129 original proposals were `Processed`. Final apply read 216 records and 1,797,899 sealed bytes, and wrote 20 records and 664,018 bytes. Cold recovery and final transaction rollback passed. The 14,946-byte preparation checkpoint carried 128 projections. The sweep completed in one lease cycle, and the fixture took 106.76 seconds end to end. |
+| Native yield on 65 competing commits | 15 actual native yields, 64 cumulative probes, 34 scheduler cycles and 38.749 seconds of measured recovery. Peak yielded step read 133 records and 226,690 bytes, and wrote 4 records and 12,831 bytes. The live epoch and quota survived cold reopening. One commit was `Processed`, 64 were `ConvergenceDeferred`, recovery returned idle and the winning native peer sent a signed chat. |
+| Ordinary selected scheduler | The 65-primary-input scheduler regression passed in 12.19 seconds end to end. |
+
+Review also found that environment assignments to shell functions may persist
+on some shells. The CI runner isolates the plain, mixed, 65- and 129-proposal
+invocations and sets the relevant scale explicitly. The reviewer verified
+the four environments under both `/bin/sh` and `/bin/bash`. Each optimized
+Workerd run reports the actual tested count.
