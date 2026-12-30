@@ -848,6 +848,24 @@ jobs:
             -p marmot-worker-interop --test workerd_conversation \
             browser_setup_sends_one_test_alert_through_the_operator_page -- --ignored --exact --test-threads=1
 
+      - name: Preserve the incompatible MWG5 reader for rollback qualification
+        run: |
+          worker="$PWD/crates/watchdog-marmot-worker/worker"
+          legacy="$RUNNER_TEMP/marmot-mwg5-reader"
+          mkdir "$legacy"
+          cp -R "$worker/build" "$worker/wrangler.toml" "$legacy/"
+          ln -s "$worker/node_modules" "$legacy/node_modules"
+
+      - name: Build the independently reviewed compatible rollback reader
+        run: |
+          revision=e097d3fc5960b842239a3fb1d054ce37e63360b4
+          git fetch --no-tags --depth=1 origin "$revision"
+          git worktree add --detach "$RUNNER_TEMP/marmot-rollback" "$revision"
+          rollback_worker="$RUNNER_TEMP/marmot-rollback/crates/watchdog-marmot-worker/worker"
+          ln -s "$PWD/crates/watchdog-marmot-worker/worker/node_modules" "$rollback_worker/node_modules"
+          CARGO_TARGET_DIR="$PWD/crates/watchdog-marmot-worker/target" \
+            sh "$RUNNER_TEMP/marmot-rollback/scripts/build-marmot-compatible-reader.sh"
+
       - name: Build the compatible release bundles without Cloudflare credentials
         run: |
           sh scripts/build-production-workers.sh
@@ -866,6 +884,8 @@ jobs:
             WATCHDOG_PHASE3_SCHEDULER_CASES="65:0 32:15000" \
             WATCHDOG_PHASE3_ORDINARY_MWIL=1 MARMOT_INTEROP_REPLAY_RELAY_LOSS=required \
             WATCHDOG_PHASE3_MIGRATION_READER="$marmot_workspace/worker" \
+            WATCHDOG_PHASE3_ROLLBACK_READER="$RUNNER_TEMP/marmot-rollback/crates/watchdog-marmot-worker/worker" \
+            WATCHDOG_PHASE3_MWG5_READER="$RUNNER_TEMP/marmot-mwg5-reader" \
             WATCHDOG_PHASE3_MONITOR_BUNDLE="$PWD/crates/watchdog-worker/build" \
             MARMOT_INTEROP_SELECTOR_COLLISION=1 MARMOT_INTEROP_INGRESS_FIFO=1 \
             sh probes/marmot-phase3/run.sh workerd-selected

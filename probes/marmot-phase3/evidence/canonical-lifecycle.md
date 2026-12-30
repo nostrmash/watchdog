@@ -1422,3 +1422,60 @@ two cycles materialized the committed ledger cutover.
 | Successful canonical apply | 259 reads, 145 writes, 1,887,449 sealed bytes read, 599,610 written |
 | SQLite allocation at apply | 2,314,240 bytes |
 | SQLite allocation after cleanup | 2,318,336 bytes |
+
+
+### Near-ceiling source and release-reader rollback
+
+The opt-in local source profile at fixture revision `c2e4fbe` used release
+build `5dc53e8`. It admitted 392 genuine signed messages and reached
+1,715,908 sealed MWG5 source bytes against the existing 1,900,000-byte
+protocol-record limit. Migration took 76 bounded calls. It survived cold
+reopen and source drift, rejected incomplete or damaged preparation, and
+kept the exact pending publication and original arrival ordering.
+
+| Local near-ceiling migration sample | Observed |
+| --- | ---: |
+| Largest staging write | 160,633 sealed bytes |
+| Promotion application reads / writes | 13 / 42 |
+| Promotion sealed bytes read / written | 3,475,549 / 1,797,491 |
+| Archived MWG5 source written | 1,715,908 sealed bytes |
+| Retained images / typed OpenMLS bodies written | 10,004 / 56,356 sealed bytes |
+| Largest sampled Workerd `databaseSize` through promotion | 4,268,032 bytes |
+| SQLite after recovery, allocated / reusable / occupied | 5,890,048 / 1,617,920 / 4,272,128 bytes |
+| Preparation through recovery | 25,450 ms local wall time |
+
+The tested 1.71 MB source size and observed overlap describe one synthetic
+workload. An eligibility decision still needs the applicable hosted resource
+and settlement margins. `databaseSize` and the offline SQLite page counters
+are recorded separately.
+
+Fixture revision `a95d2f9` migrated MWG5 using the release writer `bcf91a8`
+and then advanced and reopened its current state. The independently built
+`e6bd178` MWG5 reader refused both reading and new publication preparation.
+The separately built compatible reader `e097d3f` reopened revision 83,
+returned the exact prepared event without a revision write, published it
+through the ordinary relay and receipt path, recovered the exact owned
+ingress, and advanced to revision 88. A native peer decrypted the existing
+and successor chat. The fixture mapped a reserved test relay hostname to the
+loopback relay in a temporary JS frontend. The application WASM was unchanged.
+The full local Workerd case passed in 16.23 seconds.
+
+| Artifact role | Source | WASM SHA-256 |
+| --- | --- | --- |
+| Migration writer | `bcf91a8` | `1ee608e95c55a0baefa9cb0fcacbf4e0413ae183e23c752ee799aea1f56a8ee6` |
+| Compatible application rollback | `e097d3f` | `bcb358bc1e093812b1136f50b796caa354e29715c973eb40d9d7b82122606d5a` |
+| Older MWG5 reader | `e6bd178` | `c5a7882451db43f0b3b5b24c550097af2a698eb00e50461a417ee57caa68454c` |
+
+```sh
+WATCHDOG_PHASE3_MDK_SOURCE=/path/to/pinned/mdk \
+  WATCHDOG_PHASE3_WORKERD_TEST=scoped_retained_images_and_prepared_chat_share_authority_commit \
+  MARMOT_PHASE3_MIGRATION_READER=/path/to/compatible/writer/worker \
+  MARMOT_PHASE3_ROLLBACK_READER=/path/to/distinct/compatible/worker \
+  MARMOT_PHASE3_MWG5_READER=/path/to/older/worker \
+  sh probes/marmot-phase3/run.sh workerd-selected
+```
+
+For the large source sample, omit the two rollback-reader variables and set
+`MARMOT_PHASE3_MIGRATION_SOURCE_BYTES=1710000` and
+`MARMOT_INTEROP_SQLITE_PROFILE=1`. Each artifact directory contains the
+standalone Worker launch config, release bundle, and pinned Wrangler launcher.

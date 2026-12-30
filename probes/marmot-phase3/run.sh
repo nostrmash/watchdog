@@ -234,7 +234,13 @@ if [ "$mode" = workerd-selected ]; then
   if [ -n "${WATCHDOG_PHASE3_MIGRATION_READER:-}" ]; then
     # Keep the ordinary selected-history fixture above and qualify the exact
     # compatible release reader against its own separate migration fixture.
-    (MARMOT_PHASE3_MIGRATION_READER="$WATCHDOG_PHASE3_MIGRATION_READER" qualify_workerd "$qualified_test")
+    (
+      if [ -n "${WATCHDOG_PHASE3_ROLLBACK_READER:-}" ]; then
+        export MARMOT_PHASE3_ROLLBACK_READER="$WATCHDOG_PHASE3_ROLLBACK_READER"
+        export MARMOT_PHASE3_MWG5_READER="${WATCHDOG_PHASE3_MWG5_READER:?An incompatible reader is required for the rollback fixture}"
+      fi
+      MARMOT_PHASE3_MIGRATION_READER="$WATCHDOG_PHASE3_MIGRATION_READER" qualify_workerd "$qualified_test"
+    )
   fi
   for pair in ${WATCHDOG_PHASE3_SCHEDULER_CASES:-}; do
     MARMOT_INTEROP_REPLAY_ROWS="${pair%:*}" MARMOT_INTEROP_REPLAY_CONTENT_BYTES="${pair#*:}" \

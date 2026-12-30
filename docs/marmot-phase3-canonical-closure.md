@@ -196,18 +196,19 @@ runtime and Phase 3A fixtures did not change from `2920b075`.
 Phase 3B remains unapproved. The independent reviewer accepted the focused
 compound removal correction and staged migration under the supported
 transaction model. The intended compatible artifact has passed local builds,
-migration and onboarding retry. Hosted mixed workloads, the settlement
-reserve, maximum-profile migration overlap and the final distinct compatible
-rollback floor remain open.
+near-ceiling migration, onboarding retry, and distinct-build settlement on the
+same committed state. Hosted mixed workloads, the settlement reserve, and the
+deployed compatible rollback floor remain open.
 
 The protected deployment workflow builds the immutable release checkout with
 `scripts/build-production-workers.sh`. On this candidate the standard build
 selects the compatible reader. The script archives committed source, verifies
 the MDK and OpenMLS pins, and applies the same 15 MDK patches used in selected
 qualification. The existing Worker packer carries `reader-build.txt` with
-source, compiler, patch and artifact identities. MWG5 remains the initial
-format. Migration and activation require the existing purpose-bound grant
-and remain disabled by default.
+source, compiler, patch and artifact identities. Existing MWG5 accounts
+remain authoritative until explicit migration. Fresh accounts keep their
+existing bootstrap path. Migration and activation require the purpose-bound
+grant and remain disabled by default.
 
 ```sh
 sh scripts/build-production-workers.sh
@@ -217,8 +218,10 @@ sh scripts/pack-production-bundles.sh "$PWD" /tmp/watchdog-qualification-bundles
 The existing endpoint fixtures use `--marmot-legacy-fixtures` so coverage
 continues to include test-only MWG5 operations. The CI Marmot job also stages
 an MWG5 account through the intended compatible bundle and records that
-bundle's SHA-256 manifest. The ordinary selected-history and compound native
-removal fixtures run separately from the release migration case.
+bundle's SHA-256 manifest. CI builds the reviewed `e097d3f` rollback reader
+separately and retains an unselected MWG5 reader for the refusal case. The
+ordinary selected-history and compound native removal fixtures run separately
+from the release migration case.
 
 The focused reader review reproduced the locked build inputs and verified the
 early fault guard, authenticated publication lookup, and exact MWIL format
@@ -229,17 +232,17 @@ on a native peer, and kept the target's route-qualified cursor after commit.
 The old source cursor never serves the new target. Historical terminal roster
 facts reconcile matching old route aliases when opened.
 
-A local current-state rehearsal at fixture revision `443205d` used compatible
-writer `f838d3f`, distinct compatible reader `46b80c3` and the unselected MWG5
-reader `e6bd178`. The writer advanced the authoritative account to revision 13
-with an unsettled publication and exact owned ingress. The unselected reader
-refused ordinary access. The compatible reader reopened revision 13, returned
-the original prepared event ID without writing, recovered the native ingress,
-and advanced the account to revision 16. The native peer decrypted the
-original and successor preparations when read through the synthetic fixture.
-This establishes local code replacement and recovery on the latest state. The
-compatible rollback floor and live relay settlement still need final release
-qualification.
+The current-state rollback rehearsal at fixture revision `a95d2f9` staged
+MWG5 through the intended `bcf91a8` writer. It reopened the latest committed
+account at revision 83 with the distinct `e097d3f` compatible build. The
+`e6bd178` MWG5-only reader refused. The rollback build retried the exact
+signed event without a duplicate admission, obtained matching acceptance
+through the ordinary relay and receipt path, recovered the existing ingress
+and advanced to revision 88. The native peer decrypted original and successor
+chat. The rehearsal used a synthetic loopback relay. It establishes local
+compatibility with the `e097d3f` reader; the deployed rollback floor requires
+the published, independently qualified compatible artifact.
+[Artifact matrix and commands](../probes/marmot-phase3/evidence/canonical-lifecycle.md#near-ceiling-source-and-release-reader-rollback)
 
 Two clean builds of `443205d` on the same host used Rust 1.100.0, Node 26.13.1 and
 `worker-build` 0.9.0. Both produced Marmot WASM SHA-256
@@ -290,10 +293,18 @@ Cloudflare authentication. The Cloudflare API returned `10007` for that
 disposable script, confirming no Worker was created. No hosted artifact, hosted
 resource measurement, or hosted recovery result was produced by this attempt.
 
+Hosted qualification uses owner-provisioned Wrangler credentials in the
+local isolated runner. For an unattended runner, grant an account-owned
+token restricted to the qualification Workers and D1 scope. Supply its token
+and account identifier through the runner's protected configuration. Verify
+the account before creating any temporary resources. Use unique qualification
+names, synthetic state and isolated bindings, and verify cleanup against the
+same resource identities. [Cloudflare token setup](https://developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions/#1-authentication)
+
 Cloudflare currently documents a 10 GB SQLite limit per object on Workers Paid,
 an 8 MB SQL row limit, and 100 bound parameters per statement. The default
-Durable Object CPU allowance is 30 seconds. The Worker isolate memory limit is
-128 MB, shared by concurrent invocations. These are platform limits. Measure
+Durable Object CPU allowance is 30 seconds. The Worker bundle limit is 64 MiB uncompressed. The Worker isolate memory
+limit is 128 MB, shared by concurrent invocations. These are platform limits. Measure
 per-invocation CPU and wall time through Workers Logs on the isolated workload,
 using exceeded-memory outcomes as an error signal. Preserve the difference
 between occupied pages, the reusable freelist and file allocation. The tested
