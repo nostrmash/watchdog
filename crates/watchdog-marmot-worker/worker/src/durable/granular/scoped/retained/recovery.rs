@@ -290,6 +290,10 @@ pub(in crate::durable) async fn recover(
                 result["state"] = json!("convergence_pending");
                 result["skip"] = json!(tag);
             }
+            // A probe count comes from a committed native yield, not selector progress.
+            if let Some(probes) = native_probes {
+                result["nativeYieldProbes"] = json!(probes);
+            }
             if qualify_output {
                 if let Some(probes) = native_probes {
                     result["qualificationNativeReplayProbes"] = json!(probes);

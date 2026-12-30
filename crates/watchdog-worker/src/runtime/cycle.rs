@@ -227,6 +227,8 @@ pub(super) async fn drive_marmot_lifecycle(
             let mut steps = 0;
             let mut output_pages = 0;
             let mut custody = 0;
+            let mut native_yields = 0;
+            let mut max_native_yield_probes = 0;
             let mut output_read_bytes = 0;
             let mut output_written_bytes = 0;
             let mut state = "slice_exhausted";
@@ -259,6 +261,10 @@ pub(super) async fn drive_marmot_lifecycle(
                         written_bytes += count("writtenBytes");
                         output_pages += count("outputPages");
                         custody += count("custody");
+                        if let Some(probes) = recovery["nativeYieldProbes"].as_u64() {
+                            native_yields += 1;
+                            max_native_yield_probes = max_native_yield_probes.max(probes);
+                        }
                         output_read_bytes += count("outputReadBytes");
                         output_written_bytes += count("outputWrittenBytes");
                     }
@@ -295,6 +301,7 @@ pub(super) async fn drive_marmot_lifecycle(
                 "reads":reads,"writes":writes,"readBytes":read_bytes,"writtenBytes":written_bytes,
                 "outputPages":output_pages,"outputReadBytes":output_read_bytes,"outputWrittenBytes":output_written_bytes,
                 "custodyTransferred":custody,
+                "nativeYields":native_yields,"maxNativeYieldProbes":max_native_yield_probes,
                 "blockedGroups":skipped.len(),"elapsedMs":now_ms().saturating_sub(recovery_started),
             }));
             if remaining_timeout(deadline, notifier.timeout_ms) >= 1_500 {
