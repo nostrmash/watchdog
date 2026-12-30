@@ -6682,13 +6682,19 @@ async fn staged_storage_migration_fixture(
         // Every successful nonfinal step writes or verifies at least one row.
         2 * (messages + processed) + 1
     };
+    if std::env::var_os("MARMOT_INTEROP_SQLITE_PROFILE").is_some() {
+        stop_child(&mut server);
+        profile_phase3_sqlite(persist, "mwg5-source-before-staging", false);
+        server = start_phase2a(reader, persist, true);
+        guard.0 = server.id();
+        assert_eq!(revision(), stale);
+    }
     let first = call("stage", stale);
     assert_eq!(first.0, 200, "{first:?}");
     assert_eq!(first.1["messages"], 16);
     assert_eq!(revision(), stale);
     assert_eq!(call("promote", stale).1["error"], "incomplete_stage");
     stop_child(&mut server);
-    profile_phase3_sqlite(persist, "mwg5-source-before-promotion", false);
     for family in ["mdk-message", "mdk-message-id"] {
         let damaged = TestDirectory::new();
         copy_fixture(persist, &damaged.0);
@@ -6763,6 +6769,13 @@ else:
         if ready { break; }
     }
     assert!(ready, "bounded staging did not finish");
+    if std::env::var_os("MARMOT_INTEROP_SQLITE_PROFILE").is_some() {
+        stop_child(&mut server);
+        profile_phase3_sqlite(persist, "mwg5-with-validated-stage", false);
+        server = start_phase2a(reader, persist, true);
+        guard.0 = server.id();
+        assert_eq!(revision(), current);
+    }
     let promoted = call("promote", current);
     assert_eq!(promoted.0, 200, "{promoted:?}");
     assert_eq!(promoted.1["revision"], current + 1);
@@ -6815,7 +6828,7 @@ else:
         "preparationThroughRecoveryMs":started.elapsed().as_millis(),
         "databaseBytesAfterPromotion":reopened["storageCapacity"]["sqliteDatabaseBytes"],
         "sourceBytes":source_profile["sourceSealedBytes"],"orderedSignedMessages":ids.len(),
-        "sourceAllocationBytes":source_allocation, "peakAllocationBytes":peak_allocation,
+        "sourceReportedDatabaseBytes":source_allocation, "peakReportedDatabaseBytes":peak_allocation,
         "retainedImageBytes":source_profile["imageSealedBytes"]}));
     stop_child(&mut server);
     profile_phase3_sqlite(persist, "mwil-after-staged-promotion", false);
@@ -7166,9 +7179,19 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
                 if source_bytes >= target { break; }
             }
         }
-        if let Some(target) = target {
+        let deferred = if let Some(target) = target {
+            use cgka_traits::message::StoredMessagePayload;
             assert!(source_bytes >= target, "MWG5 fixture did not reach the requested source size");
-        }
+            let (commit, _) = other_peer.self_update("migration-secondary-update", &other).await.unwrap();
+            other_peer.confirm("migration-secondary-update").await.unwrap();
+            let future = other_peer.send_chat("migration-secondary-future", &other, "deferred across migration").await.unwrap();
+            let event_id = marmot_worker_runtime::Session::message_id_hex(&future);
+            let charge = StoredMessagePayload::raw_transport(future.clone()).encode().unwrap().len();
+            assert_eq!(post(json!({"op":"ingest","message":future}))["chats"], json!([]));
+            Some((commit, future, event_id, charge))
+        } else {
+            None
+        };
         stop_child(&mut server);
         let legacy_source = std::env::var_os("MARMOT_PHASE3_ROLLBACK_READER").map(|_| {
             let source = TestDirectory::new();
@@ -7176,6 +7199,44 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
             source
         });
         staged_storage_migration_fixture(reader, &persist.0, project, group, &ids, &peer, sender).await;
+        if let Some((commit, future, event_id, charge)) = deferred {
+            let usage = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
+                "message":{"action":"fixture_deferred_usage"}}));
+            let original_row = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":other_group,
+                "message":{"action":"fixture_message_arrival","id":event_id}}));
+            server = start_phase2a(&worker_dir, &persist.0, false);
+            guard.0 = server.id();
+            assert_eq!(usage()["rows"], 1);
+            assert_eq!(usage()["bytes"], charge);
+            let migrated = original_row();
+            assert_eq!(migrated["state"], "PeelDeferred");
+            stop_child(&mut server);
+            server = start_phase2a(reader, &persist.0, true);
+            guard.0 = server.id();
+            let ingest = |message| {
+                let (code, response) = phase2a_https_for(project, json!({"op":"ingest","message":message}));
+                assert_eq!(code, 200);
+                response
+            };
+            assert_eq!(ingest(commit)["custody"], "retained");
+            let mut delivered = 0;
+            for _ in 0..16 {
+                let (code, response) = phase2a_https_for(project, json!({"op":"recover_replay"}));
+                assert_eq!(code, 200);
+                delivered += response["recovery"]["chats"].as_u64().unwrap_or_default();
+                if response["recovery"]["state"] == "idle" { break; }
+            }
+            assert_eq!(delivered, 1);
+            assert_eq!(ingest(future)["custody"], "canonical");
+            stop_child(&mut server);
+            server = start_phase2a(&worker_dir, &persist.0, false);
+            guard.0 = server.id();
+            assert_eq!(usage()["rows"], 0);
+            assert_eq!(usage()["bytes"], 0);
+            assert_eq!(original_row()["ordinal"], migrated["ordinal"]);
+            println!("phase3b_migrated_deferred_recovery {}", json!({"releasedBytes":charge,"nativeOutput":delivered,"originalOrdinal":true}));
+            stop_child(&mut server);
+        }
         if let Some(source) = legacy_source {
             compatible_reader_fixture(reader, &persist.0, &source.0, project, group, &peer, Some(&relay)).await;
         }
