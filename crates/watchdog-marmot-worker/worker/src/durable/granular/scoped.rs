@@ -667,8 +667,15 @@ impl<'a> ScopedAccount<'a> {
             &mut self.store, self.row, &self.head, self.project, &self.key, operation,
         )?;
         let (slot, page) = selected.ok_or("publication missing")?;
-        let session = self.protocol()?;
-        verify_configured_identity(&session, command)?;
+        #[cfg(mdk_selected_queries)]
+        if self.head.retained_images.is_some() {
+            retained::sync_metadata(self, command)?;
+        } else {
+            let session = self.protocol()?;
+            verify_configured_identity(&session, command)?;
+        }
+        #[cfg(not(mdk_selected_queries))]
+        verify_configured_identity(&self.protocol()?, command)?;
         let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
         let publication = self.preparation_and_receipt(entry, operation)?;
         Ok(commands::stored_publication(&publication))

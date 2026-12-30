@@ -591,6 +591,9 @@ async fn execute(
     {
         return Err(GateFailure::at(Stage::Request)("project identity mismatch".into()));
     }
+    if command.fault.is_some() && !allow_loopback {
+        return Err("fault injection is test-only".into());
+    }
     if command.op == "phase2a_storage_envelope" {
         if !allow_loopback || project != "phase2b-attempts" {
             return Err("diagnostic commands are test-only".into());
@@ -844,9 +847,6 @@ async fn execute(
     let loaded = load(sql).map_err(GateFailure::at(Stage::OpenAccount))?;
     command.conversation.validate()?;
     let fault = command.fault.clone();
-    if fault.is_some() && !allow_loopback {
-        return Err("fault injection is test-only".into());
-    }
     if let Some(row) = &loaded {
         if granular::is_outcomes(row) {
             if let Some(secret) = command.sender_secret_hex.as_deref() {
@@ -925,7 +925,7 @@ async fn execute(
     let stored_publication = command.op == "publication" && !allow_loopback;
     if (roster || migration_control || create_group || stored_publication) && imports_existing {
         if let Some(row) = &loaded {
-            let scope = if migration_control {
+            let scope = if migration_control || stored_publication {
                 granular::ScopedAccount::open_operational(sql, storage_key, project, row, allow_loopback)
             } else {
                 granular::ScopedAccount::open(sql, storage_key, project, row)
@@ -3298,6 +3298,7 @@ fn status(sql: &AccountSql, storage_key: [u8; 32], project: &str, _command: &Com
             "authenticatedHistory": capacity["authenticatedHistory"],
             "databaseBytes": capacity["sqliteDatabaseBytes"],
             "storageFormat": readiness["storageFormat"],
+            "storageFormatVersion": readiness["storageFormatVersion"],
             "storageCapacity": capacity,
             "recoveryRunnable": runnable
         }));

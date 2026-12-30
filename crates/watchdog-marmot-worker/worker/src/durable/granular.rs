@@ -2945,6 +2945,10 @@ pub(super) fn readiness(
     } else {
         "granular_publications_v1"
     });
+    if retained {
+        let (magic, _) = retained_envelope(&row.sealed).ok_or_else(corrupt)?;
+        body["storageFormatVersion"] = json!(magic[4]);
+    }
     body["storageIntegrity"] = json!("authenticated_projection");
     body["storageIntegrityScope"] =
         json!("head, readiness, publication pages and protocol row metadata");

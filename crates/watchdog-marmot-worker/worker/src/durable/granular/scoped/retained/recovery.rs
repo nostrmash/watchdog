@@ -648,7 +648,7 @@ pub(in crate::durable) fn retained_sync_metadata(
     Ok((state, runnable))
 }
 
-fn sync_metadata(
+pub(in crate::durable::granular::scoped) fn sync_metadata(
     scope: &mut ScopedAccount<'_>, command: &Command,
 ) -> Result<RetainedSyncState> {
     let state = scope.store.retained_sync_state(scope.row, &scope.head)?;

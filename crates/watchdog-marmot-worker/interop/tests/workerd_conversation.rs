@@ -6597,6 +6597,94 @@ async fn canonical_receipt_drains_large_buffered_backlog() {
     scoped_retained_images_fixture(Some(rows)).await;
 }
 
+async fn compatible_reader_fixture(
+    writer: &Path, migrated: &Path, legacy_source: &Path, project: &str, group: &str, peer: &OfficialRecipient,
+) {
+    use sha2::{Digest, Sha256};
+    let reader = PathBuf::from(std::env::var_os("MARMOT_PHASE3_ROLLBACK_READER").unwrap());
+    let legacy = PathBuf::from(std::env::var_os("MARMOT_PHASE3_MWG5_READER").unwrap());
+    let digest = |dir: &Path| format!("{:x}", Sha256::digest(fs::read(dir.join("build/index_bg.wasm")).unwrap()));
+    let writer_digest = digest(writer);
+    let reader_digest = digest(&reader);
+    let legacy_digest = digest(&legacy);
+    assert_ne!(writer_digest, reader_digest);
+    assert_ne!(reader_digest, legacy_digest);
+    assert_ne!(writer_digest, legacy_digest);
+    for dir in [writer, &reader, &legacy] {
+        write_dev_vars(dir);
+    }
+    let api = |command: Value| {
+        let (status, response) = phase2a_https_for(project, command.clone());
+        assert_eq!(status, 200, "{}: {response}", command["op"]);
+        response
+    };
+    let readiness = || api(json!({"op":"readiness"}));
+    let mut server = start_phase2a(writer, legacy_source, true);
+    let mut guard = KillProcess(server.id());
+    assert_eq!(readiness()["storageFormat"], "granular_publications_v5_outcomes");
+    stop_child(&mut server);
+    server = start_phase2a(writer, migrated, true);
+    guard.0 = server.id();
+    let initial = readiness();
+    assert_eq!(initial["storageFormat"], "granular_live_v5_inactive");
+    assert_eq!(initial["groupIdHex"], group);
+    let status = api(json!({"op":"status"}));
+    assert_eq!(status["revision"], initial["storageCapacity"]["committedRevision"]);
+    assert_eq!(status["groups"], 2);
+    for request in [
+        json!({"op":"phase3_retained_rehearsal","groupIdHex":group,"message":{"action":"inspect"}}),
+        json!({"op":"phase2a_history","text":"stage"}),
+        json!({"op":"status","fault":"before_head"}),
+        json!({"op":"confirm_rejoin","groupIdHex":group,"fault":"before_head"}),
+    ] {
+        assert!(phase2a_https_for(project, request).0 >= 400);
+    }
+    let send = json!({"op":"send","groupIdHex":group,"operationId":"compatible-reader-publication","text":"current-state rollback fixture"});
+    let prepared = api(send.clone());
+    assert!(prepared["messageEventId"].is_string());
+    let lookup = api(json!({"op":"publication","operationId":"compatible-reader-publication"}));
+    assert_eq!(lookup["message"], prepared["message"]);
+    let received = peer.ingest(serde_json::from_value(prepared["message"].clone()).unwrap()).await.unwrap();
+    assert_eq!(received, ["current-state rollback fixture"]);
+    let incoming = peer.send_chat(&group_from_hex(group), "accepted by writer, recovered by compatible reader").await.unwrap();
+    assert_eq!(api(json!({"op":"ingest","message":incoming}))["custody"], "retained");
+    let pending = readiness();
+    let revision = &pending["storageCapacity"]["committedRevision"];
+    assert!(revision.as_u64().unwrap() > status["revision"].as_u64().unwrap());
+    stop_child(&mut server);
+    server = start_phase2a(&legacy, migrated, true);
+    guard.0 = server.id();
+    assert_eq!(phase2a_https_for(project, json!({"op":"readiness"})).0, 400);
+    assert_eq!(phase2a_https_for(project, send.clone()).0, 400);
+    stop_child(&mut server);
+    server = start_phase2a(&reader, migrated, true);
+    guard.0 = server.id();
+    let reopened = readiness();
+    assert_eq!(reopened["pubkey"], pending["pubkey"]);
+    for field in ["activeGeneration", "committedRevision", "unresolvedJournal"] {
+        assert_eq!(reopened["storageCapacity"][field], pending["storageCapacity"][field]);
+    }
+    let retry = api(send);
+    assert_eq!(retry["message"], prepared["message"]);
+    assert_eq!(retry["messageEventId"], prepared["messageEventId"]);
+    assert_eq!(readiness()["storageCapacity"]["committedRevision"], *revision);
+    let mut chats = Vec::new();
+    for _ in 0..8 {
+        let result = api(json!({"op":"recover_replay"}));
+        if let Some(values) = result["recovery"]["chats"].as_array() {
+            chats.extend(values.iter().cloned());
+        }
+        if result["recovery"]["state"] == "idle" { break; }
+    }
+    assert_eq!(chats, [json!("accepted by writer, recovered by compatible reader")]);
+    println!("phase3b_compatible_reader_reopened {}", json!({
+        "writer":writer_digest,"reader":reader_digest,"legacy":legacy_digest,
+        "writerRevision":revision,"recoveredRevision":readiness()["storageCapacity"]["committedRevision"],
+        "signedRetry":true,"legacyRefused":true,"nativeIngressRecovered":true
+    }));
+    stop_child(&mut server);
+}
+
 async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
     let _standalone = choose_standalone_port();
     let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
@@ -6774,6 +6862,11 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
     assert_eq!(before["trace"]["readsByFamily"]["retained_directory_rehearsal"], 2);
     assert_eq!(before["archivedSourceBytes"], source_capacity["granularProtocolSealedBytes"]["used"]);
     assert_eq!(imported["trace"]["writesByFamily"]["retained_mwg5_source_rehearsal"], 1);
+    if let Some(writer) = std::env::var_os("MARMOT_PHASE3_COMPATIBLE_WRITER").map(PathBuf::from) {
+        stop_child(&mut server);
+        compatible_reader_fixture(&writer, &persist.0, &compatibility.0, project, group, &peer).await;
+        return;
+    }
     if let Some(rows) = replay_rows {
         let group_id = group_from_hex(group);
         let content_bytes: usize = std::env::var("MARMOT_INTEROP_REPLAY_CONTENT_BYTES")

@@ -94,6 +94,8 @@ pub(super) struct LiveWrite(LiveChange);
 
 #[cfg(mdk_selected_queries)]
 pub(super) use recovery::ReceiptWork;
+#[cfg(mdk_selected_queries)]
+pub(super) use recovery::sync_metadata;
 
 #[cfg(mdk_selected_queries)]
 pub(super) enum StagedReceipt {

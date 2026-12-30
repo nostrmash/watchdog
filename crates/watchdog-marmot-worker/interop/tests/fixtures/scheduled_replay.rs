@@ -1645,6 +1645,12 @@ new_sqlite_classes = ["MarmotSender"]
                 deferred_bytes += StoredMessagePayload::raw_transport(future.clone()).encode().unwrap().len();
                 assert_eq!(post(json!({"op":"ingest","message":future}))["custody"], "retained");
                 assert!(deferred.insert(transport_id, Value::Null).is_none());
+                if deferred.len() % 8 == 0 {
+                    // Drain custody between bursts to stay within its admitted queue bound.
+                    due();
+                    tick();
+                    assert_eq!(usage()["rows"], deferred.len());
+                }
             }
             for _ in 0..deferred.len().div_ceil(8) + 10 {
                 due();
