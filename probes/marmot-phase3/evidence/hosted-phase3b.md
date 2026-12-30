@@ -11,10 +11,10 @@ used synthetic keys, no cron triggers, and a 1,500 ms foreground Worker CPU
 setting. [CI run](https://github.com/nostrmash/watchdog/actions/runs/52780758170)
 · [CI artifact](https://github.com/nostrmash/watchdog/actions/runs/52780758170/artifacts/18258957406)
 
-| Hosted version | Reader | WASM SHA-256 |
-| --- | --- | --- |
-| `e6263801-db43-45bb-854c-f201aee9d7e5` | CI writer | `0b6e37128464febf5f9bbf8ffdc7daf2bd0c080f90ac5b39eaec38cfb6a78b47` |
-| `71b4c706-fe4b-4341-91df-82ceed80a937` | MWG5-only `e6bd178` | `c5a7882451db43f0b3b5b24c550097af2a698eb00e50461a417ee57caa68454c` |
+| Hosted version                         | Reader                        | WASM SHA-256                                                       |
+| -------------------------------------- | ----------------------------- | ------------------------------------------------------------------ |
+| `e6263801-db43-45bb-854c-f201aee9d7e5` | CI writer                     | `0b6e37128464febf5f9bbf8ffdc7daf2bd0c080f90ac5b39eaec38cfb6a78b47` |
+| `71b4c706-fe4b-4341-91df-82ceed80a937` | MWG5-only `e6bd178`           | `c5a7882451db43f0b3b5b24c550097af2a698eb00e50461a417ee57caa68454c` |
 | `b25a9662-873c-4627-960f-0321e5aa08c0` | Separate compatible `e097d3f` | `bcb358bc1e093812b1136f50b796caa354e29715c973eb40d9d7b82122606d5a` |
 
 ## Cold retry and code replacement
@@ -43,16 +43,16 @@ single expected chat, advancing the same live state to revision 78.
 The representative run verified removal of both Workers, both Durable Object
 namespaces, and the D1 database. The smoke case verified Worker and D1 removal.
 
-| Hosted 65-input case | Observation |
-| --- | ---: |
-| Sealed MWG5 source | 60,193 B |
-| Sealed live messages / typed OpenMLS / images | 66,134 / 30,343 / 5,492 B |
+| Hosted 65-input case                                                                     |                   Observation |
+| ---------------------------------------------------------------------------------------- | ----------------------------: |
+| Sealed MWG5 source                                                                       |                      60,193 B |
+| Sealed live messages / typed OpenMLS / images                                            |     66,134 / 30,343 / 5,492 B |
 | Reported SQLite database bytes before staging / largest staging sample / after promotion | 159,744 / 311,296 / 360,448 B |
-| Largest sampled staging write, stages 2–16 | 62,073 sealed B |
-| Promotion application records read / written | 10 / 23 |
-| Promotion sealed bytes read / written | 166,540 / 105,581 B |
-| Ingress client wall time, median / max (66 calls) | 252 / 619 ms |
-| MWG5-to-MWIL staging client wall time, median / max (16 calls) | 224 / 534 ms |
+| Largest sampled staging write, stages 2–16                                               |               62,073 sealed B |
+| Promotion application records read / written                                             |                       10 / 23 |
+| Promotion sealed bytes read / written                                                    |           166,540 / 105,581 B |
+| Ingress client wall time, median / max (66 calls)                                        |                  252 / 619 ms |
+| MWG5-to-MWIL staging client wall time, median / max (16 calls)                           |                  224 / 534 ms |
 
 SQLite database bytes are the runtime-reported database size. The harness did
 not query the SQLite freelist and cannot separate occupied and reusable pages.
@@ -64,9 +64,9 @@ the exact writer version returned these invocation aggregates. The sample
 interval for the returned groups was 1.
 
 | Writer execution model | Observed invocations | CPU median / p95 / max | Wall median / p95 / max |
-| --- | ---: | ---: | ---: |
-| Durable Object | 161 | 12 / 25 / 125 ms | 34 / 330 / 3,996 ms |
-| Stateless wrapper | 37 | 1 / 2 / 3 ms | 49 / 77 / 120 ms |
+| ---------------------- | -------------------: | ---------------------: | ----------------------: |
+| Durable Object         |                  161 |       12 / 25 / 125 ms |     34 / 330 / 3,996 ms |
+| Stateless wrapper      |                   37 |           1 / 2 / 3 ms |        49 / 77 / 120 ms |
 
 These aggregates include migration setup and other fixture calls in the
 selected window. They cannot establish CPU cost per lifecycle operation, peak
@@ -90,23 +90,23 @@ A separate hosted run used the same WASM, version
 registration for a synthetic push server. With four unresolved operations
 (one existing and three newly admitted), a new attempt was refused with a
 capacity error. Actual publication was also refused, with unchanged committed
-revision and unchanged relay contents.
+revision and unchanged relay chat events.
 
 After aborting the Durable Object, the runner recovered the three newly
 admitted operations through ordinary reconciliation. The native peer decrypted
 their exact original chats. The previously refused alert then admitted and
 settled through ordinary delivery. The synthetic push server verified and
 unwrapped the signed trigger for each of the four exact publication IDs.
-The independent pending operation was left intact. Both Workers, both Durable
-Object namespaces, and D1 were verified removed.
+One unresolved operation remained after settlement. Removal of both Workers,
+both Durable Object namespaces, and D1 was verified.
 
-| Fixture pressure point | Unresolved operations | Reported SQLite B | Configured reserve B | Elective budget remaining B |
-| --- | ---: | ---: | ---: | ---: |
-| At refusal | 4 | 278,528 | 22,854,312 | 4,367,160 |
-| After first settlement | 3 | 315,392 | 18,092,782 | 9,091,826 |
-| After second settlement | 2 | 352,256 | 13,331,252 | 13,816,492 |
-| After third settlement | 1 | 397,312 | 8,569,722 | 18,532,966 |
-| After retry of refused alert | 1 | 450,560 | 8,569,722 | 18,479,718 |
+| Fixture pressure point       | Unresolved operations | Reported SQLite B | Configured reserve B | Elective budget remaining B |
+| ---------------------------- | --------------------: | ----------------: | -------------------: | --------------------------: |
+| At refusal                   |                     4 |           278,528 |           22,854,312 |                   4,367,160 |
+| After first settlement       |                     3 |           315,392 |           18,092,782 |                   9,091,826 |
+| After second settlement      |                     2 |           352,256 |           13,331,252 |                  13,816,492 |
+| After third settlement       |                     1 |           397,312 |            8,569,722 |                  18,532,966 |
+| After retry of refused alert |                     1 |           450,560 |            8,569,722 |                  18,479,718 |
 
 An earlier chat-only attempt stayed capacity-blocked because publication to
 the relay did not finish its push obligations. A later fixture revision

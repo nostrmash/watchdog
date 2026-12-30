@@ -4,11 +4,11 @@ export class FixtureRelay {
   constructor(state) { this.state = state; }
   fetch(request) {
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
-      return Response.json({fixture: true});
+      return globalThis.Response.json({fixture: true});
     }
-    const pair = new WebSocketPair();
+    const pair = new globalThis.WebSocketPair();
     this.state.acceptWebSocket(pair[1]);
-    return new Response(null, {status:101, webSocket:pair[0]});
+    return new globalThis.Response(null, {status:101, webSocket:pair[0]});
   }
   async webSocketMessage(socket, raw) {
     if (typeof raw !== 'string' || raw.length > 2000000) return socket.close(1009, 'fixture frame limit');
@@ -46,8 +46,8 @@ export class FixtureRelay {
 }
 export default {
   fetch(request, env) {
-    const path = new URL(request.url).pathname;
-    if (path !== `/${env.FIXTURE_RELAY_PATH}`) return new Response('not found', {status:404});
+    const path = new globalThis.URL(request.url).pathname;
+    if (path !== `/${env.FIXTURE_RELAY_PATH}`) return new globalThis.Response('not found', {status:404});
     return env.RELAY.getByName('synthetic').fetch(request);
   },
 };
