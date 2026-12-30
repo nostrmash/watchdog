@@ -1643,13 +1643,18 @@ new_sqlite_classes = ["MarmotSender"]
                 future_sender.confirm_published(pending).await.unwrap();
                 let transport_id = marmot_worker_runtime::Session::message_id_hex(&future);
                 deferred_bytes += StoredMessagePayload::raw_transport(future.clone()).encode().unwrap().len();
-                assert_eq!(post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
-                    "message":{"action":"ingest","transport":future,"deferProjection":true,
-                        "verifyReplayInput":true}}))["retainedRaw"], true);
-                let original = row(&transport_id);
+                assert_eq!(post(json!({"op":"ingest","message":future}))["custody"], "retained");
+                assert!(deferred.insert(transport_id, Value::Null).is_none());
+            }
+            for _ in 0..deferred.len().div_ceil(8) + 10 {
+                due();
+                tick();
+                if usage()["rows"] == deferred.len() { break; }
+            }
+            for (id, original) in &mut deferred {
+                *original = row(id);
                 assert_eq!(original["state"], "PeelDeferred");
                 assert_eq!(original["hasDeferredPeel"], true);
-                assert!(deferred.insert(transport_id, original).is_none());
             }
             assert_eq!(usage()["rows"], deferred.len());
             assert_eq!(usage()["bytes"], deferred_bytes);
