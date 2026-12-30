@@ -2,7 +2,17 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-if [ "${1:-}" = "--install-toolchain" ]; then
+install_toolchain=false
+compatible_reader=false
+for option do
+  case "$option" in
+    --install-toolchain) install_toolchain=true ;;
+    --marmot-compatible) compatible_reader=true ;;
+    *) printf 'Unknown build option: %s\n' "$option" >&2; exit 2 ;;
+  esac
+done
+
+if "$install_toolchain"; then
   # Workers Builds includes Node but does not preinstall Rust.
   tooling=$(mktemp -d)
   trap 'rm -rf "$tooling"' EXIT
@@ -28,4 +38,8 @@ fi
 
 sh scripts/build-console.sh
 worker-build --release crates/watchdog-worker -- --locked
-sh crates/watchdog-marmot-worker/worker/build-release.sh
+if "$compatible_reader"; then
+  sh scripts/build-marmot-compatible-reader.sh
+else
+  sh crates/watchdog-marmot-worker/worker/build-release.sh
+fi

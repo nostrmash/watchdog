@@ -396,7 +396,7 @@ impl DurableObject for MarmotSender {
             .secret("MARMOT_OPERATOR_TOKEN")
             .map(|secret| secret.to_string())
             .unwrap_or_default();
-        let allow_loopback = env
+        let allow_loopback = !cfg!(marmot_compatible_reader) && env
             .var("MARMOT_ALLOW_LOOPBACK")
             .map(|value| value.to_string() == "1")
             .unwrap_or(false);
@@ -795,7 +795,7 @@ async fn execute(
             return Err("fault injection is test-only".into());
         }
         let row = load(sql)?.ok_or("account is not initialized")?;
-        if allow_loopback && granular::is_retained_rehearsal(&row) {
+        if granular::retained_runtime(&row, allow_loopback) {
             let recovery = granular::recover(sql, storage_key, project, &row, &command).await?;
             return Ok(response_gate(json!({"projectId":project,"recovery":recovery})));
         }
@@ -1492,7 +1492,7 @@ fn sync_plan(
 ) -> std::result::Result<Gate, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
     #[cfg(mdk_selected_queries)]
-    if allow_loopback && granular::is_retained_rehearsal(&row) {
+    if granular::retained_runtime(&row, allow_loopback) {
         let (state, runnable) = granular::retained_sync_metadata(sql, storage_key, project, &row, command)?;
         if runnable && command.message.as_ref().is_none_or(|value| value["relayOnly"] != true) {
             return Ok(response_gate(json!({"projectId":project,"recoveryRequired":true})));

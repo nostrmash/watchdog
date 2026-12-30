@@ -27,4 +27,4 @@ url = "2"
 worker = "0.9"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(archive_ledger)', 'cfg(mdk_selected_queries)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(archive_ledger)', 'cfg(mdk_selected_queries)', 'cfg(marmot_compatible_reader)'] }

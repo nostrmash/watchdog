@@ -57,7 +57,9 @@ pub(super) fn is_retained_rehearsal(row: &Row) -> bool {
     retained_envelope(&row.sealed).is_some()
 }
 pub(super) fn retained_runtime(row: &Row, allow_loopback: bool) -> bool {
-    cfg!(mdk_selected_queries) && allow_loopback && retained_envelope(&row.sealed).is_some()
+    cfg!(mdk_selected_queries)
+        && (allow_loopback || cfg!(marmot_compatible_reader))
+        && retained_envelope(&row.sealed).is_some()
 }
 fn retained_envelope(sealed: &[u8]) -> Option<(&'static [u8], &'static str)> {
     #[cfg(mdk_selected_queries)]

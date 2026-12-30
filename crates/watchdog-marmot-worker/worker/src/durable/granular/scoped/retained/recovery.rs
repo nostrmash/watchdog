@@ -83,6 +83,7 @@ pub(in crate::durable) async fn recover(
     row: &Row,
     command: &Command,
 ) -> Result<Value> {
+    let qualification = command.message.as_ref().filter(|_| !cfg!(marmot_compatible_reader));
     let mut scope = open_scope(sql, key, project, row)?;
     let live = live::Root::open(&mut scope)?;
     let excluded = recovery_exclusions(command)?;
@@ -131,7 +132,7 @@ pub(in crate::durable) async fn recover(
     }
     if matches!(action, Action::Image | Action::RestoreImage) {
         let restoring = action == Action::RestoreImage;
-        let fail_install = command.message.as_ref().and_then(|input| input["qualificationImageFailure"].as_bool()) == Some(true);
+        let fail_install = qualification.and_then(|input| input["qualificationImageFailure"].as_bool()) == Some(true);
         let result = if restoring {
             partitioned::advance_restore(scope, live, group, fail_install).await
         } else {
@@ -205,12 +206,12 @@ pub(in crate::durable) async fn recover(
     let images = if output { ImageSelection::Committed(live) } else { ImageSelection::ReplayAnchors(live) };
     let (session, mut directories) = open_with_images(&mut scope, &group, images, Vec::new())?;
     let reader = directories.reader()?;
-    let qualify_output = command.message.as_ref().is_some_and(|input| input["qualificationOutputIds"] == true);
-    let qualify_rollback = output && qualify_output && command.message.as_ref()
+    let qualify_output = qualification.is_some_and(|input| input["qualificationOutputIds"] == true);
+    let qualify_rollback = output && qualify_output && qualification
         .and_then(|input| input["qualificationOutputFailure"].as_str()) == Some(tag.as_str());
-    let qualify_convergence_rollback = !output && qualify_output && command.message.as_ref()
+    let qualify_convergence_rollback = !output && qualify_output && qualification
         .is_some_and(|input| input["qualificationConvergenceFailure"] == true);
-    let probe_limit = (qualify_output && command.message.as_ref()
+    let probe_limit = (qualify_output && qualification
         .is_some_and(|input| input["qualificationSingleReplayProbe"] == true)).then_some(1);
     let work = if output {
         None
@@ -241,7 +242,7 @@ pub(in crate::durable) async fn recover(
             }).map_err(|error| error.to_string())?
         } else {
             if qualify_output {
-                if let Some(epoch) = command.message.as_ref().and_then(|input| input["qualificationSelectorEpoch"].as_u64()) {
+                if let Some(epoch) = qualification.and_then(|input| input["qualificationSelectorEpoch"].as_u64()) {
                     qualification::require_empty_selector(&session, &group, cgka_traits::EpochId(epoch))?;
                 }
             }

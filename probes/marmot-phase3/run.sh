@@ -43,21 +43,7 @@ case "$mode" in
   fi
   if [ "$mode" != native-upstream ]; then
     if [ "$mode" = workerd-selected ]; then
-      git -C ../.phase3-mdk apply "$fixtures/cold-hydration.patch"
-      git -C ../.phase3-mdk apply "$fixtures/selected-cold-hydration.patch"
-      git -C ../.phase3-mdk apply "$fixtures/selected-runtime.patch"
-      git -C ../.phase3-mdk apply "$fixtures/readonly-deferred-accounting.patch"
-      git -C ../.phase3-mdk apply "$fixtures/live-buffered-replay.patch"
-      git -C ../.phase3-mdk apply "$fixtures/account-welcome-scope.patch"
-      git -C ../.phase3-mdk apply "$fixtures/replacement-supersession.patch"
-      git -C ../.phase3-mdk apply "$fixtures/live-refused-repair.patch"
-      git -C ../.phase3-mdk apply "$fixtures/scoped-group-create.patch"
-      git -C ../.phase3-mdk apply "$fixtures/owned-ingress.patch"
-      git -C ../.phase3-mdk apply "$fixtures/removed-ring.patch"
-      git -C ../.phase3-mdk apply "$fixtures/active-deferred-accounting.patch"
-      git -C ../.phase3-mdk apply "$fixtures/staged-welcome-selection.patch"
-      git -C ../.phase3-mdk apply "$fixtures/terminal-deferred-retirement.patch"
-      git -C ../.phase3-mdk apply "$fixtures/candidate-peel-commit-selection.patch"
+      sh scripts/apply-marmot-selected-patches.sh ../.phase3-mdk
       export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg mdk_selected_queries"
     else
       git -C ../.phase3-mdk apply "$fixtures/cold-hydration.patch" "$fixtures/semantic-queries.patch"

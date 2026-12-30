@@ -342,7 +342,7 @@ pub(in crate::durable) fn settle_due(
     _allow_loopback: bool,
 ) -> Result<Value> {
     #[cfg(mdk_selected_queries)]
-    let retained = _allow_loopback && is_retained_rehearsal(row);
+    let retained = retained_runtime(row, _allow_loopback);
     #[cfg(not(mdk_selected_queries))]
     let retained = false;
     if !row.sealed.starts_with(OUTCOMES_MAGIC) && !retained {
