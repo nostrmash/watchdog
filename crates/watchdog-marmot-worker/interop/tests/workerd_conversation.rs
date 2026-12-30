@@ -6681,6 +6681,40 @@ async fn staged_storage_migration_fixture(
     assert_eq!(revision(), stale);
     assert_eq!(call("promote", stale).1["error"], "incomplete_stage");
     stop_child(&mut server);
+    for family in ["mdk-message", "mdk-message-id"] {
+        let damaged = TestDirectory::new();
+        copy_fixture(persist, &damaged.0);
+        let tamper = Command::new("python3").args(["-c", r#"
+import pathlib, sqlite3, sys
+for path in pathlib.Path(sys.argv[1], 'v3', 'do').rglob('*.sqlite'):
+    with sqlite3.connect(path) as db:
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='marmot_granular'").fetchone():
+            continue
+        changed = db.execute("DELETE FROM marmot_granular WHERE rowid=(SELECT rowid FROM marmot_granular WHERE family=? LIMIT 1)", (sys.argv[2],))
+        if changed.rowcount == 1:
+            break
+else:
+    raise SystemExit('expected inactive migration record')
+"#]).arg(&damaged.0).arg(family).output().unwrap();
+        assert!(tamper.status.success(), "{}", String::from_utf8_lossy(&tamper.stderr));
+        server = start_phase2a(reader, &damaged.0, true);
+        guard.0 = server.id();
+        let mut rejected = false;
+        for _ in 0..32 {
+            let result = call("stage", stale);
+            if result.0 == 409 {
+                assert_eq!(result.1["error"], "integrity_or_storage_rejected");
+                rejected = true;
+                break;
+            }
+            assert_ne!(result.1["ready"], true);
+        }
+        assert!(rejected, "missing {family} did not block migration");
+        assert_eq!(call("promote", stale).1["error"], "incomplete_stage");
+        assert_eq!(state()["storageFormat"], "granular_publications_v5_outcomes");
+        assert_eq!(revision(), stale);
+        stop_child(&mut server);
+    }
     server = start_phase2a(reader, persist, true);
     guard.0 = server.id();
     assert_eq!(call("preflight", stale).1["stagedMessages"], first.1["messages"]);
@@ -6748,6 +6782,7 @@ async fn staged_storage_migration_fixture(
         last = ordinal;
     }
     println!("phase3b_staged_storage_migration {}", json!({"steps":steps,"abortedRows":aborted,
+        "missingStagedBodyAndIndexRefused":true,
         "largestStagedWriteBytes":largest_write,"promotion":promoted.1["trace"],
         "preparationThroughRecoveryMs":started.elapsed().as_millis(),
         "databaseBytesAfterPromotion":reopened["storageCapacity"]["sqliteDatabaseBytes"],

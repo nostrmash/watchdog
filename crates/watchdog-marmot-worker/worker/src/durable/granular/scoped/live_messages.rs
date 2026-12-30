@@ -894,6 +894,32 @@ impl MessageRoot {
             .collect::<Vec<_>>();
         self.commit(store, revision, last, &changes, None)
     }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn verify_import_page(
+        &self, store: &mut super::super::Store<'_>, revision: u64, offset: usize, messages: &[MessageRecord],
+        processed: &[(MessageId, GroupId)],
+    ) -> Result<()> {
+        let mut adapter = Store { inner: store.scoped_records(), revision, remaining: Some(READ_BYTES), cache: None, selected_group: None };
+        let mut deferred = BTreeMap::new();
+        for (index, expected) in messages.iter().enumerate() {
+            let (ordinal, row) = self.point(&mut adapter, &expected.id)?.ok_or_else(corrupt)?;
+            if ordinal != (offset + index + 1) as u64 || &row != expected { return Err(corrupt()); }
+            if row.state == MessageState::PeelDeferred {
+                let tag = hex::encode(row.group_id.as_slice());
+                let rows = match deferred.entry(tag.clone()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(self.read_deferred(&mut adapter, &tag)?),
+                };
+                if rows.get(&ordinal) != Some(&DeferredRow::from(&row)) { return Err(corrupt()); }
+            }
+        }
+        for (id, group) in processed {
+            if self.processed.find(&mut adapter, id)?.as_ref() != Some(group) { return Err(corrupt()); }
+        }
+        store.trace.merge_records(adapter.inner.trace);
+        Ok(())
+    }
 }
 
 /// Point evidence for an outer transport id is independent of the canonical

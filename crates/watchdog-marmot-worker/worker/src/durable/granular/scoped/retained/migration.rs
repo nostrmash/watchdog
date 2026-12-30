@@ -13,6 +13,8 @@ pub(in crate::durable::granular::scoped) struct Prepared {
     source: String,
     material: String,
     processed: usize,
+    verified_messages: usize,
+    verified_processed: usize,
     root: live::Root,
     aborting: bool,
     pub(super) budget: u64,
@@ -22,11 +24,23 @@ impl Prepared {
     pub(super) fn finish(self, mut records: LiveProtocolRecords) -> Result<live::Edit> {
         if self.aborting || self.root.messages.last() != records.messages.len() as u64
             || self.processed != records.processed.len() || material_digest(&mut records)? != self.material
+            || self.verified_messages != records.messages.len() || self.verified_processed != records.processed.len()
         {
             return Err("migration source or preparation changed".into());
         }
         Ok(live::Edit::PromoteImport(self.root, records))
     }
+}
+
+fn message_batch(rows: &[cgka_traits::message::MessageRecord]) -> &[cgka_traits::message::MessageRecord] {
+    let mut bytes = 0;
+    let mut count = 0;
+    for row in rows.iter().take(MESSAGE_BATCH) {
+        if count != 0 && bytes + row.payload.len() > BATCH_BYTES { break; }
+        bytes += row.payload.len();
+        count += 1;
+    }
+    &rows[..count]
 }
 
 fn material_digest(records: &mut LiveProtocolRecords) -> Result<String> {
@@ -67,6 +81,8 @@ pub(in crate::durable) fn retained_migration(
         if let Some((revision, prepared)) = &previous {
             result["stagedMessages"] = json!(prepared.root.messages.last());
             result["stagedProcessedTransport"] = json!(prepared.processed);
+            result["verifiedMessages"] = json!(prepared.verified_messages);
+            result["verifiedProcessedTransport"] = json!(prepared.verified_processed);
             result["stagingStale"] = json!(*revision != next_revision(&source)? || prepared.source != digest(&source.sealed));
             result["stagingAborting"] = json!(prepared.aborting);
         }
@@ -106,18 +122,21 @@ pub(in crate::durable) fn retained_migration(
         for image in &images { seal_body(&scope.store.cipher, next, image)?; }
     }
     let material = material_digest(&mut records)?;
+    let has_preparation = previous.is_some();
     let mut stage = match previous {
         None if action == "stage" => Prepared {
-            source: source_digest, material, processed: 0, root: live::Root::default(), aborting: false, budget,
+            source: source_digest, material, processed: 0, verified_messages: 0, verified_processed: 0,
+            root: live::Root::default(), aborting: false, budget,
         },
         Some((revision, stage)) if revision == next && stage.source == source_digest && stage.material == material && !stage.aborting => stage,
         None => return Err("staging generation is incomplete".into()),
         Some(_) => return Err("revision_conflict".into()),
     };
     let offset = usize::try_from(stage.root.messages.last()).map_err(|_| corrupt())?;
-    let complete = offset == records.messages.len() && stage.processed == records.processed.len();
+    let verified = stage.verified_messages == records.messages.len() && stage.verified_processed == records.processed.len();
     if action == "promote" {
-        if !complete { return Err("staging generation is incomplete".into()); }
+        if !verified { return Err("staging generation is incomplete".into()); }
+        stage.root.messages.validate(base.groups().cloned(), next)?;
         let source = scope.head.protocol.clone();
         let sealed = scope.store.bytes("protocol", ACCOUNT, &source, PROTOCOL_LIMIT)?;
         stage.budget = budget;
@@ -126,27 +145,29 @@ pub(in crate::durable) fn retained_migration(
         return Ok(json!({"format":"MWIL","revision":next,"trace":trace}));
     }
     if action != "stage" { return Err("unsupported migration action".into()); }
-    if complete && offset != 0 { return Ok(json!({"ready":true,"messages":offset,"processedTransport":stage.processed})); }
+    if verified && has_preparation { return Ok(json!({"ready":true,"messages":offset,"processedTransport":stage.processed})); }
     sql.transaction(|| {
         fence(sql, &source)?;
         let pending = records.messages.get(offset..).ok_or_else(corrupt)?;
         if !pending.is_empty() {
-            let mut bytes = 0;
-            let mut count = 0;
-            for row in pending.iter().take(MESSAGE_BATCH) {
-                if count != 0 && bytes + row.payload.len() > BATCH_BYTES { break; }
-                bytes += row.payload.len();
-                count += 1;
-            }
-            stage.root.messages.import(&mut scope.store, next, pending[..count].to_vec())?;
-        } else {
+            stage.root.messages.import(&mut scope.store, next, message_batch(pending).to_vec())?;
+        } else if stage.processed < records.processed.len() {
             let pending = records.processed.get(stage.processed..).ok_or_else(corrupt)?;
             let count = pending.len().min(TRANSPORT_BATCH);
             stage.root.messages.commit_processed(&mut scope.store, next, &pending[..count], &Default::default())?;
             stage.processed += count;
+        } else if stage.verified_messages < records.messages.len() {
+            let batch = message_batch(&records.messages[stage.verified_messages..]);
+            stage.root.messages.verify_import_page(&mut scope.store, next, stage.verified_messages, batch, &[])?;
+            stage.verified_messages += batch.len();
+        } else if stage.verified_processed < records.processed.len() {
+            let pending = &records.processed[stage.verified_processed..];
+            let batch = &pending[..pending.len().min(TRANSPORT_BATCH)];
+            stage.root.messages.verify_import_page(&mut scope.store, next, 0, &[], batch)?;
+            stage.verified_processed += batch.len();
         }
         let messages = stage.root.messages.last();
-        let ready = messages == records.messages.len() as u64 && stage.processed == records.processed.len();
+        let ready = stage.verified_messages == records.messages.len() && stage.verified_processed == records.processed.len();
         scope.store.write(STAGE, ACCOUNT, next, &stage, RECORD_LIMIT)?;
         migration_room(sql, Some(budget), scope.head.unresolved, PROMOTION_ALLOWANCE)?;
         Ok(json!({"ready":ready,"messages":messages,"processedTransport":stage.processed,"trace":scope.store.trace}))
