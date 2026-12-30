@@ -42,8 +42,8 @@ pub(super) struct SelectorProgress {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     welcome: Option<WelcomeValidation>,
     #[cfg(mdk_selected_queries)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    convergence_seed: Option<ConvergenceSeed>,
+    #[serde(skip)]
+    pub(super) convergence_seed: Option<ConvergenceSeed>,
     #[serde(skip)]
     next: Option<ProgressReport>,
     #[serde(skip)]
@@ -74,7 +74,7 @@ struct WelcomeValidation {
 #[cfg(mdk_selected_queries)]
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ConvergenceSeed {
+pub(in super::super) struct ConvergenceSeed {
     query: [u8; 32],
     source: [u8; 32],
     through: u64,

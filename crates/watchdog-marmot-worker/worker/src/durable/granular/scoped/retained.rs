@@ -137,7 +137,7 @@ pub(super) fn persist_staged_receipt(
     let work = recovery::SelectorWork::Receipt(receipt);
     let proof = proof["selectorContinuation"].as_str().ok_or_else(corrupt)?.to_owned();
     scope.commit_protocol_change(None, None, None,
-        Some(ProtocolWrite::Live(LiveWrite(LiveChange::RecoveryProof(root, owner, recovery::Checkpoint { work, proof })))))
+        Some(ProtocolWrite::Live(LiveWrite(LiveChange::RecoveryProof(root, owner, recovery::Checkpoint { work, proof, seed: reader.take_convergence_seed() })))))
 }
 
 #[cfg(mdk_selected_queries)]

@@ -16,6 +16,8 @@ use identities::{IdIndex, IndexKind, Location};
 pub(super) use image::{ImageMessages, ImagePage, RESTORE_CONFLICT, RestoreMessages};
 use ledger::Ledger;
 use selector_progress::SelectorProgress;
+#[cfg(mdk_selected_queries)]
+pub(super) use selector_progress::ConvergenceSeed;
 use marmot_worker_runtime::{MAX_INGRESS_MARKERS, MessageMutation, MessageRead, MessageReadResult};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
@@ -1052,10 +1054,17 @@ impl Reader {
     }
 
     #[cfg(mdk_selected_queries)]
-    pub(super) fn resume_recovery_selectors(&self, token: &str) -> Result<()> {
+    pub(super) fn resume_recovery_selectors(&self, token: &str, seed: Option<ConvergenceSeed>) -> Result<()> {
         self.resume_selectors(Some(token))?;
-        self.0.borrow_mut().progress.recheck_changed_source();
+        let mut reader = self.0.borrow_mut();
+        reader.progress.convergence_seed = seed;
+        reader.progress.recheck_changed_source();
         Ok(())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn take_convergence_seed(&self) -> Option<ConvergenceSeed> {
+        self.0.borrow_mut().progress.convergence_seed.take()
     }
 
     pub(super) fn pending_selectors(&self) -> Result<Option<Value>> {

@@ -37,6 +37,14 @@ pub(super) const RECEIPT_PREFIX: &str = "receipt/";
 pub(super) struct Checkpoint {
     pub(super) work: SelectorWork,
     pub(super) proof: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) seed: Option<super::super::live_messages::ConvergenceSeed>,
+}
+
+impl Checkpoint {
+    pub(super) fn record_limit(&self) -> usize {
+        if self.seed.is_some() { RECORD_LIMIT } else { PROOF_LIMIT }
+    }
 }
 
 pub(super) fn proof_key(store: &Store<'_>, owner: &str) -> Result<String> {
@@ -51,14 +59,17 @@ fn persist_selector_progress(
     reader.collect(&mut scope.store.trace);
     let proof = progress["selectorContinuation"].as_str().ok_or_else(corrupt)?.to_owned();
     let live = live::Root::open(&mut scope)?;
-    let checkpoint = Checkpoint {work, proof};
+    // Keep the native projections with their exact recovery owner. The
+    // generic selector token still has its original small limit.
+    let checkpoint = Checkpoint {work, proof, seed: reader.take_convergence_seed()};
     let committed = scope.commit_protocol_change(None, None, None,
         Some(ProtocolWrite::Live(LiveWrite(LiveChange::RecoveryProof(live, owner.to_owned(), checkpoint)))));
     match committed {
         Ok(trace) => Ok(Some(json!({"state":"selector_pending","reads":trace.record_reads,"writes":trace.records_written,
             "readBytes":trace.payload_read,"writtenBytes":trace.payload_written,
             "examinedThrough":progress["examinedThrough"],"selectorNodes":progress["selectorNodes"],
-            "convergenceSeed":progress["convergenceSeed"],"matchedRows":progress["matchedRows"]}))),
+            "convergenceSeed":progress["convergenceSeed"],"matchedRows":progress["matchedRows"],
+            "checkpointBytes":trace.write_bytes_by_family.get(PROOF).copied().unwrap_or(0)}))),
         Err(error) if recovery_refused(&error) => Ok(Some(json!({"state":"resource_refused","skip":owner}))),
         Err(error) => Err(error),
     }

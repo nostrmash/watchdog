@@ -207,7 +207,8 @@ impl Root {
             return Err(corrupt());
         }
         let key = recovery::proof_key(store, &owner)?;
-        let pointer = store.write(recovery::PROOF, &key, revision, &checkpoint, recovery::PROOF_LIMIT)?;
+        let limit = checkpoint.record_limit();
+        let pointer = store.write(recovery::PROOF, &key, revision, &checkpoint, limit)?;
         self.recovery_proofs.insert(owner, pointer);
         Ok(())
     }
@@ -225,7 +226,16 @@ impl Root {
     pub(super) fn recovery_proof(&self, store: &mut Store<'_>, owner: &str) -> Result<Option<recovery::Checkpoint>> {
         let Some(pointer) = self.recovery_proofs.get(owner) else { return Ok(None) };
         let key = recovery::proof_key(store, owner)?;
-        store.read(recovery::PROOF, &key, pointer, recovery::PROOF_LIMIT).map(Some)
+        let limit = if pointer.sealed_bytes > recovery::PROOF_LIMIT + 30 {
+            RECORD_LIMIT
+        } else {
+            recovery::PROOF_LIMIT
+        };
+        let checkpoint: recovery::Checkpoint = store.read(recovery::PROOF, &key, pointer, limit)?;
+        if pointer.sealed_bytes > checkpoint.record_limit() + 30 {
+            return Err(corrupt());
+        }
+        Ok(Some(checkpoint))
     }
 
     pub(super) fn persist(self, store: &mut Store<'_>, revision: u64) -> Result<Pointer> {
@@ -416,7 +426,7 @@ impl View {
     ) -> Result<()> {
         if let Some(checkpoint) = self.root.recovery_proof(store, owner)? {
             if &checkpoint.work == identity {
-                self.reader.resume_recovery_selectors(&checkpoint.proof)?;
+                self.reader.resume_recovery_selectors(&checkpoint.proof, checkpoint.seed)?;
             }
             self.settled_proof_owner = Some(owner.to_owned());
         }
