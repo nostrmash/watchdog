@@ -1479,3 +1479,19 @@ For the large source sample, omit the two rollback-reader variables and set
 `MARMOT_PHASE3_MIGRATION_SOURCE_BYTES=1710000` and
 `MARMOT_INTEROP_SQLITE_PROFILE=1`. Each artifact directory contains the
 standalone Worker launch config, release bundle, and pinned Wrangler launcher.
+
+
+The independent near-limit deferred case used fixture `a07b6ec` and the
+compatible release build of `0e3277f`. It migrated 391 signed inputs from
+a 1,714,298-byte sealed MWG5 source in 76 steps. A genuine charged
+future-epoch input retained its identity, original ordinal and 1,048 encoded
+bytes. On the compatible reader, the enabling Commit entered durable
+custody before cold restart. Recovery advanced, allowed the native
+convergence cutoff to mature, delivered one chat and reached idle after
+11 calls. Its quota returned to zero and the duplicate remained canonical.
+
+Promotion used 13 application reads and 42 writes. The local SQLite
+snapshot after promotion recorded 5,898,240 allocated and 1,609,728 reusable
+bytes, or 4,288,512 occupied bytes. The sample included two conversations
+and retained image bodies. It recorded zero pending-output body bytes at
+promotion. The independent reviewer accepted the tested cold-deferred path.
