@@ -6603,7 +6603,7 @@ async fn compatible_reader_fixture(
     use sha2::{Digest, Sha256};
     let reader = PathBuf::from(std::env::var_os("MARMOT_PHASE3_ROLLBACK_READER").unwrap());
     let legacy = PathBuf::from(std::env::var_os("MARMOT_PHASE3_MWG5_READER").unwrap());
-    let digest = |dir: &Path| format!("{:x}", Sha256::digest(fs::read(dir.join("build/index_bg.wasm")).unwrap()));
+    let digest = |dir: &Path| hex::encode(Sha256::digest(fs::read(dir.join("build/index_bg.wasm")).unwrap()));
     let writer_digest = digest(writer);
     let reader_digest = digest(&reader);
     let legacy_digest = digest(&legacy);
