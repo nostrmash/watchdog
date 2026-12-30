@@ -153,3 +153,160 @@ index 41238ab..ff2f2c2 100644
      if !commits_share_a_source_epoch(&source.graph.commit_messages) {
          *slot = None;
          return Ok(Some(CandidateBranchPeel::UNCONTESTED));
+diff --git a/crates/cgka-engine/src/distributed_convergence.rs b/crates/cgka-engine/src/distributed_convergence.rs
+index f29cf21b..f0b9dc84 100644
+--- a/crates/cgka-engine/src/distributed_convergence.rs
++++ b/crates/cgka-engine/src/distributed_convergence.rs
+@@ -315,6 +315,36 @@ impl From<StorageError> for FrozenPassVerificationError {
+     }
+ }
+
++fn project_convergence_seed_input(
++    record: &cgka_traits::message::MessageRecord,
++) -> Result<Option<cgka_traits::convergence_pass::ConvergenceSeedInput>, StorageError> {
++    let payload = StoredMessagePayload::decode(&record.payload)
++        .map_err(|error| StorageError::Serialization(format!("{error:?}")))?;
++    let Some(message) = payload.as_openmls_wire() else {
++        return Ok(None);
++    };
++    let projection = project_mls_message(&message.payload)
++        .map_err(|error| StorageError::Serialization(error.to_string()))?;
++    let Some(source_epoch) = projection.source_epoch else {
++        return Ok(None);
++    };
++    Ok(ClassifiedConvergenceInput::from_projection(
++        projection.kind,
++        source_epoch,
++        record.state,
++        projection.message_digest,
++    ).map(|input| cgka_traits::convergence_pass::ConvergenceSeedInput {
++        member: ConvergencePassMember {
++            message_id: record.id.clone(),
++            payload_digest: input.digest,
++            role: input.role,
++            source_epoch,
++        },
++        state: record.state,
++        own_application: payload.own_application_stamp().is_some(),
++    }))
++}
++
+ impl<S: StorageProvider> Engine<S> {
+     /// Prepare a group's durable pass for runtime scheduling and return its
+     /// remaining process-local cutoff delay.
+@@ -1289,52 +1319,30 @@ impl<S: StorageProvider> Engine<S> {
+         let witness_floor = self.seeded_witness_floor(group_id, base_epoch, floor, ceiling)?;
+         let projected = self
+             .storage
+-            .list_openmls_messages_in_states(
++            .project_convergence_seed(
+                 group_id,
+                 &crate::openmls_projection::OPENMLS_GRAPH_INPUT_STATES,
+                 EpochId(floor),
+                 OpenMlsContentFilter::WithoutProcessedApplicationsThrough(EpochId(witness_floor)),
++                project_convergence_seed_input,
+             )
+             .map_err(storage_projection_error)?
+             .into_iter()
+-            .filter_map(|record| {
+-                let payload = match StoredMessagePayload::decode(&record.payload) {
+-                    Ok(payload) => payload,
+-                    Err(error) => {
+-                        return Some(Err(OpenMlsProjectionError::Serialize(format!("{error:?}"))));
+-                    }
+-                };
+-                let message = payload.as_openmls_wire()?;
+-                let projection = match project_mls_message(&message.payload) {
+-                    Ok(projection) => projection,
+-                    Err(error) => return Some(Err(error)),
+-                };
+-                let source_epoch = projection.source_epoch?;
+-                if source_epoch < floor || source_epoch > ceiling {
++            .filter_map(|projected| {
++                let member = projected.member;
++                if !(floor..=ceiling).contains(&member.source_epoch) {
+                     return None;
+                 }
+-                let input = ClassifiedConvergenceInput::from_projection(
+-                    projection.kind,
+-                    source_epoch,
+-                    record.state,
+-                    projection.message_digest,
+-                )?;
+-                if input.is_inert_delivered_witness(witness_floor) {
+-                    return None;
+-                }
+-                let own_application = payload.own_application_stamp().is_some();
+-                Some(Ok((
+-                    ConvergencePassMember {
+-                        message_id: record.id,
+-                        payload_digest: projection.message_digest,
+-                        role: input.role,
+-                        source_epoch,
+-                    },
+-                    input,
+-                    own_application,
+-                )))
++                let input = ClassifiedConvergenceInput {
++                    role: member.role,
++                    source_epoch: member.source_epoch,
++                    state: projected.state,
++                    digest: member.payload_digest,
++                };
++                (!input.is_inert_delivered_witness(witness_floor))
++                    .then_some((member, input, projected.own_application))
+             })
+-            .collect::<Result<Vec<_>, _>>()?;
++            .collect::<Vec<_>>();
+         let context =
+             ConvergenceInputContext::from_inputs(projected.iter().map(|(_, input, _)| *input));
+         let has_terminal_trigger = projected
+diff --git a/crates/traits/src/convergence_pass.rs b/crates/traits/src/convergence_pass.rs
+index a204fca7..c332a3dd 100644
+--- a/crates/traits/src/convergence_pass.rs
++++ b/crates/traits/src/convergence_pass.rs
+@@ -55,6 +55,15 @@ pub struct ConvergencePassMember {
+     pub source_epoch: u64,
+ }
+
++/// The small native projection needed to decide frozen-pass membership.
++/// The exact message bodies remain in MessageStorage and are verified before replay.
++#[derive(Clone, Debug)]
++pub struct ConvergenceSeedInput {
++    pub member: ConvergencePassMember,
++    pub state: crate::message::MessageState,
++    pub own_application: bool,
++}
++
+ /// The step at which an attempt to resolve a frozen pass failed (mdk#2684).
+ ///
+ /// Aggregate only: it names where the attempt stopped, never what it read.
+diff --git a/crates/traits/src/storage.rs b/crates/traits/src/storage.rs
+index d6045291..e13b4654 100644
+--- a/crates/traits/src/storage.rs
++++ b/crates/traits/src/storage.rs
+@@ -733,6 +733,24 @@ pub trait MessageStorage {
+         self.list_messages_in_states(group_id, states, at_or_after_epoch)
+     }
+
++    /// Return the native projections used by convergence seeding. A provider
++    /// may prepare an authenticated projection a page at a time. It must use
++    /// the supplied classifier, preserve insertion order and never expose an
++    /// incomplete projection to the reducer.
++    fn project_convergence_seed(
++        &self,
++        group: &GroupId,
++        states: &[MessageState],
++        floor: EpochId,
++        filter: OpenMlsContentFilter,
++        classify: fn(&MessageRecord) -> StorageResult<Option<crate::convergence_pass::ConvergenceSeedInput>>,
++    ) -> StorageResult<Vec<crate::convergence_pass::ConvergenceSeedInput>> {
++        self.list_openmls_messages_in_states(group, states, floor, filter)?
++            .iter()
++            .filter_map(|record| classify(record).transpose())
++            .collect()
++    }
++
+     /// Visit matching rows in insertion order (see the trait doc), stopping as
+     /// soon as `visitor` returns false. Backends should stream rows so early
+     /// termination avoids reading or decoding the remainder. The callback must not call back into storage:

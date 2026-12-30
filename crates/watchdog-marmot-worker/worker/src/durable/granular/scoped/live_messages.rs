@@ -551,6 +551,14 @@ impl MessageRoot {
                 Ok(MessageReadResult::Records(rows))
             }
             MessageRead::Point(id) => Ok(MessageReadResult::Records(self.point(db, &id)?.into_iter().collect())),
+            #[cfg(mdk_selected_queries)]
+            MessageRead::ConvergenceSeed {query, excluded, classify} => {
+                let Some(ledger) = self.groups.get(&hex::encode(query.group.as_slice())) else {
+                    return Ok(MessageReadResult::ConvergenceSeed(Vec::new()));
+                };
+                progress.convergence_seed(db, ledger, &query, &excluded, classify,
+                    |db, rows| self.verify(db, rows)).map(MessageReadResult::ConvergenceSeed)
+            }
             MessageRead::Select(query) => {
                 let Some(ledger) = self.groups.get(&hex::encode(query.group.as_slice())) else {
                     return Ok(MessageReadResult::Records(Vec::new()));

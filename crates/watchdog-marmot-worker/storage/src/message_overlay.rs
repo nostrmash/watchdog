@@ -13,12 +13,24 @@ use cgka_traits::storage::{StorageError, StorageProvider, StorageResult};
 use cgka_traits::storage::{StagedWelcomeTransition, staged_welcome_candidate};
 use cgka_traits::{GroupId, MessageId};
 
+#[cfg(mdk_selected_queries)]
+use cgka_traits::convergence_pass::ConvergenceSeedInput;
+
+#[cfg(mdk_selected_queries)]
+pub type ConvergenceSeedClassifier = fn(&MessageRecord) -> StorageResult<Option<ConvergenceSeedInput>>;
+
 pub type OrderedMessage = (u64, MessageRecord);
 
 #[derive(Clone, Debug)]
 pub enum MessageRead {
     Point(MessageId),
     Select(MessageQuery),
+    #[cfg(mdk_selected_queries)]
+    ConvergenceSeed {
+        query: MessageQuery,
+        excluded: BTreeSet<u64>,
+        classify: ConvergenceSeedClassifier,
+    },
     Deferred(GroupId),
     #[cfg(mdk_selected_queries)]
     DeferredUsage(GroupId),
@@ -48,6 +60,8 @@ pub enum MessageRead {
 
 pub enum MessageReadResult {
     Records(Vec<OrderedMessage>),
+    #[cfg(mdk_selected_queries)]
+    ConvergenceSeed(Vec<(u64, ConvergenceSeedInput)>),
     #[cfg(mdk_selected_queries)]
     Replay(cgka_traits::storage::BufferedReplayPage),
     #[cfg(mdk_selected_queries)]
@@ -950,6 +964,44 @@ impl MemoryMdkStorage {
     ) -> StorageResult<Vec<MessageRecord>> {
         let read = MessageRead::Select(query.clone());
         Ok(self.scoped_ordered_messages(query, read)?.into_iter().map(|(_, row)| row).collect())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn scoped_convergence_seed(
+        &self, query: MessageQuery, classify: ConvergenceSeedClassifier,
+    ) -> StorageResult<Vec<ConvergenceSeedInput>> {
+        if self.scoped_group_detached(&query.group)? {
+            return Ok(Vec::new());
+        }
+        let (excluded, pending) = {
+            let bag = self.lock()?;
+            let overlay = bag.state.message_overlay.as_ref().expect("active message overlay");
+            if !overlay.groups.contains_key(query.group.as_slice()) {
+                return self.refuse_message_operation("convergence seed outside the bound group");
+            }
+            let excluded = overlay.changes.values()
+                .filter_map(|change| change.previous.as_ref())
+                .filter(|(_, row)| row.group_id == query.group)
+                .map(|(ordinal, _)| *ordinal)
+                .collect();
+            let mut pending = Vec::new();
+            for (ordinal, row) in overlay.changes.values().filter_map(|change| change.current.as_ref()) {
+                if query.matches(row) {
+                    if let Some(input) = classify(row)? {
+                        pending.push((*ordinal, input));
+                    }
+                }
+            }
+            (excluded, pending)
+        };
+        let MessageReadResult::ConvergenceSeed(mut rows) = self.read_message_scope(
+            MessageRead::ConvergenceSeed {query, excluded, classify},
+        )? else {
+            return self.refuse_message_operation("unexpected authenticated convergence seed");
+        };
+        rows.extend(pending);
+        rows.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+        Ok(rows.into_iter().map(|(_, input)| input).collect())
     }
 
     #[cfg(mdk_selected_queries)]

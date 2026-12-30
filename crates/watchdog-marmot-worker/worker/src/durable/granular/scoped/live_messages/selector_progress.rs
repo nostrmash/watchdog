@@ -6,6 +6,14 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(mdk_selected_queries)]
+use cgka_traits::{
+    MessageId,
+    convergence_pass::{ConvergencePassMember, ConvergencePassMemberRole, ConvergenceSeedInput},
+    message::{MessageRecord, MessageState},
+    storage::StorageResult,
+};
+
 const MAX_CERTIFICATES: usize = 8;
 const TOKEN_BYTES: usize = 12 * 1024;
 const MAX_ROWS: usize = 64;
@@ -33,6 +41,9 @@ pub(super) struct SelectorProgress {
     #[cfg(mdk_selected_queries)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     welcome: Option<WelcomeValidation>,
+    #[cfg(mdk_selected_queries)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    convergence_seed: Option<ConvergenceSeed>,
     #[serde(skip)]
     next: Option<ProgressReport>,
     #[serde(skip)]
@@ -58,6 +69,49 @@ struct WelcomeValidation {
     source: [u8; 32],
     through: u64,
     validated: usize,
+}
+
+#[cfg(mdk_selected_queries)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ConvergenceSeed {
+    query: [u8; 32],
+    source: [u8; 32],
+    through: u64,
+    rows: Vec<SeedMember>,
+}
+
+// Native content IDs normally equal the projected wire digest. Keep a
+// separate digest for older or differently identified admitted input.
+#[cfg(mdk_selected_queries)]
+#[derive(Deserialize, Serialize)]
+struct SeedMember(
+    u64, String, ConvergencePassMemberRole, u64, MessageState, bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")] Option<String>,
+);
+
+#[cfg(mdk_selected_queries)]
+impl SeedMember {
+    fn new(ordinal: u64, input: ConvergenceSeedInput) -> Self {
+        let member = input.member;
+        let id = member.message_id.as_slice();
+        Self(ordinal, hex::encode(id), member.role, member.source_epoch, input.state,
+            input.own_application, (id != member.payload_digest).then(|| hex::encode(member.payload_digest)))
+    }
+
+    fn open(&self) -> Result<(u64, ConvergenceSeedInput)> {
+        let decode = |hex: &str| hex::decode(hex).map_err(|_| invalid_checkpoint());
+        let id = decode(&self.1)?;
+        let digest = match &self.6 {
+            Some(digest) => decode(digest)?.try_into().map_err(|_| invalid_checkpoint())?,
+            None => id.as_slice().try_into().map_err(|_| invalid_checkpoint())?,
+        };
+        Ok((self.0, ConvergenceSeedInput {
+            member: ConvergencePassMember {message_id: MessageId::new(id), payload_digest: digest,
+                role: self.2, source_epoch: self.3},
+            state: self.4, own_application: self.5,
+        }))
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -223,6 +277,66 @@ impl SelectorProgress {
             nodes: proof_nodes + page.nodes + nodes, complete: at_capacity});
         self.ring = Some(scan);
         Err("removed-copy ring awaits another request".into())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn convergence_seed(
+        &mut self, db: &mut Store<'_>, ledger: &Ledger, query: &MessageQuery,
+        excluded: &BTreeSet<u64>,
+        classify: fn(&MessageRecord) -> StorageResult<Option<ConvergenceSeedInput>>,
+        verify: impl FnOnce(&mut Store<'_>, &[OrderedMessage]) -> Result<()>,
+    ) -> Result<Vec<(u64, ConvergenceSeedInput)>> {
+        if self.next.is_some() {
+            return Err("convergence seed awaits another request".into());
+        }
+        let identity = Sha256::digest(format!("{query:?}/{excluded:?}").as_bytes()).into();
+        let mut scan = self.convergence_seed.take().filter(|scan| scan.query == identity);
+        let mut nodes = 0;
+        if let Some(previous) = &scan {
+            if previous.through > ledger.last() {
+                scan = None;
+            } else {
+                let (source, proof_nodes) = ledger.prefix_commitment(db, &query.group, previous.through)?;
+                nodes = proof_nodes;
+                if source != previous.source {
+                    scan = None;
+                } else if previous.through == ledger.last() {
+                    let result = previous.rows.iter().map(SeedMember::open).collect();
+                    self.convergence_seed = scan;
+                    return result;
+                }
+            }
+        }
+        let mut scan = scan.unwrap_or(ConvergenceSeed {
+            query: identity, source: [0; 32], through: 0, rows: Vec::new(),
+        });
+        let page = ledger.typed_page(db, query, scan.through, None)?;
+        verify(db, &page.selection.records)?;
+        for (ordinal, row) in page.selection.records {
+            if !excluded.contains(&ordinal) {
+                if let Some(input) = classify(&row).map_err(super::display)? {
+                    scan.rows.push(SeedMember::new(ordinal, input));
+                }
+            }
+        }
+        let complete = !page.selection.more;
+        if complete && scan.through == 0 {
+            return scan.rows.iter().map(SeedMember::open).collect();
+        }
+        scan.through = page.through;
+        let (source, proof_nodes) = ledger.prefix_commitment(db, &query.group, scan.through)?;
+        scan.source = source;
+        if complete {
+            let result = scan.rows.iter().map(SeedMember::open).collect();
+            self.convergence_seed = Some(scan);
+            return result;
+        }
+        self.next = Some(ProgressReport {
+            through: scan.through, count: scan.rows.len(), nodes: nodes + page.nodes + proof_nodes,
+            complete: false,
+        });
+        self.convergence_seed = Some(scan);
+        Err("convergence seed awaits another request".into())
     }
 
     pub(super) fn open(cipher: &RecordCipher, generation: u64, token: &str) -> Result<Self> {

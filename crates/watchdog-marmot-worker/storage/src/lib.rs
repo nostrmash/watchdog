@@ -1531,6 +1531,25 @@ impl MessageStorage for MemoryMdkStorage {
     }
 
     #[cfg(mdk_selected_queries)]
+    fn project_convergence_seed(
+        &self,
+        group: &GroupId,
+        states: &[MessageState],
+        floor: EpochId,
+        filter: OpenMlsContentFilter,
+        classify: message_overlay::ConvergenceSeedClassifier,
+    ) -> StorageResult<Vec<cgka_traits::convergence_pass::ConvergenceSeedInput>> {
+        if self.message_ledger_bound()? {
+            return self.scoped_convergence_seed(MessageQuery {
+                group: group.clone(), states: states.to_vec(), after_epoch: floor,
+                through_epoch: None, content: Some(filter.into()),
+            }, classify);
+        }
+        self.list_openmls_messages_in_states(group, states, floor, filter)?
+            .iter().filter_map(|row| classify(row).transpose()).collect()
+    }
+
+    #[cfg(mdk_selected_queries)]
     fn projected_deferred_message_usage(&self, group: &GroupId) -> StorageResult<Option<(usize, usize)>> {
         if self.message_ledger_bound()? {
             return self.scoped_deferred_usage(group).map(Some);
