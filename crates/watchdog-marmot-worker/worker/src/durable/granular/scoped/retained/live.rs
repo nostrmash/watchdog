@@ -521,7 +521,7 @@ impl Edit {
                 // under the existing logical cutover and materialize later.
                 #[cfg(mdk_selected_queries)]
                 let (messages, proposal_cutover) = if messages.len() > 128 {
-                    let group = parse_group_hex(&view.reader.selected_group())?;
+                    let group = view.reader.group_id();
                     let mut ordinals = BTreeSet::new();
                     let ordinary = messages.into_iter().filter(|change| {
                         if let Some(ordinal) = processed_proposal_ordinal(change, &group) {

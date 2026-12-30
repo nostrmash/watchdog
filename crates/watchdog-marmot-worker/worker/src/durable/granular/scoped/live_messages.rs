@@ -1104,6 +1104,11 @@ impl Reader {
         self.0.borrow().selected_group.clone()
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub(super) fn group_id(&self) -> GroupId {
+        self.0.borrow().group.clone()
+    }
+
     pub(super) fn collect(&self, trace: &mut Trace) {
         trace.merge_records(std::mem::take(&mut self.0.borrow_mut().trace));
     }
