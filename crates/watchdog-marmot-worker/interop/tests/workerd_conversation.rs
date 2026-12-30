@@ -6816,7 +6816,7 @@ else:
         chats += recovery["recovery"]["chats"].as_u64().unwrap_or_default();
         if recovery["recovery"]["state"] == "idle" { break; }
     }
-    assert_eq!(chats, 1);
+    assert_eq!(chats, if output_bytes != 0 { 2 } else { 1 });
     stop_child(&mut server);
     let fixture_worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
     server = start_phase2a(&fixture_worker, persist, false);
@@ -7191,7 +7191,7 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
             let update = post(json!({"op":"self_update","operationId":"migration-output-update","groupIdHex":group}));
             let message: TransportMessage = serde_json::from_value(update["message"].clone()).unwrap();
             let event_id = marmot_worker_runtime::Session::message_id_hex(&message);
-            let input = peer.send_app(&group_id, 447, "optional notification for migration fixture").await.unwrap();
+            let input = peer.send_chat(&group_id, "application retained for staged migration").await.unwrap();
             assert_eq!(post(json!({"op":"ingest","message":input}))["chats"], json!([]));
             let confirmed = post(json!({"op":"phase2a_receipt","operationId":"migration-output-update",
                 "message":{"eventId":event_id,"role":"message","outcome":"relay_accepted",
