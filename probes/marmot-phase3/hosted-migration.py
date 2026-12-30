@@ -89,6 +89,10 @@ def entry(role, project):
     }
     if (path === '/qualification-activation')''')
     elif role == 'inspection':
+        wrapper = wrapper.replace('./crates/watchdog-marmot-worker/worker/build/worker/shim.mjs',
+                                  './inspection/worker/shim.mjs')
+        wrapper = re.sub(r"    if \(path === '/qualification-activation'\) \{.*?\n    \}", '', wrapper,
+                         flags=re.DOTALL)
         wrapper = wrapper.replace("    const headers = {'content-type':", '''
     if (body.op !== 'status' && !(body.op === 'phase3_retained_rehearsal'
       && ['inspect','fixture_message_arrival','fixture_deferred_usage'].includes(body.message?.action))) {
@@ -1007,6 +1011,18 @@ def main(args):
     args.project = 'orders' if args.scheduled or args.cron or args.fairness or args.dense else PROJECT
     args.rollback = not (args.pressure or args.scheduled or args.cron or args.near_profile or args.combined or args.fairness or args.combined_pressure or args.dense)
     readers = {'compatible': args.compatible, 'incompatible': args.incompatible}
+    reader_files = ('index.js', 'index_bg.wasm', 'worker/shim.mjs')
+    inspection = args.dense or args.fairness
+    if inspection:
+        require(args.inspection_worker and args.inspection_worker.is_dir(),
+                'This case requires the separate selected read-only observation build')
+        readers['inspection'] = args.inspection_worker
+        inspection_source = (args.inspection_worker/'source-revision').read_text().strip()
+        require(re.fullmatch(r'[a-f0-9]{40}', inspection_source), 'Invalid inspection source revision')
+        receipt = {file:checksum for checksum,file in (row.split() for row in
+            (args.inspection_worker/'SHA256SUMS').read_text().splitlines())}
+        require(set(receipt)==set(reader_files) and all(digest(args.inspection_worker/file)==checksum
+                for file,checksum in receipt.items()), 'Unexpected read-only observation build')
     for role, reader in (readers.items() if args.rollback else []):
         require(digest(reader/'index_bg.wasm')==READER_HASHES[role],f'Unexpected {role} reader WASM')
         require(digest(reader/'index.js')==READER_GLUE_HASHES[role],f'Unexpected {role} reader adapter')
@@ -1030,6 +1046,8 @@ def main(args):
         'nativePeerSha256':digest(args.peer), 'toolVersions':versions}
     if not args.rollback:
         summary.pop('readers')
+    if inspection:
+        summary['inspectionOnly']={'source':inspection_source,'sha256':receipt}
     worker_attempted=relay_attempted=False
     database_id=None
     with tempfile.TemporaryDirectory(prefix='watchdog-hosted-migration-') as scratch:
@@ -1042,9 +1060,13 @@ def main(args):
                         'Unexpected intended release source')
                 require(digest(work/MONITOR_WASM)==monitor_hash, 'Unexpected intended release scheduler')
                 summary.update({'writerSource':writer_source,'monitorWasmSha256':monitor_hash})
-            for role, reader in (readers.items() if args.rollback else []):
+            reader_roles = ('compatible','incompatible') if args.rollback else ()
+            if inspection:
+                reader_roles = ('inspection',)
+            for role in reader_roles:
+                reader = readers[role]
                 (work/role).mkdir()
-                for file in ('index.js','index_bg.wasm','worker/shim.mjs'):
+                for file in reader_files:
                     (work/role/Path(file).parent).mkdir(exist_ok=True,parents=True)
                     shutil.copy2(reader/file,work/role/file)
             replay=work/'fixture-relay'
@@ -1152,7 +1174,7 @@ def main(args):
             (out/'measurements.json').write_text(json.dumps(summary,indent=2)+'\n')
             print('Hosted migration evidence:',out.name,flush=True)
             print(json.dumps({key:summary[key] for key in ('workerRemoved','relayRemoved','databaseRemoved',
-                'nativeMessagesBeforeMigration','migrationSteps','exactRollbackSettlement','pressure','scheduledPilot','cloudflareCronPilot','combinedProfile','combinedPressure','fairnessCycles','denseGraph','timing') if key in summary}),flush=True)
+                'nativeMessagesBeforeMigration','migrationSteps','exactRollbackSettlement','pressure','scheduledPilot','cloudflareCronPilot','combinedProfile','combinedPressure','fairnessCycles','fairnessBackground','denseGraph','timing') if key in summary}),flush=True)
             require(all(value for key, value in summary.items() if key.endswith('Removed')),
                     'Disposable cleanup did not verify')
 
@@ -1169,6 +1191,7 @@ if __name__=='__main__':
     parser.add_argument('evidence', type=Path, help='private local evidence directory')
     parser.add_argument('--ci-source', help='verified intended release CI merge revision')
     parser.add_argument('--ci-archive-sha256', help='SHA-256 published with that CI release bundle')
+    parser.add_argument('--inspection-worker', type=Path, help='selected Workerd bundle for read-only observation after recovery')
     parser.add_argument('--messages', type=int, default=65, choices=(12, 65))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--pressure', action='store_true', help='qualify the isolated admission budget instead of code replacement')

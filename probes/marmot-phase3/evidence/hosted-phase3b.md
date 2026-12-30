@@ -301,6 +301,19 @@ workflow artifact. The runner checks both before provisioning and records
 the deployed writer and scheduler WASM digests. The locally reproduced
 archive and the CI-built archive retain separate executable identities.
 
+For `--fairness` or `--dense`, build the existing `workerd-selected` profile
+with `WATCHDOG_PHASE3_BUNDLE_OUT` and pass that directory as
+`--inspection-worker`. Supply the pinned MDK checkout and set
+`WATCHDOG_PHASE3_WORKERD_TEST=scoped_retained_images_and_prepared_chat_share_authority_commit`.
+The runner records the observer's source and all three component digests.
+This separate profile is deployed only after real Cron has completed. It
+exposes authenticated status and selected read-only ledger queries, with no
+Cron trigger or activation route. The runner verifies the same committed
+revision before and after the observations. It restores the intended release
+for subsequent native ingress and recovery. The compatible release keeps
+its fixture routes disabled. Independent review accepted this evidence
+boundary.
+
 The first dense fixture filled the 16-entry raw custody queue. Driving the
 ordinary bounded custody handoff admitted 50 distinct signed candidates
 before the first real native yield, with no probe-budget override. The
