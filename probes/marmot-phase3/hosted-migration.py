@@ -9,11 +9,12 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from hosted_qualification import (
     ACCOUNT_ID, ARCHIVE_HASH, PREFIX, WASM_HASH, WRANGLER, WRAPPER, api, call,
     cleanup_resources, credentials, deploy_command, digest, make_keys,
-    request, require, tool_versions, unpack, wrangler_env,
+    request, require, tool_versions, tracked, unpack, wrangler_env,
 )
 
 PROJECT = 'phase3b-hosted-smoke'
@@ -26,11 +27,12 @@ READER_GLUE_HASHES = {
     'compatible': '337f40431c065503656e34a283b5d835a4292b31246f2eab56bc9d2ab881fe1d',
 }
 READER_SHIM_HASH = 'ac99177861405a6046923cbacabbd6adfa1853a56d0c679b9f5e09097c2f4728'
-OPERATIONS = ['onboard','create_group','ingest','send','deliver','reconcile','publication','status','readiness','recover_replay']
+OPERATIONS = ['onboard','create_group','ingest','send','deliver','reconcile','publication','status','readiness','recover_replay','key_package','join_welcome']
 
 
-def entry(role):
-    wrapper = WRAPPER.replace("['readiness', 'onboard', 'key_package', 'publication', 'status']", json.dumps(OPERATIONS))
+def entry(role, project):
+    wrapper = WRAPPER.replace("const sender = 'phase3b-hosted-smoke';", f'const sender = {json.dumps(project)};')
+    wrapper = wrapper.replace("['readiness', 'onboard', 'key_package', 'publication', 'status']", json.dumps(OPERATIONS))
     wrapper = wrapper.replace("    if (path !== '/qualification')", '''    if (path === '/qualification-activation') {
       const grant = request.headers.get('x-watchdog-persistence-authorization');
       const expected = JSON.parse(env.MARMOT_PERSISTENCE_ACTIVATION_GRANT).token;
@@ -49,7 +51,22 @@ def entry(role):
         "    if (path === '/qualification-version')")
     wrapper = wrapper.replace('16384','128000')
     wrapper = wrapper.replace("body.publish || (body.relays ?? []).length", "(body.relays ?? []).some(relay => relay !== env.QUALIFICATION_RELAY)")
-    if role != 'writer':
+    if role == 'scheduled':
+        wrapper = wrapper.replace('export default {', 'export default { scheduled: production.scheduled,')
+        wrapper = wrapper.replace("    if (path === '/qualification-activation')", '''
+    if (path === '/v1/diagnostics/marmot/onboard') return production.fetch(request, env, ctx);
+    if (path === '/qualification-tick') {
+      if (env.QUALIFICATION_CRON === 'true') return new Response('cron configured', {status:403});
+      await production.scheduled({cron:'* * * * *', scheduledTime:Date.now(), noRetry(){}}, env, ctx);
+      return Response.json({tickComplete:true});
+    }
+    if (path === '/qualification-d1') {
+      const row = await env.DB.prepare("SELECT COUNT(*) AS leases FROM scheduler_leases WHERE job_name='marmot-sync:orders'").first();
+      const scheduled = await env.DB.prepare("SELECT state, COUNT(*) AS count FROM alert_outbox WHERE project_id='orders' AND destination='marmot' GROUP BY state").all();
+      return Response.json({leases:row.leases, states:scheduled.results});
+    }
+    if (path === '/qualification-activation')''')
+    elif role != 'writer':
         wrapper = wrapper.replace('./crates/watchdog-marmot-worker/worker/build/worker/shim.mjs', f'./{role}/worker/shim.mjs')
     return wrapper
 
@@ -206,7 +223,7 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
             summary.setdefault('clientWallMs',{}).setdefault(action,[]).append(elapsed)
             return data
         def activate(source, target, gen, revision, action, expected=200):
-            params={'project':PROJECT,'accountHex':sender['pubkey'],'expectedGeneration':gen,'expectedRevision':revision,
+            params={'project':args.project,'accountHex':sender['pubkey'],'expectedGeneration':gen,'expectedRevision':revision,
                 'source':source,'target':target,'action':action,'approvalId':'isolated-hosted-phase3b'}
             for attempt in range(5):
                 status,data,elapsed=call(origin,'/qualification-activation',operator,params,grant)
@@ -285,6 +302,36 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
         activate('MWGP','MWG5',1,current,'promote')
         print('MWG5 installed in the disposable account', flush=True)
         require(op('readiness').get('storageFormat')=='granular_publications_v5_outcomes','Hosted MWG5 source was not installed')
+        if args.near_profile or args.combined:
+            # Match the local near-ceiling fixture's signed application payload.
+            target = 1_710_000
+            for index in range(768):
+                text = f'legacy signed history {index}' + (' phase-3 migration fixture' * 100)
+                event = peer('send', group=group, text=text)['message']
+                require(op('ingest', message=event).get('chats') == [text],
+                        'Hosted near-profile ingestion changed native chat')
+                if index % 4 == 3:
+                    size = op('readiness')['storageCapacity']['granularProtocolSealedBytes']['used']
+                    if index % 64 == 63:
+                        print(f'{index + 1} new signed inputs, {size} sealed source bytes', flush=True)
+                    if size >= target:
+                        break
+            else:
+                raise RuntimeError('Hosted source did not reach near-ceiling target')
+            count += index + 1
+            summary.update({'nativeMessagesBeforeMigration':count, 'sourcedHistoryTarget':target})
+            print(f'{count} signed chats at {size} sealed source bytes', flush=True)
+        if args.combined:
+            package = op('key_package')
+            secondary = peer('create_secondary', event=package['event'], recipient=sender['pubkey'], relay=relay)
+            require(op('join_welcome', welcome=secondary['welcome']).get('joined'),
+                    'Hosted second conversation did not install its native Welcome')
+            secondary_group = secondary['group']
+            require(group != secondary_group and op('status').get('groups') == 2,
+                    'Combined profile requires two installed conversations')
+            future = peer('secondary_update', group=secondary_group, text='deferred through hosted migration')
+            require(op('ingest', message=future['message']).get('chats') == [],
+                    'Future-epoch input became visible before the enabling commit')
         params={'groupIdHex':group,'operationId':'hosted-pending','text':'exact hosted pending chat'}
         prepared=op('send',**params)
         event_id=prepared['messageEventId']
@@ -321,7 +368,104 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
             'promotedDatabaseBytes':settled_format['storageCapacity'].get('sqliteDatabaseBytes'),
             'promotionTrace':promoted.get('trace'), 'promotedRevision':promoted['revision']})
         print(f'Promoted {count} signed inputs to MWIL in {steps} staging steps', flush=True)
-        if not args.pressure:
+        if args.combined:
+            restart()
+            require(revision() == promoted['revision'], 'Combined fixture changed authority after reopen')
+            retry = op('send', **params)
+            require(retry['messageEventId'] == event_id, 'Combined fixture changed held publication')
+            accepted = op('send', publish=True, **params)
+            require(accepted['messageEventId'] == event_id and accepted['messagePhase'] == 'relay_accepted',
+                    'Combined fixture could not publish the exact held event')
+            require(peer('ingest', message=relay_event(relay, event_id))['chats'] == [params['text']],
+                    'Native peer could not decrypt the exact held event')
+            require(op('ingest', message=future['commit']).get('custody') == 'retained',
+                    'Enabling native commit did not enter durable custody')
+            restart()
+            chats = 0
+            replies = []
+            for _ in range(24):
+                recovery = op('recover_replay')['recovery']
+                chats += recovery.get('chats', 0)
+                replies.append(recovery['state'])
+                if recovery['state'] == 'idle' and chats:
+                    break
+                time.sleep(0.35)
+            require(chats == 1 and replies[-1] == 'idle', 'Migrated future-epoch input did not settle once')
+            require(op('status').get('groups') == 2, 'Combined fixture lost a conversation')
+            summary['combinedProfile'] = {'groups':2, 'exactPendingPublication':True,
+                'deferredChatsSettled':chats, 'recoveryStates':replies, 'finalRevision':revision()}
+        if args.pressure:
+            require(revision() == promoted['revision'], 'Intended writer did not retain the migrated authority')
+        if args.scheduled or args.cron or args.pressure:
+            registration = peer('register_push', group=group, relay=relay)['message']
+            incoming = op('ingest', message=registration)
+            if incoming.get('custody') == 'retained':
+                for _ in range(12):
+                    if op('recover_replay')['recovery']['state'] == 'idle':
+                        break
+                else:
+                    raise RuntimeError('Hosted push registration did not settle')
+            require(op('readiness').get('recipientTokenCount') == 1,
+                    'Hosted account did not register the signed synthetic token')
+        if args.scheduled or args.cron:
+            owned_input = peer('send', group=group, text='scheduler owned cold input')['message']
+            require(op('ingest', message=owned_input).get('custody') == 'retained',
+                    'Fixture needs a durable unprocessed input')
+            owned_revision = revision()
+            restart()
+            older_wraps = {event['id'] for event in relay_events(relay, {'kinds':[1059]})}
+            older_chats = {event['id'] for event in relay_events(relay, {'kinds':[445]})}
+            started = time.monotonic()
+            deploy('scheduled', (sender, package))
+
+            def scheduled_request(path, body):
+                for _ in range(6):
+                    result = call(origin, path, operator, body)
+                    if result[1] or result[0] not in (404, 500, 502, 503, 504):
+                        return result
+                    time.sleep(2)
+                return result
+
+            status, onboarded, _ = scheduled_request('/v1/diagnostics/marmot/onboard',
+                {'projectId':'orders', 'operationId':'isolated-scheduler-onboard'})
+            require(status in (200, 202) and onboarded.get('connected'),
+                    f'Synthetic scheduler onboarding refused: HTTP {status}')
+            measured = {'coldInputRevision':owned_revision}
+            summary['cloudflareCronPilot' if args.cron else 'scheduledPilot'] = measured
+            if args.cron:
+                print('Waiting for Cloudflare Cron on the disposable Worker', flush=True)
+            for attempt in range(1, 70 if args.cron else 5):
+                if not args.cron:
+                    status, result, elapsed = scheduled_request('/qualification-tick', {})
+                    require(status == 200 and result.get('tickComplete'), f'Hosted schedule handler HTTP {status}')
+                    measured.update({'tick':attempt, 'tickWallMs':elapsed})
+                status, d1, _ = scheduled_request('/qualification-d1', {})
+                require(status == 200 and d1.get('leases') in (0, 1),
+                        'Could not observe the disposable D1 Marmot lease')
+                if args.cron:
+                    measured.update({'poll':attempt, 'elapsedSinceDeployMs':round((time.monotonic()-started)*1000)})
+                    if d1['leases'] == 0:
+                        time.sleep(15)
+                        continue
+                require(d1['leases'] == 1, 'D1 Marmot scheduler lease missing')
+                new_wraps = [e for e in relay_events(relay, {'kinds':[1059]}) if e['id'] not in older_wraps]
+                new_chats = [e for e in relay_events(relay, {'kinds':[445]}) if e['id'] not in older_chats]
+                measured.update({'d1States':d1['states'],
+                    'signedNewChatCount':len(new_chats), 'signedNewPushCount':len(new_wraps),
+                    'afterSchedulerRevision':revision()})
+                if new_wraps and new_chats:
+                    require(d1['states'] == [{'state':'relay_accepted', 'count':1}],
+                            'Scheduled outbox did not record the expected relay acceptance')
+                    rendered = sum(len(peer('ingest', message=e)['chats']) for e in new_chats)
+                    require(rendered == 1, 'Native peer did not decrypt exactly one scheduled alert')
+                    require(all(peer('inspect_trigger', message=e)['kind'] == 446 for e in new_wraps),
+                            'Synthetic push server did not unwrap the scheduled push')
+                    measured['nativeRenderedAlerts'] = rendered
+                    break
+                time.sleep(15 if args.cron else 31)
+            require(measured.get('nativeRenderedAlerts') == 1, 'Hosted scheduled alert did not complete')
+
+        if args.rollback:
             deploy('incompatible')
             refusal=op('readiness',expected=400)
             require(refusal.get('failure') or refusal.get('error'), 'Hosted old reader refusal lacked structured authority evidence')
@@ -346,16 +490,6 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
             summary.update({'finalRevision':revision(),'incompatibleRefused':True,'exactRollbackSettlement':True,
                 'nativePeerAfterRollback':True,'stagingResumedAfterColdRestart':True})
         if args.pressure:
-            require(revision()==promoted['revision'],'Intended writer did not retain the migrated authority')
-            registration = peer('register_push', group=group, relay=relay)['message']
-            incoming = op('ingest', message=registration)
-            if incoming.get('custody') == 'retained':
-                for _ in range(12):
-                    if op('recover_replay')['recovery']['state'] == 'idle':
-                        break
-                else:
-                    raise RuntimeError('Hosted push registration did not settle')
-            require(op('readiness').get('recipientTokenCount') == 1, 'Hosted account did not register the signed synthetic token')
             requests=[]
             denied=None
             for i in range(10):
@@ -432,8 +566,10 @@ def main(args):
     require(digest(args.archive) == ARCHIVE_HASH, 'CI release archive hash mismatch')
     require(args.peer.is_file(),'Run the official SQLite peer build first')
     versions = tool_versions()
+    args.project = 'orders' if args.scheduled or args.cron else PROJECT
+    args.rollback = not (args.pressure or args.scheduled or args.cron or args.near_profile or args.combined)
     readers = {'compatible': args.compatible, 'incompatible': args.incompatible}
-    for role, reader in (readers.items() if not args.pressure else []):
+    for role, reader in (readers.items() if args.rollback else []):
         require(digest(reader/'index_bg.wasm')==READER_HASHES[role],f'Unexpected {role} reader WASM')
         require(digest(reader/'index.js')==READER_GLUE_HASHES[role],f'Unexpected {role} reader adapter')
         require(digest(reader/'worker/shim.mjs')==READER_SHIM_HASH,f'Unexpected {role} reader shim')
@@ -454,7 +590,7 @@ def main(args):
     operator,grant=secrets.token_hex(32),secrets.token_hex(32)
     summary={'worker':name,'relayWorker':relay_name,'writerWasmSha256':WASM_HASH,'readers':READER_HASHES,
         'nativePeerSha256':digest(args.peer), 'toolVersions':versions}
-    if args.pressure:
+    if not args.rollback:
         summary.pop('readers')
     worker_attempted=relay_attempted=False
     database_id=None
@@ -463,7 +599,7 @@ def main(args):
         tails=[]
         try:
             unpack(args.archive, work)
-            for role, reader in (readers.items() if not args.pressure else []):
+            for role, reader in (readers.items() if args.rollback else []):
                 (work/role).mkdir()
                 for file in ('index.js','index_bg.wasm','worker/shim.mjs'):
                     (work/role/Path(file).parent).mkdir(exist_ok=True,parents=True)
@@ -482,11 +618,34 @@ def main(args):
             (work/'wrangler.toml').write_text(worker_config(name,database_id,relay))
             (work/'secrets.json').write_text(json.dumps({'OPERATOR_TOKEN':operator,'MARMOT_OPERATOR_TOKEN':operator,
                 'MARMOT_STORAGE_KEY':secrets.token_hex(32), 'MARMOT_PERSISTENCE_ACTIVATION_GRANT':json.dumps({
-                'token':grant,'project':PROJECT,'budget':27_500_000,'mayStageOrPromote':True})}))
+                'token':grant,'project':args.project,'budget':27_500_000,'mayStageOrPromote':True})}))
             deploy_command(work,out/'migrations.log','d1','migrations','apply',name,'--remote','--config','wrangler.toml')
-            def deploy(role):
+            def deploy(role, synthetic_catalog=None):
                 nonlocal worker_attempted
-                (work/'qualification.mjs').write_text(entry(role))
+                if synthetic_catalog:
+                    sender, package = synthetic_catalog
+                    catalog = json.loads(tracked('examples/orders/catalog.json'))
+                    catalog['monitors'][0]['http']['path'] = '/qualification-synthetic-monitor'
+                    config = worker_config(name, database_id, relay)
+                    config = config.replace('WATCHDOG_ENABLED = "false"', 'WATCHDOG_ENABLED = "true"')
+                    config = config.replace('ALERTS_ENABLED = "false"', 'ALERTS_ENABLED = "true"')
+                    monitor = 'https://' + urlsplit(relay).netloc
+                    flags = dict(ENABLE_MARMOT='true', ENABLE_ORDERS_API='true',
+                                 WATCHDOG_CATALOG=json.dumps(catalog), MARMOT_BOOTSTRAP_RELAYS=relay,
+                                 ORDERS_READY_URL=monitor, FAILURE_THRESHOLD='1')
+                    if args.cron:
+                        flags['QUALIFICATION_CRON'] = 'true'
+                        config += '\n[triggers]\ncrons = ["* * * * *"]\n'
+                    else:
+                        flags['MARMOT_SYNC_SECONDS'] = '30'
+                    config = config.replace('[vars]\n', '[vars]\n' + ''.join(
+                        f'{key} = {json.dumps(value)}\n' for key, value in flags.items()), 1)
+                    (work / 'wrangler.toml').write_text(config)
+                    settings = json.loads((work / 'secrets.json').read_text())
+                    settings['ORDERS_BOT_NSEC'] = sender['secret']
+                    settings['PROJECT_RECIPIENTS'] = json.dumps({'orders':package['pubkey']})
+                    (work / 'secrets.json').write_text(json.dumps(settings))
+                (work/'qualification.mjs').write_text(entry(role, args.project))
                 worker_attempted=True
                 deploy_command(work,out/(role+'-deploy.log'),'deploy','--config','wrangler.toml','--secrets-file','secrets.json',
                     '--durable-objects-code-update-mode','immediate')
@@ -527,10 +686,15 @@ def main(args):
             wall=summary.pop('clientWallMs',{})
             summary['clientWallMs']={label:{'samples':len(values),'max':max(values),
                 'median':sorted(values)[len(values)//2]} for label,values in wall.items()}
+            if args.cron and worker_attempted:
+                try:
+                    summary['cronScheduleRemoved'] = request(PREFIX + worker_path + '/schedules')[0] == 404
+                except Exception:
+                    summary['cronScheduleRemoved'] = False
             (out/'measurements.json').write_text(json.dumps(summary,indent=2)+'\n')
             print('Hosted migration evidence:',out.name,flush=True)
             print(json.dumps({key:summary[key] for key in ('workerRemoved','relayRemoved','databaseRemoved',
-                'nativeMessagesBeforeMigration','migrationSteps','exactRollbackSettlement','pressure','timing') if key in summary}),flush=True)
+                'nativeMessagesBeforeMigration','migrationSteps','exactRollbackSettlement','pressure','scheduledPilot','cloudflareCronPilot','combinedProfile','timing') if key in summary}),flush=True)
             require(all(value for key, value in summary.items() if key.endswith('Removed')),
                     'Disposable cleanup did not verify')
 
@@ -546,5 +710,10 @@ if __name__=='__main__':
     parser.add_argument('peer', type=Path, help='hosted_qualification_peer native example binary')
     parser.add_argument('evidence', type=Path, help='private local evidence directory')
     parser.add_argument('--messages', type=int, default=65, choices=(12, 65))
-    parser.add_argument('--pressure', action='store_true', help='qualify the isolated admission budget instead of code replacement')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--pressure', action='store_true', help='qualify the isolated admission budget instead of code replacement')
+    mode.add_argument('--scheduled', action='store_true', help='manually invoke the hosted production scheduler instead of code replacement')
+    mode.add_argument('--cron', action='store_true', help='wait for a real Cloudflare Cron event instead of manually invoking the handler')
+    mode.add_argument('--near-profile', action='store_true', help='measure migration overlap on near-ceiling signed MWG5 history')
+    mode.add_argument('--combined', action='store_true', help='include a second conversation with a genuine deferred input and recover after promotion')
     main(parser.parse_args())

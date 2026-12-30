@@ -3,6 +3,7 @@
 use base64::Engine as _;
 use cgka_traits::{GroupId, TransportMessage};
 use marmot_worker_interop::OfficialRecipient;
+use marmot_worker_runtime::Session;
 use marmot_worker_runtime::push::{self, Platform, TokenRecord};
 use nostr::event::Event;
 use nostr::key::Keys;
@@ -34,7 +35,12 @@ fn transport(value: &Value) -> Result<TransportMessage, String> {
     serde_json::from_value(value.clone()).map_err(|error| error.to_string())
 }
 
-async fn run(peer: &OfficialRecipient, server: &Keys, command: &Value) -> Result<Value, String> {
+async fn run(
+    peer: &OfficialRecipient,
+    server: &Keys,
+    secondary: &Session,
+    command: &Value,
+) -> Result<Value, String> {
     match text(command, "op")? {
         "package" => {
             let package = peer.fresh_key_package().await?;
@@ -88,6 +94,60 @@ async fn run(peer: &OfficialRecipient, server: &Keys, command: &Value) -> Result
                 .await?;
             Ok(json!({"message":message}))
         }
+        "create_secondary" => {
+            let recipient = text(command, "recipient")?;
+            let relay = text(command, "relay")?.to_owned();
+            let package = Session::key_package_from_relay_event(&command["event"], recipient)
+                .map_err(|error| error.to_string())?;
+            secondary
+                .configure(
+                    "isolated-hosted-secondary",
+                    recipient,
+                    &[relay.clone()],
+                    false,
+                )
+                .map_err(|error| error.to_string())?;
+            let (id, mut welcomes) = secondary
+                .create_group(
+                    "hosted-secondary-welcome",
+                    "Hosted secondary",
+                    vec![package],
+                    vec![relay],
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            if welcomes.len() != 1 {
+                return Err("expected one secondary Welcome".into());
+            }
+            Ok(json!({"group":hex::encode(id.as_slice()), "welcome":welcomes.remove(0)}))
+        }
+        "secondary_update" => {
+            let group = group(command)?;
+            let (commit, _) = secondary
+                .self_update("hosted-secondary-update", &group)
+                .await
+                .map_err(|error| error.to_string())?;
+            secondary
+                .confirm("hosted-secondary-update")
+                .await
+                .map_err(|error| error.to_string())?;
+            let message = secondary
+                .send_chat("hosted-secondary-future", &group, text(command, "text")?)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"commit":commit, "message":message}))
+        }
+        "secondary_chat" => {
+            let message = secondary
+                .send_chat(
+                    "hosted-secondary-after",
+                    &group(command)?,
+                    text(command, "text")?,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"message":message}))
+        }
         "inspect_trigger" => {
             let event: Event = serde_json::from_value(command["message"].clone())
                 .map_err(|error| error.to_string())?;
@@ -104,10 +164,11 @@ async fn run(peer: &OfficialRecipient, server: &Keys, command: &Value) -> Result
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let peer = OfficialRecipient::generate()?;
     let server = Keys::generate();
+    let secondary = Session::generate()?;
     let mut output = std::io::stdout().lock();
     for input in std::io::stdin().lock().lines() {
         let command = serde_json::from_str::<Value>(&input?)?;
-        let response = run(&peer, &server, &command)
+        let response = run(&peer, &server, &secondary, &command)
             .await
             .unwrap_or_else(|error| json!({"error":error}));
         writeln!(output, "{response}")?;

@@ -78,9 +78,9 @@ not establish a recommended settlement reserve.
 Independent review approved the focused hosted migration and current-state
 rollback evidence. Consolidated Phase 3B remains unapproved. The direct calls
 exercised the hosted Durable Object and private relay. D1 was bound and
-migrated. Hosted scheduled delivery, larger concurrent lifecycle workloads,
-native algorithmic yields, maximum-profile migration overlap, and an
-evidence-backed settlement reserve require separate qualification.
+migrated. The separate cases below exercise pressure, the scheduled handler,
+and migration overlap. The hosted mixed lifecycle, native yield, sustained independent-project
+progress, and evidence-backed reserve remain open.
 
 ## Admission pressure and exact settlement
 
@@ -116,6 +116,100 @@ events. The drop is in outstanding obligations and calculated reserve.
 The reported database size grew. This small, single-group case does not
 establish a production reserve or qualify physical SQLite exhaustion.
 
+## Hosted scheduled handler and cold recovery
+
+On the exact WASM, temporary version `cc479c5b-af3f-4c46-9dbd-5a68765d138c`,
+the authenticated test runner manually called the production scheduled handler.
+The isolated D1 acquired a Marmot scheduler lease and recorded one alert as
+`relay_accepted`. The native peer decrypted the alert and a synthetic push
+server verified the signature and unwrapped its kind-446 notification.
+
+The fixture accepted one signed native input into durable custody before
+restarting the object at revision 24. The scheduler log recorded one custody
+transfer and one settled chat in three calls. Recovery took 155 ms within the
+1,400 ms client-observed tick, with 64 application reads, 26 writes, 190,973
+sealed bytes read, and 37,890 written. The same tick delivered the foreground
+alert. The final authoritative revision was 39. The checked-in manual mode
+reproduced the case with a 2,049 ms client-observed tick.
+
+Cloudflare itself subsequently invoked the production scheduled handler on
+temporary version `d850e748-9ae3-44f7-bf08-7799ab5fc931` with a one-minute
+Cron trigger. The runner observed the accepted alert and signed push about
+390 seconds after starting deployment. That interval includes trigger
+propagation and polling. Cloudflare recorded 188 ms CPU and 2,238 ms wall for
+the scheduled invocation. Its recovery work used the existing D1 lease,
+transferred the held input, and settled one chat in three calls, with 64
+application reads, 28 writes, 191,409 sealed bytes read, and 38,369 written.
+Recovery took 191 ms and authority progressed from 24 to 39. This sample
+establishes live Cron delivery and recovery for one project. It does not
+measure sustained independent-project fairness or native yields. The Cron
+script, relay, both Durable Object namespaces, D1, and Cron schedule were
+verified removed.
+
+The intended compatible build ignores the fixture's forced-probe input and
+omits the qualification yield fields from its recovery response. Native
+slicing uses the ordinary 32-probe limit. A completed recovery cycle alone
+does not count as a native algorithmic yield.
+[Cloudflare Cron triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
+
+## Hosted migration near the tested MWG5 source-size ceiling
+
+Temporary version `2982f132-b8c8-4f11-9844-b650d1d161db` used the same WASM
+with the local near-ceiling fixture's signed application payload. It admitted
+408 signed chats in one group and prepared a pending signed alert. MWG5 stayed
+authoritative during staging, incomplete promotion was refused, and a cold
+restart preserved staged progress. The exact pending event identity survived
+promotion in 78 steps. The test stopped at that boundary. The 65-input case
+above independently covers current-state settlement and code replacement.
+
+| Hosted large source case                                                        |                         Observation |
+| ------------------------------------------------------------------------------- | ----------------------------------: |
+| Sealed MWG5 source, including pending state                                     |                         1,728,318 B |
+| Sealed live messages / typed OpenMLS / images                                   |        1,882,662 / 30,655 / 5,512 B |
+| Reported SQLite bytes before staging / largest staging sample / after promotion | 1,830,912 / 4,222,976 / 4,276,224 B |
+| Largest sampled staging write, stages 2–78                                      |                    154,868 sealed B |
+| Promotion application records read / written                                    |                             10 / 23 |
+| Promotion sealed bytes read / written                                           |             3,502,675 / 1,774,076 B |
+| MWG5-to-MWIL staging client wall time, median / max (78 calls)                  |                        300 / 378 ms |
+
+Workers Logs reported 714 Durable Object invocations for the exact writer
+version in this setup and migration window. CPU median, p95, and max were
+102, 336, and 682 ms. Wall times were 129, 382, and 1,089 ms respectively.
+The largest sampled staging allocation grew by approximately 2.39 MB over the
+source allocation. These are one-group overlap and timing measurements.
+The near-ceiling CI run separately covers multiple conversations, deferred
+and projected output work, and distinct reader recovery. The hosted
+single-group run verified removal of both Workers, both Durable Object
+namespaces, and D1.
+
+The hosted two-conversation run used temporary version
+`fbab9491-b0e2-48c4-9ea0-f25280f0489f`. It admitted 408 ordinary signed
+chats and a genuine future-epoch input in the second conversation. The
+1,745,295 B sealed MWG5 source retained the exact pending publication and
+the deferred input. Staging resumed after restart and promotion completed
+in 78 steps. The same writer reopened revision 419, published the exact
+pending event, then accepted the native enabling Commit into durable custody.
+After another restart, it reached idle in seven recovery calls, settled one
+chat from that deferred input, and kept both conversations at revision 428.
+
+| Hosted two-conversation case                                                    |                         Observation |
+| ------------------------------------------------------------------------------- | ----------------------------------: |
+| Reported SQLite bytes before staging / largest staging sample / after promotion | 1,851,392 / 4,272,128 / 4,374,528 B |
+| Sealed live messages / typed OpenMLS / images                                   |       1,893,664 / 57,942 / 10,305 B |
+| Largest sampled staging write, stages 2–78                                      |                    158,223 sealed B |
+| Promotion application records read / written                                    |                             13 / 42 |
+| Promotion sealed bytes read / written                                           |             3,539,068 / 1,829,008 B |
+| MWG5-to-MWIL staging client wall time, median / max (78 calls)                  |                        337 / 449 ms |
+| Cold recovery client wall time, median / max (7 calls)                          |                        209 / 320 ms |
+
+The 2,523,136 B increase in reported database size includes the retained
+MWG5 source and staged/live granular records. The test did not inspect the
+freelist. It had zero sealed pending output bytes at preflight. Combining a
+large source, already-projected outputs, concurrent lifecycle work, and
+capacity pressure in the intended hosted execution environment remains
+unqualified. The host runner verified removal of both Workers, both Durable
+Object namespaces, and D1.
+
 ## Reproduction
 
 Provide the explicitly authorized Cloudflare account ID and scoped token in the
@@ -146,6 +240,15 @@ For the focused pressure case, use the same migration command with
 and tests admission and settlement independently of reader switching.
 The hosted pressure peer binary in this run had SHA-256
 `91061705b312b8f728a416d3d75e17483abce04ddbd7dd07ba3dd713642c1654`.
+
+The same migration command with `--messages 12 --scheduled` runs the
+single-project hosted D1 case. Use `--messages 12 --cron` to wait for an
+actual Cloudflare Cron invocation with the same handler. Filter the exact
+disposable script's Workers Logs for the structured `marmot_recovery_cycle`
+event before interpreting post-tick revision changes as recovery evidence.
+Use `--messages 12 --near-profile` for the one-group near-ceiling migration
+or `--messages 12 --combined` for the two-conversation case with deferred
+recovery. These modes keep the intended writer in place.
 
 For duration aggregates, query the Workers Observability REST API within the
 recorded deployment window. Filter `$metadata.service` to the exact disposable
