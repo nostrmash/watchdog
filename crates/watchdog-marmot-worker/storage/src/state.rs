@@ -1329,6 +1329,22 @@ pub struct AccountBinding {
     pub membership_intents: Vec<MembershipIntent>,
 }
 
+impl AccountBinding {
+    /// Old accounts can have a terminal roster record and a pending derived
+    /// route entry. Reconcile only the route for the same source and target.
+    pub fn reconcile_roster_routes(&mut self) {
+        for (operation, roster) in &self.roster_transitions {
+            if roster.pending() { continue; }
+            if let Some(route) = self.migrations.get_mut(&format!("roster:{operation}")) {
+                if route.source_group == roster.source_group && route.target_group == roster.target_group {
+                    route.committed = roster.committed;
+                    route.cancelled = roster.cancelled;
+                }
+            }
+        }
+    }
+}
+
 /// One explicit-group roster change. The previous MLS group is not rewritten.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RosterTransition {

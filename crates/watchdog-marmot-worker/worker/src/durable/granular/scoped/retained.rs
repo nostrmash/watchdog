@@ -61,8 +61,10 @@ impl Store<'_> {
             welcome: hex::encode(welcome.as_slice()),
             route: hex::encode(route),
         }).collect();
+        let mut binding = base.account_binding().clone();
+        binding.reconcile_roster_routes();
         Ok(RetainedSyncState {
-            binding: base.account_binding().clone(),
+            binding,
             #[cfg(mdk_selected_queries)]
             cursors: base.sync_cursors().to_vec(),
             #[cfg(mdk_selected_queries)]

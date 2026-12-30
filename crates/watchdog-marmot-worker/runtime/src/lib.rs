@@ -398,7 +398,9 @@ impl Session {
     }
 
     pub fn binding(&self) -> Result<AccountBinding, SessionError> {
-        self.storage.binding().map_err(map_storage)
+        let mut binding = self.storage.binding().map_err(map_storage)?;
+        binding.reconcile_roster_routes();
+        Ok(binding)
     }
 
     /// Bind this Durable Object to one project, recipient, and relay set.

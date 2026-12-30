@@ -5050,12 +5050,27 @@ async fn alternate_admission_routes_cannot_bypass_settlement_reserve() {
         assert_eq!(sweep["trace"]["readsByFamily"].get("attempt_page"), None, "{sweep}");
         let hydrations = sweep["trace"]["protocolHydrations"].as_u64().unwrap();
         assert!(hydrations <= 1, "{sweep}");
-        checked_transition |= hydrations == 1 || (retained && sweep["trace"]["selectedOpenmlsReads"].as_u64().unwrap_or_default() > 0);
+        // The retained settlement scan authenticates the binding directly.
+        checked_transition |= hydrations == 1 || (retained
+            && sweep["trace"]["readsByFamily"]["retained_metadata"].as_u64().unwrap_or_default() > 0);
         if sweep["moreDue"] == false { break; }
     }
     assert!(checked_transition, "scheduler did not reach the roster qualification");
     assert_eq!(inspect()["messageEventId"], before);
     assert_ne!(inspect()["evidence"], "retired");
+    let streams = || post_to(scoped, json!({"op":"sync","message":{"relayOnly":true}}))["pages"]
+        .as_array().unwrap().iter().filter_map(|page| page["stream"].as_str().map(str::to_owned)).collect::<Vec<_>>();
+    let target_stream = if retained {
+        let message: TransportMessage = serde_json::from_value(proof["message"].clone()).unwrap();
+        let TransportEnvelope::GroupMessage { transport_group_id } = &message.envelope else { panic!("expected roster test chat") };
+        let target_stream = format!("group-445:{}", hex::encode(transport_group_id));
+        let opened = replacement.ingest(message).await.unwrap();
+        assert_eq!(opened, ["Watchdog roster transition test (delayed-roster)."]);
+        let before = streams();
+        assert!(before.contains(&"group-445".to_owned()), "{before:?}");
+        assert_eq!(before.iter().filter(|stream| *stream == &target_stream).count(), 1);
+        Some(target_stream)
+    } else { None };
     let committed = post_to(scoped, json!({"op":"roster_commit","operationId":"delayed-roster","fault":"trace"}));
     assert_eq!(committed["groupIdHex"], delayed["groupIdHex"]);
     assert_eq!(committed["messageEventId"], Value::Null);
@@ -5063,6 +5078,9 @@ async fn alternate_admission_routes_cannot_bypass_settlement_reserve() {
         let ready = post_to(scoped, json!({"op":"readiness"}));
         assert_eq!(ready["groupIdHex"], delayed["groupIdHex"]);
         assert_eq!(ready["storageFormatVersion"], 5);
+        let after = streams();
+        assert!(!after.contains(&"group-445".to_owned()), "{after:?}");
+        assert_eq!(after.iter().filter(|stream| Some(*stream) == target_stream.as_ref()).count(), 1);
         for sample in [&first, &retry, &cancelled, &proof, &committed] {
             assert_eq!(sample["trace"]["protocolHydrations"], 0, "{sample}");
             assert_eq!(sample["trace"]["unrelatedAttemptReads"], 0, "{sample}");

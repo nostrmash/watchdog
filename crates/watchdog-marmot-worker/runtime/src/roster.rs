@@ -354,6 +354,7 @@ impl Session {
             return Err(SessionError::Roster("roster_transition_committed"));
         }
         saved.cancelled = true;
+        binding.reconcile_roster_routes();
         for intent in &mut binding.membership_intents {
             if intent.withheld && !has_publication(&intent.alert_id)? {
                 intent.withheld = false;
@@ -464,6 +465,7 @@ impl Session {
         binding
             .roster_transitions
             .insert(operation_id.to_owned(), saved);
+        binding.reconcile_roster_routes();
         self.storage
             .commit_membership(binding)
             .map_err(map_storage)?;
