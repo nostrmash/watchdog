@@ -597,7 +597,7 @@ pub(in crate::durable) async fn retained_rehearsal(
         #[cfg(mdk_selected_queries)]
         "replay_page" => {
             let mut directories = directories;
-            advance_replay(&session, &group, &mut directories, row.revision).await?;
+            advance_replay(&session, &group, &mut directories, row.revision, None).await?;
             let next = next_revision(&row)?;
             let trace = scope.commit_protocol_change(
                 Some(&session), None, command.fault.as_deref(), Some(ProtocolWrite::Update(directories)),
@@ -778,21 +778,28 @@ pub(in crate::durable) async fn retained_rehearsal(
 #[cfg(mdk_selected_queries)]
 async fn advance_replay(
     session: &Session, group: &cgka_traits::GroupId, directories: &mut ImageDirectories, revision: i64,
-    replay: &mut Option<marmot_worker_runtime::ReplayContinuation>,
+    replay: Option<&mut Option<marmot_worker_runtime::ReplayContinuation>>,
 ) -> Result<(bool, Option<u64>)> {
     let live = directories.live.as_mut().ok_or_else(corrupt)?;
     let tag = hex::encode(group.as_slice());
     let pass = live.root.replay.get(&tag).copied().ok_or_else(corrupt)?;
     if pass.converge {
         use marmot_worker_runtime::ConvergenceStep;
-        let step = session.advance_scoped_replay(group, replay).await.map_err(|error| error.to_string())?;
+        let (step, probes) = if let Some(replay) = replay {
+            let step = session.advance_scoped_replay(group, replay).await.map_err(|error| error.to_string())?;
+            if !matches!(step, ConvergenceStep::Continue | ConvergenceStep::Yielded) {
+                *replay = None;
+            }
+            (step, replay.as_ref().map(|work| work.completed_probes()))
+        } else {
+            (session.advance_scoped_convergence(group).await.map_err(|error| error.to_string())?, None)
+        };
         if step == ConvergenceStep::Yielded {
-            return Ok((true, replay.as_ref().map(|work| work.completed_probes())));
+            return Ok((true, probes));
         }
         if step == ConvergenceStep::Continue {
             return Ok((true, None));
         }
-        *replay = None;
         if step == ConvergenceStep::Settled {
             live.settled_convergence = Some(group.clone());
         }

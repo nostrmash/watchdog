@@ -228,7 +228,7 @@ pub(in crate::durable) async fn recover(
                 }
             }
             (convergence_pending, native_probes) = advance_replay(
-                &session, &group, &mut directories, row.revision, &mut native_replay,
+                &session, &group, &mut directories, row.revision, Some(&mut native_replay),
             ).await?;
             (0, 0)
         };
