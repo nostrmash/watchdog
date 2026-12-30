@@ -1364,3 +1364,51 @@ The sample covers restart, staged-write interruption, source changes and the
 transactional authority switch. The fixture injects missing rows before their
 validation page. The source decode cost, promotion footprint, and reserve at
 the proposed account limit still require qualification.
+Focused review traced the supported writers and accepted that validation stays
+effective until promotion. Ordinary MWG5 writes change the source authority.
+Abort changes or removes the authenticated stage in the same SQLite transaction
+as its deletions. The reviewer separately deleted a row by editing a copied
+database after validation and observed promotion succeed. The certificate
+assumes SQLite preserves committed stage records between transactions.
+
+### Compound native removal and deferred retirement
+
+At `cfae027` the integrated case retained 65 genuine future-epoch application
+inputs but stopped after 69 of its 129 genuine administrator proposals. A
+recovery request returned `resource_refused` with the native complete-selector
+error. The native reference consumed all proposals at epoch 10. The selected
+application-drain visitor was obtaining a complete list including proposals
+that its native callback cannot use.
+
+`686c312` extends the existing selected-runtime patch with a visitor hook.
+The default native implementation keeps its streaming visitor. The selected
+ledger can omit known proposals and other irrelevant rows before reading
+bodies. It retains applications through the current tip, every parked commit
+witness, and unclassified input for native evaluation. The callback and
+original order are unchanged. The narrower path retains the complete-result
+bound for genuinely matching material.
+
+```sh
+WATCHDOG_PHASE3_MDK_SOURCE=/path/to/pinned/mdk \
+  WATCHDOG_PHASE3_SCHEDULER_CASES=65:0 \
+  WATCHDOG_PHASE3_WORKERD_TEST=scheduled_replay::peer_admin_commit_consumes_authenticated_remove_proposals_by_reference \
+  MARMOT_INTEROP_REFERENCE_REMOVALS=129 MARMOT_INTEROP_COMPOUND_REMOVAL=1 \
+  sh probes/marmot-phase3/run.sh workerd-selected
+```
+
+The corrected optimized local Workerd test passed in 142.46 seconds.
+Watchdog and the native reference reached epoch 10 from epoch 9. All 129
+proposals became Processed with exact original ordinals and payload digests.
+Removal retired 65 deferred inputs as Failed and released all 69,640 encoded
+quota bytes. A cold reopen between seed and apply, a forced rollback at the
+final transaction, exact duplicate handling, and native traffic in an
+independent group all passed. Five scheduler cycles drove the transition and
+two cycles materialized the committed ledger cutover.
+
+| Local compound removal measurement | Observed |
+| --- | ---: |
+| Preparation | 127 reads, 3 writes, 172,165 sealed bytes read, 20,238 written |
+| Sealed preparation checkpoint | 14,903 bytes |
+| Successful canonical apply | 259 reads, 145 writes, 1,887,449 sealed bytes read, 599,610 written |
+| SQLite allocation at apply | 2,314,240 bytes |
+| SQLite allocation after cleanup | 2,318,336 bytes |

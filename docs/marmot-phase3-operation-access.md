@@ -272,7 +272,7 @@ provider source paths against merge base `5c32d7353d3858c232e59a9f1b7a1eea22fcad
 This path-based upper bound includes inline tests and excludes separate
 integration fixtures, patch files and historical evidence. The selected build
 applies the following MDK patches to the exact pin in the order encoded by
-`probes/marmot-phase3/run.sh`. The ordinary MWG5 build still uses the unpatched
+`scripts/apply-marmot-selected-patches.sh`. The ordinary MWG5 build still uses the unpatched
 pins. Experimental query, buffered replay and OpenMLS epoch tuple patches in
 the harness's other modes are separate qualification tools.
 
@@ -280,7 +280,7 @@ the harness's other modes are separate qualification tools.
 | --- | --- |
 | `cold-hydration.patch` | Defers work when a host has opened one selected group. Follow pinned startup and pending-state invariants. |
 | `selected-cold-hydration.patch` | Separates selected proposal scheduling, runnable applications, and commit and witness discovery inside one read snapshot. The input-only Watchdog opener omits rebuilding local SelfRemove timers. Native default hydration keeps those timers and SQLite uses matching selectors. The narrower queries and explicit host scope are upstream contribution candidates. |
-| `selected-runtime.patch` | Exposes selected canonical hydration and narrower semantic selectors. Provider defaults retain the native complete-result methods. Recheck when native consumers or selectors change. |
+| `selected-runtime.patch` | Exposes selected canonical hydration and narrower semantic selectors. The application-drain visitor skips known irrelevant proposal bodies and retains native classification. Default providers retain their native visitor. Upstream scoped visitor support could replace the hook. Recheck when native consumers or selectors change. |
 | `readonly-deferred-accounting.patch` | Uses scoped read-only deferred usage while preserving native charging. Recheck quota selection and account/group scope. |
 | `live-buffered-replay.patch` | Allows the host to own bounded canonical replay and confirmation wakeups. Maintain the native reduction and receipt boundary. |
 | `account-welcome-scope.patch` | Opens the applicable inbox and conversation scope for canonical Welcome processing. Maintain routing and native lookup requirements. |
@@ -351,6 +351,13 @@ rollback while work is pending belong to Phase 3B.
 
 
 ### Phase 3B release and migration candidate
+
+The compound removal path combines the existing convergence seed and terminal
+ledger cutover. The native application drain selects eligible applications
+and parked commit witnesses without materializing unrelated proposal bodies.
+The local positive case consumes 129 proposals and retires 65 deferred inputs
+with exact original identities, quota release, rollback, and cold reopen.
+[Compound qualification](../probes/marmot-phase3/evidence/canonical-lifecycle.md#compound-native-removal-and-deferred-retirement)
 
 | Operation | Preparation and authority | Qualified execution boundary |
 | --- | --- | --- |
