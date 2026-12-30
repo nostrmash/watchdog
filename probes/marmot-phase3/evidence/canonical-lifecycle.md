@@ -1497,12 +1497,18 @@ and retained image bodies. It recorded zero pending-output body bytes at
 promotion. The independent reviewer accepted the tested cold-deferred path.
 
 
-The attempted nonzero pending-output fixtures did not create an output
-obligation in the MWG5 source. They stopped at the preflight assertion
-before promotion, so they give no nonzero-pending-output execution or
-capacity result. The staged regression still checks that the preflight
-output-body size agrees with the bytes written for that family. The
-production writer and preflight share the grouped output encoder.
+Earlier pending-output fixtures let an ordinary send drain the native
+output before the decisive preflight. Fixture `f8ab2e1` moved that send
+before the SelfUpdate and exact relay acceptance that create the output.
+With the `bf13354` release reader, preflight measured 1,324 sealed bytes
+and promotion wrote the same 1,324 bytes in `retained_live_output`.
+After cold reopen, recovery settled one chat and the next call returned
+idle before ordinary ingress. The separate pending publication kept its
+event identity. The fixture migrated 65 signed inputs from a 92,735-byte
+sealed MWG5 source in 16 steps. Promotion read 13 records (229,722 bytes)
+and wrote 45 (197,483 bytes). The local run passed in 14.75 seconds.
+Set `MARMOT_PHASE3_MIGRATION_PENDING_OUTPUT=1` with the release reader
+fixture command above to exercise this case.
 
 The matched-history case was repeated at `a07b6ec` with 65 signed inputs
 in each of the selected and unrelated groups. It passed in 45.68 seconds

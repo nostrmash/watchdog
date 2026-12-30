@@ -6752,6 +6752,8 @@ else:
     let qualify_pending_output = std::env::var_os("MARMOT_PHASE3_MIGRATION_PENDING_OUTPUT").is_some();
     let fixture_worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
     if qualify_pending_output {
+        // Confirm after preparing the separate publication. An intervening send
+        // eagerly acknowledges native outputs before migration can inspect them.
         stop_child(&mut server);
         server = start_phase2a(&fixture_worker, persist, false);
         guard.0 = server.id();

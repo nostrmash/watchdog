@@ -197,8 +197,11 @@ Phase 3B remains unapproved. The independent reviewer accepted the focused
 compound removal correction and staged migration under the supported
 transaction model. The intended compatible artifact has passed local builds,
 near-ceiling migration, onboarding retry, and distinct-build settlement on the
-same committed state. Hosted mixed workloads, the settlement reserve, and the
-deployed compatible rollback floor remain open.
+same committed state. A separate local fixture migrates a native application
+output saved in MWG5 by exact SelfUpdate confirmation. It matches preflight and
+promoted output-body bytes and settles once after cold reopen. Hosted mixed
+workloads, the settlement reserve, and the deployed compatible rollback floor
+remain open.
 
 The protected deployment workflow builds the immutable release checkout with
 `scripts/build-production-workers.sh`. On this candidate the standard build
