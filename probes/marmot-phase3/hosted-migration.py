@@ -94,12 +94,12 @@ def entry(role, project):
         wrapper = re.sub(r"    if \(path === '/qualification-activation'\) \{.*?\n    \}", '', wrapper,
                          flags=re.DOTALL)
         wrapper = wrapper.replace("    const headers = {'content-type':", '''
-    if (body.op !== 'status' && !(body.op === 'phase3_retained_rehearsal'
-      && ['inspect','fixture_message_arrival','fixture_deferred_usage'].includes(body.message?.action))) {
+    if (body.op !== 'phase3_retained_rehearsal'
+      || !['inspect','fixture_message_arrival','fixture_deferred_usage'].includes(body.message?.action)) {
       return new Response('read-only observation', {status:403});
     }
     const headers = {'content-type':''')
-        wrapper = wrapper.replace(json.dumps(OPERATIONS),json.dumps(['status','phase3_retained_rehearsal']))
+        wrapper = wrapper.replace(json.dumps(OPERATIONS),json.dumps(['phase3_retained_rehearsal']))
     elif role != 'writer':
         wrapper = wrapper.replace('./crates/watchdog-marmot-worker/worker/build/worker/shim.mjs', f'./{role}/worker/shim.mjs')
     return wrapper
@@ -304,6 +304,8 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
             current=status.get('revision')
             require(isinstance(current,int) and current>0,'Missing authoritative revision')
             return current
+        def inspect_group(group):
+            return op('phase3_retained_rehearsal',groupIdHex=group,message={'action':'inspect'})
         def restart():
             for _ in range(5):
                 status, response, _ = call(origin, '/qualification-restart', operator, {})
@@ -538,7 +540,8 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
             final_revision = revision()
             progress['graphSettledAtMs'] = round(time.time()*1000)
             deploy('inspection')
-            require(revision()==final_revision,'Read-only inspection changed authority')
+            require(inspect_group(secondary_group)['revision']==final_revision,
+                    'Read-only inspection changed authority')
             observed = {}
             rows = []
             for item in commits:
@@ -551,12 +554,12 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                     f'Hosted competing Commit dispositions diverged: {observed}')
             winning_branch = rows.index('Processed')
             winner=peer('reply_from_branch',group=secondary_group,branch=winning_branch)
-            source=op('phase3_retained_rehearsal',groupIdHex=secondary_group,message={'action':'inspect'})
-            require(source['epoch']==winner['epoch']==dense['epoch']+1,
-                    'Hosted final epoch disagreed with the native branch')
             usage=op('phase3_retained_rehearsal',groupIdHex=secondary_group,message={'action':'fixture_deferred_usage'})
             require(usage['rows']==usage['bytes']==0,'Contested commits affected application deferred accounting')
-            require(revision()==final_revision,'Read-only ledger inspection changed the account revision')
+            source=inspect_group(secondary_group)
+            require(source['epoch']==winner['epoch']==dense['epoch']+1,
+                    'Hosted final epoch disagreed with the native branch')
+            require(source['revision']==final_revision,'Read-only ledger inspection changed the account revision')
             progress.update({'winningBranch':winning_branch,'winningEpoch':winner['epoch'],
                 'finalRevision':final_revision,'dispositions':observed,'deferredUsageRows':usage['rows']})
             deploy('scheduled',(sender,{'pubkey':background_recipient}))
@@ -569,7 +572,7 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
             deploy('inspection')
             reply=op('phase3_retained_rehearsal',groupIdHex=secondary_group,
                      message={'action':'fixture_message_arrival','id':winner['replyId']})
-            require(reply['state']=='Processed' and revision()==after_reply,
+            require(reply['state']=='Processed' and inspect_group(secondary_group)['revision']==after_reply,
                     'Winning native peer reply did not complete canonically before read-only inspection')
             progress['replyRecovered']=True
             progress['afterReplyRevision']=after_reply
@@ -811,7 +814,7 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                 deploy('inspection')
                 row=op('phase3_retained_rehearsal',groupIdHex=secondary_group,
                        message={'action':'fixture_message_arrival','id':future['messageId']})
-                require(row['state']=='Processed' and revision()==final,
+                require(row['state']=='Processed' and inspect_group(secondary_group)['revision']==final,
                         'Background native input did not complete canonically before read-only inspection')
                 summary['fairnessBackground']={'revision':final,'deferredDisposition':row['state'],
                     'originalOrdinal':row['ordinal'],'completionLease':lease}

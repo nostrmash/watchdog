@@ -307,12 +307,24 @@ with `WATCHDOG_PHASE3_BUNDLE_OUT` and pass that directory as
 `WATCHDOG_PHASE3_WORKERD_TEST=scoped_retained_images_and_prepared_chat_share_authority_commit`.
 The runner records the observer's source and all three component digests.
 This separate profile is deployed only after real Cron has completed. It
-exposes authenticated status and selected read-only ledger queries, with no
-Cron trigger or activation route. The runner verifies the same committed
-revision before and after the observations. It restores the intended release
+exposes only the authenticated read-only ledger queries, with no Cron
+trigger or activation route. The runner checks the account revision using
+the observer's scoped `inspect` query and the intended release's operational
+status before and after the observations. It restores the intended release
 for subsequent native ingress and recovery. The compatible release keeps
 its fixture routes disabled. Independent review accepted this evidence
 boundary.
+
+A hosted dry rehearsal of the evidence handoff delivered all three distinct
+foreground alerts with seven actual one-minute Cloudflare Cron invocations.
+The D1 queue-to-settlement samples were 59,231, 57,043 and 53,394 ms. The
+background project settled one native chat in each of the first three
+recovery stages. After the enabling Commit and cold reopen, a later Cron
+cycle completed and settled the original deferred chat. The selected
+observer read that exact message ID as `Processed`. Its generic status
+reader refused the granular representation, so the rehearsal stopped
+before comparing revisions. The scoped ledger query supplies the revision
+directly. The intended release continues to use its normal status route.
 
 The first dense fixture filled the 16-entry raw custody queue. Driving the
 ordinary bounded custody handoff admitted 50 distinct signed candidates
