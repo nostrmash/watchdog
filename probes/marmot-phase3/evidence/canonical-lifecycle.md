@@ -1371,6 +1371,16 @@ as its deletions. The reviewer separately deleted a row by editing a copied
 database after validation and observed promotion succeed. The certificate
 assumes SQLite preserves committed stage records between transactions.
 
+The same staged fixture passed at selected and compatible source revision
+`e097d3f`. It also exercised the ordinary authenticated sender onboarding
+command after migration. A different synthetic sender secret was refused
+without advancing authority. The matching sender reused the existing group
+and account, obtained the exact prepared publication, and recovered native
+ingress. The sixteen step sample wrote at most 64,148 sealed bytes in one
+staging call. Promotion used 13 application reads and 42 writes, reading
+191,701 sealed bytes and writing 155,171. SQLite allocated 421,888 bytes after
+promotion. Preparation through native recovery took 5,646 ms locally.
+
 ### Compound native removal and deferred retirement
 
 At `cfae027` the integrated case retained 65 genuine future-epoch application

@@ -193,6 +193,13 @@ runtime and Phase 3A fixtures did not change from `2920b075`.
 
 ### Phase 3B qualification checkpoint
 
+Phase 3B remains unapproved. The independent reviewer accepted the focused
+compound removal correction and staged migration under the supported
+transaction model. The intended compatible artifact has passed local builds,
+migration and onboarding retry. Hosted mixed workloads, the settlement
+reserve, maximum-profile migration overlap and the final distinct compatible
+rollback floor remain open.
+
 The opt-in compatible build uses the existing Worker packer. It archives the
 committed source, verifies the existing MDK and OpenMLS pins, and applies the
 same 15 MDK patches used in selected qualification. The build carries a
@@ -233,7 +240,15 @@ and JavaScript SHA-256
 The existing packer produced a local full bundle at
 `c93550eefe30dc9bb88efcf49427d6d702a750caefce2094b2928a21bce34344`.
 That digest identifies the measured tar. Byte equivalence was checked for the
-Marmot build outputs. Linux release packaging and hosted artifact identity
+Marmot build outputs.
+
+The local release-path build at `e097d3f` also matched a separately built
+compatible reader on the same host. The Marmot WASM SHA-256 was
+`bcb358bc1e093812b1136f50b796caa354e29715c973eb40d9d7b82122606d5a`.
+The two-Worker release tar SHA-256 was
+`1f54ebdb9ee475d94fcc7da240115d62dd2430494f7161dd383767af85d938d8`.
+Wrangler's dry-run reported 15,113.99 KiB total and 5,678.65 KiB compressed for
+the Marmot Worker. Linux release packaging and hosted artifact identity
 remain gates.
 
 The earlier storage promotion path writes the MWIL ledger in one transaction.
