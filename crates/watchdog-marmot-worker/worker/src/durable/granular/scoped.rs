@@ -1046,6 +1046,33 @@ impl<'a> ScopedAccount<'a> {
         }).await
     }
 
+    #[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
+    pub(in crate::durable) async fn onboard_retained(
+        mut self, command: &Command, allow_loopback: bool,
+    ) -> std::result::Result<Gate, GateFailure> {
+        let project = self.project;
+        let (session, directories) = retained::open_view(&mut self, &GroupId::new(Vec::new()))
+            .map_err(GateFailure::at(Stage::OpenAccount))?;
+        directories.reader()?.enter(&session, async {
+            if let Some(secret) = command.sender_secret_hex.as_deref() {
+                let imported = Session::import(parse_secret(secret)?).map_err(|error| error.to_string())?;
+                if imported.public_key_hex() != session.public_key_hex() {
+                    return Err("sender_identity_mismatch".into());
+                }
+            }
+            if let Some(operation) = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()) {
+                consult_operation(self.store.sql, &session, project, &self.key, operation)
+                    .map_err(GateFailure::at(Stage::VerifyHistory))?;
+            }
+            verify_configured_identity(&session, command).map_err(GateFailure::at(Stage::AuthorizeConversation))?;
+            let result = dispatch(&session, project, allow_loopback, command).await?;
+            self.commit_protocol_change(
+                Some(&session), None, None, Some(retained::ProtocolWrite::Update(directories)),
+            ).map_err(GateFailure::at(Stage::PersistAdmission))?;
+            Ok(response_gate(result))
+        }).await?
+    }
+
     pub(in crate::durable) async fn update_retained_inboxes(
         mut self, servers: &[String], events: Vec<Value>, allow_loopback: bool,
     ) -> Result<()> {

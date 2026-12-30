@@ -6639,7 +6639,7 @@ async fn canonical_receipt_drains_large_buffered_backlog() {
 
 #[cfg(mdk_selected_queries)]
 async fn staged_storage_migration_fixture(
-    reader: &Path, persist: &Path, project: &str, group: &str, ids: &[String], peer: &OfficialRecipient,
+    reader: &Path, persist: &Path, project: &str, group: &str, ids: &[String], peer: &OfficialRecipient, sender: &Keys,
 ) {
     let token = "39".repeat(32);
     write_dev_vars(reader);
@@ -6758,6 +6758,16 @@ else:
     assert_eq!(reopened["storageFormatVersion"], 5);
     assert_eq!(reopened["groupIdHex"], group);
     assert_eq!(reopened["pubkey"], original["pubkey"]);
+    let mut onboard = json!({"op":"onboard","operationId":"retained-onboard","recipient":peer.public_key_hex(),
+        "senderSecretHex":Keys::generate().secret_key().to_secret_hex()});
+    let prior = revision();
+    assert_eq!(phase2a_https_for(project, onboard.clone()).0, 400);
+    assert_eq!(revision(), prior);
+    onboard["senderSecretHex"] = json!(sender.secret_key().to_secret_hex());
+    let bound = api(onboard);
+    assert_eq!(bound["reused"], true);
+    assert_eq!(bound["pubkey"], original["pubkey"]);
+    assert_eq!(state()["groupIdHex"], group);
     assert_eq!(api(preparation)["messageEventId"], pending);
     let incoming = peer.send_chat(&group_from_hex(group), "native ingress after staged storage migration").await.unwrap();
     assert_eq!(api(json!({"op":"ingest","message":incoming}))["custody"], "retained");
@@ -6926,10 +6936,25 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
     let _relay_guard = KillProcess(relay.child.id());
     let peer = OfficialRecipient::generate().unwrap();
     let package = peer.fresh_key_package().await.unwrap();
-    let onboard = post(json!({
+    #[cfg(mdk_selected_queries)]
+    let migration_reader = std::env::var_os("MARMOT_PHASE3_MIGRATION_READER").map(PathBuf::from);
+    #[cfg(mdk_selected_queries)]
+    let migration_sender = migration_reader.as_ref().map(|_| Keys::generate());
+    let onboard = json!({
         "op":"onboard","generateTestIdentity":true,"operationId":"retained-onboard",
         "recipient":peer.public_key_hex(),"relays":[relay.url]
-    }));
+    });
+    #[cfg(mdk_selected_queries)]
+    let onboard = match &migration_sender {
+        Some(sender) => {
+            let mut onboard = onboard;
+            onboard["generateTestIdentity"] = json!(false);
+            onboard["senderSecretHex"] = json!(sender.secret_key().to_secret_hex());
+            onboard
+        }
+        None => onboard,
+    };
+    let onboard = post(onboard);
     assert_eq!(onboard["ok"], true);
     let created = post(json!({
         "op":"create_group","operationId":"retained-welcome","relays":[relay.url],
@@ -7040,7 +7065,7 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
     let source_capacity = &source["storageCapacity"];
     assert_eq!(source_capacity["committedRevision"], current["sourceRevision"]);
     #[cfg(mdk_selected_queries)]
-    if let Some(reader) = std::env::var_os("MARMOT_PHASE3_MIGRATION_READER").map(PathBuf::from) {
+    if let (Some(reader), Some(sender)) = (&migration_reader, &migration_sender) {
         let group_id = group_from_hex(group);
         let mut ids = Vec::new();
         for index in 0..65 {
@@ -7050,7 +7075,7 @@ async fn scoped_retained_images_fixture(replay_rows: Option<usize>) {
             assert_eq!(post(json!({"op":"ingest","message":message}))["chats"], json!([text]));
         }
         stop_child(&mut server);
-        staged_storage_migration_fixture(&reader, &persist.0, project, group, &ids, &peer).await;
+        staged_storage_migration_fixture(reader, &persist.0, project, group, &ids, &peer, sender).await;
         return;
     }
     let compatibility = TestDirectory::new();

@@ -847,6 +847,14 @@ async fn execute(
     let loaded = load(sql).map_err(GateFailure::at(Stage::OpenAccount))?;
     command.conversation.validate()?;
     let fault = command.fault.clone();
+    #[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
+    if matches!(command.op.as_str(), "onboard" | "init") && !command.publish {
+        if let Some(row) = loaded.as_ref().filter(|row| granular::retained_runtime(row, allow_loopback)) {
+            let scope = granular::ScopedAccount::open_operational(sql, storage_key, project, row, allow_loopback)
+                .map_err(GateFailure::at(Stage::OpenAccount))?.ok_or("scoped account unavailable")?;
+            return scope.onboard_retained(&command, allow_loopback).await;
+        }
+    }
     if let Some(row) = &loaded {
         if granular::is_outcomes(row) {
             if let Some(secret) = command.sender_secret_hex.as_deref() {
