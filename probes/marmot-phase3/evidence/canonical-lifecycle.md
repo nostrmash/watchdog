@@ -1211,6 +1211,6 @@ At `aeb61433671b4b642bccedd69079b4082188c1b6`:
 | 65 competing commits across a native execution yield | 50.84 seconds end to end. 25 accelerated scheduler cycles and 30.531 seconds from the recovery measurement through the successor chat. Observed 14 actual yields and up to 64 accumulated native probes, including warm progress after cold reopening. | Peak measured yielded slice read 133 application records and 226,756 sealed bytes. It wrote at most 4 records and 12,872 bytes. SQLite allocated 430,080 bytes. |
 | Selected-group history and charged rewind | The selected receipt proved the incomplete 229-node selector and final rollback at revision 155 in 37.34 seconds. Genuine charged rewind preserved 1,080 encoded bytes at ordinal 70 through cold restart, then processed the rival input and cleared the charge in a 15.86-second fixture. | Existing fixture instrumentation and rollback assertions remained in place. |
 
-The native unpatched workspace passed 68 library tests with one ignored
-binding smoke test. These measurements do not establish hosted capacity or
+The unpatched workspace passed 68 library tests. Its separately selected large
+native lifecycle fixture is ignored by the default library command. These measurements do not establish hosted capacity or
 reserve limits.
