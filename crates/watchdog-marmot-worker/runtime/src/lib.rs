@@ -17,12 +17,13 @@ pub use mdk_do_storage::{
 };
 pub use mdk_do_storage::{AccountBinding, SyncCursor};
 #[cfg(mdk_selected_queries)]
-pub use cgka_engine::openmls_projection::{refused_repair_allowance, retained_anchor_epoch_from_snapshot_name, replacement_superseded_source_epoch};
+pub use cgka_engine::openmls_projection::{ReplayContinuation, refused_repair_allowance, retained_anchor_epoch_from_snapshot_name, replacement_superseded_source_epoch};
 #[cfg(mdk_selected_queries)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ConvergenceStep {
     Settled,
     Continue,
+    Yielded,
     WaitingForInput,
 }
 
@@ -917,8 +918,23 @@ impl Session {
 
     #[cfg(mdk_selected_queries)]
     pub async fn advance_scoped_convergence(&self, group: &GroupId) -> Result<ConvergenceStep, SessionError> {
+        self.advance_scoped_convergence_inner(group, None).await
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub async fn advance_scoped_replay(
+        &self, group: &GroupId, replay: &mut Option<ReplayContinuation>,
+    ) -> Result<ConvergenceStep, SessionError> {
+        self.advance_scoped_convergence_inner(group, Some(replay)).await
+    }
+
+    #[cfg(mdk_selected_queries)]
+    async fn advance_scoped_convergence_inner(
+        &self, group: &GroupId, replay: Option<&mut Option<ReplayContinuation>>,
+    ) -> Result<ConvergenceStep, SessionError> {
         let prior_epoch = self.epoch(group)?;
-        let mut engine = self.engine_for(group)?;
+        let storage = replay.as_ref().map(|_| self.storage.scoped_group_startup(group).scoped_replay_slices());
+        let mut engine = self.engine_for_with(group, storage)?;
         match engine.prepare_convergence_cutoff_delay_ms(group).map_err(map_engine)? {
             Some(0) => {},
             Some(_) => return Ok(ConvergenceStep::Continue),
@@ -927,8 +943,18 @@ impl Session {
             },
             None => return Ok(ConvergenceStep::Settled),
         }
+        let mut replay = replay;
+        if let Some(continuation) = replay.as_deref_mut().and_then(Option::take) {
+            engine.resume_background_replay(group, continuation);
+        }
         let prior = engine.drain_events();
         let settled = engine.advance_convergence_inputs_with_row_budget(group, 8).await.map_err(map_engine)?;
+        let yielded = if let Some(slot) = replay {
+            *slot = engine.take_background_replay(group);
+            slot.is_some() && !settled
+        } else {
+            false
+        };
         self.record_unqueued_group_events(prior.into_iter().chain(engine.drain_events()))?;
         self.note_epochs()?;
         if self.epoch(group)? != prior_epoch {
@@ -936,6 +962,8 @@ impl Session {
         }
         if settled {
             Ok(ConvergenceStep::Settled)
+        } else if yielded {
+            Ok(ConvergenceStep::Yielded)
         } else if engine.convergence_pass_parked(group).map_err(map_storage)? {
             Ok(ConvergenceStep::WaitingForInput)
         } else {
@@ -2218,14 +2246,20 @@ impl Session {
     }
 
     fn engine_for(&self, group: &GroupId) -> Result<Engine<MemoryMdkStorage>, SessionError> {
+        self.engine_for_with(group, None)
+    }
+
+    fn engine_for_with(&self, group: &GroupId, storage: Option<MemoryMdkStorage>)
+        -> Result<Engine<MemoryMdkStorage>, SessionError>
+    {
         if !self.storage.message_ledger_bound().map_err(map_storage)? {
             return self.engine();
         }
         self.storage.require_live_group(group).map_err(map_storage)?;
         #[cfg(mdk_selected_queries)]
-        let storage = self.storage.scoped_group_startup(group);
+        let storage = storage.unwrap_or_else(|| self.storage.scoped_group_startup(group));
         #[cfg(not(mdk_selected_queries))]
-        let storage = self.storage.scoped_startup(None);
+        let storage = storage.unwrap_or_else(|| self.storage.scoped_startup(None));
         let mut engine = self.build_engine(storage)?;
         engine.hydrate_stable_groups_from_storage()
             .map_err(|error| SessionError::protocol("seed_groups", error))?;

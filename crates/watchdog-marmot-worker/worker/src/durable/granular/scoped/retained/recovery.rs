@@ -204,9 +204,14 @@ pub(in crate::durable) async fn recover(
         view.resume_recovery_proof(&mut scope.store, &tag, &work)?;
         Some(work)
     };
+    // A cold isolate starts the native search again from the exact frozen
+    // pass. Warm slices can reuse speculative search after the native source
+    // check. Publish scratch progress only after the scoped commit succeeds.
+    let mut native_replay = (!output).then(|| sql.native_replays.borrow_mut().remove(&tag)).flatten();
     let action = reader.run(&session, async {
         let mut output_ids = Vec::new();
         let mut convergence_pending = false;
+        let mut native_probes = None;
         let (settled, chats) = if output {
             session.settle_pending_output(&group, |events| {
                 if qualify_output {
@@ -222,7 +227,9 @@ pub(in crate::durable) async fn recover(
                     qualification::require_empty_selector(&session, &group, cgka_traits::EpochId(epoch))?;
                 }
             }
-            convergence_pending = advance_replay(&session, &group, &mut directories, row.revision).await?;
+            (convergence_pending, native_probes) = advance_replay(
+                &session, &group, &mut directories, row.revision, &mut native_replay,
+            ).await?;
             (0, 0)
         };
         if reader.pending_selectors()?.is_some() {
@@ -231,14 +238,23 @@ pub(in crate::durable) async fn recover(
         let trace = scope.commit_protocol_change(
             Some(&session), None, qualify_rollback.then_some("before_head"), Some(ProtocolWrite::Update(directories)),
         )?;
-        Ok::<_, String>((settled, chats, trace, output_ids, convergence_pending))
+        Ok::<_, String>((settled, chats, trace, output_ids, convergence_pending, native_probes))
     }).await;
     if reader.pending_selectors()?.is_some() {
         let scope = open_scope(sql, key, project, row)?;
         return persist_selector_progress(scope, &reader, &tag, work.ok_or_else(corrupt)?)?.ok_or_else(corrupt);
     }
     match action {
-        Ok((settled, chats, trace, output_ids, convergence_pending)) => {
+        Ok((settled, chats, trace, output_ids, convergence_pending, native_probes)) => {
+            if let Some(replay) = native_replay {
+                let mut cache = sql.native_replays.borrow_mut();
+                // Detached groups may leave scratch behind. Bound it to the
+                // existing group allowance even if none of them runs again.
+                if cache.len() >= MAX_GROUPS {
+                    cache.clear();
+                }
+                cache.insert(tag.clone(), replay);
+            }
             let mut result = json!({
             "state":"advanced", "batches":usize::from(!output), "settled":settled, "chats":chats,
             "reads":trace.record_reads,"writes":trace.records_written,
@@ -251,6 +267,11 @@ pub(in crate::durable) async fn recover(
                 result["state"] = json!("convergence_pending");
                 result["skip"] = json!(tag);
             }
+            if qualify_output {
+                if let Some(probes) = native_probes {
+                    result["qualificationNativeReplayProbes"] = json!(probes);
+                }
+            }
             if qualify_output && output { result["qualificationOutputIds"] = json!({"group":tag,"ids":output_ids}); }
             Ok(result)
         }
@@ -258,7 +279,8 @@ pub(in crate::durable) async fn recover(
         // lease cycle so an independent group can still complete work.
         Err(error) if recovery_refused(&error) || (qualify_rollback && error == "crash_injected:before_head") => Ok(json!({
             "state":if output {"output_blocked"} else {"resource_refused"},
-            "skip":tag, "qualificationOutputRolledBack":qualify_rollback && error == "crash_injected:before_head"
+            "skip":tag, "qualificationOutputRolledBack":qualify_rollback && error == "crash_injected:before_head",
+            "qualificationRefusal":qualify_output.then_some(error)
         })),
         Err(error) => Err(error),
     }

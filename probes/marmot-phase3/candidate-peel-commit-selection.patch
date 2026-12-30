@@ -310,3 +310,111 @@ index d6045291..e13b4654 100644
      /// Visit matching rows in insertion order (see the trait doc), stopping as
      /// soon as `visitor` returns false. Backends should stream rows so early
      /// termination avoids reading or decoding the remainder. The callback must not call back into storage:
+diff --git a/crates/cgka-engine/src/engine.rs b/crates/cgka-engine/src/engine.rs
+index c5f01cff..fa7da0a5 100644
+--- a/crates/cgka-engine/src/engine.rs
++++ b/crates/cgka-engine/src/engine.rs
+@@ -916,6 +916,29 @@ impl<S: StorageProvider> EngineBuilder<S> {
+ }
+
+ impl<S: StorageProvider> Engine<S> {
++    /// Restore speculative native replay work when the host reopens an
++    /// operation-scoped engine. The replay slice revalidates its own source.
++    pub fn resume_background_replay(
++        &mut self, group: &GroupId, continuation: crate::openmls_projection::ReplayContinuation,
++    ) {
++        if let Some(work) = continuation.canonical {
++            self.canonical_replays.insert(group.clone(), work);
++        }
++        if let Some(work) = continuation.peel {
++            self.peel_replays.insert(group.clone(), work);
++        }
++    }
++
++    pub fn take_background_replay(
++        &mut self, group: &GroupId,
++    ) -> Option<crate::openmls_projection::ReplayContinuation> {
++        let canonical = self.canonical_replays.remove(group);
++        let peel = self.peel_replays.remove(group);
++        (canonical.is_some() || peel.is_some()).then_some(crate::openmls_projection::ReplayContinuation {
++            canonical, peel,
++        })
++    }
++
+     /// Change the explicit replay-probe ceiling for a running exhaustion
+     /// campaign. Production builds do not expose this method.
+     #[cfg(feature = "test-policy-overrides")]
+diff --git a/crates/cgka-engine/src/openmls_projection.rs b/crates/cgka-engine/src/openmls_projection.rs
+index fa034a05..57d5cd4a 100644
+--- a/crates/cgka-engine/src/openmls_projection.rs
++++ b/crates/cgka-engine/src/openmls_projection.rs
+@@ -48,6 +48,7 @@ mod graph_tests;
+
+ pub(crate) mod group_activity;
+ mod resumable;
++pub use resumable::ReplayContinuation;
+ pub(crate) use resumable::{
+     CanonicalReplay, PeelReplay, ReplaySlice, candidate_peel_slice, canonicalize_stored_slice,
+ };
+diff --git a/crates/cgka-engine/src/openmls_projection/resumable.rs b/crates/cgka-engine/src/openmls_projection/resumable.rs
+index ff2f2c2f..fce2e016 100644
+--- a/crates/cgka-engine/src/openmls_projection/resumable.rs
++++ b/crates/cgka-engine/src/openmls_projection/resumable.rs
+@@ -377,6 +377,21 @@ fn with_anchor<S: StorageProvider, T>(
+     result
+ }
+
++/// Speculative native replay work for one group. This value is process-local
++/// and can be dropped at any time. The frozen pass and exact inputs remain
++/// the recovery authority after a cold restart.
++pub struct ReplayContinuation {
++    pub(crate) canonical: Option<CanonicalReplay>,
++    pub(crate) peel: Option<PeelReplay>,
++}
++
++impl ReplayContinuation {
++    pub fn completed_probes(&self) -> u64 {
++        self.canonical.as_ref().map_or(0, |work| work.budget.consumed)
++            + self.peel.as_ref().map_or(0, |work| work.budget.consumed)
++    }
++}
++
+ pub(crate) struct CanonicalReplay {
+     source: ReplaySource,
+     pass_generation: u64,
+@@ -413,7 +428,7 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
+     slot: &mut Option<CanonicalReplay>,
+     slice: &mut ReplaySlice<'_>,
+ ) -> Result<Option<CanonicalizationResult>, OpenMlsProjectionError> {
+-    if storage.mls_write_generation().is_none() {
++    if !storage.supports_replay_slices() {
+         *slot = None;
+         return canonicalize_stored_openmls_messages_with_profile_policy(
+             storage,
+@@ -633,7 +648,7 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
+     slice: &mut ReplaySlice<'_>,
+ ) -> Result<Option<CandidateBranchPeel>, CandidateBranchPeelFailure> {
+     let fail = |error| CandidateBranchPeelFailure::new(error, 0);
+-    if storage.mls_write_generation().is_none() {
++    if !storage.supports_replay_slices() {
+         *slot = None;
+         return candidate_branch_peel(
+             storage,
+diff --git a/crates/traits/src/storage.rs b/crates/traits/src/storage.rs
+index e13b4654..585b5101 100644
+--- a/crates/traits/src/storage.rs
++++ b/crates/traits/src/storage.rs
+@@ -1849,6 +1849,13 @@ pub trait StorageProvider:
+         None
+     }
+
++    /// Background replay can also use content validation without enabling
++    /// cache reuse for live MLS objects. Such a provider must supply the
++    /// exact group replay-state fingerprint on every continuation check.
++    fn supports_replay_slices(&self) -> bool {
++        self.mls_write_generation().is_some()
++    }
++
+     /// Where `group_id`'s durable answer inputs stand, when the backend
+     /// counts its own writes; see [`GroupWriteGeneration`]. `None` means the
+     /// backend does not count, and every answer must be treated as changed.

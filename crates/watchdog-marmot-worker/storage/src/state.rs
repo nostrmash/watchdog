@@ -114,6 +114,29 @@ pub(crate) struct Forgotten {
     pub awaiting: bool,
 }
 
+#[cfg(mdk_selected_queries)]
+fn hash_replay_metadata(hash: &mut Sha256, value: &impl Serialize) -> StorageResult<()> {
+    let encoded = Zeroizing::new(serde_json::to_vec(value)
+        .map_err(|error| StorageError::Serialization(error.to_string()))?);
+    hash.update((encoded.len() as u64).to_be_bytes());
+    hash.update(&*encoded);
+    Ok(())
+}
+
+#[cfg(mdk_selected_queries)]
+fn hash_replay_rows<'a>(
+    hash: &mut Sha256, rows: impl IntoIterator<Item = (&'a [u8], &'a [u8]), IntoIter: ExactSizeIterator>,
+) {
+    let rows = rows.into_iter();
+    hash.update((rows.len() as u64).to_be_bytes());
+    for (key, value) in rows {
+        for bytes in [key, value] {
+            hash.update((bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SnapKey {
     pub group: GroupId,
@@ -428,6 +451,44 @@ impl State {
             },
             checkpoint_epoch: None,
         })
+    }
+
+    /// Content validation for a speculative native continuation. This digest
+    /// stays in the current isolate. The native pass separately checks inputs.
+    #[cfg(mdk_selected_queries)]
+    pub(crate) fn replay_fingerprint(
+        &self, mls: &MemoryStorage, group: &GroupId,
+    ) -> StorageResult<[u8; 32]> {
+        let mut hash = Sha256::new();
+        let live_group = self.groups.get(group).ok_or(StorageError::NotFound)?;
+        let roster = self.rosters.get(group).map(|row| (row.revision.0, row.members.ids()));
+        let source = (
+            live_group, self.image_installation(group), roster, self.policies.get(group),
+            self.markers.get(group), self.floors.get(group),
+        );
+        hash_replay_metadata(&mut hash, &source)?;
+        let rows = mls.values.read().map_err(|_| StorageError::Backend("openmls storage lock failed".into()))?;
+        let mut owned = Vec::new();
+        for (key, value) in rows.iter() {
+            if crate::openmls_keys::group_owns(key, group)? {
+                owned.push((key.as_slice(), value.as_slice()));
+            }
+        }
+        owned.sort_unstable_by_key(|(key, _)| *key);
+        hash_replay_rows(&mut hash, owned);
+        for images in [&self.snapshots, &self.checkpoints] {
+            let mut selected = images.iter().filter(|(key, _)| &key.group == group).collect::<Vec<_>>();
+            selected.sort_unstable_by_key(|(key, _)| &key.name);
+            hash.update((selected.len() as u64).to_be_bytes());
+            for (key, slot) in selected {
+                hash_replay_metadata(&mut hash, &(&key.name, slot.checkpoint_epoch, slot.image.is_some()))?;
+                if let Some(image) = &slot.image {
+                    hash_replay_metadata(&mut hash, &(&image.group, &image.installation, &image.policy, &image.marker))?;
+                    hash_replay_rows(&mut hash, image.mls.iter().map(|(key, value)| (key.as_slice(), value.as_slice())));
+                }
+            }
+        }
+        Ok(hash.finalize().into())
     }
 
     pub(crate) fn restore_image(

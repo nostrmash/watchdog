@@ -106,6 +106,8 @@ pub struct MemoryMdkStorage {
     startup_outputs: Option<StartupOutputs>,
     #[cfg(mdk_selected_queries)]
     startup_group: Option<GroupId>,
+    #[cfg(mdk_selected_queries)]
+    replay_slices: bool,
 }
 
 /// The canonical engine is opened either without prior output, or with
@@ -229,6 +231,8 @@ impl MemoryMdkStorage {
             startup_outputs: None,
             #[cfg(mdk_selected_queries)]
             startup_group: None,
+            #[cfg(mdk_selected_queries)]
+            replay_slices: false,
         }
     }
 
@@ -245,6 +249,12 @@ impl MemoryMdkStorage {
         let mut storage = self.scoped_startup(None);
         storage.startup_group = Some(group.clone());
         storage
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub fn scoped_replay_slices(mut self) -> Self {
+        self.replay_slices = true;
+        self
     }
 
     pub fn owns_pending_output(&self, event: &GroupEvent) -> StorageResult<bool> {
@@ -2670,6 +2680,19 @@ impl StorageProvider for MemoryMdkStorage {
 
     fn mls_storage(&self) -> &Self::Mls {
         &self.shared.mls
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn supports_replay_slices(&self) -> bool {
+        self.replay_slices && self.startup_group.is_some()
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn group_replay_state_fingerprint(&self, group: &GroupId) -> StorageResult<Option<[u8; 32]>> {
+        if !self.replay_slices || self.startup_group.as_ref() != Some(group) {
+            return Ok(None);
+        }
+        self.lock()?.state.replay_fingerprint(&self.shared.mls, group).map(Some)
     }
 
     fn pending_ref_high_water(&self) -> StorageResult<u64> {

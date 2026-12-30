@@ -778,16 +778,21 @@ pub(in crate::durable) async fn retained_rehearsal(
 #[cfg(mdk_selected_queries)]
 async fn advance_replay(
     session: &Session, group: &cgka_traits::GroupId, directories: &mut ImageDirectories, revision: i64,
-) -> Result<bool> {
+    replay: &mut Option<marmot_worker_runtime::ReplayContinuation>,
+) -> Result<(bool, Option<u64>)> {
     let live = directories.live.as_mut().ok_or_else(corrupt)?;
     let tag = hex::encode(group.as_slice());
     let pass = live.root.replay.get(&tag).copied().ok_or_else(corrupt)?;
     if pass.converge {
         use marmot_worker_runtime::ConvergenceStep;
-        let step = session.advance_scoped_convergence(group).await.map_err(|error| error.to_string())?;
-        if step == ConvergenceStep::Continue {
-            return Ok(true);
+        let step = session.advance_scoped_replay(group, replay).await.map_err(|error| error.to_string())?;
+        if step == ConvergenceStep::Yielded {
+            return Ok((true, replay.as_ref().map(|work| work.completed_probes())));
         }
+        if step == ConvergenceStep::Continue {
+            return Ok((true, None));
+        }
+        *replay = None;
         if step == ConvergenceStep::Settled {
             live.settled_convergence = Some(group.clone());
         }
@@ -805,7 +810,7 @@ async fn advance_replay(
             live.root.replay.remove(&tag);
         }
         live.replay_dirty = true;
-        return Ok(false);
+        return Ok((false, None));
     }
     let progress = session.advance_buffered_replay(group, cgka_traits::storage::BufferedReplayWindow {
         after: pass.after, through: pass.through, rows: 8, bytes: 256 * 1024,
@@ -821,7 +826,7 @@ async fn advance_replay(
         live.root.replay.remove(&tag);
     }
     live.replay_dirty = true;
-    Ok(false)
+    Ok((false, None))
 }
 
 fn preflight(scope: &mut ScopedAccount<'_>) -> Result<Value> {

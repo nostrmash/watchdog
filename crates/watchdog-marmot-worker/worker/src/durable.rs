@@ -265,6 +265,8 @@ struct AccountSql {
     sql: SqlStorage,
     raw_storage: JsValue,
     in_flight_publications: Rc<RefCell<HashMap<String, usize>>>,
+    #[cfg(mdk_selected_queries)]
+    native_replays: Rc<RefCell<HashMap<String, marmot_worker_runtime::ReplayContinuation>>>,
 }
 
 struct InFlightPublication<'a> {
@@ -346,6 +348,8 @@ impl DurableObject for MarmotSender {
             sql: state.storage().sql(),
             raw_storage: state.as_raw().storage().expect("Durable Object storage").into(),
             in_flight_publications: Rc::default(),
+            #[cfg(mdk_selected_queries)]
+            native_replays: Rc::default(),
         };
         sql.exec(
             "CREATE TABLE IF NOT EXISTS marmot_account (
