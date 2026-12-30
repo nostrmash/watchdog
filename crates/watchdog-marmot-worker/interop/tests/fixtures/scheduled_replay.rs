@@ -1942,7 +1942,7 @@ new_sqlite_classes = ["MarmotSender"]
         let mut ids = std::collections::BTreeSet::new();
         let mut commits_per_relay_second = std::collections::BTreeMap::<u64, usize>::new();
         const COMMITS_PER_BATCH: usize = 8;
-        for index in 0..rows {
+        for index in 0..rows - usize::from(verify_yield) {
             // All commits share the same MLS source epoch. Spread their signed
             // relay timestamps so the 20-event inclusive backfill window can
             // expose the whole graph. Same-second saturation has its own test.
@@ -2011,6 +2011,22 @@ new_sqlite_classes = ["MarmotSender"]
                     let committed_epoch = &observed_yields.last().unwrap()["qualificationNativeReplayEpochs"][1];
                     assert_eq!(&state["epoch"], committed_epoch);
                     assert_eq!(Some(usage()), initial_usage);
+                    // This candidate enters the native ledger after the first
+                    // pass has frozen its inputs. The following pass must
+                    // adjudicate it without requiring another copy of the input.
+                    let late = marmot_worker_runtime::Session::open(
+                        &snapshot_key, snapshot_project, &author, &native_source,
+                    ).unwrap();
+                    let (commit, _) = late.qualification_evolve_membership(cgka_traits::SendIntent::SelfUpdate {
+                        group_id: second_group_id.clone(),
+                    }).await.unwrap();
+                    let id = native_output_id(late.storage(), &commit);
+                    assert!(ids.insert(id.clone()), "duplicate late native Commit");
+                    branches.insert(id.clone(), late.seal(&snapshot_key, snapshot_project).unwrap());
+                    post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
+                        "message":{"action":"ingest","transport":commit}}));
+                    assert_eq!(row(&id)["state"], "Created", "late Commit must be outside the frozen pass");
+                    assert_eq!(&inspect()["epoch"], committed_epoch);
                     stop_child(&mut worker.0);
                     worker = start_watchdog_workerd(&wrangler, config_path, state_path, port, &scratch.0);
                     offset = fs::metadata(&log).unwrap().len() as usize;
