@@ -782,7 +782,7 @@ async fn execute(
     }
     if command.op == "status" {
         return Ok(Gate {
-            response: status(sql, storage_key, project)?,
+            response: status(sql, storage_key, project, &command)?,
             publish: None,
             pull: None,
             hide: false,
@@ -3267,7 +3267,7 @@ fn outcome(
     body
 }
 
-fn status(sql: &AccountSql, storage_key: [u8; 32], project: &str) -> std::result::Result<Value, String> {
+fn status(sql: &AccountSql, storage_key: [u8; 32], project: &str, _command: &Command) -> std::result::Result<Value, String> {
     let Some(row) = load(sql)? else {
         return Ok(json!({
             "ready": false,
@@ -3279,6 +3279,29 @@ fn status(sql: &AccountSql, storage_key: [u8; 32], project: &str) -> std::result
             "historicalCapacityRemaining": 4096
         }));
     };
+    #[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
+    if granular::retained_runtime(&row, false) {
+        let readiness = granular::readiness(sql, storage_key, project, &row, _command, false)?
+            .ok_or("retained account readiness is unavailable")?;
+        let (state, runnable) = granular::retained_sync_metadata(sql, storage_key, project, &row, _command)?;
+        let capacity = &readiness["storageCapacity"];
+        return Ok(json!({
+            "ready": true,
+            "revision": row.revision,
+            "pubkey": readiness["pubkey"],
+            "groups": state.groups.len(),
+            "projectId": readiness["projectId"],
+            "recipient": readiness["recipient"],
+            "onboarding": readiness["onboarding"],
+            "historicalOperations": capacity["authenticatedHistory"]["facts"],
+            "historicalCapacityRemaining": null,
+            "authenticatedHistory": capacity["authenticatedHistory"],
+            "databaseBytes": capacity["sqliteDatabaseBytes"],
+            "storageFormat": readiness["storageFormat"],
+            "storageCapacity": capacity,
+            "recoveryRunnable": runnable
+        }));
+    }
     let (session, onboarding) = if let Some(mut scope) = granular::ScopedAccount::open(sql, storage_key, project, &row)? {
         let session = scope.protocol()?;
         let onboarding = scope.onboarding(&session)?;
