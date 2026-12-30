@@ -1577,10 +1577,52 @@ new_sqlite_classes = ["MarmotSender"]
             Some(msg)
         } else { None };
         let (proposals, commit) = native_removals_by_reference(&author, &id, &removed, self_remove).await;
+        let usage = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+            "message":{"action":"fixture_deferred_usage"}}));
+        let mut deferred = std::collections::BTreeMap::new();
+        let mut deferred_bytes = 0;
+        if terminal {
+            for (_, proposal) in &proposals {
+                observer.ingest(proposal.clone()).await.unwrap();
+            }
+            observer.ingest(commit.clone()).await.unwrap();
+            observer.settle(&id).await.unwrap();
+            assert_eq!(observer.epoch(&id).unwrap(), source + 1);
+            // The observing native peer is already on the post-removal epoch.
+            // Keep its genuine later traffic ahead of the Watchdog's installed copy.
+            for index in 0..65 {
+                let future = observer.send_chat(&id, &format!("application from the post-removal epoch {index}")).await.unwrap();
+                let transport_id = marmot_worker_runtime::Session::message_id_hex(&future);
+                deferred_bytes += StoredMessagePayload::raw_transport(future.clone()).encode().unwrap().len();
+                assert_eq!(post(json!({"op":"ingest","message":future}))["custody"], "retained");
+                assert!(deferred.insert(transport_id, Value::Null).is_none());
+                if deferred.len() % 8 == 0 {
+                    // Drain custody between bursts to stay within its admitted queue bound.
+                    for _ in 0..4 {
+                        due();
+                        tick();
+                        if usage()["rows"] == deferred.len() { break; }
+                    }
+                    assert_eq!(usage()["rows"], deferred.len());
+                }
+            }
+            for _ in 0..deferred.len().div_ceil(8) + 10 {
+                due();
+                tick();
+                if usage()["rows"] == deferred.len() { break; }
+            }
+            for (id, original) in &mut deferred {
+                *original = row(id);
+                assert_eq!(original["state"], "PeelDeferred");
+                assert_eq!(original["hasDeferredPeel"], true);
+            }
+            assert_eq!(usage()["rows"], deferred.len());
+            assert_eq!(usage()["bytes"], deferred_bytes);
+        }
         let started = Instant::now();
         let mut before = std::collections::BTreeMap::new();
         for (proposal_id, proposal) in proposals {
-            observer.ingest(proposal.clone()).await.unwrap();
+            if !terminal { observer.ingest(proposal.clone()).await.unwrap(); }
             let signed = marmot_worker_runtime::Session::transport_json(&proposal).unwrap();
             publish_value(&worker_dir, &relay.url, &scratch.0, &signed);
             assert!(before.insert(proposal_id, Value::Null).is_none());
@@ -1619,48 +1661,14 @@ new_sqlite_classes = ["MarmotSender"]
             stop_child(&mut worker.0);
             return;
         }
-        observer.ingest(commit.clone()).await.unwrap();
-        observer.settle(&id).await.unwrap();
+        if !terminal {
+            observer.ingest(commit.clone()).await.unwrap();
+            observer.settle(&id).await.unwrap();
+        }
         assert_eq!(observer.epoch(&id).unwrap(), source + 1);
         for proposal_id in before.keys() {
             let id = MessageId::new(hex::decode(proposal_id).unwrap());
             assert_eq!(observer.storage().get_message(&id).unwrap().state, MessageState::Processed);
-        }
-        let usage = || post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
-            "message":{"action":"fixture_deferred_usage"}}));
-        let mut deferred = std::collections::BTreeMap::new();
-        let mut deferred_bytes = 0;
-        if terminal {
-            // The observing native peer is already on the post-removal epoch.
-            // Keep its genuine later traffic ahead of the Watchdog's installed copy.
-            for index in 0..65 {
-                let future = observer.send_chat(&id, &format!("application from the post-removal epoch {index}")).await.unwrap();
-                let transport_id = marmot_worker_runtime::Session::message_id_hex(&future);
-                deferred_bytes += StoredMessagePayload::raw_transport(future.clone()).encode().unwrap().len();
-                assert_eq!(post(json!({"op":"ingest","message":future}))["custody"], "retained");
-                assert!(deferred.insert(transport_id, Value::Null).is_none());
-                if deferred.len() % 8 == 0 {
-                    // Drain custody between bursts to stay within its admitted queue bound.
-                    for _ in 0..4 {
-                        due();
-                        tick();
-                        if usage()["rows"] == deferred.len() { break; }
-                    }
-                    assert_eq!(usage()["rows"], deferred.len());
-                }
-            }
-            for _ in 0..deferred.len().div_ceil(8) + 10 {
-                due();
-                tick();
-                if usage()["rows"] == deferred.len() { break; }
-            }
-            for (id, original) in &mut deferred {
-                *original = row(id);
-                assert_eq!(original["state"], "PeelDeferred");
-                assert_eq!(original["hasDeferredPeel"], true);
-            }
-            assert_eq!(usage()["rows"], deferred.len());
-            assert_eq!(usage()["bytes"], deferred_bytes);
         }
         let verify_terminal = |completed: bool| {
             if terminal {
