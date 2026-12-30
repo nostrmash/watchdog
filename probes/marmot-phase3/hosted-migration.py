@@ -469,10 +469,30 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                 if result.get('state')=='convergence_pending':
                     time.sleep(0.35)
                 return result
+
+            def orders_lease():
+                code, metadata, _=call(origin,'/qualification-d1',operator,{})
+                if code==200:
+                    return next((row['lease_until'] for row in metadata['projects']
+                                 if row['job_name']=='marmot-sync:orders'),0)
+                return 0
+
+            def await_scheduled_lease(previous, label):
+                # Cron configuration propagates separately from native execution.
+                # Start the recovery allowance only after a real scheduled lease.
+                start = time.monotonic()
+                for _ in range(72):
+                    lease = orders_lease()
+                    if lease>previous:
+                        progress.setdefault('scheduledStarts',{})[label]={
+                            'leaseUntil':lease,'waitMs':round((time.monotonic()-start)*1000)}
+                        return
+                    time.sleep(15)
+                raise RuntimeError(f'No hosted scheduler lease during {label}')
+
             def cron_recovery():
                 for _ in range(76):
-                    called, metadata, _=call(origin,'/qualification-d1',operator,{})
-                    if called==200 and metadata.get('leases')==1 and op('status').get('recoveryRunnable') is False:
+                    if orders_lease() and op('status').get('recoveryRunnable') is False:
                         return
                     time.sleep(15)
                 raise RuntimeError('Hosted scheduler did not finish cold native recovery')
@@ -502,6 +522,7 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                     time.sleep(2)
                 else:
                     raise RuntimeError('Hosted dense scheduler failed to onboard')
+                await_scheduled_lease(0,'coldCohort')
                 cron_recovery()
                 progress['coldCohortSettledRevision']=revision()
                 progress['coldCohortSettledAtMs']=round(time.time()*1000)
@@ -564,8 +585,10 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                 'finalRevision':final_revision,'dispositions':observed,'deferredUsageRows':usage['rows']})
             deploy('scheduled',(sender,{'pubkey':background_recipient}))
             require(revision()==final_revision,'Switching from inspection changed authority')
+            previous_lease=orders_lease()
             require(op('ingest',message=winner['reply']).get('custody')=='retained','Winning native peer reply was refused')
             progress['peerReplyAdmittedAtMs']=round(time.time()*1000)
+            await_scheduled_lease(previous_lease,'winningPeerReply')
             cron_recovery()
             after_reply=revision()
             require(after_reply>final_revision,'Hosted scheduler did not advance after the winning peer reply')

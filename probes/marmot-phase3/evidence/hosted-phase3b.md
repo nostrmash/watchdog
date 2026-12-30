@@ -301,6 +301,23 @@ workflow artifact. The runner checks both before provisioning and records
 the deployed writer and scheduler WASM digests. The locally reproduced
 archive and the CI-built archive retain separate executable identities.
 
+The Linux release workflow passed all 11 jobs for `0bdf988bfaf40b23b171bd61ba915e3ec20e5901`.
+Its tested merge `97856297d03069a4bcd68e557712e85dfddff990` had the same
+source tree. The CI bundle SHA-256 was
+`a170f3d713219e9ce24f3be2e24f5e16449ef27defab172b0952760c5c500414`.
+The Marmot and scheduler WASM SHA-256 digests were respectively
+`d3ab8cf95ab9604c48dce5047ef90c593f0ec70c3e44cffe109422938ceedb4a` and
+`e345869e6423f0ed676232c8e4d330aeb980a823eada51e4dbd684c6976b68a5`.
+The Linux bundle was used directly for the final isolated hosted cases.
+[Release CI](https://github.com/nostrmash/watchdog/actions/runs/52824171242) ·
+[Immutable CI artifact](https://github.com/nostrmash/watchdog/actions/runs/52824171242/artifacts/18276821274)
+
+The consolidated hosted record holds the final exact Linux run identities,
+the dense native yield and cold recovery observations, resource cleanup and
+the independent verdict. It also records the exact final CI revision and
+the executable identity comparison after qualification-only changes.
+[Consolidated hosted record](https://github.com/nostrmash/watchdog/pull/192#issuecomment-8234776689)
+
 For `--fairness` or `--dense`, build the existing `workerd-selected` profile
 with `WATCHDOG_PHASE3_BUNDLE_OUT` and pass that directory as
 `--inspection-worker`. Supply the pinned MDK checkout and set
@@ -348,6 +365,14 @@ the exact candidate dispositions at the committed boundary and uses winning
 native peer ingress on that conversation. Outbound retry stays on the
 authorized group that already owns it.
 
+The first Linux attempt confirmed the genuine 32-probe yield and coherent
+cold recovery under the exact CI binary. Seven eligible real Cron cycles
+transferred fourteen raw custody entries. Its fixture deadline included
+ten minutes of trigger propagation and stopped before the first cohort
+completed. The driver now waits separately for a real scheduled lease,
+then applies the existing bounded recovery allowance. Native execution and
+resource limits remain the same.
+
 The optimized local `native_execution_yield_recovers_frozen_pass_after_cold_reopen`
 regression also compared the operational probe count with the instrumented
 native fixture count. It observed 16 yields, 64 maximum accumulated probes,
@@ -365,42 +390,80 @@ work in the same near-limit account, measuring durable output settlement
 with debt still outstanding, and testing capacity on the authorized active
 conversation after its native output fence clears.
 
+### Sustained independent-project scheduling
+
+The exact Linux release ran under eight real one-minute Cloudflare Cron
+invocations, spanning 420 seconds from first observed invocation to last.
+The `orders` project used the migrated MWIL provider and held a future-epoch
+chat. The independent foreground project used the compatible reader's MWDO
+path. It queued one authenticated synthetic test alert at a time through the
+ordinary D1 outbox with scheduled dispatch. Each row, its journaled chat,
+and its signed push trigger matched the relay records. The native peer
+decrypted all three alerts and the synthetic push receiver verified all
+three triggers. Both project lease rows advanced during each gate.
+The second foreground alert settled in the same logged invocation as one
+background chat. The first and third settled while background obligations
+were still owned across scheduler cycles. Independent review accepted the
+sustained scheduling observation and this timing correlation.
+
+| Hosted scheduler observation | Measured result |
+| --- | ---: |
+| Foreground D1 queue to settlement, three separate alerts | 56,701 / 60,827 / 51,961 ms |
+| Foreground attempts per alert | 1 |
+| Scheduled invocation CPU / wall maximum | 129 / 10,627 ms |
+| Eligible background recovery cycles / settled native chats | 5 / 4 |
+| Maximum background recovery steps / batches per eligible cycle | 5 / 2 |
+
+The background provider recovered three ordinary owned inputs while the
+future input waited for its native Commit. The enabling Commit entered
+custody during the third gate. After a cold abort a later real Cron cycle
+settled the last native chat. The read-only observer verified the original
+ordinal 22 as `Processed` and the same authority revision 66. D1 timestamps
+include time waiting for the scheduled dispatcher. Hosted CPU and wall time
+are invocation measurements, and push verification uses the synthetic
+receiver. Both Workers and namespaces, D1, and the Cron schedule were verified
+removed. The scheduled Worker version was
+`2066608c-5eeb-41aa-8e69-029619176447`.
+
 ### Combined migration and settlement pressure
 
-The intended writer migrated two conversations with 408 genuine signed
+The exact Linux CI writer migrated two conversations with 408 genuine signed
 native chats, 422 live message records, three exact pending chats, a
-future-epoch input, and a 1,323 B sealed native output. The native peer
+future-epoch input, and a 1,337 B sealed native output. The native peer
 sent the output's input while a genuine exact SelfUpdate was pending. The
 output was projected when that update confirmed. The provider preserved the
 stored body through staging, promotion, and cold reopen. All three journal
 debts remained during the import output's single settlement. The unrelated
 future-epoch input remained parked until its enabling Commit arrived.
-The disposable Cloudflare writer version was `6bdf20d2-f3aa-4835-bbec-3e1d62722c67`.
+The disposable Cloudflare writer version was `1dbb718d-c4e8-487f-87b6-de4dddef0168`.
 
 | Hosted checkpoint | Observed value |
 | --- | ---: |
-| MWG5 source and archived source, sealed | 1,772,954 B |
-| Live message bodies, typed OpenMLS, retained images, sealed | 1,909,344 / 64,682 / 25,622 B |
-| SQLite size before staging, sampled staged peak, at promotion | 1,904,640 / 4,345,856 / 4,472,832 B |
+| MWG5 source and archived source, sealed | 1,771,640 B |
+| Live message bodies, typed OpenMLS, retained images, sealed | 1,908,351 / 64,548 / 25,949 B |
+| SQLite size before staging, sampled staged peak, at promotion | 1,900,544 / 4,333,568 / 4,464,640 B |
 | Bounded stages after incomplete promotion refusal and cold recovery | 80 |
-| Largest sampled stage write, sealed | 154,607 B |
+| Largest sampled stage write, sealed | 156,169 B |
 | Promotion record reads / writes | 13 / 45 |
-| Promotion sealed bytes read / written | 3,596,729 / 1,883,203 B |
-| Staging client wall time, median / max | 390 / 546 ms |
-| Critical recovery client wall time, median / max, nine calls | 227 / 480 ms |
-| Durable Object CPU, median / p95 / max, 784 logged invocations | 142 / 482 / 1,163 ms |
-| Durable Object wall time, median / p95 / max | 169 / 551 / 2,429 ms |
+| Promotion sealed bytes read / written | 3,593,914 / 1,882,087 B |
+| Recovery record reads / writes, nine calls | 382 / 69 |
+| Recovery sealed bytes read / written | 1,007,812 / 137,367 B |
+| Staging client wall time, median / max | 374 / 626 ms |
+| Critical recovery client wall time, median / max, nine calls | 238 / 534 ms |
+| Durable Object CPU, median / p95 / max, 784 logged invocations | 160 / 550 / 1,194 ms |
+| Durable Object wall time, median / p95 / max | 193 / 672 / 6,445 ms |
 
 After the output fence cleared, a fourth genuine chat acquired a publication
 slot. A fifth send with publication enabled received `storage_capacity_exhausted`
 with the same authority revision and no new relay events. At refusal, SQLite
-reported 4,489,216 B, the calculated reserve was 22,854,312 B, and elective
-headroom was 156,472 B. The enabling Commit entered custody under this pressure.
+reported 4,485,120 B, the calculated reserve was 22,854,312 B, and elective
+headroom was 160,568 B. The enabling Commit entered custody under this pressure.
 It and the existing deferred input survived another cold reopen. The deferred
-input projected one 1,292 B sealed output and reached idle after five recovery
-calls. SQLite peaked at 4,513,792 B while all four publications were unresolved,
+input projected one 1,300 B sealed output and reached idle after five recovery
+calls. SQLite peaked at 4,509,696 B while all four publications were unresolved,
 24,576 B above the refusal sample, with at least 131,896 B of observed elective
-headroom. The fixture settled all four exact chats and signed pushes. SQLite
+headroom across both reproduced runs, and 135,992 B on the Linux CI build.
+The fixture settled all four exact chats and signed pushes. SQLite
 reached 4,669,440 B after settlement, and the previously refused chat and push
 then succeeded. SQLite ended at 4,722,688 B with zero unresolved publications
 and no reserve deficit. Both Workers, both namespaces, and D1 were verified
@@ -416,8 +479,9 @@ only when reported SQLite size and measured transaction capacity leave room.
 Use at most three pre-existing publication debts for initial migration
 eligibility. Apply the existing source-revision preflight and transaction checks
 for remaining staged data, the measured promotion body, and its 131,072 B
-allowance. This profile used 2,568,192 B of additional reported SQLite size at
-promotion. Use 2.6 MB as an initial screening allowance for this profile or
+allowance. This profile used 2,564,096 B of additional reported SQLite size at
+promotion. The earlier hosted candidate measured 2,568,192 B. Use 2.6 MB as
+an initial screening allowance for this profile or
 a smaller characterized state. Require the actual stage and promotion checks
 on each candidate. The archived source already contributes to the
 post-promotion sample. At four debts, the SQLite ceiling is 4,645,688 B. An

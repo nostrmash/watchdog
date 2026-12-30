@@ -309,16 +309,19 @@ writer migrated a 1,745,295-byte sealed MWG5 source across two conversations
 in 78 steps, published the exact pending event, and recovered one deferred
 chat after cold reopening. A separate real Cloudflare Cron invocation
 settled one owned input while delivering a foreground alert and signed push.
-The final combined hosted profile imported a 1,323 B projected native
+The final combined hosted profile imported a 1,337 B projected native
 output with three unsettled publications and deferred ingress. The output
 settled across cold reopening. A fourth publication prepared, the next was
 refused before relay effects, the deferred input and all four publications
 settled, and the refused alert and push were subsequently delivered. Focused
 independent review accepted the existing reserve formula and the 27,500,000 B
-initial admission ceiling for the measured operating profile. Consolidated
-approval still depends on sustained independent-project progress, native
-yield recovery, and final CI.
-[Combined hosted evidence](../probes/marmot-phase3/evidence/hosted-phase3b.md#combined-migration-and-settlement-pressure)
+initial admission ceiling for the measured operating profile. Sustained
+independent-project progress also received focused approval on the exact
+Linux release. The consolidated record identifies the native yield and
+cold-recovery result, matching artifact identities, final CI and the
+independent Phase 3B decision.
+[Hosted evidence](../probes/marmot-phase3/evidence/hosted-phase3b.md) ·
+[Consolidated independent decision](https://github.com/nostrmash/watchdog/pull/192#issuecomment-8234776689)
 
 Hosted qualification uses owner-provisioned Wrangler credentials in the
 local isolated runner. For an unattended runner, grant an account-owned
