@@ -966,6 +966,11 @@ impl Session {
             self.storage.stage_buffered_replay_wake(group).map_err(map_storage)?;
         }
         if settled {
+            // A settled native pass can leave later inputs outside its frozen
+            // membership. Give native scheduling a fresh scoped transaction
+            // to check for another pass. The early idle/parked return above
+            // does not stage another wake.
+            self.storage.stage_live_convergence(vec![group.clone()]).map_err(map_storage)?;
             Ok(ConvergenceStep::Settled)
         } else if yielded {
             Ok(ConvergenceStep::Yielded)
