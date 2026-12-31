@@ -21,7 +21,12 @@ crash_slices = "resumable_slices_kill_with_live_state_restored_and_restart_from_
 if selected == crash_slices:
     shutil.copytree(source / "crash_recovery_sqlite", suite / "crash_recovery_sqlite")
     shutil.copyfile(source / "crash_recovery_sqlite.rs", suite / "crash_recovery_sqlite.rs")
-if selected in (consent_reference, consent_boundary):
+if selected in (
+    consent_reference,
+    consent_boundary,
+    "engine_replays_late_same_epoch_commit_from_retained_anchor",
+    "rebuilt_engine_replays_late_same_epoch_commit_from_retained_anchor",
+):
     shutil.copytree(source / "distributed_convergence", suite / "distributed_convergence")
     target = suite / "distributed_convergence.rs"
     shutil.copyfile(source / "distributed_convergence.rs", target)

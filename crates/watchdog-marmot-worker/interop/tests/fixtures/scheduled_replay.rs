@@ -2011,9 +2011,8 @@ new_sqlite_classes = ["MarmotSender"]
                     let committed_epoch = &observed_yields.last().unwrap()["qualificationNativeReplayEpochs"][1];
                     assert_eq!(&state["epoch"], committed_epoch);
                     assert_eq!(Some(usage()), initial_usage);
-                    // This candidate enters the native ledger after the first
-                    // pass has frozen its inputs. The following pass must
-                    // adjudicate it without requiring another copy of the input.
+                    // This Commit arrives after native execution has yielded.
+                    // Normal custody must retain it across the cold reopen.
                     let late = marmot_worker_runtime::Session::open(
                         &snapshot_key, snapshot_project, &author, &native_source,
                     ).unwrap();
@@ -2023,9 +2022,10 @@ new_sqlite_classes = ["MarmotSender"]
                     let id = native_output_id(late.storage(), &commit);
                     assert!(ids.insert(id.clone()), "duplicate late native Commit");
                     branches.insert(id.clone(), late.seal(&snapshot_key, snapshot_project).unwrap());
-                    post(json!({"op":"phase3_retained_rehearsal","groupIdHex":second_group,
-                        "message":{"action":"ingest","transport":commit}}));
-                    assert_eq!(row(&id)["state"], "Created", "late Commit must be outside the frozen pass");
+                    let event = marmot_worker_runtime::Session::transport_json(&commit).unwrap();
+                    assert_eq!(post(json!({"op":"ingest","message":event}))["custody"], "retained");
+                    assert_eq!(inspect()["lifecycle"]["custody"], true);
+                    assert!(row(&id)["state"].is_null(), "late Commit entered the frozen native pass");
                     assert_eq!(&inspect()["epoch"], committed_epoch);
                     stop_child(&mut worker.0);
                     worker = start_watchdog_workerd(&wrangler, config_path, state_path, port, &scratch.0);
