@@ -3139,14 +3139,26 @@ new_sqlite_classes = ["MarmotSender"]
         publish_value(&worker_dir, &relay.url, &scratch.0,
             &marmot_worker_runtime::Session::transport_json(&advance).unwrap());
         let later_epoch = second.epoch(&second_group_id).unwrap();
+        // A committed epoch can still have a native convergence follow-up.
+        // Let the scheduler settle group ownership before testing the epoch floor.
+        let settled_at_later_epoch = |status: &Value| {
+            status["epoch"] == later_epoch && status["replay"].is_null()
+                && status["lifecycle"]["custody"] == false
+        };
         for _ in 0..8 {
             due();
             tick();
-            if inspect()["epoch"] == later_epoch { break; }
+            let status = inspect();
+            if settled_at_later_epoch(&status) { break; }
+            if status["epoch"] == later_epoch && status["replay"]["converge"] == true {
+                println!("phase3_full_image_convergence_follow_up {}", json!({
+                    "epoch":status["epoch"], "revision":status["revision"], "replay":status["replay"]
+                }));
+            }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         let before_stale = inspect();
-        assert_eq!(before_stale["epoch"], later_epoch);
+        assert!(settled_at_later_epoch(&before_stale), "native recovery did not settle: {before_stale}");
         let (code, reply) = post_status(image("restore_full", "watchdog-full-large-earlier", true));
         assert_eq!(code, 400, "{reply}");
         assert!(reply.contains("predates the committed epoch floor"), "{reply}");
