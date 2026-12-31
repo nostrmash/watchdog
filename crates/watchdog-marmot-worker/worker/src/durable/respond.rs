@@ -13,6 +13,7 @@ impl MarmotSender {
         let project_for_gate = project.clone();
         let operation = command.operation_id.clone().or_else(|| command.operation_id_camel.clone());
         let inspection = command.op == "inspect_operation";
+        let readiness = command.op == "readiness";
         if command.op == "roster_prepare" && command.members.is_empty()
             && (command.fault.is_none() || legacy_fixture)
         {
@@ -54,6 +55,9 @@ impl MarmotSender {
             return Response::error("pull purpose is not recognized", 400);
         }
         let mut response = gate.response;
+        if let (true, Some(revision)) = (readiness, option_env!("WATCHDOG_MARMOT_READER_REVISION")) {
+            response["readerBuildRevision"] = json!(revision);
+        }
         if let Some(count) = response.as_object_mut()
             .and_then(|body| body.remove("skippedNotificationOutputs"))
             .and_then(|count| count.as_u64())

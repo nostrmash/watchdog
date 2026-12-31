@@ -101,6 +101,7 @@ impl WorkerNotifier {
             "storageIntegrityScope": value["storageIntegrityScope"],
             "storageFormat": value["storageFormat"],
             "storageCapacity": value["storageCapacity"],
+            "readerBuildRevision": value["readerBuildRevision"],
         })
     }
 
