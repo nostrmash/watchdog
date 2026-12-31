@@ -2087,6 +2087,46 @@ new_sqlite_classes = ["MarmotSender"]
                 "maximumWrites":peak("writes"),"maximumWrittenBytes":peak("writtenBytes"),
                 "coldRestart":true,"peerTraffic":true,"databaseBytes":inspect()["databaseBytes"],
                 "cycles":cycles,"elapsedMs":deadline.elapsed().as_millis()}));
+
+            // Admit a separate late rival after the 65-Commit graph and its output settle.
+            // Its only copy moves from ordinary custody to native convergence.
+            due();
+            tick();
+            assert_eq!(post(json!({"op":"recover_replay"}))["recovery"]["state"], "idle");
+            let late_branch = marmot_worker_runtime::Session::open(
+                &snapshot_key, snapshot_project, &author, &native_source,
+            ).unwrap();
+            let (late, _) = late_branch.qualification_evolve_membership(cgka_traits::SendIntent::SelfUpdate {
+                group_id: second_group_id.clone(),
+            }).await.unwrap();
+            let late_id = native_output_id(late_branch.storage(), &late);
+            assert!(!ids.contains(&late_id));
+            assert_eq!(post(json!({"op":"ingest","message":late}))["custody"], "retained");
+            assert!(row(&late_id)["state"].is_null());
+            let transfer = post(json!({"op":"recover_replay"}));
+            assert_eq!(transfer["recovery"]["custody"], 1, "{transfer}");
+            let buffered = row(&late_id);
+            assert_eq!(buffered["state"], "Created", "{buffered}");
+            let owned = inspect();
+            assert_eq!(owned["lifecycle"]["custody"], false);
+            assert_eq!(owned["replay"]["converge"], true, "buffered Commit lost recovery: {owned}");
+            stop_child(&mut worker.0);
+            worker = start_watchdog_workerd(&wrangler, config_path, state_path, port, &scratch.0);
+            assert_eq!(inspect()["replay"], owned["replay"]);
+            assert_eq!(row(&late_id), buffered);
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                due();
+                tick();
+                if inspect()["replay"].is_null() { break; }
+            }
+            let classified = row(&late_id);
+            assert_eq!(classified["ordinal"], buffered["ordinal"]);
+            assert!(matches!(classified["state"].as_str(), Some("Processed" | "ConvergenceDeferred")), "{classified}");
+            assert_eq!(post(json!({"op":"recover_replay"}))["recovery"]["state"], "idle");
+            println!("phase3_buffered_custody_wake {}", json!({
+                "ordinal":classified["ordinal"],"state":classified["state"],"coldRestart":true,
+            }));
         }
         stop_child(&mut worker.0);
         return;
