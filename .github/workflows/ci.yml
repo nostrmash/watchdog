@@ -682,7 +682,7 @@ jobs:
   cloudflare-marmot:
     runs-on: ubuntu-latest
     # Archive suites, both release readers, and the full selected suite share this job.
-    timeout-minutes: 80
+    timeout-minutes: 100
     permissions:
       contents: read
       actions: write
