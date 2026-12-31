@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-31
+
+- Add the compatible granular Marmot persistence reader for Cloudflare. Existing accounts keep their authoritative storage format until an operator explicitly promotes them.
+- Preserve existing conversations, exact publication retries and durable recovery across the controlled migration.
+
 ## 0.5.6 - 2026-12-27
 
 - Keep Marmot chat preparation moving when a pending optional notification payload cannot be decoded. Preserve the authenticated input and replay evidence.
