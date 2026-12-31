@@ -2103,7 +2103,13 @@ new_sqlite_classes = ["MarmotSender"]
             assert!(!ids.contains(&late_id));
             assert_eq!(post(json!({"op":"ingest","message":late}))["custody"], "retained");
             assert!(row(&late_id)["state"].is_null());
-            let transfer = post(json!({"op":"recover_replay"}));
+            let mut transfer = post(json!({"op":"recover_replay"}));
+            for _ in 0..8 {
+                if transfer["recovery"]["custody"] == 1 { break; }
+                assert_eq!(transfer["recovery"]["state"], "selector_pending", "{transfer}");
+                assert!(row(&late_id)["state"].is_null());
+                transfer = post(json!({"op":"recover_replay"}));
+            }
             assert_eq!(transfer["recovery"]["custody"], 1, "{transfer}");
             let buffered = row(&late_id);
             assert_eq!(buffered["state"], "Created", "{buffered}");
