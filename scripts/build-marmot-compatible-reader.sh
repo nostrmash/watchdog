@@ -66,6 +66,7 @@ python3 probes/marmot-phase3/verify-experiment-lock.py "$scratch/baseline.lock" 
 
 # Keep compiled source paths stable across disposable build directories.
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg mdk_selected_queries --cfg marmot_compatible_reader --remap-path-prefix=$scratch=/marmot-release --remap-path-prefix=$cache=/cargo"
+export WATCHDOG_MARMOT_READER_REVISION="$revision"
 sh "$workspace/worker/build-release.sh"
 (
     cd "$workspace/worker/build"
