@@ -93,7 +93,8 @@ impl GateFailure {
             "recipient identity mismatch" | "recipient is not a current group member"
                 | "group contains a member outside the authorized set" =>
                     (Code::RecipientAuthorizationFailed, false, Admission::NotAttempted),
-            "groupIdHex is required" | "engine: unknown group" | "group id is missing" =>
+            "groupIdHex is required" | "engine: unknown group" | "group id is missing"
+                | "scoped conversation establishment is unavailable" =>
                 (Code::ConversationUnavailable, false, Admission::NotAttempted),
             "storage: storage document is corrupt" | "epoch floor metadata is corrupt"
                 | "account row is malformed" | "account snapshot is missing from existing history" | "granular account integrity check failed" =>
@@ -264,6 +265,8 @@ struct AccountSql {
     sql: SqlStorage,
     raw_storage: JsValue,
     in_flight_publications: Rc<RefCell<HashMap<String, usize>>>,
+    #[cfg(mdk_selected_queries)]
+    native_replays: Rc<RefCell<HashMap<String, marmot_worker_runtime::ReplayContinuation>>>,
 }
 
 struct InFlightPublication<'a> {
@@ -345,6 +348,8 @@ impl DurableObject for MarmotSender {
             sql: state.storage().sql(),
             raw_storage: state.as_raw().storage().expect("Durable Object storage").into(),
             in_flight_publications: Rc::default(),
+            #[cfg(mdk_selected_queries)]
+            native_replays: Rc::default(),
         };
         sql.exec(
             "CREATE TABLE IF NOT EXISTS marmot_account (
@@ -391,7 +396,7 @@ impl DurableObject for MarmotSender {
             .secret("MARMOT_OPERATOR_TOKEN")
             .map(|secret| secret.to_string())
             .unwrap_or_default();
-        let allow_loopback = env
+        let allow_loopback = !cfg!(marmot_compatible_reader) && env
             .var("MARMOT_ALLOW_LOOPBACK")
             .map(|value| value.to_string() == "1")
             .unwrap_or(false);
@@ -482,7 +487,7 @@ async fn apply_projection(
         let operation_view = operation_id.clone();
         let projected = state
             .block_concurrency_while(async move {
-                Ok(project_stored(&sql_view, storage_key, &project_view, &operation_view))
+                Ok(project_stored(&sql_view, storage_key, &project_view, &operation_view, allow_loopback))
             })
             .await?;
         match projected {
@@ -512,9 +517,10 @@ fn project_stored(
     storage_key: [u8; 32],
     project: &str,
     operation_id: &str,
+    allow_loopback: bool,
 ) -> std::result::Result<Value, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
-    if let Some((view, _)) = granular::project(sql, storage_key, project, &row, operation_id)? { return Ok(view); }
+    if let Some((view, _)) = granular::project(sql, storage_key, project, &row, operation_id, allow_loopback)? { return Ok(view); }
     let session = open_committed(sql, storage_key, project, &row)?;
     consult_operation(sql, &session, project, &storage_key, operation_id)?;
     session
@@ -585,6 +591,9 @@ async fn execute(
     {
         return Err(GateFailure::at(Stage::Request)("project identity mismatch".into()));
     }
+    if command.fault.is_some() && !allow_loopback {
+        return Err("fault injection is test-only".into());
+    }
     if command.op == "phase2a_storage_envelope" {
         if !allow_loopback || project != "phase2b-attempts" {
             return Err("diagnostic commands are test-only".into());
@@ -621,7 +630,7 @@ async fn execute(
         let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
         if command.op == "phase2a_live_projection" {
             let row = load(sql)?.ok_or("account is not initialized")?;
-            let (projection, trace) = granular::project(sql, storage_key, project, &row, operation)?
+            let (projection, trace) = granular::project(sql, storage_key, project, &row, operation, allow_loopback)?
                 .ok_or("granular projection is required")?;
             return Ok(response_gate(json!({"projection":projection, "trace":trace})));
         }
@@ -699,7 +708,7 @@ async fn execute(
         let (granular::AttemptMutationResult::Start(started), trace) = granular::mutate_attempt(
             sql, storage_key, project, &row, operation,
             AttemptIdentity { event, id: attempt, destination: "ws://127.0.0.1:8556" },
-            granular::AttemptMutation::Start, payload["role"] == "push", command.fault.as_deref(),
+            granular::AttemptMutation::Start, payload["role"] == "push", command.fault.as_deref(), allow_loopback,
         ).await?.ok_or("bounded attempt path is unavailable")? else { return Err("unexpected attempt result".into()); };
         return Ok(response_gate(json!({"started":started,"trace":trace})));
     }
@@ -720,7 +729,7 @@ async fn execute(
             }
             marmot_worker_runtime::clock::unix_ms()
         };
-        return Ok(response_gate(granular::settle_due(sql, storage_key, project, &row, &command, now, command.fault.as_deref())?));
+        return Ok(response_gate(granular::settle_due(sql, storage_key, project, &row, &command, now, command.fault.as_deref(), allow_loopback)?));
     }
     if command.op == "phase2a_retirement_commit" {
         if !allow_loopback || project != "phase2b-history-scale" {
@@ -748,6 +757,13 @@ async fn execute(
         let trace = commit_account_traced(sql, storage_key, project, &session, Some(row.revision as u64), command.fault.as_deref())?;
         return Ok(response_gate(json!({"trace":trace})));
     }
+    if command.op == "phase3_retained_rehearsal" {
+        if !allow_loopback {
+            return Err("diagnostic commands are test-only".into());
+        }
+        let rehearsed = granular::retained_rehearsal(sql, storage_key, project, &command).await?;
+        return Ok(response_gate(rehearsed));
+    }
     if matches!(command.op.as_str(), "phase2a_migration" | "phase2a_receipt" | "phase2a_integrity" | "phase2a_history") {
         if !allow_loopback { return Err("diagnostic commands are test-only".into()); }
         if command.op == "phase2a_history" {
@@ -764,24 +780,44 @@ async fn execute(
         let value = |key| receipt.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
         let result = relay::RelayPublication { event_id: value("eventId"), attempt_id: value("attemptId"),
             outcome: value("outcome"), relay: value("relay"), reason: value("reason"), retryable: true, started_ms: 0, finished_ms: 0 };
-        let (phase, trace) = acknowledge_inner(sql, storage_key, project, operation, &value("role"), result, command.fault.as_deref()).await?;
+        let (phase, trace) = acknowledge_inner(sql, storage_key, project, operation, &value("role"), result, command.fault.as_deref(), allow_loopback).await?;
         return Ok(response_gate(json!({"phase": phase, "trace": trace})));
     }
     if command.op == "status" {
         return Ok(Gate {
-            response: status(sql, storage_key, project)?,
+            response: status(sql, storage_key, project, &command)?,
             publish: None,
             pull: None,
             hide: false,
             follow_push: false,
         });
     }
+    #[cfg(mdk_selected_queries)]
+    if command.op == "recover_replay" {
+        if command.fault.is_some() {
+            return Err("fault injection is test-only".into());
+        }
+        let row = load(sql)?.ok_or("account is not initialized")?;
+        if granular::retained_runtime(&row, allow_loopback) {
+            let recovery = granular::recover(sql, storage_key, project, &row, &command).await?;
+            return Ok(response_gate(json!({"projectId":project,"recovery":recovery})));
+        }
+        return Err("recovery format is inactive".into());
+    }
+    #[cfg(mdk_selected_queries)]
+    if matches!(command.op.as_str(), "pending_rejoins" | "confirm_rejoin") {
+        let row = load(sql)?.ok_or("account is not initialized")?;
+        if !granular::retained_runtime(&row, allow_loopback) {
+            return Err("rejoin format is inactive".into());
+        }
+        return Ok(response_gate(granular::rejoin(sql, storage_key, project, &row, &command).await?));
+    }
     if command.op == "sync" {
         return sync_plan(sql, storage_key, allow_loopback, project, &command)
             .map_err(GateFailure::at(Stage::OpenAccount));
     }
     if matches!(command.op.as_str(), "establish" | "migrate_prepare") {
-        return establish_plan(sql, storage_key, allow_loopback, project, &command)
+        return establish_plan(sql, storage_key, allow_loopback, project, &command).await
             .map_err(GateFailure::at(Stage::AuthorizeConversation));
     }
     if command.op == "cas_self_test" {
@@ -811,8 +847,13 @@ async fn execute(
     let loaded = load(sql).map_err(GateFailure::at(Stage::OpenAccount))?;
     command.conversation.validate()?;
     let fault = command.fault.clone();
-    if fault.is_some() && !allow_loopback {
-        return Err("fault injection is test-only".into());
+    #[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
+    if matches!(command.op.as_str(), "onboard" | "init") && !command.publish {
+        if let Some(row) = loaded.as_ref().filter(|row| granular::retained_runtime(row, allow_loopback)) {
+            let scope = granular::ScopedAccount::open_operational(sql, storage_key, project, row, allow_loopback)
+                .map_err(GateFailure::at(Stage::OpenAccount))?.ok_or("scoped account unavailable")?;
+            return scope.onboard_retained(&command, allow_loopback).await;
+        }
     }
     if let Some(row) = &loaded {
         if granular::is_outcomes(row) {
@@ -828,7 +869,7 @@ async fn execute(
         || loaded.as_ref().is_some_and(granular::is_outcomes);
     if command.op == "readiness" && imports_existing {
         if let Some(row) = &loaded {
-            if let Some(body) = granular::readiness(sql, storage_key, project, row, &command)
+            if let Some(body) = granular::readiness(sql, storage_key, project, row, &command, allow_loopback)
                 .map_err(GateFailure::at(Stage::OpenAccount))? {
                 return Ok(response_gate(body));
             }
@@ -836,6 +877,12 @@ async fn execute(
     }
     let incoming = command.op == "ingest" && !command.publish
         && command.operation_id.is_none() && command.operation_id_camel.is_none();
+    #[cfg(mdk_selected_queries)]
+    if incoming && imports_existing {
+        if let Some(row) = loaded.as_ref().filter(|row| granular::retained_runtime(row, allow_loopback)) {
+            return Ok(response_gate(granular::ingest_direct(sql, storage_key, project, row, &command)?));
+        }
+    }
     let protocol_only = matches!(command.op.as_str(), "join_welcome" | "init" | "onboard") && !command.publish;
     if (incoming || (protocol_only && loaded.as_ref().is_some_and(granular::is_outcomes)))
         && imports_existing {
@@ -872,7 +919,7 @@ async fn execute(
         && imports_existing
     {
         if let Some(row) = &loaded {
-            if let Some(scope) = granular::ScopedAccount::open(sql, storage_key, project, row)
+            if let Some(scope) = granular::ScopedAccount::open_operational(sql, storage_key, project, row, allow_loopback)
                 .map_err(GateFailure::at(Stage::OpenAccount))? {
                 if scope.supports_scoped_publications() {
                     return scope.prepare_publication(&command, allow_loopback).await;
@@ -886,8 +933,12 @@ async fn execute(
     let stored_publication = command.op == "publication" && !allow_loopback;
     if (roster || migration_control || create_group || stored_publication) && imports_existing {
         if let Some(row) = &loaded {
-            if let Some(mut scope) = granular::ScopedAccount::open(sql, storage_key, project, row)
-                .map_err(GateFailure::at(Stage::OpenAccount))? {
+            let scope = if migration_control || stored_publication || roster {
+                granular::ScopedAccount::open_operational(sql, storage_key, project, row, allow_loopback)
+            } else {
+                granular::ScopedAccount::open(sql, storage_key, project, row)
+            };
+            if let Some(mut scope) = scope.map_err(GateFailure::at(Stage::OpenAccount))? {
                 if scope.supports_scoped_publications() {
                     return if roster {
                         scope.roster(&command, allow_loopback).await
@@ -1100,7 +1151,7 @@ fn verify_configured_identity(session: &Session, command: &Command) -> std::resu
     Ok(())
 }
 
-fn establish_plan(
+async fn establish_plan(
     sql: &AccountSql,
     storage_key: [u8; 32],
     allow_loopback: bool,
@@ -1111,6 +1162,37 @@ fn establish_plan(
         return Err("fault injection is test-only".into());
     }
     let row = load(sql)?.ok_or("account is not initialized")?;
+    #[cfg(mdk_selected_queries)]
+    if granular::retained_runtime(&row, allow_loopback) {
+        let mut scope = granular::ScopedAccount::open_operational(sql, storage_key, project, &row, allow_loopback)?
+            .ok_or("scoped conversation establishment is unavailable")?;
+        let state = scope.establishment_binding(command)?;
+        if command.op == "migrate_prepare" {
+            let operation = migration_id(command)?;
+            if let Some(saved) = state.migrations.get(operation) {
+                return Ok(response_gate(scope.resume_retained_migration(operation, saved, &state.relays, &command.conversation).await?));
+            }
+            if state.migrations.values().any(ConversationMigration::pending) {
+                return Err("another conversation migration is pending".into());
+            }
+            let source = state.group_id_hex.as_deref().ok_or("no active conversation to migrate")?;
+            scope.validate_retained_migration_source(source, &command.conversation).await?;
+            if let Some(group) = scope.reusable_retained_conversation(&command.conversation, Some(source)).await? {
+                return Ok(response_gate(scope.bind_retained_conversation(operation, &group, Some(source)).await?));
+            }
+            return establish_relay_plan(&state, &row.account_hex, allow_loopback, command,
+                operation.to_owned(), Some(source.to_owned()));
+        }
+        if state.group_id_hex.is_some() {
+            return Ok(response_gate(scope.recover_bound_welcome(command).await?));
+        }
+        let operation = command.operation_id.clone().or(command.operation_id_camel.clone())
+            .unwrap_or_else(|| "establish".into());
+        if let Some(group) = scope.reusable_retained_conversation(&command.conversation, None).await? {
+            return Ok(response_gate(scope.bind_retained_conversation(&operation, &group, None).await?));
+        }
+        return establish_relay_plan(&state, &row.account_hex, allow_loopback, command, operation, None);
+    }
     let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
     let session = match scoped.as_mut() {
         Some(scope) => scope.protocol()?,
@@ -1158,13 +1240,20 @@ fn establish_plan(
         };
         return Ok(response_gate(response));
     }
+    establish_relay_plan(&binding, &session.public_key_hex(), allow_loopback, command, operation, migration_source)
+}
+
+fn establish_relay_plan(
+    binding: &marmot_worker_runtime::AccountBinding, account: &str, allow_loopback: bool,
+    command: &Command, operation: String, migration_source: Option<String>,
+) -> std::result::Result<Gate, String> {
     let relays = if allow_loopback && !command.relays.is_empty() {
         command.relays.clone()
     } else {
         binding.relays.clone()
     };
     relay::validate_relays(&relays, allow_loopback)?;
-    if binding.recipient_hex.len() != 64 || binding.recipient_hex == session.public_key_hex() {
+    if binding.recipient_hex.len() != 64 || binding.recipient_hex == account {
         return Err("a distinct recipient account is required".into());
     }
     if !binding.extra_recipients.is_empty() {
@@ -1206,8 +1295,16 @@ async fn establish_from(
     events: Vec<Value>,
     conversation: &ConversationConfig,
     migration_source: Option<&str>,
+    allow_loopback: bool,
 ) -> std::result::Result<Value, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
+    #[cfg(mdk_selected_queries)]
+    if granular::retained_runtime(&row, allow_loopback) {
+        let scope = granular::ScopedAccount::open_operational(sql, storage_key, project, &row, allow_loopback)?
+            .ok_or("scoped conversation establishment is unavailable")?;
+        return scope.establish_retained(operation_id, conversation, &events, relays, migration_source).await;
+    }
+    let _ = allow_loopback;
     let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?
         .filter(granular::ScopedAccount::supports_conversation_admission);
     let session = match scoped.as_mut() {
@@ -1271,16 +1368,7 @@ async fn establish_from(
         };
     }
 
-    let mut packages = Vec::new();
-    for recipient in std::iter::once(binding.recipient_hex.as_str())
-        .chain(binding.extra_recipients.iter().map(String::as_str))
-    {
-        let found = Session::recipient_key_packages(&events, recipient);
-        if found.is_empty() {
-            return Err("recipient key package was not found".into());
-        }
-        packages.extend(found);
-    }
+    let packages = establishment_packages(&binding, &events)?;
     let welcome_operation = migration_source.map_or_else(|| operation_id.to_owned(), |_| format!("migration-welcome:{operation_id}"));
     match scoped.as_mut() {
         Some(scope) => {
@@ -1313,6 +1401,22 @@ async fn establish_from(
             recovery_response(&session, operation_id, &group, &relays)
         }
     }
+}
+
+fn establishment_packages(binding: &marmot_worker_runtime::AccountBinding, events: &[Value])
+    -> std::result::Result<Vec<cgka_traits::KeyPackage>, String>
+{
+    let mut packages = Vec::new();
+    for recipient in std::iter::once(binding.recipient_hex.as_str())
+        .chain(binding.extra_recipients.iter().map(String::as_str))
+    {
+        let found = Session::recipient_key_packages(events, recipient);
+        if found.is_empty() {
+            return Err("recipient key package was not found".into());
+        }
+        packages.extend(found);
+    }
+    Ok(packages)
 }
 
 fn response_gate(response: Value) -> Gate {
@@ -1365,9 +1469,21 @@ fn migration_target_ready_with_onboarding(session: &Session, saved: &Conversatio
 
 const SYNC_PAGE_LIMIT: usize = 20;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::durable) struct JoinedRoute {
+    group: String,
+    welcome: String,
+    route: String,
+}
+
 #[derive(Clone)]
 struct SyncPlan {
     stream: String,
+    scoped_group: Option<String>,
+    #[cfg(mdk_selected_queries)]
+    joined: Option<JoinedRoute>,
+    #[cfg(mdk_selected_queries)]
+    scoped_route: Option<String>,
     expected: Option<marmot_worker_runtime::SyncCursor>,
     account: String,
     owner: marmot_worker_runtime::AccountBinding,
@@ -1383,32 +1499,66 @@ fn sync_plan(
     command: &Command,
 ) -> std::result::Result<Gate, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
+    #[cfg(mdk_selected_queries)]
+    if granular::retained_runtime(&row, allow_loopback) {
+        let (state, runnable) = granular::retained_sync_metadata(sql, storage_key, project, &row, command)?;
+        if runnable && command.message.as_ref().is_none_or(|value| value["relayOnly"] != true) {
+            return Ok(response_gate(json!({"projectId":project,"recoveryRequired":true})));
+        }
+        return plan_sync(state.binding, state.cursors, row.account_hex, allow_loopback, command, Some(&state.groups), &state.joined);
+    }
     let session = match granular::ScopedAccount::open(sql, storage_key, project, &row)? {
         Some(mut scope) => scope.protocol()?,
         None => open_committed(sql, storage_key, project, &row)?,
     };
     verify_configured_identity(&session, command)?;
     let binding = session.binding().map_err(|error| error.to_string())?;
+    let cursors = session.storage().sync_cursors().map_err(|error| error.to_string())?;
+    plan_sync(binding, cursors, session.public_key_hex(), allow_loopback, command, None, &[])
+}
+
+fn plan_sync(
+    binding: marmot_worker_runtime::AccountBinding,
+    stored_cursors: Vec<marmot_worker_runtime::SyncCursor>,
+    recipient: String,
+    allow_loopback: bool,
+    command: &Command,
+    scoped_groups: Option<&[GroupId]>,
+    joined: &[JoinedRoute],
+) -> std::result::Result<Gate, String> {
     let relays = if allow_loopback && !command.relays.is_empty() {
         command.relays.clone()
     } else {
         binding.relays.clone()
     };
     relay::validate_relays(&relays, allow_loopback)?;
-    let stored_cursors = session.storage().sync_cursors().map_err(|error| error.to_string())?;
-    let recipient = session.public_key_hex();
     let mut filters = Vec::new();
     let mut sync_pages = Vec::new();
-    let mut add_stream = |stream: String, filter: Value| {
+    let mut add_stream = |stream: String, filter: Value, scoped_group: Option<String>, _route: Option<String>, _joined: Option<JoinedRoute>| {
         let expected = stored_cursors.iter().find(|cursor| cursor.stream == stream).cloned();
         let since = expected.as_ref().map_or(0, |cursor| cursor.since);
         let until = expected.as_ref().and_then(|cursor| cursor.until);
         filters.push(cursor_filter(filter, since, until));
-        sync_pages.push(SyncPlan { stream, expected, account: recipient.clone(), owner: binding.clone() });
+        sync_pages.push(SyncPlan { stream, scoped_group,
+            #[cfg(mdk_selected_queries)]
+            joined: _joined,
+            #[cfg(mdk_selected_queries)]
+            scoped_route: _route,
+            expected, account: recipient.clone(), owner: binding.clone() });
     };
-    let mut routes = binding.nostr_group_hex.iter().collect::<Vec<_>>();
-    routes.extend(binding.migrations.values().filter(|saved| saved.pending()).map(|saved| &saved.target_route));
-    for route in routes {
+    let mut routes = binding.nostr_group_hex.iter().map(|route| (route, binding.group_id_hex.as_ref())).collect::<Vec<_>>();
+    routes.extend(binding.migrations.values().filter(|saved| saved.pending())
+        .map(|saved| (&saved.target_route, Some(&saved.target_group))));
+    for &(route, group) in &routes {
+        let scoped_group = if let Some(known) = scoped_groups {
+            let group = group.ok_or("scoped sync group is unavailable")?;
+            if !known.iter().any(|id| hex::encode(id.as_slice()) == *group) {
+                continue;
+            }
+            Some(group.clone())
+        } else {
+            None
+        };
         for (prefix, kinds) in [("group-445", &[445][..]), ("group-gossip", &[447, 448, 449][..])] {
             let stream = if binding.migrations.values().all(|saved| !saved.committed)
                 && binding.nostr_group_hex.as_ref() == Some(route) {
@@ -1416,10 +1566,18 @@ fn sync_plan(
             } else {
                 format!("{prefix}:{route}")
             };
-            add_stream(stream, json!({"kinds": kinds, "#h": [route], "limit": SYNC_PAGE_LIMIT}));
+            let installation = joined.iter().find(|joined| group.is_some_and(|group| group == &joined.group)).cloned();
+            add_stream(stream, json!({"kinds": kinds, "#h": [route], "limit": SYNC_PAGE_LIMIT}), scoped_group.clone(), scoped_groups.map(|_| route.clone()), installation);
         }
     }
-    add_stream("inbox-1059".into(), json!({"kinds": [1059], "#p": [recipient], "limit": SYNC_PAGE_LIMIT}));
+    for route in joined.iter().filter(|joined| routes.iter().all(|(route, group)| route.as_str() != joined.route.as_str() || group.is_none_or(|group| group != &joined.group))) {
+        for (prefix, kinds) in [("445", &[445][..]), ("gossip", &[447, 448, 449][..])] {
+            let stream = format!("joined:{}:{prefix}:{}-{}", route.group, route.welcome, route.route);
+            add_stream(stream, json!({"kinds":kinds,"#h":[route.route],"limit":SYNC_PAGE_LIMIT}),
+                Some(route.group.clone()), Some(route.route.clone()), Some(route.clone()));
+        }
+    }
+    add_stream("inbox-1059".into(), json!({"kinds": [1059], "#p": [recipient], "limit": SYNC_PAGE_LIMIT}), None, None, None);
     Ok(Gate {
         response: json!({
             "syncCursors": stored_cursors.iter().map(|cursor| json!({
@@ -1457,25 +1615,63 @@ async fn ingest_pulled(
     fail_after_ingress: bool,
 ) -> std::result::Result<Value, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
+    #[cfg(mdk_selected_queries)]
+    if granular::is_retained_rehearsal(&row) {
+        return granular::ingest_sync(sql, storage_key, project, &row, plan, relay_pages, filter, fail_after_ingress).await;
+    }
     let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
     let session = match scoped.as_mut() {
         Some(scope) => scope.protocol()?,
         None => open_committed(sql, storage_key, project, &row)?,
     };
-    let stream = &plan.stream;
-    let current = session.storage().sync_cursors().map_err(|error| error.to_string())?;
-    if current.iter().find(|cursor| cursor.stream == *stream) != plan.expected.as_ref()
-        || session.public_key_hex() != plan.account
-        || {
-            let binding = session.binding().map_err(|error| error.to_string())?;
-            binding.relays != plan.owner.relays
-                || binding.nostr_group_hex != plan.owner.nostr_group_hex
-                || binding.migrations != plan.owner.migrations
-        }
-    {
-        return Ok(json!({"stream":stream,"failed":true,"hold":"stale_page","ingested":0}));
+    if !sync_matches(&session, plan)? {
+        return Ok(json!({"stream":plan.stream,"failed":true,"hold":"stale_page","ingested":0}));
     }
+    let result = match apply_sync_page(&session, &relay_pages, plan, filter, fail_after_ingress, None, None).await {
+        Ok(result) => result,
+        Err(error) => {
+            drop(session);
+            drop(scoped);
+            clear_sync_ready(sql, storage_key, project, &plan.stream)?;
+            return Err(error);
+        }
+    };
+    if let Some(scope) = scoped {
+        scope.commit_protocol(&session)?;
+    } else {
+        commit_account(sql, storage_key, project, &session, Some(row.revision as u64), None)?;
+    }
+    Ok(result)
+}
 
+fn sync_matches(session: &Session, plan: &SyncPlan) -> std::result::Result<bool, String> {
+    let current = session.storage().sync_cursors().map_err(|error| error.to_string())?;
+    let binding = session.binding().map_err(|error| error.to_string())?;
+    Ok(sync_window_matches(&binding, &current, &session.public_key_hex(), plan))
+}
+
+fn sync_window_matches(
+    binding: &marmot_worker_runtime::AccountBinding, current: &[marmot_worker_runtime::SyncCursor],
+    account: &str, plan: &SyncPlan,
+) -> bool {
+    current.iter().find(|cursor| cursor.stream == plan.stream) == plan.expected.as_ref()
+        && account == plan.account
+        && binding.relays == plan.owner.relays
+        && binding.nostr_group_hex == plan.owner.nostr_group_hex
+        && binding.group_id_hex == plan.owner.group_id_hex
+        && binding.migrations == plan.owner.migrations
+}
+
+struct VerifiedSyncPage {
+    verified: BTreeMap<(u64, String), marmot_worker_runtime::VerifiedRelayEvent>,
+    hold: Option<&'static str>,
+    until: Option<u64>,
+}
+
+fn verify_sync_page(
+    relay_pages: &[std::result::Result<Vec<Value>, String>],
+    filter: &marmot_worker_runtime::RelayFilter,
+) -> VerifiedSyncPage {
     let mut verified = BTreeMap::new();
     let mut hold = None;
     let mut until = None;
@@ -1487,7 +1683,7 @@ async fn ingest_pulled(
         let full = page.len() >= SYNC_PAGE_LIMIT;
         let mut positions = std::collections::BTreeSet::new();
         for event in page {
-            if let Some(event) = Session::verify_relay_event(event, filter) {
+            if let Some(event) = Session::verify_relay_event(event.clone(), filter) {
                 positions.insert(event.position.clone());
                 verified.entry(event.position.clone()).or_insert(event);
             }
@@ -1500,34 +1696,65 @@ async fn ingest_pulled(
             }
         }
     }
+    VerifiedSyncPage {verified, hold, until}
+}
+
+async fn apply_sync_page(
+    session: &Session,
+    relay_pages: &[std::result::Result<Vec<Value>, String>],
+    plan: &SyncPlan,
+    filter: &marmot_worker_runtime::RelayFilter,
+    fail_after_ingress: bool,
+    group: Option<(&cgka_traits::GroupId, bool)>,
+    mut deferred: Option<&mut std::collections::BTreeSet<String>>,
+) -> std::result::Result<Value, String> {
+    let VerifiedSyncPage {verified, mut hold, until} = verify_sync_page(relay_pages, filter);
     let newest = verified.last_key_value().map(|((stamp, _), _)| *stamp);
     let mut chats = Vec::new();
-    for event in verified.into_values() {
-        let staged = session.ingest_verified_relay_event(event).await
-            .map_err(|error| error.to_string())
-            .and_then(|ingress| {
-                if fail_after_ingress && !ingress.chats.is_empty() {
-                    return Err("injected late ingress failure".to_owned());
-                }
-                Ok(ingress)
-            });
-        let ingress = match staged {
-            Ok(ingress) => ingress,
-            Err(error) => {
-                // Ingress can fail after tentative changes. Discard its
-                // entire page and clear readiness from committed state only.
-                drop(session);
-                drop(scoped);
-                clear_sync_ready(sql, storage_key, project, stream)?;
-                return Err(error);
-            }
-        };
+    let mut remaining = verified.into_values().peekable();
+    while let Some(event) = remaining.next() {
+        let id = deferred.as_ref().map(|_| event.position.1.clone());
+        let ingress = match group {
+            Some((group, convergence_parked)) => session.ingest_verified_relay_event_in_group(group, event, convergence_parked).await,
+            None => session.ingest_verified_relay_event(event).await,
+        }.map_err(|error| error.to_string())?;
+        if fail_after_ingress && !ingress.chats.is_empty() {
+            return Err("injected late ingress failure".to_owned());
+        }
         if ingress.needs_relay_retry {
             hold = Some("unowned_ingress");
+            if let Some(deferred) = deferred.as_deref_mut() {
+                deferred.extend(id);
+                deferred.extend(remaining.map(|event| event.position.1));
+                break;
+            }
         }
         chats.extend(ingress.chats);
+        #[cfg(mdk_selected_queries)]
+        if let Some((group, _)) = group {
+            // An epoch change can release older, already-owned input. Do
+            // not let the next relay event overtake that replay in the
+            // same transaction. The untouched suffix retains its window.
+            if remaining.peek().is_some()
+                && session.storage().buffered_replay_wakes().map_err(|error| error.to_string())?.contains(group)
+            {
+                hold = Some("unowned_ingress");
+                if let Some(deferred) = deferred.as_deref_mut() {
+                    deferred.extend(remaining.map(|event| event.position.1));
+                }
+                break;
+            }
+        }
     }
 
+    commit_sync_window(session, plan, hold, until, newest, chats)
+}
+
+fn commit_sync_window(
+    session: &Session, plan: &SyncPlan, mut hold: Option<&'static str>,
+    until: Option<u64>, newest: Option<u64>, chats: Vec<String>,
+) -> std::result::Result<Value, String> {
+    let stream = &plan.stream;
     use marmot_worker_runtime::SyncPage;
     let page = match (hold, until, newest) {
         (Some(_), _, _) => SyncPage::Hold,
@@ -1542,11 +1769,6 @@ async fn ingest_pulled(
     session.note_sync_result(stream, page).map_err(|error| error.to_string())?;
     let cursor = session.storage().sync_cursors().map_err(|error| error.to_string())?
         .into_iter().find(|cursor| cursor.stream == *stream).ok_or("missing synchronization cursor")?;
-    if let Some(scope) = scoped {
-        scope.commit_protocol(&session)?;
-    } else {
-        commit_account(sql, storage_key, project, &session, Some(row.revision as u64), None)?;
-    }
     Ok(json!({
         "stream": stream,
         "chats": chats,
@@ -1725,6 +1947,7 @@ async fn publish_and_record(
                 &attempt_begin,
                 &event_begin,
                 &destination_begin,
+                allow_loopback,
             )
             .await)
         })
@@ -1763,6 +1986,7 @@ async fn publish_and_record(
                 &operation_ack,
                 &kind_ack,
                 publication,
+                allow_loopback,
             )
             .await)
         })
@@ -1779,11 +2003,12 @@ async fn begin_attempt(
     attempt_id: &str,
     event_id: &str,
     destination: &str,
+    allow_loopback: bool,
 ) -> std::result::Result<bool, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
     if let Some((granular::AttemptMutationResult::Start(started), _)) = granular::mutate_attempt(
         sql, storage_key, project, &row, operation_id, AttemptIdentity { event: event_id, id: attempt_id, destination },
-        granular::AttemptMutation::Start, kind == "push", None,
+        granular::AttemptMutation::Start, kind == "push", None, allow_loopback,
     ).await? { return Ok(started); }
     if kind != "push" {
         if let Some((started, _)) = granular::mutate(sql, storage_key, project, &row, operation_id, |record| {
@@ -1864,13 +2089,14 @@ async fn acknowledge(
     operation_id: &str,
     kind: &str,
     publication: relay::RelayPublication,
+    allow_loopback: bool,
 ) -> std::result::Result<String, String> {
-    acknowledge_inner(sql, storage_key, project, operation_id, kind, publication, None).await.map(|(phase, _)| phase)
+    acknowledge_inner(sql, storage_key, project, operation_id, kind, publication, None, allow_loopback).await.map(|(phase, _)| phase)
 }
 
 async fn acknowledge_inner(
     sql: &AccountSql, storage_key: [u8; 32], project: &str, operation_id: &str,
-    kind: &str, publication: relay::RelayPublication, fault: Option<&str>,
+    kind: &str, publication: relay::RelayPublication, fault: Option<&str>, allow_loopback: bool,
 ) -> std::result::Result<(String, Option<granular::Trace>), String> {
     use granular::Mutation;
     use marmot_worker_runtime::{apply_message_receipt, apply_trigger_receipt};
@@ -1885,7 +2111,7 @@ async fn acknowledge_inner(
     if let Some((granular::AttemptMutationResult::Receipt(phase), trace)) = granular::mutate_attempt(
         sql, storage_key, project, &row, operation_id,
         AttemptIdentity { event: &publication.event_id, id: &publication.attempt_id, destination: &publication.relay },
-        granular::AttemptMutation::Receipt { outcome, reason }, kind == "push", fault,
+        granular::AttemptMutation::Receipt { outcome, reason }, kind == "push", fault, allow_loopback,
     ).await? { return Ok((phase, Some(trace))); }
     if kind != "push" && outcome == "relay_accepted" && fault.is_none() {
         if let Some((phase, trace)) = granular::settle_indexed_message(
@@ -2183,7 +2409,7 @@ async fn prepare_push(
     rediscovery: bool,
 ) -> std::result::Result<PushWork, String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
-    let scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?
+    let scoped = granular::ScopedAccount::open_operational(sql, storage_key, project, &row, allow_loopback)?
         .map(|scope| scope.prepare_push(operation_id)).transpose()?.flatten();
     let (session, mut scoped) = if let Some((session, scope)) = scoped {
         (session, Some(scope))
@@ -2228,9 +2454,11 @@ async fn prepare_push(
         .storage()
         .server_relays()
         .map_err(|error| error.to_string())?;
-    let tokens = session
-        .select_push_tokens(&stored.group_id)
-        .map_err(|error| error.to_string())?;
+    let tokens = if let Some(scope) = &scoped {
+        scope.select_tokens(&session).await?
+    } else {
+        session.select_push_tokens(&stored.group_id).map_err(|error| error.to_string())?
+    };
     if let Some(bytes) = stored.push_trigger.as_deref() {
         if let Ok(envelope) = serde_json::from_slice::<Value>(bytes) {
             if envelope.get(0).and_then(|item| item.get("event")).is_some() {
@@ -2827,11 +3055,26 @@ async fn admit_inboxes(
     allow_loopback: bool,
 ) -> std::result::Result<(), String> {
     let row = load(sql)?.ok_or("account is not initialized")?;
+    if granular::retained_runtime(&row, allow_loopback) {
+        let scope = granular::ScopedAccount::open_operational(sql, storage_key, project, &row, allow_loopback)?
+            .ok_or("scoped inbox update is unavailable")?;
+        return scope.update_retained_inboxes(servers, events, allow_loopback).await;
+    }
     let mut scoped = granular::ScopedAccount::open(sql, storage_key, project, &row)?;
     let session = match scoped.as_mut() {
         Some(scope) => scope.protocol()?,
         None => open_committed(sql, storage_key, project, &row)?,
     };
+    apply_inboxes(&session, servers, events, allow_loopback)?;
+    if let Some(scope) = scoped {
+        scope.commit_protocol(&session)?;
+    } else {
+        persist_session(sql, storage_key, project, &session, row.revision as u64)?;
+    }
+    Ok(())
+}
+
+fn apply_inboxes(session: &Session, servers: &[String], events: Vec<Value>, allow_loopback: bool) -> std::result::Result<(), String> {
     let now = js_sys::Date::now() as u64;
     let mut directories = session.storage().server_relays().map_err(|error| error.to_string())?;
     for server in servers {
@@ -2855,11 +3098,6 @@ async fn admit_inboxes(
         .storage()
         .put_server_relays(directories)
         .map_err(|error| error.to_string())?;
-    if let Some(scope) = scoped {
-        scope.commit_protocol(&session)?;
-    } else {
-        persist_session(sql, storage_key, project, &session, row.revision as u64)?;
-    }
     Ok(())
 }
 
@@ -3037,7 +3275,7 @@ fn outcome(
     body
 }
 
-fn status(sql: &AccountSql, storage_key: [u8; 32], project: &str) -> std::result::Result<Value, String> {
+fn status(sql: &AccountSql, storage_key: [u8; 32], project: &str, _command: &Command) -> std::result::Result<Value, String> {
     let Some(row) = load(sql)? else {
         return Ok(json!({
             "ready": false,
@@ -3049,6 +3287,30 @@ fn status(sql: &AccountSql, storage_key: [u8; 32], project: &str) -> std::result
             "historicalCapacityRemaining": 4096
         }));
     };
+    #[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
+    if granular::retained_runtime(&row, false) {
+        let readiness = granular::readiness(sql, storage_key, project, &row, _command, false)?
+            .ok_or("retained account readiness is unavailable")?;
+        let (state, runnable) = granular::retained_sync_metadata(sql, storage_key, project, &row, _command)?;
+        let capacity = &readiness["storageCapacity"];
+        return Ok(json!({
+            "ready": true,
+            "revision": row.revision,
+            "pubkey": readiness["pubkey"],
+            "groups": state.groups.len(),
+            "projectId": readiness["projectId"],
+            "recipient": readiness["recipient"],
+            "onboarding": readiness["onboarding"],
+            "historicalOperations": capacity["authenticatedHistory"]["facts"],
+            "historicalCapacityRemaining": null,
+            "authenticatedHistory": capacity["authenticatedHistory"],
+            "databaseBytes": capacity["sqliteDatabaseBytes"],
+            "storageFormat": readiness["storageFormat"],
+            "storageFormatVersion": readiness["storageFormatVersion"],
+            "storageCapacity": capacity,
+            "recoveryRunnable": runnable
+        }));
+    }
     let (session, onboarding) = if let Some(mut scope) = granular::ScopedAccount::open(sql, storage_key, project, &row)? {
         let session = scope.protocol()?;
         let onboarding = scope.onboarding(&session)?;

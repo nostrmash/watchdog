@@ -9,8 +9,15 @@
 //! that enum has no other variant. The engine does not choose behavior from it.
 //! This store is not SQLCipher.
 
+mod openmls_keys;
 mod persist;
+mod message_query;
+mod message_overlay;
+pub use message_overlay::{MessageMutation, MessageRead, MessageReadResult, OrderedMessage, SupersessionDraft, with_message_reader};
+pub use message_query::{MessageContent, MessageQuery, MessageSelection, message_content};
+mod retained_images;
 mod state;
+pub use state::MAX_INGRESS_MARKERS;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -26,7 +33,7 @@ use cgka_traits::maintenance::{
     DurableGroupEvolution, DurableTransportFanout, GroupMaintenanceState, KeyPackageLifecycleState,
     MaintenanceObligation, PeriodicMaintenancePolicy,
 };
-use cgka_traits::message::{MessageRecord, MessageState};
+use cgka_traits::message::{DeferredMessageMetadata, MessageRecord, MessageState};
 use cgka_traits::storage::{
     AccountDeviceHistoryKey, AccountDeviceSignerBinding, ChangeNotDelivered, CommittedMembers,
     CommittedRoster, CommittedRosterStorage, CommittedRosterWrite, ConvergencePassStorage,
@@ -46,12 +53,20 @@ use openmls_traits::storage::CURRENT_VERSION;
 use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
 use zeroize::Zeroizing;
 
-pub use persist::{Document, RecordCipher, RecordScope, MAX_DOCUMENT_BYTES, PersistError, SealBinding, open_sealed, open_sealed_with_size, seal, split_sealed, verify_split_protocol};
+pub use persist::{Document, RecordCipher, RecordCommitment, RecordScope, MAX_DOCUMENT_BYTES, PersistError, SealBinding, open_sealed, open_sealed_with_size, seal, split_sealed, verify_split_protocol};
 
 use state::{
-    Forgotten, GroupImage, SnapKey, State, export_mls, import_mls, is_key_package_storage_key,
+    Forgotten, GroupImage, ImageSlot, SnapKey, State, export_mls, import_mls, is_key_package_storage_key,
 };
 
+pub use retained_images::{
+    LiveOpenMlsRecord, LiveProtocolRecords, LiveProtocolView,
+    RetainedImageAuthority, RetainedImageBase, RetainedImageCommit, RetainedImageDirectory, RetainedImageEdit,
+    RetainedImageEntry, RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
+    VerifiedRetainedImageBase, VerifiedRetainedImageDirectory, VerifiedRetainedImageRecord,
+};
+
+pub use state::event_ids as pending_output_identity;
 pub use state::{
     HistoryManifest,
     AccountBinding, ConversationMigration, MembershipIntent, ObservedLeaf, OperationTombstone, PreparedPublication, PublicationRecord, is_terminal_push_target,
@@ -72,19 +87,38 @@ struct Frame {
 struct Bag {
     state: State,
     frames: Vec<Frame>,
+    retained_read_failed: bool,
+    #[cfg(mdk_selected_queries)]
+    welcome_target: Option<GroupId>,
     hooks: Vec<Box<dyn FnOnce() + Send + 'static>>,
 }
 
 struct Shared {
     bag: Mutex<Bag>,
     mls: MemoryStorage,
+    message_read_failed: std::sync::atomic::AtomicBool,
 }
 
 /// Account-device store shared by an engine and the code that seals it.
 #[derive(Clone)]
 pub struct MemoryMdkStorage {
     shared: Arc<Shared>,
+    startup_outputs: Option<StartupOutputs>,
+    #[cfg(mdk_selected_queries)]
+    startup_group: Option<GroupId>,
+    #[cfg(mdk_selected_queries)]
+    replay_slices: bool,
 }
+
+/// The canonical engine is opened either without prior output, or with
+/// one explicit group page that the host owns until exact acknowledgement.
+#[derive(Clone)]
+enum StartupOutputs {
+    Skip,
+    Group(GroupId, usize),
+}
+
+pub const STARTUP_OUTPUT_PAGE: usize = 32;
 
 #[derive(Clone, Copy, serde::Serialize)]
 pub struct CapacityReading {
@@ -122,6 +156,29 @@ pub struct PublicationChanges {
 }
 
 impl PublicationChanges {
+    fn capture(state: &State) -> Option<Self> {
+        state.edited_publications.as_ref().map(|edited| {
+            let mut changes = PublicationChanges {
+                order: Vec::with_capacity(state.journal.len()),
+                edited: HashMap::new(),
+                unresolved: 0,
+                retirable: 0,
+            };
+            for row in &state.journal {
+                changes.order.push(row.alert_id.clone());
+                if edited.contains(&row.alert_id) {
+                    changes.edited.insert(row.alert_id.clone(), row.clone());
+                }
+                if !row.settled() {
+                    changes.unresolved += 1;
+                } else if row.operation_kind != "welcome" {
+                    changes.retirable += 1;
+                }
+            }
+            changes
+        })
+    }
+
     pub fn all(rows: Vec<PreparedPublication>) -> Self {
         let unresolved = rows.iter().filter(|row| !row.settled()).count();
         let retirable = rows.iter().filter(|row| row.operation_kind != "welcome" && row.settled()).count();
@@ -163,11 +220,64 @@ impl MemoryMdkStorage {
                 bag: Mutex::new(Bag {
                     state: State::new(),
                     frames: Vec::new(),
+                    retained_read_failed: false,
+                    #[cfg(mdk_selected_queries)]
+                    welcome_target: None,
                     hooks: Vec::new(),
                 }),
                 mls: MemoryStorage::default(),
+                message_read_failed: Default::default(),
             }),
+            startup_outputs: None,
+            #[cfg(mdk_selected_queries)]
+            startup_group: None,
+            #[cfg(mdk_selected_queries)]
+            replay_slices: false,
         }
+    }
+
+    pub fn scoped_startup(&self, output_group: Option<(&GroupId, usize)>) -> Self {
+        let mut storage = self.clone();
+        storage.startup_outputs = Some(output_group.map_or(StartupOutputs::Skip, |(group, count)| {
+            StartupOutputs::Group(group.clone(), count.min(STARTUP_OUTPUT_PAGE))
+        }));
+        storage
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub fn scoped_group_startup(&self, group: &GroupId) -> Self {
+        let mut storage = self.scoped_startup(None);
+        storage.startup_group = Some(group.clone());
+        storage
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub fn scoped_replay_slices(mut self) -> Self {
+        self.replay_slices = true;
+        self
+    }
+
+    pub fn owns_pending_output(&self, event: &GroupEvent) -> StorageResult<bool> {
+        Ok(self.lock()?.state.pending_events.contains(event))
+    }
+
+    pub fn has_pending_group_output(&self, group: &GroupId) -> StorageResult<bool> {
+        Ok(self.lock()?.state.pending_events.iter().any(|event| {
+            state::event_ids(event).is_ok_and(|(owner, _)| &owner == group)
+        }))
+    }
+
+    pub fn scoped_output_page(&self, group: &GroupId) -> StorageResult<(Vec<GroupEvent>, bool)> {
+        self.output_prefix(group, STARTUP_OUTPUT_PAGE)
+    }
+
+    fn output_prefix(&self, group: &GroupId, count: usize) -> StorageResult<(Vec<GroupEvent>, bool)> {
+        let bag = self.lock()?;
+        let mut events = bag.state.pending_events.iter().filter(|event| {
+            state::event_ids(event).is_ok_and(|(owner, _)| &owner == group)
+        });
+        let page = events.by_ref().take(count).cloned().collect();
+        Ok((page, events.next().is_some()))
     }
 
     pub fn from_document(document: Document) -> Result<Self, PersistError> {
@@ -187,6 +297,29 @@ impl MemoryMdkStorage {
 
     pub fn to_protocol_document(&self) -> Result<Document, PersistError> {
         self.document(false)
+    }
+
+    /// Consume only the versions the host projected in this transaction.
+    /// The engine can upgrade a pending event after the host reads it.
+    pub fn acknowledge_projected_application_events(
+        &self,
+        events: &[GroupEvent],
+    ) -> StorageResult<()> {
+        let mut projected = HashMap::<_, Vec<_>>::new();
+        for (id, event) in events.iter().filter_map(|event| pending_event_id(event).map(|id| (id, event))) {
+            projected.entry(id).or_default().push(event);
+        }
+        if projected.is_empty() {
+            return Ok(());
+        }
+        self.mutate(|state| {
+            state.pending_events.retain(|pending| {
+                !pending_event_id(pending)
+                    .and_then(|id| projected.get(id))
+                    .is_some_and(|versions| versions.contains(&pending))
+            });
+            Ok(())
+        })
     }
 
     fn document(&self, include_journal: bool) -> Result<Document, PersistError> {
@@ -210,10 +343,14 @@ impl MemoryMdkStorage {
         Ok([
             ("groups", reading(state.groups.len(), state::MAX_GROUPS)),
             ("messagesPerGroup", reading(
-                peak_per_group(state.messages.iter().map(|item| &item.group_id)),
-                state::MAX_MESSAGES_PER_GROUP,
+                state.message_overlay.as_ref().map_or_else(
+                    || peak_per_group(state.messages.iter().map(|item| &item.group_id)),
+                    |overlay| overlay.groups.values().copied().max().unwrap_or(0),
+                ),
+                if state.message_overlay.is_some() { usize::MAX } else { state::MAX_MESSAGES_PER_GROUP },
             )),
-            ("mlsEntries", reading(mls.len(), state::MAX_MLS_ENTRIES)),
+            (if state.message_overlay.is_some() { "openedMlsEntries" } else { "mlsEntries" },
+                reading(mls.len(), state::MAX_MLS_ENTRIES)),
             ("snapshotsPerGroup", reading(
                 peak_per_group(state.snapshots.keys().map(|key| &key.group)),
                 state::MAX_SNAPSHOTS_PER_GROUP,
@@ -601,28 +738,7 @@ impl MemoryMdkStorage {
     }
 
     pub fn publication_changes(&self) -> StorageResult<Option<PublicationChanges>> {
-        let bag = self.lock()?;
-        let state = &bag.state;
-        Ok(state.edited_publications.as_ref().map(|edited| {
-            let mut changes = PublicationChanges {
-                order: Vec::with_capacity(state.journal.len()),
-                edited: HashMap::new(),
-                unresolved: 0,
-                retirable: 0,
-            };
-            for row in &state.journal {
-                changes.order.push(row.alert_id.clone());
-                if edited.contains(&row.alert_id) {
-                    changes.edited.insert(row.alert_id.clone(), row.clone());
-                }
-                if !row.settled() {
-                    changes.unresolved += 1;
-                } else if row.operation_kind != "welcome" {
-                    changes.retirable += 1;
-                }
-            }
-            changes
-        }))
+        Ok(PublicationChanges::capture(&self.lock()?.state))
     }
 
     pub fn take_retired_attempts(&self) -> StorageResult<HashMap<String, Vec<PublicationRecord>>> {
@@ -723,6 +839,14 @@ impl MemoryMdkStorage {
 
     pub fn put_sync_cursor(&self, cursor: state::SyncCursor) -> StorageResult<()> {
         self.mutate(|state| {
+            if let Some((owner, _)) = cursor.stream.strip_prefix("joined:").and_then(|stream| stream.rsplit_once(':')) {
+                // A new installation or routing ID starts a fresh window in
+                // the same group-local slot. Only cursor bookkeeping retires.
+                state.sync_cursors.retain(|known| {
+                    let prior = known.stream.strip_prefix("joined:").and_then(|stream| stream.rsplit_once(':'));
+                    prior.is_none_or(|(prefix, _)| prefix != owner) || known.stream == cursor.stream
+                });
+            }
             if let Some(existing) = state
                 .sync_cursors
                 .iter_mut()
@@ -865,6 +989,49 @@ impl MemoryMdkStorage {
         })
     }
 
+    /// Install the floor for the exact copy accepted by the pinned join.
+    /// The native transaction must already have staged its replacement boundary.
+    #[cfg(mdk_selected_queries)]
+    pub fn note_welcome_replacement(&self, group_id: &GroupId, welcome: &MessageId, explicit_consent: bool) -> StorageResult<()> {
+        self.mutate(|state| {
+            let group = state.groups.get(group_id).ok_or(StorageError::NotFound)?;
+            let admission = state.admissions.get(group_id).ok_or(StorageError::NotFound)?;
+            let cutover = state.message_overlay.as_ref().and_then(|overlay| overlay.live_cutover());
+            if group.removed || group.unrecoverable || group.epoch != group.local_copy_install_epoch
+                || admission.via_welcome.as_ref() != Some(welcome)
+                || !cutover.is_some_and(|draft| {
+                    draft.discard_fork == explicit_consent
+                        && (explicit_consent || draft.before_epoch == group.epoch.0)
+                        && draft.group.as_ref() == Some(group_id) && &draft.welcome == welcome
+                })
+            {
+                return Err(StorageError::Backend("epoch floor change lacks native replacement evidence".into()));
+            }
+            state.floors.insert(group_id.clone(), group.epoch.0);
+            let tag = hex::encode(group_id.as_slice());
+            // Cursor ownership changes with the accepted installation, even
+            // when the relay subscription keeps the same routing address.
+            let binding = &state.binding;
+            state.sync_cursors.retain(|cursor| {
+                for prefix in ["group-445", "group-gossip"] {
+                    if binding.group_id_hex.as_ref() == Some(&tag)
+                        && (cursor.stream == prefix || binding.nostr_group_hex.as_ref()
+                            .is_some_and(|route| cursor.stream == format!("{prefix}:{route}")))
+                    {
+                        return false;
+                    }
+                    if binding.migrations.values().any(|migration| migration.target_group == tag
+                        && cursor.stream == format!("{prefix}:{}", migration.target_route))
+                    {
+                        return false;
+                    }
+                }
+                true
+            });
+            Ok(())
+        })
+    }
+
     pub fn epoch_floor(&self, group_id: &GroupId) -> StorageResult<u64> {
         Ok(self
             .lock()?
@@ -935,6 +1102,11 @@ impl MemoryMdkStorage {
 }
 
 impl GroupStorage for MemoryMdkStorage {
+    #[cfg(mdk_selected_queries)]
+    fn require_welcome_target(&self, id: &GroupId) -> StorageResult<()> {
+        self.require_scoped_welcome_target(id)
+    }
+
     fn invitation_admission(&self, id: &GroupId) -> StorageResult<Option<InvitationAdmission>> {
         Ok(self.lock()?.state.admissions.get(id).cloned())
     }
@@ -983,39 +1155,28 @@ impl GroupStorage for MemoryMdkStorage {
     }
 
     fn delete_group(&self, id: &GroupId) -> StorageResult<()> {
-        let mut bag = self.lock()?;
-        if !bag.state.groups.contains_key(id) {
-            return Err(StorageError::NotFound);
+        if self.message_ledger_bound()? {
+            return self.with_transaction(|store| {
+                store.clear_scoped_group_messages(id)?;
+                store.delete_group_state(id)
+            });
         }
-        bag.state.wipe_group(&self.shared.mls, id)
+        self.delete_group_state(id)
     }
 
     fn forget_group_local(&self, id: &GroupId, at: cgka_traits::Timestamp) -> StorageResult<bool> {
-        let mut bag = self.lock()?;
-        if bag
-            .state
-            .forgotten
-            .get(id)
-            .is_some_and(|row| row.awaiting)
-        {
-            return Ok(false);
+        if self.message_ledger_bound()? {
+            return self.with_transaction(|store| {
+                if store.is_group_forgotten(id)? {
+                    return Ok(false);
+                }
+                store.clear_scoped_group_messages(id)?;
+                store.forget_group_state(id, at)
+            });
         }
-        let at = bag
-            .state
-            .forgotten
-            .get(id)
-            .map(|row| row.at)
-            .unwrap_or(at);
-        bag.state.wipe_group(&self.shared.mls, id)?;
-        bag.state.forgotten.insert(
-            id.clone(),
-            Forgotten {
-                at,
-                awaiting: true,
-            },
-        );
-        Ok(true)
+        self.forget_group_state(id, at)
     }
+
 
     fn is_group_forgotten(&self, id: &GroupId) -> StorageResult<bool> {
         Ok(self
@@ -1055,6 +1216,10 @@ impl GroupStorage for MemoryMdkStorage {
         source_epoch: EpochId,
     ) -> StorageResult<()> {
         self.mutate(|state| {
+            if state.retained.is_some() && state.groups.get(group_id).is_some_and(|group| group.epoch == source_epoch) {
+                state.current_routes.retain(|owner, route| owner == group_id || route != transport_group_id);
+                state.current_routes.insert(group_id.clone(), transport_group_id.to_vec());
+            }
             state.routes.insert(
                 transport_group_id.to_vec(),
                 TransportGroupRoute {
@@ -1074,6 +1239,7 @@ impl GroupStorage for MemoryMdkStorage {
     fn delete_transport_group_route(&self, transport_group_id: &[u8]) -> StorageResult<()> {
         self.mutate(|state| {
             state.routes.remove(transport_group_id);
+            state.current_routes.retain(|_, route| route != transport_group_id);
             Ok(())
         })
     }
@@ -1087,6 +1253,9 @@ impl GroupStorage for MemoryMdkStorage {
             state.routes.retain(|_, route| {
                 &route.group_id != group_id || route.source_epoch >= cutoff
             });
+            if state.current_routes.get(group_id).is_some_and(|route| !state.routes.contains_key(route)) {
+                state.current_routes.remove(group_id);
+            }
             Ok(())
         })
     }
@@ -1094,6 +1263,7 @@ impl GroupStorage for MemoryMdkStorage {
     fn delete_transport_group_routes_for_group(&self, group_id: &GroupId) -> StorageResult<()> {
         self.mutate(|state| {
             state.routes.retain(|_, route| &route.group_id != group_id);
+            state.current_routes.remove(group_id);
             Ok(())
         })
     }
@@ -1126,11 +1296,71 @@ impl CommittedRosterStorage for MemoryMdkStorage {
 }
 
 impl MessageStorage for MemoryMdkStorage {
+    #[cfg(mdk_selected_queries)]
+    fn removed_ring_eviction(&self, group: &GroupId, capacity: usize) -> StorageResult<Option<Option<MessageRecord>>> {
+        if self.message_ledger_bound()? {
+            self.live_removed_ring_eviction(group, capacity).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn owned_transport_group(&self, id: &MessageId) -> StorageResult<Option<GroupId>> {
+        self.live_owned_transport_group(id)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn stage_refused_repair_wake(&self, group: &GroupId, floor: EpochId) -> StorageResult<bool> {
+        self.stage_live_refused_repair(group, floor)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn refused_raw_repair_page(
+        &self, group: &GroupId, window: cgka_traits::storage::RefusedRepairWindow,
+    ) -> StorageResult<cgka_traits::storage::RefusedRepairPage> {
+        self.live_refused_page(group, window)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn release_message_for_replay(&self, record: &MessageRecord) -> StorageResult<()> {
+        if self.message_ledger_bound()? {
+            self.retain_live_release(record)
+        } else {
+            self.delete_message(&record.id)
+        }
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn stage_replacement_supersession(
+        &self, group: &GroupId, welcome: &MessageId, before_epoch: u64, discard_fork: bool,
+    ) -> StorageResult<bool> {
+        self.stage_live_supersession(group, welcome, before_epoch, discard_fork)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn stage_buffered_replay_wake(&self, group: &GroupId) -> StorageResult<bool> {
+        self.stage_live_buffered_replay(group)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn buffered_replay_page(&self, group: &GroupId, window: cgka_traits::storage::BufferedReplayWindow)
+        -> StorageResult<cgka_traits::storage::BufferedReplayPage>
+    {
+        self.live_buffered_replay_page(group, window)
+    }
+
     fn put_message(&self, record: &MessageRecord) -> StorageResult<()> {
+        if self.message_ledger_bound()? {
+            return self.scoped_message_write(&record.id, Some(record));
+        }
         self.mutate(|state| state.put_message(record))
     }
 
     fn get_message(&self, id: &MessageId) -> StorageResult<MessageRecord> {
+        if self.message_ledger_bound()? {
+            return self.scoped_message_point(id)?.map(|(_, row)| row).ok_or(StorageError::NotFound);
+        }
         self.lock()?
             .state
             .messages
@@ -1141,18 +1371,30 @@ impl MessageStorage for MemoryMdkStorage {
     }
 
     fn delete_message(&self, id: &MessageId) -> StorageResult<()> {
+        if self.message_ledger_bound()? {
+            return self.remove_scoped_message(id);
+        }
         self.mutate(|state| {
             let before = state.messages.len();
             state.messages.retain(|record| &record.id != id);
             if state.messages.len() == before {
-                Err(StorageError::NotFound)
-            } else {
-                Ok(())
+                return Err(StorageError::NotFound);
             }
+            state.pending_events.retain(|event| !event_matches(event, std::slice::from_ref(id)));
+            state.authorities.retain(|request| &request.message_id != id);
+            Ok(())
         })
     }
 
     fn update_message_state(&self, id: &MessageId, new_state: MessageState) -> StorageResult<()> {
+        if self.message_ledger_bound()? {
+            let mut row = self.get_message(id)?;
+            row.state = new_state;
+            if new_state != MessageState::PeelDeferred {
+                row.deferred_peel = None;
+            }
+            return self.scoped_message_write(id, Some(&row));
+        }
         self.mutate(|state| {
             let record = state
                 .messages
@@ -1169,10 +1411,119 @@ impl MessageStorage for MemoryMdkStorage {
         group_id: &GroupId,
         at_or_after_epoch: EpochId,
     ) -> StorageResult<Vec<MessageRecord>> {
+        if self.message_ledger_bound()? {
+            return self.scoped_message_select(MessageQuery {
+                group: group_id.clone(), states: Vec::new(), after_epoch: at_or_after_epoch,
+                through_epoch: None, content: None,
+            });
+        }
         Ok(self
             .lock()?
             .state
             .messages_for(group_id, at_or_after_epoch))
+    }
+
+    fn list_messages_in_states(
+        &self, group: &GroupId, states: &[MessageState], from: EpochId,
+    ) -> StorageResult<Vec<MessageRecord>> {
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.message_ledger_bound()? {
+            return self.scoped_message_select(MessageQuery {
+                group: group.clone(), states: states.to_vec(), after_epoch: from,
+                through_epoch: None, content: None,
+            });
+        }
+        Ok(self.list_messages(group, from)?.into_iter().filter(|row| states.contains(&row.state)).collect())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn list_messages_in_states_at_epoch(
+        &self,
+        group: &GroupId,
+        states: &[MessageState],
+        epoch: EpochId,
+    ) -> StorageResult<Vec<MessageRecord>> {
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.message_ledger_bound()? {
+            return self.scoped_message_select(MessageQuery {
+                group: group.clone(),
+                states: states.to_vec(),
+                after_epoch: epoch,
+                through_epoch: Some(epoch),
+                content: None,
+            });
+        }
+        Ok(self.list_messages_in_states(group, states, epoch)?
+            .into_iter()
+            .filter(|row| row.epoch == epoch)
+            .collect())
+    }
+
+    fn has_messages_in_states(&self, group: &GroupId, states: &[MessageState], from: EpochId) -> StorageResult<bool> {
+        if states.is_empty() {
+            return Ok(false);
+        }
+        if self.message_ledger_bound()? {
+            return self.scoped_message_exists(MessageQuery {
+                group: group.clone(), states: states.to_vec(), after_epoch: from,
+                through_epoch: None, content: None,
+            });
+        }
+        Ok(!self.list_messages_in_states(group, states, from)?.is_empty())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn visit_application_replay_candidates(
+        &self,
+        group: &GroupId,
+        states: &[MessageState],
+        tip: EpochId,
+        visitor: &mut dyn FnMut(MessageRecord) -> bool,
+    ) -> StorageResult<()> {
+        if !self.message_ledger_bound()? {
+            return self.visit_messages_in_states(group, states, EpochId(0), visitor);
+        }
+        if states.is_empty() {
+            return Ok(());
+        }
+        let query = MessageQuery {
+            group: group.clone(), states: states.to_vec(), after_epoch: EpochId(0),
+            through_epoch: None, content: Some(MessageSelection::ApplicationDrain(tip)),
+        };
+        for row in self.scoped_message_select(query)? {
+            if !visitor(row) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn list_staged_welcome_candidates(&self, group: &GroupId, epoch: EpochId) -> StorageResult<Vec<MessageRecord>> {
+        if self.message_ledger_bound()? {
+            return self.scoped_message_select(MessageQuery {
+                group: group.clone(), states: vec![MessageState::Sent], after_epoch: epoch,
+                through_epoch: Some(epoch), content: Some(MessageSelection::StagedWelcome),
+            });
+        }
+        Ok(self.list_messages_in_states_at_epoch(group, &[MessageState::Sent], epoch)?
+            .into_iter().filter(cgka_traits::storage::staged_welcome_candidate).collect())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn stage_welcome_transition(&self, transition: &cgka_traits::storage::StagedWelcomeTransition) -> StorageResult<bool> {
+        self.stage_live_welcome_transition(transition)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn stage_terminal_deferred_retirement(
+        &self, group: &GroupId, retired: &[cgka_traits::message::DeferredMessageMetadata],
+    ) -> StorageResult<bool> {
+        self.stage_live_deferred_retirement(group, retired)
     }
 
     fn list_openmls_messages_in_states(
@@ -1180,17 +1531,108 @@ impl MessageStorage for MemoryMdkStorage {
         group_id: &GroupId,
         states: &[MessageState],
         at_or_after_epoch: EpochId,
-        _filter: OpenMlsContentFilter,
+        filter: OpenMlsContentFilter,
     ) -> StorageResult<Vec<MessageRecord>> {
-        self.list_messages_in_states(group_id, states, at_or_after_epoch)
+        if self.message_ledger_bound()? {
+            if states.is_empty() {
+                return Ok(Vec::new());
+            }
+            return self.scoped_message_select(MessageQuery {
+                group: group_id.clone(), states: states.to_vec(), after_epoch: at_or_after_epoch,
+                through_epoch: None, content: Some(filter.into()),
+            });
+        }
+        let bag = self.lock()?;
+        if bag.state.retained.is_none() {
+            drop(bag);
+            return self.list_messages_in_states(group_id, states, at_or_after_epoch);
+        }
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query = MessageQuery {
+            group: group_id.clone(),
+            states: states.to_vec(),
+            after_epoch: at_or_after_epoch,
+            through_epoch: None,
+            content: Some(filter.into()),
+        };
+        Ok(bag
+            .state
+            .messages
+            .iter()
+            .filter(|row| query.matches(row))
+            .cloned()
+            .collect())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn project_convergence_seed(
+        &self,
+        group: &GroupId,
+        states: &[MessageState],
+        floor: EpochId,
+        filter: OpenMlsContentFilter,
+        classify: message_overlay::ConvergenceSeedClassifier,
+    ) -> StorageResult<Vec<cgka_traits::convergence_pass::ConvergenceSeedInput>> {
+        if self.message_ledger_bound()? {
+            return self.scoped_convergence_seed(MessageQuery {
+                group: group.clone(), states: states.to_vec(), after_epoch: floor,
+                through_epoch: None, content: Some(filter.into()),
+            }, classify);
+        }
+        self.list_openmls_messages_in_states(group, states, floor, filter)?
+            .iter().filter_map(|row| classify(row).transpose()).collect()
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn projected_deferred_message_usage(&self, group: &GroupId) -> StorageResult<Option<(usize, usize)>> {
+        if self.message_ledger_bound()? {
+            return self.scoped_deferred_usage(group).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn list_deferred_message_metadata(
+        &self,
+        group_id: &GroupId,
+    ) -> StorageResult<Vec<DeferredMessageMetadata>> {
+        if self.message_ledger_bound()? {
+            return self.scoped_deferred_metadata(group_id);
+        }
+        let bag = self.lock()?;
+        Ok(bag
+            .state
+            .messages
+            .iter()
+            .filter(|row| row.group_id == *group_id && row.state == MessageState::PeelDeferred)
+            .map(|row| DeferredMessageMetadata {
+                id: row.id.clone(),
+                group_id: row.group_id.clone(),
+                epoch: row.epoch,
+                payload_len: row.payload.len(),
+                deferred_peel: row.deferred_peel.clone(),
+            })
+            .collect())
     }
 
     fn put_pending_application_event(&self, event: &GroupEvent) -> StorageResult<()> {
-        self.mutate(|state| state.put_pending_event(event))
+        let known = if self.message_ledger_bound()? {
+            let (group, id) = state::event_ids(event)?;
+            self.require_live_output_group(&group)?;
+            Some(self.scoped_message_point(&id)?.is_some_and(|(_, row)| row.group_id == group))
+        } else {
+            None
+        };
+        self.mutate(|state| state.put_pending_event(event, known))
     }
 
     fn list_pending_application_events(&self) -> StorageResult<Vec<GroupEvent>> {
-        Ok(self.lock()?.state.pending_events.clone())
+        match &self.startup_outputs {
+            Some(StartupOutputs::Skip) => Ok(Vec::new()),
+            Some(StartupOutputs::Group(group, count)) => self.output_prefix(group, *count).map(|(page, _)| page),
+            None => Ok(self.lock()?.state.pending_events.clone()),
+        }
     }
 
     fn pending_application_authority_batch(
@@ -1211,14 +1653,14 @@ impl MessageStorage for MemoryMdkStorage {
             state
                 .pending_events
                 .retain(|event| !event_matches(event, ids));
-            state
-                .authorities
-                .retain(|item| !ids.iter().any(|id| id == &item.message_id));
             Ok(())
         })
     }
 
     fn put_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<()> {
+        if self.has_ingress_dedup_marker(id)? {
+            return Ok(());
+        }
         self.mutate(|state| {
             if state.ingress.iter().any(|existing| existing == id) {
                 return Ok(());
@@ -1232,7 +1674,7 @@ impl MessageStorage for MemoryMdkStorage {
     }
 
     fn has_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<bool> {
-        Ok(self.lock()?.state.ingress.iter().any(|existing| existing == id))
+        self.has_recorded_ingress(id)
     }
 
     fn put_processed_transport_id(
@@ -1240,23 +1682,28 @@ impl MessageStorage for MemoryMdkStorage {
         group_id: &GroupId,
         transport_id: &MessageId,
     ) -> StorageResult<()> {
+        if let Some(existing) = self.processed_transport_owner(transport_id)? {
+            return if existing == *group_id {
+                Ok(())
+            } else {
+                Err(StorageError::Backend(
+                    "processed transport id is already assigned to another group".into(),
+                ))
+            };
+        }
         self.mutate(|state| {
-            if let Some(existing) = state.processed.get(transport_id) {
-                if existing != group_id {
-                    return Err(StorageError::Backend(
-                        "processed transport id is already assigned to another group".into(),
-                    ));
-                }
+            if state.processed.get(transport_id).is_some_and(|existing| existing != group_id) {
+                return Err(StorageError::Backend(
+                    "processed transport id is already assigned to another group".into(),
+                ));
             }
-            state
-                .processed
-                .insert(transport_id.clone(), group_id.clone());
+            state.processed.insert(transport_id.clone(), group_id.clone());
             Ok(())
         })
     }
 
     fn has_processed_transport_id(&self, transport_id: &MessageId) -> StorageResult<bool> {
-        Ok(self.lock()?.state.processed.contains_key(transport_id))
+        Ok(self.processed_transport_owner(transport_id)?.is_some())
     }
 
     fn create_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
@@ -1268,11 +1715,9 @@ impl MessageStorage for MemoryMdkStorage {
     }
 
     fn list_group_snapshots(&self, group_id: &GroupId) -> StorageResult<Vec<String>> {
-        let mut names: Vec<_> = self
-            .lock()?
-            .state
-            .snapshots
-            .keys()
+        let mut bag = self.lock()?;
+        bag.require_image_scope(group_id)?;
+        let mut names: Vec<_> = bag.state.snapshots.keys()
             .filter(|key| &key.group == group_id)
             .map(|key| key.name.clone())
             .collect();
@@ -1293,13 +1738,7 @@ impl MessageStorage for MemoryMdkStorage {
     }
 
     fn release_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
-        self.mutate(|state| {
-            state.snapshots.remove(&SnapKey {
-                group: group_id.clone(),
-                name: name.to_owned(),
-            });
-            Ok(())
-        })
+        self.release_image(group_id, name, RetainedImageKind::Snapshot)
     }
 
     fn create_group_state_checkpoint(
@@ -1307,36 +1746,25 @@ impl MessageStorage for MemoryMdkStorage {
         group_id: &GroupId,
         checkpoint: &GroupStateCheckpointRef,
     ) -> StorageResult<()> {
-        let mut image = {
-            let bag = self.lock()?;
-            bag.state
-                .capture_image(&self.shared.mls, group_id, false, false)?
-        };
+        let mut bag = self.lock()?;
+        bag.require_image_scope(group_id)?;
+        let key = SnapKey { group: group_id.clone(), name: checkpoint.id.clone() };
+        let mut image = bag.state.capture_image(&self.shared.mls, group_id, false, false)?;
         image.checkpoint_epoch = Some(checkpoint.resulting_epoch);
-        let key = SnapKey {
-            group: group_id.clone(),
-            name: checkpoint.id.clone(),
-        };
-        self.mutate(|state| {
-            if let Some(existing) = state.checkpoints.get(&key) {
-                if !checkpoint_same(existing, &image) {
-                    return Err(StorageError::AlreadyExists);
-                }
-                return Ok(());
+        if let Some(existing) = bag.state.checkpoints.get(&key) {
+            let Some(existing) = existing.image.as_ref() else { return Err(bag.unloaded_image()); };
+            if !checkpoint_same(existing, &image) {
+                return Err(StorageError::AlreadyExists);
             }
-            let count = state
-                .checkpoints
-                .keys()
-                .filter(|item| item.group == key.group)
-                .count();
-            if count >= state::MAX_SNAPSHOTS_PER_GROUP {
-                return Err(StorageError::Capacity(
-                    "group checkpoint limit reached".into(),
-                ));
-            }
-            state.checkpoints.insert(key, image);
-            Ok(())
-        })
+            return Ok(());
+        }
+        let count = bag.state.checkpoints.keys().filter(|item| item.group == key.group).count();
+        if count >= state::MAX_SNAPSHOTS_PER_GROUP {
+            return Err(StorageError::Capacity("group checkpoint limit reached".into()));
+        }
+        bag.state.checkpoints.insert(key.clone(), ImageSlot::loaded(image));
+        bag.record_image_edit(RetainedImageKind::Checkpoint, key);
+        Ok(())
     }
 
     fn restore_group_state_checkpoint(
@@ -1351,17 +1779,16 @@ impl MessageStorage for MemoryMdkStorage {
         &self,
         group_id: &GroupId,
     ) -> StorageResult<Vec<GroupStateCheckpointRef>> {
-        Ok(self
-            .lock()?
-            .state
-            .checkpoints
-            .iter()
+        let mut bag = self.lock()?;
+        bag.require_image_scope(group_id)?;
+        bag.state.checkpoints.iter()
             .filter(|(key, _)| &key.group == group_id)
-            .map(|(key, image)| GroupStateCheckpointRef {
-                id: key.name.clone(),
-                resulting_epoch: image.checkpoint_epoch.unwrap_or(image.group.epoch),
+            .map(|(key, slot)| {
+                let epoch = slot.checkpoint_epoch.or_else(|| slot.image.as_ref().map(|image| image.group.epoch))
+                    .ok_or_else(|| StorageError::Corruption("checkpoint has no resulting epoch".into()))?;
+                Ok(GroupStateCheckpointRef { id: key.name.clone(), resulting_epoch: epoch })
             })
-            .collect())
+            .collect()
     }
 
     fn release_group_state_checkpoint(
@@ -1369,13 +1796,7 @@ impl MessageStorage for MemoryMdkStorage {
         group_id: &GroupId,
         checkpoint_id: &str,
     ) -> StorageResult<()> {
-        self.mutate(|state| {
-            state.checkpoints.remove(&SnapKey {
-                group: group_id.clone(),
-                name: checkpoint_id.to_owned(),
-            });
-            Ok(())
-        })
+        self.release_image(group_id, checkpoint_id, RetainedImageKind::Checkpoint)
     }
 }
 
@@ -1388,35 +1809,49 @@ impl MemoryMdkStorage {
         include_policy: bool,
         _checkpoint: bool,
     ) -> StorageResult<()> {
-        let image = {
-            let bag = self.lock()?;
-            bag.state.capture_image(
-                &self.shared.mls,
-                group_id,
-                full_messages,
-                include_policy,
-            )?
-        };
-        let key = SnapKey {
-            group: group_id.clone(),
-            name: name.to_owned(),
-        };
-        self.mutate(|state| {
-            if !state.snapshots.contains_key(&key) {
-                let count = state
-                    .snapshots
-                    .keys()
-                    .filter(|item| item.group == key.group)
-                    .count();
-                if count >= state::MAX_SNAPSHOTS_PER_GROUP {
-                    return Err(StorageError::Capacity(
-                        "group snapshot limit reached".into(),
-                    ));
-                }
+        #[cfg(mdk_selected_queries)]
+        let selected = if full_messages && self.message_ledger_bound()? {
+            // MDK treats this namespace as interrupted canonical apply work.
+            if name.starts_with("openmls-apply-") {
+                return Err(StorageError::Backend("full image name is reserved for native apply recovery".into()));
             }
-            state.snapshots.insert(key, image);
-            Ok(())
-        })
+            Some(self.scoped_image_messages(group_id)?)
+        } else {
+            None
+        };
+        #[cfg(not(mdk_selected_queries))]
+        if full_messages && self.message_ledger_bound()? {
+            return self.refuse_message_operation("live full-image capture requires preserved message arrival ordinals");
+        }
+        let mut bag = self.lock()?;
+        bag.require_image_scope(group_id)?;
+        let key = SnapKey { group: group_id.clone(), name: name.to_owned() };
+        if !bag.state.snapshots.contains_key(&key)
+            && bag.state.snapshots.keys().filter(|item| item.group == key.group).count() >= state::MAX_SNAPSHOTS_PER_GROUP
+        {
+            return Err(StorageError::Capacity("group snapshot limit reached".into()));
+        }
+        let image = bag.state.capture_image(&self.shared.mls, group_id, full_messages, include_policy)?;
+        #[cfg(mdk_selected_queries)]
+        let image = if let Some(selected) = selected {
+            let (positions, rows) = selected.into_iter().unzip();
+            state::GroupImage {arrival_ordinals: Some(positions), messages: Some(rows), ..image}
+        } else {
+            image
+        };
+        bag.state.snapshots.insert(key.clone(), ImageSlot::loaded(image));
+        bag.record_image_edit(RetainedImageKind::Snapshot, key);
+        Ok(())
+    }
+
+    fn release_image(&self, group: &GroupId, name: &str, kind: RetainedImageKind) -> StorageResult<()> {
+        let mut bag = self.lock()?;
+        bag.require_image_scope(group)?;
+        let key = SnapKey { group: group.clone(), name: name.to_owned() };
+        if retained_images::slots_mut(&mut bag.state, kind).remove(&key).is_some() {
+            bag.record_image_edit(kind, key);
+        }
+        Ok(())
     }
 
     fn restore_named(
@@ -1431,16 +1866,87 @@ impl MemoryMdkStorage {
             name: name.to_owned(),
         };
         let mut bag = self.lock()?;
-        let image = if checkpoint {
-            bag.state.checkpoints.get(&key)
-        } else {
-            bag.state.snapshots.get(&key)
+        bag.require_image_scope(group_id)?;
+        let kind = if checkpoint { RetainedImageKind::Checkpoint } else { RetainedImageKind::Snapshot };
+        let slot = retained_images::slots(&bag.state, kind).get(&key)
+            .ok_or_else(|| StorageError::SnapshotMissing(name.to_owned()))?;
+        let Some(image) = slot.image.clone() else { return Err(bag.unloaded_image()); };
+        if image.full_messages && image.messages.is_none() {
+            return Err(StorageError::Backend("partitioned image requires an authoritative message switch".into()));
         }
-        .cloned()
-        .ok_or_else(|| StorageError::SnapshotMissing(name.to_owned()))?;
-        bag.state
-            .restore_image(&self.shared.mls, group_id, &image, messages)
+        if image.installation.is_some() {
+            bag.state.validate_image_installation(group_id, &image)?;
+        }
+        if messages && image.full_messages && bag.state.message_overlay.is_some() {
+            #[cfg(mdk_selected_queries)]
+            {
+                drop(bag);
+                let positions = image.arrival_ordinals.as_deref().ok_or_else(||
+                    StorageError::Backend("live full-image restore requires preserved message arrival ordinals".into()))?;
+                let rows = image.messages.as_deref().ok_or_else(||
+                    StorageError::Corruption("full retained image has no messages".into()))?;
+                return self.with_transaction(|store| {
+                    store.restore_scoped_message_image(group_id, rows, positions)?;
+                    store.lock()?.state.restore_image(&store.shared.mls, group_id, &image, true)
+                });
+            }
+            #[cfg(not(mdk_selected_queries))]
+            return self.refuse_message_operation("live full-image restore requires preserved message arrival ordinals");
+        }
+        bag.state.restore_image(&self.shared.mls, group_id, &image, messages)
     }
+}
+
+impl MemoryMdkStorage {
+    fn clear_scoped_group_messages(&self, group: &GroupId) -> StorageResult<()> {
+        #[cfg(mdk_selected_queries)]
+        return self.detach_scoped_messages(group);
+        #[cfg(not(mdk_selected_queries))]
+        {
+            for row in self.list_messages(group, EpochId(0))? {
+                self.scoped_message_write(&row.id, None)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn delete_group_state(&self, id: &GroupId) -> StorageResult<()> {
+        let mut bag = self.lock()?;
+        if !bag.state.groups.contains_key(id) {
+            return Err(StorageError::NotFound);
+        }
+        bag.release_group_images(id)?;
+        bag.state.wipe_group(&self.shared.mls, id)
+    }
+
+    fn forget_group_state(&self, id: &GroupId, at: cgka_traits::Timestamp) -> StorageResult<bool> {
+        let mut bag = self.lock()?;
+        if bag
+            .state
+            .forgotten
+            .get(id)
+            .is_some_and(|row| row.awaiting)
+        {
+            return Ok(false);
+        }
+        let at = bag
+            .state
+            .forgotten
+            .get(id)
+            .map(|row| row.at.max(at))
+            .unwrap_or(at);
+        bag.release_group_images(id)?;
+        bag.state.wipe_group(&self.shared.mls, id)?;
+        bag.state.forgotten.insert(
+            id.clone(),
+            Forgotten {
+                at,
+                awaiting: true,
+            },
+        );
+        Ok(true)
+    }
+
 }
 
 impl OutboundIntentStorage for MemoryMdkStorage {
@@ -2202,6 +2708,19 @@ impl StorageProvider for MemoryMdkStorage {
         &self.shared.mls
     }
 
+    #[cfg(mdk_selected_queries)]
+    fn supports_replay_slices(&self) -> bool {
+        self.replay_slices && self.startup_group.is_some()
+    }
+
+    #[cfg(mdk_selected_queries)]
+    fn group_replay_state_fingerprint(&self, group: &GroupId) -> StorageResult<Option<[u8; 32]>> {
+        if !self.replay_slices || self.startup_group.as_ref() != Some(group) {
+            return Ok(None);
+        }
+        self.lock()?.state.replay_fingerprint(&self.shared.mls, group).map(Some)
+    }
+
     fn pending_ref_high_water(&self) -> StorageResult<u64> {
         Ok(self.lock()?.state.pending_high_water)
     }
@@ -2244,6 +2763,23 @@ impl StorageProvider for MemoryMdkStorage {
         E: From<StorageError>,
         F: FnOnce(&Self) -> Result<T, E>,
     {
+        self.with_transaction(f)
+    }
+
+    fn rollback_group_state_keeping_live_records(
+        &self, group_id: &GroupId, name: &str,
+    ) -> StorageResult<()> {
+        if self.lock()?.state.retained.is_some() {
+            return self.restore_named(group_id, name, false, false);
+        }
+        cgka_traits::storage::rollback_group_state_and_put_back_live_records(self, group_id, name)
+    }
+
+    fn with_read_snapshot<T, E, F>(&self, f: F) -> Result<T, E>
+    where E: From<StorageError>, F: FnOnce(&Self) -> Result<T, E> {
+        if self.message_ledger_bound().map_err(E::from)? {
+            return self.with_scoped_message_snapshot(f);
+        }
         self.with_transaction(f)
     }
 
@@ -2420,20 +2956,23 @@ fn upsert<T>(rows: &mut Vec<T>, id: &MessageId, row: T, id_of: impl Fn(&T) -> &M
     }
 }
 
+fn pending_event_id(event: &GroupEvent) -> Option<&MessageId> {
+    match event {
+        GroupEvent::MessageReceived { message_id, .. } => Some(message_id),
+        GroupEvent::GroupJoined { via_welcome, .. } => Some(via_welcome),
+        _ => None,
+    }
+}
+
 fn event_matches(event: &GroupEvent, ids: &[MessageId]) -> bool {
-    let id = match event {
-        GroupEvent::MessageReceived { message_id, .. } => message_id,
-        GroupEvent::GroupJoined { via_welcome, .. } => via_welcome,
-        _ => return false,
-    };
-    ids.iter().any(|candidate| candidate == id)
+    pending_event_id(event).is_some_and(|id| ids.contains(id))
 }
 
 fn checkpoint_same(left: &GroupImage, right: &GroupImage) -> bool {
     left.group == right.group
         && left.marker == right.marker
         && left.mls == right.mls
-        && left.checkpoint_epoch == right.checkpoint_epoch
+        && left.checkpoint_epoch.unwrap_or(left.group.epoch) == right.checkpoint_epoch.unwrap_or(right.group.epoch)
 }
 
 #[allow(dead_code)]
@@ -2462,6 +3001,93 @@ mod tests {
             payload: vec![id],
             deferred_peel: None,
         }
+    }
+
+    #[test]
+    fn deferred_metadata_preserves_payload_length_arrival_and_rollback() {
+        let store = MemoryMdkStorage::empty();
+        let mut first = message(7, 4);
+        first.state = MessageState::PeelDeferred;
+        first.payload = vec![1; 1025];
+        let mut last = message(8, 2);
+        last.state = MessageState::PeelDeferred;
+        last.payload = vec![2; 27];
+        let mut foreign = message(9, 3);
+        foreign.state = MessageState::PeelDeferred;
+        foreign.group_id = GroupId::new(vec![8, 8]);
+        for row in [&first, &foreign, &message(10, 4), &last] {
+            store.put_message(row).unwrap();
+        }
+        let metadata = || store.list_deferred_message_metadata(&first.group_id).unwrap();
+        let expected = vec![
+            DeferredMessageMetadata::from(first.clone()),
+            DeferredMessageMetadata::from(last.clone()),
+        ];
+        assert_eq!(metadata(), expected);
+        let aborted: StorageResult<()> = store.with_transaction(|tx| {
+            tx.update_message_state(&first.id, MessageState::Processed)?;
+            assert_eq!(metadata(), [DeferredMessageMetadata::from(last)]);
+            Err(StorageError::Backend("injected abort".into()))
+        });
+        assert!(aborted.is_err());
+        assert_eq!(metadata(), expected);
+    }
+
+    #[test]
+    fn output_acknowledgement_keeps_authority_retry_until_resolution_or_source_deletion() {
+        use cgka_traits::app_event::{AppMessageAuthority, MARMOT_APP_EVENT_KIND_REVIEW, MarmotAppEvent};
+
+        let store = MemoryMdkStorage::empty();
+        let source = message(7, 1);
+        let actor = vec![1; 32];
+        let payload = MarmotAppEvent::new(hex::encode(&actor), 1, MARMOT_APP_EVENT_KIND_REVIEW, vec![], "review")
+            .encode().unwrap();
+        let output = |authority| GroupEvent::MessageReceived {
+            group_id: source.group_id.clone(),
+            message_id: source.id.clone(),
+            sender: cgka_traits::MemberId::new(actor.clone()),
+            sender_leaf_index: None,
+            epoch: source.epoch,
+            payload: payload.clone(),
+            retention: None,
+            authority,
+            encrypted_media_secret: None,
+        };
+        let requests = || store.pending_application_authority_batch(None, 4).unwrap();
+        assert!(matches!(store.put_pending_application_event(&output(None)), Err(StorageError::NotFound)));
+        assert!(requests().is_empty());
+        store.put_message(&source).unwrap();
+        store.put_pending_application_event(&output(None)).unwrap();
+        assert_eq!(requests()[0].message_id, source.id);
+        store.delete_pending_application_events(std::slice::from_ref(&source.id)).unwrap();
+        assert!(store.list_pending_application_events().unwrap().is_empty());
+        assert_eq!(requests()[0].message_id, source.id);
+        let account_hex = "11".repeat(32);
+        let binding = SealBinding { project_id: "authority-retry", account_hex: &account_hex };
+        let key = [5; 32];
+        let sealed = seal(&key, binding, &store.to_document().unwrap()).unwrap();
+        let document = open_sealed(&key, binding, &sealed).unwrap();
+        let reopened = MemoryMdkStorage::from_document(document).unwrap();
+        let requests = || reopened.pending_application_authority_batch(None, 4).unwrap();
+        assert_eq!(requests()[0].message_id, source.id);
+        let resolved = output(Some(AppMessageAuthority { source_context: [3; 32], moderation_grant: true }));
+        reopened.put_pending_application_event(&resolved).unwrap();
+        assert!(requests().is_empty());
+        reopened.acknowledge_projected_application_events(&[output(None)]).unwrap();
+        assert_eq!(reopened.list_pending_application_events().unwrap(), [resolved.clone()]);
+        let result = reopened.with_transaction(|store| {
+            store.acknowledge_projected_application_events(std::slice::from_ref(&resolved))?;
+            assert!(store.list_pending_application_events()?.is_empty());
+            Err::<(), _>(StorageError::NotFound)
+        });
+        assert!(result.is_err());
+        assert_eq!(reopened.list_pending_application_events().unwrap(), [resolved.clone()]);
+        reopened.acknowledge_projected_application_events(&[resolved]).unwrap();
+        assert!(reopened.list_pending_application_events().unwrap().is_empty());
+        reopened.put_pending_application_event(&output(None)).unwrap();
+        reopened.delete_message(&source.id).unwrap();
+        assert!(requests().is_empty());
+        assert!(reopened.list_pending_application_events().unwrap().is_empty());
     }
 
     #[test]

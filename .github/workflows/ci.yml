@@ -681,7 +681,8 @@ jobs:
 
   cloudflare-marmot:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Archive suites, both release readers, and the full selected suite share this job.
+    timeout-minutes: 100
     permissions:
       contents: read
       actions: write
@@ -735,12 +736,13 @@ jobs:
       - name: Check the Durable Object for wasm
         run: cargo check --locked --manifest-path crates/watchdog-marmot-worker/worker/Cargo.toml --target wasm32-unknown-unknown
 
-      - name: Build both optimized bundles and test actual workerd
+      - name: Build optimized bundles for legacy fixtures and test actual workerd
         run: |
-          sh scripts/build-production-workers.sh
+          sh scripts/build-production-workers.sh --marmot-legacy-fixtures
           cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
             -p marmot-worker-interop --test workerd_conversation -- --ignored --test-threads=1 \
             --skip public --skip browser_setup_sends_one_test_alert_through_the_operator_page \
+            --skip scoped_retained_images_and_prepared_chat_share_authority_commit \
             --skip legacy_key_package_repairs_real_retirement_across_distinct_builds \
             --skip granular_publications_migrate_and_commit_canonical_receipts \
             --skip adaptive_history_scales_and_fails_closed_in_workerd \
@@ -805,8 +807,32 @@ jobs:
           MARMOT_INTEROP_OVERSIZED_LEGACY_RECEIPT=1 qualify long_lived_attempts_settle_without_a_single_receipt_blob
           qualify persistence_activation_is_fenced_and_default_disabled
           qualify alternate_admission_routes_cannot_bypass_settlement_reserve
+          MARMOT_INTEROP_LIVE_HISTORY=1 qualify scoped_retained_images_and_prepared_chat_share_authority_commit
           MARMOT_INTEROP_OUTCOME_AUTONOMOUS=1 qualify autonomous_delivery_discovers_tokens_and_publishes_the_trigger
           MARMOT_INTEROP_PRESSURE=1 qualify granular_publications_migrate_and_commit_canonical_receipts
+
+      - name: Verify isolated Phase 3 continuation and transaction authority
+        run: |
+          marmot_workspace="$PWD/crates/watchdog-marmot-worker"
+          WATCHDOG_PHASE3_NODE_MODULES="$marmot_workspace/worker/node_modules" \
+            CARGO_TARGET_DIR="$marmot_workspace/target" \
+            sh probes/marmot-phase3/run.sh workerd
+
+      - name: Verify authoritative MDK replay, replacement repair and typed import
+        run: |
+          marmot_workspace="$PWD/crates/watchdog-marmot-worker"
+          metadata=$(cargo metadata --locked --format-version 1 --manifest-path "$marmot_workspace/Cargo.toml")
+          pinned_checkout() {
+            local crate="$1"
+            local manifest
+            manifest=$(jq -er --arg crate "$crate" '.packages[] | select(.name == $crate) | .manifest_path' <<< "$metadata")
+            git -C "$(dirname "$manifest")" rev-parse --show-toplevel
+          }
+          WATCHDOG_PHASE3_NODE_MODULES="$marmot_workspace/worker/node_modules" \
+            WATCHDOG_PHASE3_MDK_SOURCE="$(pinned_checkout cgka-engine)" \
+            WATCHDOG_PHASE3_OPENMLS_SOURCE="$(pinned_checkout openmls_memory_storage)" \
+            CARGO_TARGET_DIR="$marmot_workspace/target" \
+            sh probes/marmot-phase3/run.sh workerd-buffered
 
       - name: Install Chrome
         id: chrome
@@ -822,11 +848,71 @@ jobs:
             -p marmot-worker-interop --test workerd_conversation \
             browser_setup_sends_one_test_alert_through_the_operator_page -- --ignored --exact --test-threads=1
 
+      - name: Preserve the incompatible MWG5 reader for rollback qualification
+        run: |
+          worker="$PWD/crates/watchdog-marmot-worker/worker"
+          legacy="$RUNNER_TEMP/marmot-mwg5-reader"
+          mkdir "$legacy"
+          cp -R "$worker/build" "$worker/wrangler.toml" "$legacy/"
+          ln -s "$worker/node_modules" "$legacy/node_modules"
+
+      - name: Build the independently reviewed compatible rollback reader
+        run: |
+          revision=e097d3fc5960b842239a3fb1d054ce37e63360b4
+          git fetch --no-tags --depth=1 origin "$revision"
+          git worktree add --detach "$RUNNER_TEMP/marmot-rollback" "$revision"
+          rollback_worker="$RUNNER_TEMP/marmot-rollback/crates/watchdog-marmot-worker/worker"
+          ln -s "$PWD/crates/watchdog-marmot-worker/worker/node_modules" "$rollback_worker/node_modules"
+          CARGO_TARGET_DIR="$PWD/crates/watchdog-marmot-worker/target" \
+            sh "$RUNNER_TEMP/marmot-rollback/scripts/build-marmot-compatible-reader.sh"
+
+      - name: Build the compatible release bundles without Cloudflare credentials
+        run: |
+          sh scripts/build-production-workers.sh
+          grep -Fx 'profile=marmot-compatible-reader' crates/watchdog-marmot-worker/worker/build/reader-build.txt
+
+      - name: Verify ordinary Marmot operations across selected-group history
+        run: |
+          marmot_workspace="$PWD/crates/watchdog-marmot-worker"
+          manifest=$(cargo metadata --locked --format-version 1 --manifest-path "$marmot_workspace/Cargo.toml" | \
+            jq -er '.packages[] | select(.name == "cgka-engine") | .manifest_path')
+          WATCHDOG_PHASE3_NODE_MODULES="$marmot_workspace/worker/node_modules" \
+            WATCHDOG_PHASE3_MDK_SOURCE="$(git -C "$(dirname "$manifest")" rev-parse --show-toplevel)" \
+            CARGO_TARGET_DIR="$marmot_workspace/target" \
+            MARMOT_INTEROP_LIVE_HISTORY=1 \
+            WATCHDOG_PHASE3_REPLAY_CASES="65:0 32:15000" \
+            WATCHDOG_PHASE3_SCHEDULER_CASES="65:0 32:15000" \
+            WATCHDOG_PHASE3_ORDINARY_MWIL=1 MARMOT_INTEROP_REPLAY_RELAY_LOSS=required \
+            WATCHDOG_PHASE3_MIGRATION_READER="$marmot_workspace/worker" \
+            MARMOT_PHASE3_MIGRATION_PENDING_OUTPUT=1 \
+            MARMOT_PHASE3_MIGRATION_SOURCE_BYTES=1710000 \
+            WATCHDOG_PHASE3_ROLLBACK_READER="$RUNNER_TEMP/marmot-rollback/crates/watchdog-marmot-worker/worker" \
+            WATCHDOG_PHASE3_MWG5_READER="$RUNNER_TEMP/marmot-mwg5-reader" \
+            WATCHDOG_PHASE3_MONITOR_BUNDLE="$PWD/crates/watchdog-worker/build" \
+            MARMOT_INTEROP_SELECTOR_COLLISION=1 MARMOT_INTEROP_INGRESS_FIFO=1 \
+            sh probes/marmot-phase3/run.sh workerd-selected
+
       - name: Package the production Worker
         run: |
           wrangler=crates/watchdog-marmot-worker/worker/node_modules/.bin/wrangler
           "$wrangler" deploy --config wrangler.production.toml --dry-run --outdir "$RUNNER_TEMP/watchdog"
           "$wrangler" deploy --config wrangler.install.example.toml --dry-run --outdir "$RUNNER_TEMP/watchdog-install"
+
+      - name: Record the exact compatible release artifact
+        run: |
+          sh scripts/pack-production-bundles.sh "$PWD" "$RUNNER_TEMP/production-bundles.tar"
+          cp crates/watchdog-marmot-worker/worker/build/reader-build.txt "$RUNNER_TEMP/reader-build.txt"
+          cd "$RUNNER_TEMP"
+          sha256sum production-bundles.tar | tee production-bundles.sha256
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: qualified-worker-bundles
+          path: |
+            ${{ runner.temp }}/production-bundles.tar
+            ${{ runner.temp }}/production-bundles.sha256
+            ${{ runner.temp }}/reader-build.txt
+          if-no-files-found: error
 
   # SQLCipher WASM is a separate expected-failure research probe.
   # The public-network tests remain opt-in.

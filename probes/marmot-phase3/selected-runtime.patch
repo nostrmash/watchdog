@@ -1,0 +1,139 @@
+--- a/crates/traits/src/storage.rs
++++ b/crates/traits/src/storage.rs
+@@ -475,6 +475,34 @@
+             .collect())
+     }
+ 
++    /// Return all records in the requested states at the exact stored epoch,
++    /// preserving arrival order. Both selectors concern stored metadata.
++    fn list_messages_in_states_at_epoch(
++        &self,
++        group_id: &GroupId,
++        states: &[MessageState],
++        epoch: EpochId,
++    ) -> StorageResult<Vec<MessageRecord>> {
++        Ok(self
++            .list_messages_in_states(group_id, states, epoch)?
++            .into_iter()
++            .filter(|record| record.epoch == epoch)
++            .collect())
++    }
++
++    /// Visit retained candidates for the canonical application drain in original
++    /// order. Backends may omit classified non-candidates. Keep unclassified
++    /// rows, applications through the tip and all parked commit witnesses.
++    fn visit_application_replay_candidates(
++        &self,
++        group: &GroupId,
++        states: &[MessageState],
++        _tip: EpochId,
++        visitor: &mut dyn FnMut(MessageRecord) -> bool,
++    ) -> StorageResult<()> {
++        self.visit_messages_in_states(group, states, EpochId(0), visitor)
++    }
++
+     /// [`Self::list_messages_in_states`], from which the backend may leave out
+     /// the rows `filter` excludes, in the same order.
+     ///
+--- a/crates/cgka-engine/src/openmls_projection.rs
++++ b/crates/cgka-engine/src/openmls_projection.rs
+@@ -599,7 +599,15 @@
+     }
+     let consumed: BTreeSet<&str> = consumed_proposal_refs.iter().map(String::as_str).collect();
+     let provider = EngineOpenMlsProvider::<S>::new(crypto, storage.mls_storage());
+-    for record in storage.list_messages(group_id, source_epoch)? {
++    for record in storage.list_openmls_messages_in_states(
++        group_id,
++        &[MessageState::Created, MessageState::Retryable],
++        source_epoch,
++        cgka_traits::storage::OpenMlsContentFilter::CommitsAndProposalsBetween {
++            from: source_epoch,
++            through: source_epoch,
++        },
++    )? {
+         if record.epoch != source_epoch
+             || !matches!(
+                 record.state,
+--- a/crates/cgka-engine/src/message_processor/store.rs
++++ b/crates/cgka-engine/src/message_processor/store.rs
+@@ -87,7 +87,11 @@
+     state: MessageState,
+ ) -> Result<(), EngineError> {
+     debug_assert!(matches!(state, MessageState::Sent | MessageState::Failed));
+-    for mut record in storage.list_messages(group_id, source_epoch)? {
++    for mut record in storage.list_messages_in_states_at_epoch(
++        group_id,
++        &[MessageState::Sent],
++        source_epoch,
++    )? {
+         if record.epoch != source_epoch || record.state != MessageState::Sent {
+             continue;
+         }
+--- a/crates/cgka-engine/src/message_processor/mod.rs
++++ b/crates/cgka-engine/src/message_processor/mod.rs
+@@ -3821,14 +3821,10 @@
+         let mut peak_group_rows = 0_usize;
+         let mut peak_group_bytes = 0_usize;
+         for group_id in self.storage.list_groups()? {
+-            let records = self.storage.list_messages_in_states(
+-                &group_id,
+-                &[MessageState::PeelDeferred],
+-                EpochId(0),
+-            )?;
++            let records = self.storage.list_deferred_message_metadata(&group_id)?;
+             let rows = records.len();
+             let bytes = records.iter().fold(0_usize, |sum, record| {
+-                sum.saturating_add(record.payload.len())
++                sum.saturating_add(record.payload_len)
+             });
+             // Per-group state is reconstructed for every group; only the
+             // account total is scoped to sweepable ones.
+@@ -3838,10 +3834,7 @@
+             state.deferred_bytes = bytes;
+             state.deferred_payload_bytes_by_id = records
+                 .into_iter()
+-                .map(|record| {
+-                    let payload_bytes = record.payload.len();
+-                    (record.id, payload_bytes)
+-                })
++                .map(|record| (record.id, record.payload_len))
+                 .collect();
+             if !sweep_is_blocked {
+                 account_bytes = account_bytes.saturating_add(bytes);
+--- a/crates/cgka-engine/src/engine.rs
++++ b/crates/cgka-engine/src/engine.rs
+@@ -3294,10 +3294,11 @@
+         origin_commit_id: &MessageId,
+     ) -> Result<Vec<TransportMessage>, EngineError> {
+         let mut welcomes = Vec::new();
+-        for record in
+-            self.storage
+-                .list_messages_in_states(group_id, &[MessageState::Sent], source_epoch)?
+-        {
++        for record in self.storage.list_messages_in_states_at_epoch(
++            group_id,
++            &[MessageState::Sent],
++            source_epoch,
++        )? {
+             if record.epoch != source_epoch {
+                 continue;
+             }
+--- a/crates/cgka-engine/src/message_processor/application_replay.rs
++++ b/crates/cgka-engine/src/message_processor/application_replay.rs
+@@ -60,14 +60,14 @@
+         let mut fresh = Vec::new();
+         let mut parked = Vec::new();
+         let mut rival_branch_parked = false;
+-        self.storage.visit_messages_in_states(
++        self.storage.visit_application_replay_candidates(
+             group_id,
+             &[
+                 MessageState::Created,
+                 MessageState::Retryable,
+                 MessageState::ConvergenceDeferred,
+             ],
+             // Below-anchor applications still require a terminal invalidation;
+             // clipping discovery to the replay horizon would strand those rows.
+-            EpochId(0),
++            EpochId(tip),
+             &mut |record| {

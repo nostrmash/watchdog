@@ -354,15 +354,51 @@ pub struct RecordScope<'a> {
     pub revision: u64,
 }
 
-pub struct RecordCipher(Zeroizing<[u8; 32]>);
+/// Authenticated-authority pointer to one sealed record. The enclosing
+/// authority must supply the expected pointer from its current revision.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RecordCommitment {
+    pub revision: u64,
+    pub digest: String,
+    pub sealed_bytes: usize,
+}
+
+impl RecordCommitment {
+    pub fn from_sealed(revision: u64, bytes: &[u8]) -> Self {
+        use sha2::Digest;
+        Self { revision, digest: hex::encode(sha2::Sha256::digest(bytes)), sealed_bytes: bytes.len() }
+    }
+
+    pub fn matches(&self, revision: u64, bytes: &[u8]) -> bool {
+        revision == self.revision && bytes.len() == self.sealed_bytes
+            && Self::from_sealed(revision, bytes).digest == self.digest
+    }
+}
+
+#[derive(Clone)]
+pub struct RecordCipher {
+    key: Zeroizing<[u8; 32]>,
+    binding: [u8; 32],
+}
+
+pub(crate) fn record_binding(binding: SealBinding<'_>) -> Result<[u8; 32], PersistError> {
+    use sha2::Digest;
+    Ok(sha2::Sha256::digest(associated_data(binding, FORMAT_VERSION)?).into())
+}
 
 impl RecordCipher {
     pub fn new(master: &[u8; 32], binding: SealBinding<'_>) -> Result<Self, PersistError> {
+        use sha2::Digest;
+        let context = associated_data(binding, FORMAT_VERSION)?;
         let mut key = Zeroizing::new([0u8; 32]);
         hkdf::Hkdf::<sha2::Sha256>::new(Some(b"watchdog/marmot/granular-publication/v1"), master)
-            .expand(&associated_data(binding, FORMAT_VERSION)?, &mut *key)
+            .expand(&context, &mut *key)
             .map_err(|_| PersistError::Corrupt)?;
-        Ok(Self(key))
+        Ok(Self { key, binding: sha2::Sha256::digest(&context).into() })
+    }
+
+    pub(crate) fn binding(&self) -> [u8; 32] {
+        self.binding
     }
 
     fn context(scope: &RecordScope<'_>) -> Result<Vec<u8>, PersistError> {
@@ -372,11 +408,24 @@ impl RecordCipher {
 
     pub fn seal<T: Serialize>(&self, scope: RecordScope<'_>, value: &T, limit: usize) -> Result<Vec<u8>, PersistError> {
         let bytes = Zeroizing::new(serde_json::to_vec(value).map_err(|_| PersistError::Corrupt)?);
+        self.seal_record_bytes(scope, &bytes, limit)
+    }
+
+    pub(crate) fn seal_compressed<T: Serialize>(&self, scope: RecordScope<'_>, value: &T, limit: usize) -> Result<Vec<u8>, PersistError> {
+        let plain = Zeroizing::new(serde_json::to_vec(value).map_err(|_| PersistError::Corrupt)?);
+        if plain.len() > limit {
+            return Err(PersistError::Capacity);
+        }
+        let compressed = Zeroizing::new(miniz_oxide::deflate::compress_to_vec_zlib(&plain, 3));
+        self.seal_record_bytes(scope, &compressed, limit)
+    }
+
+    pub(crate) fn seal_record_bytes(&self, scope: RecordScope<'_>, bytes: &[u8], limit: usize) -> Result<Vec<u8>, PersistError> {
         if bytes.len() > limit { return Err(PersistError::Capacity); }
         let mut nonce = [0u8; 12];
         getrandom::getrandom(&mut nonce).map_err(|_| PersistError::Random)?;
-        let cipher = ChaCha20Poly1305::new((&*self.0).into());
-        let sealed = cipher.encrypt(&Nonce::from(nonce), Payload { msg: &bytes, aad: &Self::context(&scope)? })
+        let cipher = ChaCha20Poly1305::new((&*self.key).into());
+        let sealed = cipher.encrypt(&Nonce::from(nonce), Payload { msg: bytes, aad: &Self::context(&scope)? })
             .map_err(|_| PersistError::Corrupt)?;
         let mut output = vec![1, KEY_VERSION];
         output.extend_from_slice(&nonce);
@@ -385,22 +434,113 @@ impl RecordCipher {
     }
 
     pub fn open<T: serde::de::DeserializeOwned>(&self, scope: RecordScope<'_>, bytes: &[u8], limit: usize) -> Result<T, PersistError> {
+        let value = self.open_record_bytes(scope, bytes, limit)?;
+        serde_json::from_slice(&value).map_err(|_| PersistError::Corrupt)
+    }
+
+    pub(crate) fn open_compressed<T: serde::de::DeserializeOwned>(&self, scope: RecordScope<'_>, bytes: &[u8], limit: usize) -> Result<T, PersistError> {
+        let compressed = self.open_record_bytes(scope, bytes, limit)?;
+        let value = Zeroizing::new(miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&compressed, limit)
+            .map_err(|_| PersistError::Corrupt)?);
+        serde_json::from_slice(&value).map_err(|_| PersistError::Corrupt)
+    }
+
+    /// Seal a bounded JSON record, using compression only when it saves bytes.
+    /// The one-byte codec discriminator is inside the authenticated plaintext.
+    pub fn seal_compact<T: Serialize>(&self, scope: RecordScope<'_>, value: &T, limit: usize) -> Result<Vec<u8>, PersistError> {
+        let plain = Zeroizing::new(serde_json::to_vec(value).map_err(|_| PersistError::Corrupt)?);
+        if plain.len() > limit {
+            return Err(PersistError::Capacity);
+        }
+        let compressed = Zeroizing::new(miniz_oxide::deflate::compress_to_vec_zlib(&plain, 3));
+        let (codec, body) = if compressed.len() < plain.len() {
+            (1, compressed.as_slice())
+        } else {
+            (0, plain.as_slice())
+        };
+        let mut record = Zeroizing::new(Vec::with_capacity(body.len() + 1));
+        record.push(codec);
+        record.extend_from_slice(body);
+        self.seal_record_bytes(scope, &record, limit + 1)
+    }
+
+    /// The decoded length stays bounded even when the sealed record is small.
+    pub fn open_compact<T: serde::de::DeserializeOwned>(
+        &self,
+        scope: RecordScope<'_>,
+        bytes: &[u8],
+        limit: usize,
+        expected_len: Option<usize>,
+    ) -> Result<T, PersistError> {
+        let record = self.open_record_bytes(scope, bytes, limit + 1)?;
+        let (&codec, body) = record.split_first().ok_or(PersistError::Corrupt)?;
+        let expanded;
+        let plain = match codec {
+            0 => body,
+            1 => {
+                expanded = Zeroizing::new(miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(body, limit)
+                    .map_err(|_| PersistError::Corrupt)?);
+                expanded.as_slice()
+            }
+            _ => return Err(PersistError::Corrupt),
+        };
+        if plain.len() > limit || expected_len.is_some_and(|expected| expected != plain.len()) {
+            return Err(PersistError::Corrupt);
+        }
+        serde_json::from_slice(plain).map_err(|_| PersistError::Corrupt)
+    }
+
+    pub(crate) fn open_record_bytes(&self, scope: RecordScope<'_>, bytes: &[u8], limit: usize) -> Result<Zeroizing<Vec<u8>>, PersistError> {
         if !(30..=limit + 30).contains(&bytes.len()) || bytes[..2] != [1, KEY_VERSION] {
             return Err(PersistError::Corrupt);
         }
         let nonce = Nonce::try_from(&bytes[2..14]).map_err(|_| PersistError::Corrupt)?;
-        let cipher = ChaCha20Poly1305::new((&*self.0).into());
-        let value = Zeroizing::new(cipher.decrypt(&nonce, Payload { msg: &bytes[14..], aad: &Self::context(&scope)? })
-            .map_err(|_| PersistError::Corrupt)?);
-        serde_json::from_slice(&value).map_err(|_| PersistError::Corrupt)
+        let cipher = ChaCha20Poly1305::new((&*self.key).into());
+        let value = cipher.decrypt(&nonce, Payload { msg: &bytes[14..], aad: &Self::context(&scope)? })
+            .map_err(|_| PersistError::Corrupt)?;
+        Ok(Zeroizing::new(value))
     }
 
     /// Use a separate derivation domain for the SQL operation lookup key.
     pub fn operation_key(&self, operation: &str) -> Result<String, PersistError> {
         let mut tag = [0u8; 32];
-        hkdf::Hkdf::<sha2::Sha256>::new(Some(b"watchdog/marmot/publication-index/v1"), &*self.0)
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(b"watchdog/marmot/publication-index/v1"), &*self.key)
             .expand(operation.as_bytes(), &mut tag).map_err(|_| PersistError::Corrupt)?;
         Ok(hex::encode(tag))
+    }
+}
+
+#[cfg(test)]
+mod compressed_record_tests {
+    use super::*;
+
+    #[test]
+    fn compact_record_preserves_bounds_and_exact_decoded_length() {
+        let binding = SealBinding { project_id: "compact", account_hex: &"a1".repeat(32) };
+        let cipher = RecordCipher::new(&[8; 32], binding).unwrap();
+        let scope = || RecordScope { generation: 1, revision: 3, family: "ledger", identity: "one" };
+        for value in ["x".to_owned(), "synthetic repeated record".repeat(256)] {
+            let plain_len = serde_json::to_vec(&value).unwrap().len();
+            let sealed = cipher.seal_compact(scope(), &value, plain_len).unwrap();
+            assert!(sealed.len() <= plain_len + 31);
+            assert_eq!(cipher.open_compact::<String>(scope(), &sealed, plain_len, Some(plain_len)).unwrap(), value);
+            assert!(cipher.open_compact::<String>(scope(), &sealed, plain_len - 1, None).is_err());
+            assert!(cipher.open_compact::<String>(scope(), &sealed, plain_len, Some(plain_len - 1)).is_err());
+            let different = RecordScope { identity: "other", ..scope() };
+            assert!(cipher.open_compact::<String>(different, &sealed, plain_len, None).is_err());
+        }
+    }
+
+    #[test]
+    fn retained_record_enforces_the_authenticated_decompression_limit() {
+        let binding = SealBinding { project_id: "images", account_hex: &"a1".repeat(32) };
+        let cipher = RecordCipher::new(&[8; 32], binding).unwrap();
+        let scope = || RecordScope { generation: 1, revision: 3, family: "retained_fixture", identity: "one" };
+        let value = "synthetic repeated record".repeat(256);
+        let sealed = cipher.seal_compressed(scope(), &value, 8192).unwrap();
+        assert!(sealed.len() < 512);
+        assert!(matches!(cipher.open_compressed::<String>(scope(), &sealed, 512), Err(PersistError::Corrupt)));
+        assert_eq!(cipher.open_compressed::<String>(scope(), &sealed, 8192).unwrap(), value);
     }
 }
 

@@ -32,7 +32,7 @@ pub(crate) const MAX_GROUPS: usize = 64;
 pub(crate) const MAX_MESSAGES_PER_GROUP: usize = 4_096;
 pub(crate) const MAX_MLS_ENTRIES: usize = 20_000;
 pub(crate) const MAX_SNAPSHOTS_PER_GROUP: usize = 32;
-pub(crate) const MAX_INGRESS_MARKERS: usize = 4_096;
+pub const MAX_INGRESS_MARKERS: usize = 4_096;
 pub(crate) const MAX_JOURNAL: usize = 64;
 pub(crate) const MAX_ACTIVE_JOURNAL: usize = MAX_JOURNAL * 2;
 pub(crate) const SNAPSHOT_TOMBSTONE_LIMIT: usize = 4_096;
@@ -45,8 +45,11 @@ pub(crate) struct State {
     pub admissions: HashMap<GroupId, InvitationAdmission>,
     pub forgotten: HashMap<GroupId, Forgotten>,
     pub routes: HashMap<Vec<u8>, TransportGroupRoute>,
+    pub current_routes: HashMap<GroupId, Vec<u8>>,
     pub rosters: HashMap<GroupId, CommittedRoster>,
     pub messages: Vec<MessageRecord>,
+    pub(super) message_overlay: Option<super::message_overlay::MessageOverlay>,
+    pub(super) message_read_depth: usize,
     pub queued: Vec<QueuedOutboundIntent>,
     pub own_commits: Vec<OwnCommitIntent>,
     pub changes: Vec<ChangeNotDelivered>,
@@ -68,8 +71,9 @@ pub(crate) struct State {
     pub authorities: Vec<PendingAppMessageAuthority>,
     pub ingress: VecDeque<MessageId>,
     pub processed: HashMap<MessageId, GroupId>,
-    pub snapshots: HashMap<SnapKey, GroupImage>,
-    pub checkpoints: HashMap<SnapKey, GroupImage>,
+    pub snapshots: HashMap<SnapKey, ImageSlot>,
+    pub checkpoints: HashMap<SnapKey, ImageSlot>,
+    pub(crate) retained: Option<crate::retained_images::Overlay>,
     pub key_package_lifecycle: Option<KeyPackageLifecycleState>,
     pub group_maintenance: HashMap<GroupId, GroupMaintenanceState>,
     pub obligations: Vec<MaintenanceObligation>,
@@ -110,22 +114,82 @@ pub(crate) struct Forgotten {
     pub awaiting: bool,
 }
 
+#[cfg(mdk_selected_queries)]
+fn hash_replay_metadata(hash: &mut Sha256, value: &impl Serialize) -> StorageResult<()> {
+    let encoded = Zeroizing::new(serde_json::to_vec(value)
+        .map_err(|error| StorageError::Serialization(error.to_string()))?);
+    hash.update((encoded.len() as u64).to_be_bytes());
+    hash.update(&*encoded);
+    Ok(())
+}
+
+#[cfg(mdk_selected_queries)]
+fn hash_replay_rows<'a>(
+    hash: &mut Sha256, rows: impl IntoIterator<Item = (&'a [u8], &'a [u8]), IntoIter: ExactSizeIterator>,
+) {
+    let rows = rows.into_iter();
+    hash.update((rows.len() as u64).to_be_bytes());
+    for (key, value) in rows {
+        for bytes in [key, value] {
+            hash.update((bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SnapKey {
     pub group: GroupId,
     pub name: String,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ImageInstallation {
+    generation: [u8; 32],
+    created_locally: bool,
+    via_welcome: Option<MessageId>,
+}
+
 #[derive(Clone)]
 pub(crate) struct GroupImage {
     pub full_messages: bool,
+    pub installation: Option<ImageInstallation>,
     pub policy: Option<Option<Vec<u8>>>,
     pub marker: Option<Option<Vec<u8>>>,
     pub group: Group,
     pub messages: Option<Vec<MessageRecord>>,
+    pub arrival_ordinals: Option<Vec<u64>>,
     pub queued: Option<Vec<QueuedOutboundIntent>>,
     pub mls: Vec<(Vec<u8>, Vec<u8>)>,
     pub checkpoint_epoch: Option<EpochId>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ImageSlot {
+    pub image: Option<std::sync::Arc<GroupImage>>,
+    pub checkpoint_epoch: Option<EpochId>,
+}
+
+impl ImageSlot {
+    pub(crate) fn loaded(image: GroupImage) -> Self {
+        Self {
+            checkpoint_epoch: image.checkpoint_epoch,
+            image: Some(std::sync::Arc::new(image)),
+        }
+    }
+}
+
+fn save_images(
+    slots: &HashMap<SnapKey, ImageSlot>,
+    include_images: bool,
+) -> Result<Vec<SavedImage>, PersistError> {
+    if !include_images {
+        return Ok(Vec::new());
+    }
+    slots.iter().map(|(key, slot)| {
+        slot.image.as_ref().ok_or(PersistError::Corrupt)?.save(&key.group, &key.name)
+    }).collect()
 }
 
 impl State {
@@ -137,8 +201,11 @@ impl State {
             admissions: HashMap::new(),
             forgotten: HashMap::new(),
             routes: HashMap::new(),
+            current_routes: HashMap::new(),
             rosters: HashMap::new(),
             messages: Vec::new(),
+            message_overlay: None,
+            message_read_depth: 0,
             queued: Vec::new(),
             own_commits: Vec::new(),
             changes: Vec::new(),
@@ -162,6 +229,7 @@ impl State {
             processed: HashMap::new(),
             snapshots: HashMap::new(),
             checkpoints: HashMap::new(),
+            retained: None,
             key_package_lifecycle: None,
             group_maintenance: HashMap::new(),
             obligations: Vec::new(),
@@ -255,6 +323,9 @@ impl State {
     }
 
     pub(crate) fn wipe_group(&mut self, mls: &MemoryStorage, id: &GroupId) -> StorageResult<()> {
+        if self.retained.is_some() {
+            replace_retained_mls(mls, id, &[])?;
+        }
         self.groups.remove(id);
         self.admissions.remove(id);
         self.rosters.remove(id);
@@ -267,6 +338,7 @@ impl State {
         self.deferred.remove(id);
         self.group_maintenance.remove(id);
         self.routes.retain(|_, route| &route.group_id != id);
+        self.current_routes.remove(id);
         self.messages.retain(|record| &record.group_id != id);
         self.queued.retain(|record| &record.group_id != id);
         self.own_commits.retain(|record| &record.group_id != id);
@@ -279,13 +351,18 @@ impl State {
             .retain(|event| event_group(event) != Some(id));
         self.authorities.retain(|item| &item.group_id != id);
         self.processed.retain(|_, group| group != id);
+        if let Some(view) = self.retained.as_mut().filter(|view| view.has_live_transport()) {
+            view.processed_wipes.insert(id.clone());
+        }
         self.obligations.retain(|item| &item.group_id != id);
         self.evolutions.retain(|item| &item.group_id != id);
         self.transport_fanouts
             .retain(|item| item.group_id.as_ref() != Some(id));
         self.snapshots.retain(|key, _| &key.group != id);
         self.checkpoints.retain(|key, _| &key.group != id);
-        remove_group_mls(mls, id)?;
+        if self.retained.is_none() {
+            remove_group_mls(mls, id)?;
+        }
         Ok(())
     }
 
@@ -318,6 +395,27 @@ impl State {
             .collect()
     }
 
+    pub(crate) fn image_installation(&self, group_id: &GroupId) -> Option<ImageInstallation> {
+        self.admissions.get(group_id).map(|admission| ImageInstallation {
+            generation: admission.generation,
+            created_locally: admission.created_locally,
+            via_welcome: admission.via_welcome.clone(),
+        })
+    }
+
+    pub(crate) fn validate_image_installation(&self, group_id: &GroupId, image: &GroupImage) -> StorageResult<()> {
+        let current = self.groups.get(group_id).ok_or(StorageError::NotFound)?;
+        if image.installation != self.image_installation(group_id)
+            || image.group.local_copy_install_epoch != current.local_copy_install_epoch
+        {
+            return Err(StorageError::Backend("retained image belongs to a different installation".into()));
+        }
+        if self.floors.get(group_id).is_some_and(|floor| image.group.epoch.0 < *floor) {
+            return Err(StorageError::Backend("retained image predates the committed epoch floor".into()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn capture_image(
         &self,
         mls: &MemoryStorage,
@@ -332,10 +430,13 @@ impl State {
             .ok_or(StorageError::NotFound)?;
         Ok(GroupImage {
             full_messages,
+            installation: (full_messages && self.message_overlay.is_some())
+                .then(|| self.image_installation(group_id)).flatten(),
             policy: include_policy.then(|| self.policies.get(group_id).cloned()),
             marker: Some(self.markers.get(group_id).cloned()),
             group,
             messages: full_messages.then(|| self.messages_for(group_id, EpochId(0))),
+            arrival_ordinals: None,
             queued: full_messages.then(|| {
                 self.queued
                     .iter()
@@ -343,9 +444,51 @@ impl State {
                     .cloned()
                     .collect()
             }),
-            mls: group_mls_rows(mls, group_id)?,
+            mls: if self.retained.is_some() {
+                retained_mls_rows(mls, group_id)?
+            } else {
+                group_mls_rows(mls, group_id)?
+            },
             checkpoint_epoch: None,
         })
+    }
+
+    /// Content validation for a speculative native continuation. This digest
+    /// stays in the current isolate. The native pass separately checks inputs.
+    #[cfg(mdk_selected_queries)]
+    pub(crate) fn replay_fingerprint(
+        &self, mls: &MemoryStorage, group: &GroupId,
+    ) -> StorageResult<[u8; 32]> {
+        let mut hash = Sha256::new();
+        let live_group = self.groups.get(group).ok_or(StorageError::NotFound)?;
+        let roster = self.rosters.get(group).map(|row| (row.revision.0, row.members.ids()));
+        let source = (
+            live_group, self.image_installation(group), roster, self.policies.get(group),
+            self.markers.get(group), self.floors.get(group),
+        );
+        hash_replay_metadata(&mut hash, &source)?;
+        let rows = mls.values.read().map_err(|_| StorageError::Backend("openmls storage lock failed".into()))?;
+        let mut owned = Vec::new();
+        for (key, value) in rows.iter() {
+            if crate::openmls_keys::group_owns(key, group)? {
+                owned.push((key.as_slice(), value.as_slice()));
+            }
+        }
+        owned.sort_unstable_by_key(|(key, _)| *key);
+        hash_replay_rows(&mut hash, owned);
+        for images in [&self.snapshots, &self.checkpoints] {
+            let mut selected = images.iter().filter(|(key, _)| &key.group == group).collect::<Vec<_>>();
+            selected.sort_unstable_by_key(|(key, _)| &key.name);
+            hash.update((selected.len() as u64).to_be_bytes());
+            for (key, slot) in selected {
+                hash_replay_metadata(&mut hash, &(&key.name, slot.checkpoint_epoch, slot.image.is_some()))?;
+                if let Some(image) = &slot.image {
+                    hash_replay_metadata(&mut hash, &(&image.group, &image.installation, &image.policy, &image.marker))?;
+                    hash_replay_rows(&mut hash, image.mls.iter().map(|(key, value)| (key.as_slice(), value.as_slice())));
+                }
+            }
+        }
+        Ok(hash.finalize().into())
     }
 
     pub(crate) fn restore_image(
@@ -356,6 +499,12 @@ impl State {
         messages: bool,
     ) -> StorageResult<()> {
         self.ensure_group_capacity(group_id)?;
+        if self.retained.is_some() {
+            if messages && image.full_messages {
+                self.check_retained_restore_identities(group_id, image)?;
+            }
+            replace_retained_mls(mls, group_id, &image.mls)?;
+        }
         self.groups.insert(group_id.clone(), image.group.clone());
         if let Some(marker) = &image.marker {
             match marker {
@@ -377,11 +526,23 @@ impl State {
                 }
             }
         }
-        replace_group_mls(mls, group_id, &image.mls)?;
+        if self.retained.is_none() {
+            replace_group_mls(mls, group_id, &image.mls)?;
+        }
         if messages && image.full_messages {
             if let Some(records) = &image.messages {
-                self.messages.retain(|record| &record.group_id != group_id);
-                self.messages.extend(records.iter().cloned());
+                if self.message_overlay.is_none() {
+                    self.messages.retain(|record| &record.group_id != group_id);
+                    self.messages.extend(records.iter().cloned());
+                }
+                if self.retained.is_some() {
+                    let restored: std::collections::HashSet<_> = records.iter().map(|record| &record.id).collect();
+                    self.pending_events.retain(|event| {
+                        !event_ids(event).is_ok_and(|(group, id)| &group == group_id && !restored.contains(&id))
+                    });
+                    self.authorities.retain(|authority| &authority.group_id != group_id
+                        || restored.contains(&authority.message_id));
+                }
             }
             if let Some(queued) = &image.queued {
                 self.queued.retain(|record| &record.group_id != group_id);
@@ -391,8 +552,42 @@ impl State {
         Ok(())
     }
 
-    pub(crate) fn put_pending_event(&mut self, event: &GroupEvent) -> StorageResult<()> {
+    fn check_retained_restore_identities(&self, group_id: &GroupId, image: &GroupImage) -> StorageResult<()> {
+        let messages: std::collections::HashSet<_> = image.messages.iter().flatten().map(|row| &row.id).collect();
+        let queued: std::collections::HashSet<_> = image.queued.iter().flatten().map(|row| &row.id).collect();
+        if self.messages.iter().any(|row| &row.group_id != group_id && messages.contains(&row.id))
+            || self.queued.iter().any(|row| &row.group_id != group_id && queued.contains(&row.id))
+        {
+            return Err(StorageError::AlreadyExists);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn put_pending_event(&mut self, event: &GroupEvent, ledger_known: Option<bool>) -> StorageResult<()> {
         let (group_id, message_id) = event_ids(event)?;
+        let slot = self.pending_events.iter_mut().find(|existing| {
+            event_ids(existing).is_ok_and(|(_, id)| id == message_id)
+        });
+        match slot {
+            Some(existing) if pending_authority_upgrade(existing, event)? => {
+                *existing = event.clone();
+            }
+            Some(existing) if existing == event => {}
+            Some(_) => {
+                return Err(StorageError::Backend(
+                    "pending application event id reused with different content".into(),
+                ));
+            }
+            None => {
+                let known = ledger_known.unwrap_or_else(|| self.messages.iter().any(|record| {
+                    record.id == message_id && record.group_id == group_id
+                }));
+                if !known {
+                    return Err(StorageError::NotFound);
+                }
+                self.pending_events.push(event.clone());
+            }
+        }
         if let GroupEvent::MessageReceived {
             epoch,
             sender,
@@ -426,34 +621,22 @@ impl State {
                     .retain(|item| item.message_id != message_id);
             }
         }
-        if let Some(slot) = self
-            .pending_events
-            .iter_mut()
-            .find(|existing| event_ids(existing).ok().map(|(_, id)| id) == Some(message_id.clone()))
-        {
-            if pending_authority_upgrade(slot, event)? {
-                *slot = event.clone();
-                return Ok(());
-            }
-            if slot == event {
-                return Ok(());
-            }
-            return Err(StorageError::Backend(
-                "pending application event id reused with different content".into(),
-            ));
-        }
-        let known = self
-            .messages
-            .iter()
-            .any(|record| record.id == message_id && record.group_id == group_id);
-        if !known {
-            return Err(StorageError::NotFound);
-        }
-        self.pending_events.push(event.clone());
         Ok(())
     }
 
     pub(crate) fn save(&self, mls: &[(Vec<u8>, Vec<u8>)], include_journal: bool) -> Result<SavedState, PersistError> {
+        if self.retained.is_some() {
+            return Err(PersistError::Corrupt);
+        }
+        self.save_inner(mls, include_journal, true)
+    }
+
+    pub(crate) fn save_inner(
+        &self,
+        mls: &[(Vec<u8>, Vec<u8>)],
+        include_journal: bool,
+        include_images: bool,
+    ) -> Result<SavedState, PersistError> {
         if mls.len() > MAX_MLS_ENTRIES {
             return Err(PersistError::Capacity);
         }
@@ -487,6 +670,7 @@ impl State {
                     transport_group_id: route.transport_group_id.clone(),
                     group_id: route.group_id.clone(),
                     source_epoch: route.source_epoch,
+                    current: self.current_routes.get(&route.group_id) == Some(&route.transport_group_id),
                 })
                 .collect(),
             rosters: self
@@ -552,16 +736,8 @@ impl State {
                     group_id: group.clone(),
                 })
                 .collect(),
-            snapshots: self
-                .snapshots
-                .iter()
-                .map(|(key, image)| image.save(&key.group, &key.name))
-                .collect::<Result<Vec<_>, _>>()?,
-            checkpoints: self
-                .checkpoints
-                .iter()
-                .map(|(key, image)| image.save(&key.group, &key.name))
-                .collect::<Result<Vec<_>, _>>()?,
+            snapshots: save_images(&self.snapshots, include_images)?,
+            checkpoints: save_images(&self.checkpoints, include_images)?,
             key_package_lifecycle: self.key_package_lifecycle.clone(),
             group_maintenance: self.group_maintenance.values().cloned().collect(),
             obligations: self.obligations.clone(),
@@ -634,6 +810,9 @@ impl State {
             );
         }
         for route in saved.routes {
+            if route.current && state.current_routes.insert(route.group_id.clone(), route.transport_group_id.clone()).is_some() {
+                return Err(PersistError::Corrupt);
+            }
             state.routes.insert(
                 route.transport_group_id.clone(),
                 TransportGroupRoute {
@@ -721,11 +900,11 @@ impl State {
         }
         for image in saved.snapshots {
             let (key, decoded) = image.load()?;
-            state.snapshots.insert(key, decoded);
+            state.snapshots.insert(key, ImageSlot::loaded(decoded));
         }
         for image in saved.checkpoints {
             let (key, decoded) = image.load()?;
-            state.checkpoints.insert(key, decoded);
+            state.checkpoints.insert(key, ImageSlot::loaded(decoded));
         }
         state.key_package_lifecycle = saved.key_package_lifecycle;
         for maintenance in saved.group_maintenance {
@@ -774,15 +953,17 @@ impl State {
 }
 
 impl GroupImage {
-    fn save(&self, group_id: &GroupId, name: &str) -> Result<SavedImage, PersistError> {
+    pub(crate) fn save(&self, group_id: &GroupId, name: &str) -> Result<SavedImage, PersistError> {
         Ok(SavedImage {
             group_id: group_id.clone(),
             name: name.to_owned(),
             full_messages: self.full_messages,
+            installation: self.installation.clone(),
             policy: tri_save(&self.policy),
             marker: tri_save(&self.marker),
             group: serde_json::to_value(&self.group).map_err(|_| PersistError::Corrupt)?,
             messages: optional_json(&self.messages)?,
+            arrival_ordinals: self.arrival_ordinals.clone(),
             queued: optional_json(&self.queued)?,
             mls: encode_pairs(&self.mls),
             checkpoint_epoch: self.checkpoint_epoch,
@@ -841,7 +1022,7 @@ fn pending_authority_upgrade(existing: &GroupEvent, incoming: &GroupEvent) -> St
     Ok(&upgraded == incoming)
 }
 
-fn event_ids(event: &GroupEvent) -> StorageResult<(GroupId, MessageId)> {
+pub fn event_ids(event: &GroupEvent) -> StorageResult<(GroupId, MessageId)> {
     match event {
         GroupEvent::MessageReceived {
             group_id,
@@ -906,6 +1087,47 @@ pub(crate) fn import_mls(
         .map_err(|_| StorageError::Backend("openmls storage lock failed".into()))?;
     guard.clear();
     guard.extend(rows);
+    Ok(())
+}
+
+fn retained_mls_rows(
+    storage: &MemoryStorage,
+    group: &GroupId,
+) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    let rows = storage.values.read()
+        .map_err(|_| StorageError::Backend("openmls storage lock failed".into()))?;
+    let mut owned = Vec::new();
+    for (key, value) in rows.iter() {
+        if crate::openmls_keys::group_owns(key, group)? {
+            owned.push((key.clone(), value.clone()));
+        }
+    }
+    owned.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(owned)
+}
+
+fn replace_retained_mls(
+    storage: &MemoryStorage,
+    group: &GroupId,
+    rows: &[(Vec<u8>, Vec<u8>)],
+) -> StorageResult<()> {
+    let mut guard = storage.values.write()
+        .map_err(|_| StorageError::Backend("openmls storage lock failed".into()))?;
+    let mut remove = Vec::new();
+    for key in guard.keys() {
+        if crate::openmls_keys::group_owns(key, group)? {
+            remove.push(key.clone());
+        }
+    }
+    for (key, _) in rows {
+        if !crate::openmls_keys::group_owns(key, group)? {
+            return Err(StorageError::Serialization("retained image contains a foreign OpenMLS key".into()));
+        }
+    }
+    for key in remove {
+        guard.remove(&key);
+    }
+    guard.extend(rows.iter().cloned());
     Ok(())
 }
 
@@ -1107,6 +1329,22 @@ pub struct AccountBinding {
     pub membership_intents: Vec<MembershipIntent>,
 }
 
+impl AccountBinding {
+    /// Old accounts can have a terminal roster record and a pending derived
+    /// route entry. Reconcile only the route for the same source and target.
+    pub fn reconcile_roster_routes(&mut self) {
+        for (operation, roster) in &self.roster_transitions {
+            if roster.pending() { continue; }
+            if let Some(route) = self.migrations.get_mut(&format!("roster:{operation}")) {
+                if route.source_group == roster.source_group && route.target_group == roster.target_group {
+                    route.committed = roster.committed;
+                    route.cancelled = roster.cancelled;
+                }
+            }
+        }
+    }
+}
+
 /// One explicit-group roster change. The previous MLS group is not rewritten.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RosterTransition {
@@ -1171,7 +1409,7 @@ pub struct HistoryManifest {
 
 /// One prepared publication. A retry with the same operation id returns this
 /// message instead of encrypting again.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PreparedPublication {
     pub alert_id: String,
     #[serde(default)]
@@ -1449,6 +1687,8 @@ pub(crate) struct SavedRoute {
     pub transport_group_id: Vec<u8>,
     pub group_id: GroupId,
     pub source_epoch: EpochId,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub current: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1511,10 +1751,14 @@ pub(crate) struct SavedImage {
     pub group_id: GroupId,
     pub name: String,
     pub full_messages: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation: Option<ImageInstallation>,
     pub policy: SavedTri,
     pub marker: SavedTri,
     pub group: Value,
     pub messages: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_ordinals: Option<Vec<u64>>,
     pub queued: Option<Value>,
     pub mls: Vec<SavedPair>,
     #[serde(default)]
@@ -1522,7 +1766,7 @@ pub(crate) struct SavedImage {
 }
 
 impl SavedImage {
-    fn load(self) -> Result<(SnapKey, GroupImage), PersistError> {
+    pub(crate) fn load(self) -> Result<(SnapKey, GroupImage), PersistError> {
         let group: Group = serde_json::from_value(self.group).map_err(|_| PersistError::Corrupt)?;
         let messages = self
             .messages
@@ -1534,10 +1778,12 @@ impl SavedImage {
             .transpose()?;
         let image = GroupImage {
             full_messages: self.full_messages,
+            installation: self.installation,
             policy: tri_load(&self.policy),
             marker: tri_load(&self.marker),
             group,
             messages,
+            arrival_ordinals: self.arrival_ordinals,
             queued,
             mls: decode_pairs(&self.mls)?,
             checkpoint_epoch: self.checkpoint_epoch,

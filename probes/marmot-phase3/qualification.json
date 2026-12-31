@@ -1,0 +1,3217 @@
+{
+  "archivedBaseline": "09cb6818f57367d7902c38e929687cafaeb6b5b0",
+  "probeSourceSha256": {
+    "cold-hydration.patch": "8e3ffa33e68f38162162bb9b763683c43596dd376d8a1b106f221ffe16641259",
+    "install.py": "957234a60c190d7110e31603a46fb347077ca2ef5362f3107f39650cf0204eb0",
+    "provider_trace.rs": "aa84dc9b18ec05576d6ad0a2644b816ea3a340c223f23653f7973d40d25b4b08",
+    "run.sh": "44275dbd87376b62be950bf4041453c85d428e03c3182db9a97a753953b9cfd9",
+    "verify-experiment-lock.py": "f49a4569a29263d9c90476a24ba0c59342f0acbad302c6b593a340caba3c9b16",
+    "vertical.rs": "340caac0287ed402f68ed805d43c09b24181e9dc2196cf955faffd96b3a5c15e",
+    "workerd-test.rs": "891b830ea390326653bd67be2a37f6e63c2cbad6fb0a30420eaf1888be3c2779"
+  },
+  "environment": {
+    "platform": "Darwin arm64",
+    "rust": "1.100.0",
+    "node": "24.9.0",
+    "workerBuild": "0.9.0",
+    "wrangler": "4.176.0",
+    "workerd": "1.20261216.1"
+  },
+  "suite": {
+    "executed": 1,
+    "passed": 1,
+    "externalRelayWrites": 0,
+    "test": "granular_records_in_workerd_survive_restart_and_reject_corruption"
+  },
+  "fixture": {
+    "selectedRealGroups": 1,
+    "unrelatedSentinels": 1,
+    "nativeMdkSqlCipherPeers": 1,
+    "epochBeforeConfirmation": 1,
+    "epochAfterConfirmation": 2
+  },
+  "nativeStorageWasmCheck": {
+    "status": "failed",
+    "dependency": "errno 0.3.15",
+    "reason": "Unsupported target OS unknown"
+  },
+  "transitions": {
+    "probe_interrupt": {
+      "rowsRead": 19,
+      "rowsWritten": 7,
+      "sealedBytesRead": 119057,
+      "sealedBytesWritten": 75354,
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 1130,
+          "sealedBytesWritten": 0
+        },
+        "mls-item": {
+          "plainBytesWritten": 8607,
+          "rowsDeleted": 0,
+          "rowsRead": 13,
+          "rowsWritten": 1,
+          "sealedBytesRead": 26931,
+          "sealedBytesWritten": 8637
+        },
+        "prepared": {
+          "plainBytesWritten": 4527,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 36991,
+          "sealedBytesWritten": 4557
+        },
+        "protocol-account": {
+          "plainBytesWritten": 1839,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1435,
+          "sealedBytesWritten": 1869
+        },
+        "protocol-group": {
+          "plainBytesWritten": 29335,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 29163,
+          "sealedBytesWritten": 29365
+        },
+        "protocol-messages": {
+          "plainBytesWritten": 25895,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 18473,
+          "sealedBytesWritten": 25925
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 4903,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 4934,
+          "sealedBytesWritten": 4933
+        },
+        "receipt": {
+          "plainBytesWritten": 38,
+          "rowsDeleted": 0,
+          "rowsRead": 0,
+          "rowsWritten": 1,
+          "sealedBytesRead": 0,
+          "sealedBytesWritten": 68
+        }
+      },
+      "hooksRun": 0,
+      "rolledBack": true
+    },
+    "probe_send": {
+      "rowsRead": 19,
+      "rowsWritten": 8,
+      "sealedBytesRead": 119057,
+      "sealedBytesWritten": 76821,
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 1420,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1130,
+          "sealedBytesWritten": 1450
+        },
+        "mls-item": {
+          "plainBytesWritten": 8607,
+          "rowsDeleted": 0,
+          "rowsRead": 13,
+          "rowsWritten": 1,
+          "sealedBytesRead": 26931,
+          "sealedBytesWritten": 8637
+        },
+        "prepared": {
+          "plainBytesWritten": 4522,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 36991,
+          "sealedBytesWritten": 4552
+        },
+        "protocol-account": {
+          "plainBytesWritten": 1839,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1435,
+          "sealedBytesWritten": 1869
+        },
+        "protocol-group": {
+          "plainBytesWritten": 29335,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 29163,
+          "sealedBytesWritten": 29365
+        },
+        "protocol-messages": {
+          "plainBytesWritten": 25906,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 18473,
+          "sealedBytesWritten": 25936
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 4914,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 4934,
+          "sealedBytesWritten": 4944
+        },
+        "receipt": {
+          "plainBytesWritten": 38,
+          "rowsDeleted": 0,
+          "rowsRead": 0,
+          "rowsWritten": 1,
+          "sealedBytesRead": 0,
+          "sealedBytesWritten": 68
+        }
+      },
+      "calls": {
+        "get_message": 2,
+        "list_messages": 5,
+        "put_message": 2
+      },
+      "revision": 2,
+      "hooksRun": 1
+    },
+    "probe_ack": {
+      "rowsRead": 3,
+      "rowsWritten": 2,
+      "sealedBytesRead": 6070,
+      "sealedBytesWritten": 1518,
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 1421,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1450,
+          "sealedBytesWritten": 1451
+        },
+        "prepared": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 4552,
+          "sealedBytesWritten": 0
+        },
+        "receipt": {
+          "plainBytesWritten": 37,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 68,
+          "sealedBytesWritten": 67
+        }
+      }
+    },
+    "probe_unloaded_send": {
+      "rowsRead": 19,
+      "rowsWritten": 0,
+      "sealedBytesRead": 106803,
+      "sealedBytesWritten": 0,
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 1451,
+          "sealedBytesWritten": 0
+        },
+        "mls-item": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 13,
+          "rowsWritten": 0,
+          "sealedBytesRead": 27631,
+          "sealedBytesWritten": 0
+        },
+        "prepared": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 2,
+          "rowsWritten": 0,
+          "sealedBytesRead": 41543,
+          "sealedBytesWritten": 0
+        },
+        "protocol-account": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 1869,
+          "sealedBytesWritten": 0
+        },
+        "protocol-group": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 29365,
+          "sealedBytesWritten": 0
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 4944,
+          "sealedBytesWritten": 0
+        }
+      },
+      "calls": {
+        "list_messages": 2,
+        "unloaded": 2
+      },
+      "blocked": true,
+      "revision": 3
+    },
+    "probe_unloaded_hydrate": {
+      "rowsRead": 19,
+      "rowsWritten": 0,
+      "sealedBytesRead": 106803,
+      "sealedBytesWritten": 0,
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 1451,
+          "sealedBytesWritten": 0
+        },
+        "mls-item": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 13,
+          "rowsWritten": 0,
+          "sealedBytesRead": 27631,
+          "sealedBytesWritten": 0
+        },
+        "prepared": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 2,
+          "rowsWritten": 0,
+          "sealedBytesRead": 41543,
+          "sealedBytesWritten": 0
+        },
+        "protocol-account": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 1869,
+          "sealedBytesWritten": 0
+        },
+        "protocol-group": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 29365,
+          "sealedBytesWritten": 0
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 4944,
+          "sealedBytesWritten": 0
+        }
+      },
+      "calls": {
+        "list_messages": 1,
+        "unloaded": 1
+      },
+      "nominalEngineHydration": true,
+      "blocked": true,
+      "revision": 3
+    },
+    "probe_update_confirm": {
+      "rowsRead": 22,
+      "rowsWritten": 16,
+      "sealedBytesRead": 167296,
+      "sealedBytesWritten": 191114,
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 1739,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1774,
+          "sealedBytesWritten": 1769
+        },
+        "mls-item": {
+          "plainBytesWritten": 30766,
+          "rowsDeleted": 1,
+          "rowsRead": 13,
+          "rowsWritten": 10,
+          "sealedBytesRead": 45443,
+          "sealedBytesWritten": 31066
+        },
+        "prepared": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 3,
+          "rowsWritten": 0,
+          "sealedBytesRead": 47173,
+          "sealedBytesWritten": 0
+        },
+        "protocol-account": {
+          "plainBytesWritten": 1839,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1869,
+          "sealedBytesWritten": 1869
+        },
+        "protocol-group": {
+          "plainBytesWritten": 114717,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 29992,
+          "sealedBytesWritten": 114747
+        },
+        "protocol-messages": {
+          "plainBytesWritten": 36634,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 36036,
+          "sealedBytesWritten": 36664
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 4907,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 4946,
+          "sealedBytesWritten": 4937
+        },
+        "receipt": {
+          "plainBytesWritten": 32,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 63,
+          "sealedBytesWritten": 62
+        }
+      },
+      "calls": {
+        "get_message": 3,
+        "list_messages": 3,
+        "put_message": 1
+      },
+      "revision": 5,
+      "epochBefore": 1,
+      "epochAfter": 2
+    }
+  },
+  "independentlyReviewedInitialCommit": "fdc8c1e828247925c7bba70307620a46661a42b5",
+  "wasmBytes": 13818832,
+  "nativeScaling": {
+    "test": "pinned_native_history_lookups_and_chat_beyond_snapshot_limit",
+    "fixture": "Two real groups with repeated, classified Sent and Processed application row representations and terminal Failed raw rows. Each cold send emits a fresh message that the existing Watchdog peer decrypts.",
+    "unit": "microseconds",
+    "samplesPerScalePoint": 8,
+    "limitations": "Sequential local in-memory SQLCipher fixture, no isolate metrics. These are native provider experiments. The full selected ledger read is a separately timed control.",
+    "pinned": [
+      {
+        "coldSendUs": [
+          499,
+          624,
+          498,
+          517,
+          461,
+          446,
+          450,
+          455
+        ],
+        "completeLedgerQueryUs": [
+          16,
+          16,
+          18,
+          19,
+          17,
+          18,
+          19,
+          20
+        ],
+        "pointLookupUs": null,
+        "selectedFixtureRows": 0,
+        "selectedLedgerPayloadBytes": 22407,
+        "selectedLedgerRows": 18,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 479.5,
+        "coldSendP95Us": 624
+      },
+      {
+        "coldSendUs": [
+          615,
+          633,
+          585,
+          592,
+          608,
+          640,
+          598,
+          620
+        ],
+        "completeLedgerQueryUs": [
+          65,
+          55,
+          54,
+          61,
+          69,
+          56,
+          57,
+          60
+        ],
+        "pointLookupUs": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "selectedFixtureRows": 64,
+        "selectedLedgerPayloadBytes": 91219,
+        "selectedLedgerRows": 98,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 611.5,
+        "coldSendP95Us": 640
+      },
+      {
+        "coldSendUs": [
+          3054,
+          2702,
+          2631,
+          2623,
+          2781,
+          2670,
+          2943,
+          2703
+        ],
+        "completeLedgerQueryUs": [
+          799,
+          597,
+          596,
+          587,
+          608,
+          580,
+          645,
+          594
+        ],
+        "pointLookupUs": [
+          6,
+          3,
+          2,
+          2,
+          2,
+          2,
+          6,
+          2
+        ],
+        "selectedFixtureRows": 1024,
+        "selectedLedgerPayloadBytes": 879091,
+        "selectedLedgerRows": 1074,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 2702.5,
+        "coldSendP95Us": 3054
+      },
+      {
+        "coldSendUs": [
+          9986,
+          10129,
+          9582,
+          9822,
+          9559,
+          9396,
+          9775,
+          9528
+        ],
+        "completeLedgerQueryUs": [
+          2998,
+          2569,
+          2697,
+          3378,
+          2621,
+          2776,
+          3057,
+          2826
+        ],
+        "pointLookupUs": [
+          6,
+          7,
+          6,
+          11,
+          5,
+          5,
+          11,
+          10
+        ],
+        "selectedFixtureRows": 4096,
+        "selectedLedgerPayloadBytes": 3363611,
+        "selectedLedgerRows": 4162,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 9678.5,
+        "coldSendP95Us": 10129
+      },
+      {
+        "coldSendUs": [
+          39968,
+          38598,
+          39896,
+          38258,
+          38222,
+          38805,
+          38874,
+          38892
+        ],
+        "completeLedgerQueryUs": [
+          13421,
+          14046,
+          13903,
+          12689,
+          12318,
+          12064,
+          12423,
+          12557
+        ],
+        "pointLookupUs": [
+          22,
+          19,
+          22,
+          23,
+          19,
+          32,
+          26,
+          21
+        ],
+        "selectedFixtureRows": 16384,
+        "selectedLedgerPayloadBytes": 13251665,
+        "selectedLedgerRows": 16466,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 38839.5,
+        "coldSendP95Us": 39968
+      },
+      {
+        "coldSendUs": [
+          76509,
+          76036,
+          75959,
+          76597,
+          75763,
+          75681,
+          76280,
+          77221
+        ],
+        "completeLedgerQueryUs": [
+          12301,
+          12446,
+          12459,
+          12405,
+          12392,
+          12765,
+          12738,
+          12468
+        ],
+        "pointLookupUs": [
+          20,
+          22,
+          23,
+          24,
+          26,
+          22,
+          22,
+          26
+        ],
+        "selectedFixtureRows": 16384,
+        "selectedLedgerPayloadBytes": 13268445,
+        "selectedLedgerRows": 16482,
+        "unrelatedFixtureRows": 16384,
+        "coldSendP50Us": 76158.0,
+        "coldSendP95Us": 77221
+      }
+    ],
+    "readSnapshotExperiment": [
+      {
+        "coldSendUs": [
+          763,
+          736,
+          714,
+          1056,
+          879,
+          734,
+          1058,
+          813
+        ],
+        "completeLedgerQueryUs": [
+          19,
+          18,
+          18,
+          39,
+          30,
+          24,
+          50,
+          28
+        ],
+        "pointLookupUs": null,
+        "selectedFixtureRows": 0,
+        "selectedLedgerPayloadBytes": 22407,
+        "selectedLedgerRows": 18,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 788.0,
+        "coldSendP95Us": 1058
+      },
+      {
+        "coldSendUs": [
+          1189,
+          887,
+          772,
+          726,
+          710,
+          947,
+          992,
+          801
+        ],
+        "completeLedgerQueryUs": [
+          85,
+          76,
+          67,
+          64,
+          62,
+          61,
+          84,
+          81
+        ],
+        "pointLookupUs": [
+          2,
+          2,
+          1,
+          1,
+          1,
+          1,
+          2,
+          2
+        ],
+        "selectedFixtureRows": 64,
+        "selectedLedgerPayloadBytes": 91219,
+        "selectedLedgerRows": 98,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 844.0,
+        "coldSendP95Us": 1189
+      },
+      {
+        "coldSendUs": [
+          1272,
+          890,
+          749,
+          761,
+          756,
+          756,
+          918,
+          766
+        ],
+        "completeLedgerQueryUs": [
+          779,
+          633,
+          590,
+          572,
+          599,
+          595,
+          727,
+          608
+        ],
+        "pointLookupUs": [
+          6,
+          3,
+          2,
+          2,
+          2,
+          2,
+          4,
+          2
+        ],
+        "selectedFixtureRows": 1024,
+        "selectedLedgerPayloadBytes": 879091,
+        "selectedLedgerRows": 1074,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 763.5,
+        "coldSendP95Us": 1272
+      },
+      {
+        "coldSendUs": [
+          998,
+          1349,
+          1162,
+          1260,
+          1102,
+          1150,
+          1171,
+          1086
+        ],
+        "completeLedgerQueryUs": [
+          3228,
+          2803,
+          2786,
+          2727,
+          2578,
+          2697,
+          2485,
+          2789
+        ],
+        "pointLookupUs": [
+          7,
+          12,
+          9,
+          12,
+          7,
+          6,
+          7,
+          7
+        ],
+        "selectedFixtureRows": 4096,
+        "selectedLedgerPayloadBytes": 3363611,
+        "selectedLedgerRows": 4162,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 1156.0,
+        "coldSendP95Us": 1349
+      },
+      {
+        "coldSendUs": [
+          1340,
+          1257,
+          1425,
+          1214,
+          1222,
+          1348,
+          1426,
+          1276
+        ],
+        "completeLedgerQueryUs": [
+          14268,
+          13711,
+          13029,
+          12483,
+          12571,
+          12967,
+          12658,
+          12812
+        ],
+        "pointLookupUs": [
+          22,
+          20,
+          23,
+          21,
+          24,
+          31,
+          23,
+          24
+        ],
+        "selectedFixtureRows": 16384,
+        "selectedLedgerPayloadBytes": 13251665,
+        "selectedLedgerRows": 16466,
+        "unrelatedFixtureRows": 0,
+        "coldSendP50Us": 1308.0,
+        "coldSendP95Us": 1426
+      },
+      {
+        "coldSendUs": [
+          1375,
+          1316,
+          1386,
+          1281,
+          1287,
+          1265,
+          1416,
+          1357
+        ],
+        "completeLedgerQueryUs": [
+          12290,
+          13055,
+          12578,
+          12853,
+          12638,
+          12883,
+          12571,
+          12981
+        ],
+        "pointLookupUs": [
+          46,
+          24,
+          26,
+          23,
+          25,
+          20,
+          34,
+          27
+        ],
+        "selectedFixtureRows": 16384,
+        "selectedLedgerPayloadBytes": 13268445,
+        "selectedLedgerRows": 16482,
+        "unrelatedFixtureRows": 16384,
+        "coldSendP50Us": 1336.5,
+        "coldSendP95Us": 1416
+      }
+    ]
+  },
+  "productionReadOnly": {
+    "observedAt": "2026-12-26T21:34:17.545756+00:00",
+    "earlierObservation": "2026-12-26T21:15:09.995050+00:00",
+    "release": "v0.5.4",
+    "productionRevision": "09cb6818f57367d7902c38e929687cafaeb6b5b0",
+    "workerVersion": "0e96b42f-0ed4-4fb0-b06e-46691671cf77",
+    "allocationPercent": 100,
+    "ready": true,
+    "scheduler": "fresh",
+    "pendingRecovery": 0,
+    "nip17": "ready",
+    "accounts": {
+      "nostrmash": {
+        "storageFormat": "granular_publications_v5_outcomes",
+        "activeGeneration": 1,
+        "committedRevision": 78620,
+        "granularProtocolSealedBytes": {
+          "limit": 1900000,
+          "used": 386812
+        },
+        "granularPreparedSealedBytes": 2314752,
+        "granularReceiptsSealedBytes": 95883,
+        "sqliteDatabaseBytes": 3354624,
+        "activeJournal": {
+          "limit": 128,
+          "used": 64
+        },
+        "unresolvedJournal": {
+          "limit": 128,
+          "used": 0
+        },
+        "retiredOperations": 69,
+        "groups": {
+          "limit": 64,
+          "used": 2
+        },
+        "welcomeRecords": 2,
+        "settlementReserveBytes": 3808192,
+        "settlementReserveDeficitBytes": 0,
+        "remainingElectiveBytes": 20337184,
+        "keyPackageReady": true,
+        "lastSuccessfulSync": "2026-12-26T21:32:31.846Z",
+        "lastSyncError": null,
+        "capacityReadiness": {
+          "health": "healthy",
+          "independentChannel": "NIP-17",
+          "integrityScope": "head, readiness, publication pages and protocol row metadata"
+        },
+        "identityAndConversationFingerprintsUnchanged": true
+      },
+      "smartflowsocial": {
+        "storageFormat": "granular_publications_v5_outcomes",
+        "activeGeneration": 1,
+        "committedRevision": 78101,
+        "granularProtocolSealedBytes": {
+          "limit": 1900000,
+          "used": 223612
+        },
+        "granularPreparedSealedBytes": 2127460,
+        "granularReceiptsSealedBytes": 88459,
+        "sqliteDatabaseBytes": 2691072,
+        "activeJournal": {
+          "limit": 128,
+          "used": 59
+        },
+        "unresolvedJournal": {
+          "limit": 128,
+          "used": 0
+        },
+        "retiredOperations": 0,
+        "groups": {
+          "limit": 64,
+          "used": 2
+        },
+        "welcomeRecords": 2,
+        "settlementReserveBytes": 3808192,
+        "settlementReserveDeficitBytes": 0,
+        "remainingElectiveBytes": 21000736,
+        "keyPackageReady": true,
+        "lastSuccessfulSync": "2026-12-26T21:32:31.579Z",
+        "lastSyncError": null,
+        "capacityReadiness": {
+          "health": "healthy",
+          "independentChannel": "NIP-17",
+          "integrityScope": "head, readiness, publication pages and protocol row metadata"
+        },
+        "identityAndConversationFingerprintsUnchanged": true
+      }
+    }
+  },
+  "phase3ABFollowup": {
+    "startingPrHead": "2e13340a8e21c63505f039d487d451e71e3386ff",
+    "mdkPin": "ca52a04718628f08ed76b777df9c444594074182",
+    "openMlsPin": "6100df3fb1d8c3eeab53e349fcbd621f98c44fe2",
+    "probeSourceSha256": [
+      {
+        "file": "cold-hydration.patch",
+        "sha256": "8e3ffa33e68f38162162bb9b763683c43596dd376d8a1b106f221ffe16641259"
+      },
+      {
+        "file": "epoch-key-test.rs",
+        "sha256": "fedb180163038bae07010eeea5ba684fd305166ec77eb795db306293c324b54a"
+      },
+      {
+        "file": "install-upstream-tests.py",
+        "sha256": "80b9353d408d81b8ac8e065fb03504086453656b8cf1fd4ad479e0d0a626736c"
+      },
+      {
+        "file": "install.py",
+        "sha256": "09819ee5beaac88a023bac699eb48c5b244c90e0573da49bbc6d35343726ed70"
+      },
+      {
+        "file": "output-page-test.rs",
+        "sha256": "bb787d3e82d673d54d2a79aec73d1f157b22096af58f922ea637dc2dd9b0f9d3"
+      },
+      {
+        "file": "provider_trace.rs",
+        "sha256": "aa84dc9b18ec05576d6ad0a2644b816ea3a340c223f23653f7973d40d25b4b08"
+      },
+      {
+        "file": "replay-proof.rs",
+        "sha256": "3b5a2fbc50ab32aa98891797885136a69c5cb8e145b4fe15db686ebbb6fdc587"
+      },
+      {
+        "file": "run.sh",
+        "sha256": "4c81ffc2bc38b06b07c6ce2eb9dc369c4f16e86e85b9e088351a6431995571e2"
+      },
+      {
+        "file": "semantic-queries.patch",
+        "sha256": "78ed6fef59650a2d8ef6686613755e35d1ce718466a7c26beaa01fed51feb911"
+      },
+      {
+        "file": "verify-experiment-lock.py",
+        "sha256": "753bf843294c314d48e69058418c7b7b683f3123e9c743f62a474ab2743649b9"
+      },
+      {
+        "file": "vertical.rs",
+        "sha256": "dae4f537619a587b2123e0bb5dc37b51a186bedc1f7745f1a3b397661b1907cf"
+      },
+      {
+        "file": "workerd-test.rs",
+        "sha256": "ca02ac1eebbc177f052fb8aa8bfc5be6033b2bf362beaac9c27a334c7befeaf4"
+      }
+    ],
+    "environment": {
+      "platform": "Darwin arm64",
+      "rust": "1.100.0",
+      "node": "24.9.0",
+      "workerBuild": "0.9.0",
+      "wrangler": "4.176.0",
+      "workerd": "1.20261216.1",
+      "python": "3.9.6"
+    },
+    "native": {
+      "backend": "Pinned SQLCipher provider and Watchdog SQLCipher compatibility shim",
+      "testOnlyAdditionalLockPackages": [
+        "tempfile 3.27.0",
+        "fastrand 2.5.0"
+      ],
+      "pinnedPassed": [
+        "phase3_legacy_epoch_keys_survive_native_reopen_savepoint_and_images",
+        "full_hydration_records_a_missing_committed_roster_and_repairs_a_wrong_one",
+        "selfremove_leaving_gate_survives_engine_rebuild",
+        "rebuilt_winner_applies_own_selfremove_commit_without_replaying_consumed_proposal",
+        "rejoin_reopens_refused_rows_and_catches_up_without_redelivery",
+        "a_replacement_welcome_for_a_copy_that_was_not_removed_leaves_failed_rows_alone",
+        "the_reopen_bound_is_not_spent_on_rows_it_cannot_reopen",
+        "rows_beyond_the_reopen_bound_are_released_for_redelivery",
+        "terminal_group_releases_its_account_byte_budget_across_restart",
+        "quarantined_group_does_not_charge_the_account_byte_budget",
+        "deferred_peel_restart_resumes_first_uncompleted_row_not_numeric_offset",
+        "invite_publish_failed_rolls_back_projected_member_set"
+      ],
+      "patchedPassed": [
+        "phase3_pending_output_pages_preserve_ack_and_older_eligibility",
+        "phase3_legacy_epoch_keys_survive_native_reopen_savepoint_and_images",
+        "full_hydration_records_a_missing_committed_roster_and_repairs_a_wrong_one",
+        "selfremove_leaving_gate_survives_engine_rebuild",
+        "rebuilt_winner_applies_own_selfremove_commit_without_replaying_consumed_proposal",
+        "rejoin_reopens_refused_rows_and_catches_up_without_redelivery",
+        "a_replacement_welcome_for_a_copy_that_was_not_removed_leaves_failed_rows_alone",
+        "the_reopen_bound_is_not_spent_on_rows_it_cannot_reopen",
+        "rows_beyond_the_reopen_bound_are_released_for_redelivery",
+        "terminal_group_releases_its_account_byte_budget_across_restart",
+        "quarantined_group_does_not_charge_the_account_byte_budget",
+        "deferred_peel_restart_resumes_first_uncompleted_row_not_numeric_offset",
+        "invite_publish_failed_rolls_back_projected_member_set"
+      ],
+      "limitations": "The native head page does not change application output startup. Refused-row and deferred-peel regressions use pinned continuation semantics, not a granular Worker provider.",
+      "bothScratchPatchesColdSendSamples": [
+        {
+          "coldSendUs": [
+            714,
+            724,
+            692,
+            696,
+            683,
+            678,
+            682,
+            689
+          ],
+          "completeLedgerQueryUs": [
+            17,
+            18,
+            22,
+            18,
+            18,
+            19,
+            22,
+            25
+          ],
+          "pointLookupUs": null,
+          "selectedFixtureRows": 0,
+          "selectedLedgerPayloadBytes": 22407,
+          "selectedLedgerRows": 18,
+          "unrelatedFixtureRows": 0,
+          "coldSendP50Us": 690.5,
+          "coldSendP95Us": 724
+        },
+        {
+          "coldSendUs": [
+            698,
+            772,
+            903,
+            925,
+            793,
+            788,
+            721,
+            698
+          ],
+          "completeLedgerQueryUs": [
+            74,
+            69,
+            68,
+            82,
+            68,
+            76,
+            60,
+            69
+          ],
+          "pointLookupUs": [
+            2,
+            1,
+            2,
+            3,
+            2,
+            1,
+            1,
+            1
+          ],
+          "selectedFixtureRows": 64,
+          "selectedLedgerPayloadBytes": 91219,
+          "selectedLedgerRows": 98,
+          "unrelatedFixtureRows": 0,
+          "coldSendP50Us": 780.0,
+          "coldSendP95Us": 925
+        },
+        {
+          "coldSendUs": [
+            1164,
+            925,
+            854,
+            766,
+            778,
+            721,
+            764,
+            738
+          ],
+          "completeLedgerQueryUs": [
+            765,
+            579,
+            563,
+            615,
+            538,
+            544,
+            574,
+            561
+          ],
+          "pointLookupUs": [
+            5,
+            3,
+            2,
+            2,
+            2,
+            1,
+            2,
+            2
+          ],
+          "selectedFixtureRows": 1024,
+          "selectedLedgerPayloadBytes": 879091,
+          "selectedLedgerRows": 1074,
+          "unrelatedFixtureRows": 0,
+          "coldSendP50Us": 772.0,
+          "coldSendP95Us": 1164
+        },
+        {
+          "coldSendUs": [
+            1262,
+            1104,
+            958,
+            1165,
+            932,
+            855,
+            910,
+            1276
+          ],
+          "completeLedgerQueryUs": [
+            3024,
+            2791,
+            2664,
+            2833,
+            2548,
+            2556,
+            2406,
+            2619
+          ],
+          "pointLookupUs": [
+            9,
+            6,
+            7,
+            8,
+            6,
+            4,
+            4,
+            13
+          ],
+          "selectedFixtureRows": 4096,
+          "selectedLedgerPayloadBytes": 3363611,
+          "selectedLedgerRows": 4162,
+          "unrelatedFixtureRows": 0,
+          "coldSendP50Us": 1031.0,
+          "coldSendP95Us": 1276
+        },
+        {
+          "coldSendUs": [
+            1242,
+            1196,
+            1297,
+            1256,
+            1196,
+            1312,
+            1083,
+            1253
+          ],
+          "completeLedgerQueryUs": [
+            14151,
+            13172,
+            12573,
+            12162,
+            11961,
+            12176,
+            12301,
+            12140
+          ],
+          "pointLookupUs": [
+            20,
+            19,
+            21,
+            23,
+            19,
+            20,
+            17,
+            22
+          ],
+          "selectedFixtureRows": 16384,
+          "selectedLedgerPayloadBytes": 13251665,
+          "selectedLedgerRows": 16466,
+          "unrelatedFixtureRows": 0,
+          "coldSendP50Us": 1247.5,
+          "coldSendP95Us": 1312
+        },
+        {
+          "coldSendUs": [
+            1219,
+            1194,
+            1324,
+            1250,
+            1345,
+            1329,
+            1359,
+            1257
+          ],
+          "completeLedgerQueryUs": [
+            12684,
+            12610,
+            12202,
+            12378,
+            12263,
+            12458,
+            12284,
+            12367
+          ],
+          "pointLookupUs": [
+            16,
+            22,
+            21,
+            19,
+            21,
+            24,
+            24,
+            21
+          ],
+          "selectedFixtureRows": 16384,
+          "selectedLedgerPayloadBytes": 13268445,
+          "selectedLedgerRows": 16482,
+          "unrelatedFixtureRows": 16384,
+          "coldSendP50Us": 1290.5,
+          "coldSendP95Us": 1359
+        }
+      ]
+    },
+    "workerd": {
+      "test": "granular_records_in_workerd_survive_restart_and_reject_corruption",
+      "testsPassed": 1,
+      "wasmBytes": 13921863,
+      "inputSource": "Five fresh inbound events from a native SQLCipher peer",
+      "refusedPageFaults": [
+        "missing",
+        "stale",
+        "stale-linked",
+        "wrong-scope",
+        "truncated",
+        "wrong-range",
+        "missing-next"
+      ],
+      "abortedTransition": {
+        "revision": 4,
+        "rolledBack": true
+      },
+      "transitions": [
+        {
+          "count": 2,
+          "cursor": 2,
+          "revision": 5,
+          "totals": {
+            "rowsRead": 22,
+            "rowsWritten": 8,
+            "sealedBytesRead": 139655,
+            "sealedBytesWritten": 77078
+          },
+          "probeInputPages": {
+            "rowsRead": 1,
+            "rowsWritten": 0,
+            "sealedBytesRead": 7100,
+            "sealedBytesWritten": 0
+          },
+          "protocol": {
+            "rowsRead": 17,
+            "rowsWritten": 5,
+            "sealedBytesRead": 89009,
+            "sealedBytesWritten": 74985
+          }
+        },
+        {
+          "cursor": 2,
+          "reopenedOutput": true,
+          "revision": 5,
+          "totals": {
+            "rowsRead": 3,
+            "rowsWritten": 0,
+            "sealedBytesRead": 2093,
+            "sealedBytesWritten": 0
+          },
+          "probeInputPages": {
+            "rowsRead": 0,
+            "rowsWritten": 0,
+            "sealedBytesRead": 0,
+            "sealedBytesWritten": 0
+          },
+          "protocol": {
+            "rowsRead": 0,
+            "rowsWritten": 0,
+            "sealedBytesRead": 0,
+            "sealedBytesWritten": 0
+          }
+        },
+        {
+          "count": 2,
+          "cursor": 4,
+          "revision": 7,
+          "totals": {
+            "rowsRead": 22,
+            "rowsWritten": 8,
+            "sealedBytesRead": 144342,
+            "sealedBytesWritten": 81096
+          },
+          "probeInputPages": {
+            "rowsRead": 1,
+            "rowsWritten": 0,
+            "sealedBytesRead": 7069,
+            "sealedBytesWritten": 0
+          },
+          "protocol": {
+            "rowsRead": 17,
+            "rowsWritten": 5,
+            "sealedBytesRead": 93723,
+            "sealedBytesWritten": 79001
+          }
+        },
+        {
+          "count": 1,
+          "cursor": 5,
+          "revision": 9,
+          "totals": {
+            "rowsRead": 22,
+            "rowsWritten": 8,
+            "sealedBytesRead": 144806,
+            "sealedBytesWritten": 82940
+          },
+          "probeInputPages": {
+            "rowsRead": 1,
+            "rowsWritten": 0,
+            "sealedBytesRead": 3515,
+            "sealedBytesWritten": 0
+          },
+          "protocol": {
+            "rowsRead": 17,
+            "rowsWritten": 5,
+            "sealedBytesRead": 97739,
+            "sealedBytesWritten": 80995
+          }
+        },
+        {
+          "complete": true,
+          "cursor": 5,
+          "revision": 10,
+          "totals": {
+            "rowsRead": 2,
+            "rowsWritten": 0,
+            "sealedBytesRead": 1749,
+            "sealedBytesWritten": 0
+          },
+          "probeInputPages": {
+            "rowsRead": 0,
+            "rowsWritten": 0,
+            "sealedBytesRead": 0,
+            "sealedBytesWritten": 0
+          },
+          "protocol": {
+            "rowsRead": 0,
+            "rowsWritten": 0,
+            "sealedBytesRead": 0,
+            "sealedBytesWritten": 0
+          }
+        }
+      ],
+      "limitations": "This fixture still rewrites hybrid protocol snapshots during ingress. The fixed input batch does not model MDK's mutable buffered-replay selection. Trace counters are application rows and sealed bytes, excluding SQL metadata reads, SQLite allocation, CPU and memory."
+    },
+    "productionReadOnly": {
+      "timestampUtc": "2026-12-26T22:27:38.375942+00:00",
+      "release": "v0.5.4",
+      "releaseId": 498822217,
+      "revision": "09cb6818f57367d7902c38e929687cafaeb6b5b0",
+      "workerVersion": "0e96b42f-0ed4-4fb0-b06e-46691671cf77",
+      "trafficPercent": 100,
+      "readiness": {
+        "ready": true,
+        "scheduler": "fresh",
+        "transports": {
+          "marmot": "ready",
+          "nip17": "ready",
+          "telegram": "intentionally_disabled"
+        },
+        "pendingRecovery": 0
+      },
+      "accounts": {
+        "nostrmash": {
+          "storageFormat": "granular_publications_v5_outcomes",
+          "activeGeneration": 1,
+          "committedRevision": 78713,
+          "groups": {
+            "limit": 64,
+            "used": 2
+          },
+          "granularProtocolSealedBytes": {
+            "limit": 1900000,
+            "used": 386109
+          },
+          "sqliteDatabaseBytes": 3354624,
+          "activeJournal": {
+            "limit": 128,
+            "used": 64
+          },
+          "unresolvedJournal": {
+            "limit": 128,
+            "used": 0
+          },
+          "retiredOperations": 69,
+          "welcomeRecords": 2,
+          "settlementReserveDeficitBytes": 0,
+          "lastSuccessfulSync": "2026-12-26T22:26:31.711Z",
+          "keyPackageReady": true,
+          "identityAndConversationMatchEarlierRead": true
+        },
+        "smartflowsocial": {
+          "storageFormat": "granular_publications_v5_outcomes",
+          "activeGeneration": 1,
+          "committedRevision": 78225,
+          "groups": {
+            "limit": 64,
+            "used": 2
+          },
+          "granularProtocolSealedBytes": {
+            "limit": 1900000,
+            "used": 221073
+          },
+          "sqliteDatabaseBytes": 2691072,
+          "activeJournal": {
+            "limit": 128,
+            "used": 59
+          },
+          "unresolvedJournal": {
+            "limit": 128,
+            "used": 0
+          },
+          "retiredOperations": 0,
+          "welcomeRecords": 2,
+          "settlementReserveDeficitBytes": 0,
+          "lastSuccessfulSync": "2026-12-26T22:26:31.667Z",
+          "keyPackageReady": true,
+          "identityAndConversationMatchEarlierRead": true
+        }
+      }
+    },
+    "review": {
+      "architectureApproved": false,
+      "approvedScope": "Continued isolated qualification of owned provider, scoped queries and continuations",
+      "blockingPaths": [
+        "Dynamic authenticated replay eligibility, progress and wakeup",
+        "Complete bounded atomic Welcome supersession and resumable refused-row repair",
+        "Exact-ID rediscovery through the existing host sync and receipt boundary",
+        "Authenticated scoped indexes, deferred accounting and output integration",
+        "Typed ownership and epoch-key migration of live state and retained images"
+      ]
+    }
+  },
+  "sharedProviderSlices": {
+    "independentDecision": {
+      "publication": "Isolated draft evidence approved",
+      "productionArchitectureApproved": false,
+      "reviewScope": "Canonical replay, installation fence, real replacement, typed image import and remaining authority gaps"
+    },
+    "startingPrHead": "08b80f0ad3702ea9fbdf9cf639af14b3a0a38ca0",
+    "archivedProduct": "09cb6818f57367d7902c38e929687cafaeb6b5b0",
+    "upstreamPins": {
+      "mdk": "ca52a04718628f08ed76b777df9c444594074182",
+      "openmls": "6100df3fb1d8c3eeab53e349fcbd621f98c44fe2"
+    },
+    "fixtureSources": [
+      {
+        "file": "buffered-provider.rs",
+        "sha256": "bedb5377c6c138267774890a3b001f0cc68eba1b5fe5aa95a02a12b12c03d2eb"
+      },
+      {
+        "file": "buffered-replay.patch",
+        "sha256": "330ce2d922e4a1a5ca050244dbddf7dcfc0f222aa5963a97a54f49568b7dfe06"
+      },
+      {
+        "file": "buffered-workerd-test.rs",
+        "sha256": "9510cfa4ae05ade29c68dc214c8dd79f3082485d9ac4d5628bda3c10c242ce2a"
+      },
+      {
+        "file": "cold-hydration.patch",
+        "sha256": "8e3ffa33e68f38162162bb9b763683c43596dd376d8a1b106f221ffe16641259"
+      },
+      {
+        "file": "dynamic-replay.rs",
+        "sha256": "bc093e17757a4c60784e43ec4d7474285a917b0361f597f61df407d01fd20861"
+      },
+      {
+        "file": "epoch-key-test.rs",
+        "sha256": "fedb180163038bae07010eeea5ba684fd305166ec77eb795db306293c324b54a"
+      },
+      {
+        "file": "install-buffered.py",
+        "sha256": "a40d37348aafbdc7ad160f5a3504fbe3a71d208ce9defa1de3acf9d440e04743"
+      },
+      {
+        "file": "install-openmls-memory.py",
+        "sha256": "07b2cd5fddc63f4e471e12dc75c68a4eaa02da06e3608185212391ca3a3165aa"
+      },
+      {
+        "file": "install-upstream-tests.py",
+        "sha256": "9838c1d2c64fdc37e8469452e3affe27cc70897cd0320853898fd8c6bb38dcad"
+      },
+      {
+        "file": "install.py",
+        "sha256": "09819ee5beaac88a023bac699eb48c5b244c90e0573da49bbc6d35343726ed70"
+      },
+      {
+        "file": "message-ledger.rs",
+        "sha256": "234e9c04d3bd44f588f597c1aa87748eceaf28374b10ceb9778f0ad27ada49e9"
+      },
+      {
+        "file": "native-replay-test.rs",
+        "sha256": "9a3a68927d3a4e5888f470aa118a2fc0ba6eef0cf47beb369df3285434367caa"
+      },
+      {
+        "file": "openmls-epoch-tuples.patch",
+        "sha256": "dc65efcf584dc4870ad4721c9b63e7930c4618c3c8da142c662d2909414d6fe3"
+      },
+      {
+        "file": "openmls-keys.rs",
+        "sha256": "309150e69e7d15be4f38518200253defa774d0f46f62d5777dced426c9de0c4a"
+      },
+      {
+        "file": "output-page-test.rs",
+        "sha256": "bb787d3e82d673d54d2a79aec73d1f157b22096af58f922ea637dc2dd9b0f9d3"
+      },
+      {
+        "file": "provider_trace.rs",
+        "sha256": "aa84dc9b18ec05576d6ad0a2644b816ea3a340c223f23653f7973d40d25b4b08"
+      },
+      {
+        "file": "replay-proof.rs",
+        "sha256": "3b5a2fbc50ab32aa98891797885136a69c5cb8e145b4fe15db686ebbb6fdc587"
+      },
+      {
+        "file": "run.sh",
+        "sha256": "71d5e3b46626df09acbee7989d34d0cb1249ced790361fb26634f7f464406137"
+      },
+      {
+        "file": "semantic-queries.patch",
+        "sha256": "78ed6fef59650a2d8ef6686613755e35d1ce718466a7c26beaa01fed51feb911"
+      },
+      {
+        "file": "typed-images.rs",
+        "sha256": "106f37d5f58dbc1b24efd5b9eb9ad976a0b0bf46243a9a287747fd6edb592d1a"
+      },
+      {
+        "file": "verify-experiment-lock.py",
+        "sha256": "4db4b72ee402b6b8eb3f0fcd72455cad5bad8b4e151481170558b5bb5b7cbb4c"
+      },
+      {
+        "file": "vertical.rs",
+        "sha256": "97f1ce018100b8eb40c50d0abc4f59fa5679ad0dab3f77ee60bc163ca2b64a75"
+      },
+      {
+        "file": "workerd-test.rs",
+        "sha256": "ca02ac1eebbc177f052fb8aa8bfc5be6033b2bf362beaac9c27a334c7befeaf4"
+      }
+    ],
+    "environment": {
+      "platform": "Darwin arm64",
+      "rust": "1.100.0",
+      "node": "24.9.0",
+      "workerBuild": "0.9.0",
+      "wrangler": "4.176.0",
+      "workerd": "1.20261216.1"
+    },
+    "native": [
+      {
+        "test": "phase3_canonical_buffered_replay_pages_resume_after_native_reopen",
+        "passed": true,
+        "logSha256": "f863bc8d8e40fab7e1f9897e6d951babc98f97c73e40cb4b1ec3042c4039b036"
+      },
+      {
+        "test": "rows_beyond_the_reopen_bound_are_released_for_redelivery",
+        "passed": true,
+        "logSha256": "86b6ba25adbae005d4954e9cd1e32942626493cad9d389cd5df96216a887209c"
+      },
+      {
+        "test": "rejoin_reopens_refused_rows_and_catches_up_without_redelivery",
+        "passed": true,
+        "logSha256": "90119f781be8f85ee096b6b6bb39e77453210ef0d1bbf5bcfd95a5c68967bf43"
+      },
+      {
+        "test": "phase3_paged_removal_preserves_the_applied_row_and_retained_suffix",
+        "passed": true,
+        "logSha256": "2f609fb23c012a9b78ca03ef0728d83fcc0946b4fd3fed09683c4a9a03e48199"
+      }
+    ],
+    "workerd": {
+      "tests": [
+        "canonical_mdk_buffered_replay_restarts_through_authenticated_pages",
+        "typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer",
+        "replacement_welcome_commits_a_bounded_refused_repair_wake"
+      ],
+      "wasmBytes": 14312968,
+      "logSha256": "f6ae0854f4e124dd24852d1a1ced5b1da042dcc47b5e5f83919f6a9ef57cd427",
+      "replay": {
+        "pageInputs": [
+          2,
+          2,
+          1
+        ],
+        "ordinaryPages": [
+          {
+            "revision": 14,
+            "total": {
+              "rowsRead": 50,
+              "rowsWritten": 26,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 275482,
+              "sealedBytesWritten": 208748
+            },
+            "families": {
+              "authority": {
+                "rowsRead": 1,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 1602,
+                "sealedBytesWritten": 1779
+              },
+              "mdk-message": {
+                "rowsRead": 4,
+                "rowsWritten": 2,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 14798,
+                "sealedBytesWritten": 7399
+              },
+              "mdk-replay": {
+                "rowsRead": 1,
+                "rowsWritten": 2,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 346,
+                "sealedBytesWritten": 463
+              },
+              "mdk-selector": {
+                "rowsRead": 24,
+                "rowsWritten": 16,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 9222,
+                "sealedBytesWritten": 6160
+              },
+              "mls-item": {
+                "rowsRead": 13,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 32631,
+                "sealedBytesWritten": 14583
+              },
+              "prepared": {
+                "rowsRead": 2,
+                "rowsWritten": 0,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 42720,
+                "sealedBytesWritten": 0
+              },
+              "protocol-account": {
+                "rowsRead": 1,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 1423,
+                "sealedBytesWritten": 1423
+              },
+              "protocol-group": {
+                "rowsRead": 1,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 112785,
+                "sealedBytesWritten": 113367
+              },
+              "protocol-messages": {
+                "rowsRead": 1,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 54926,
+                "sealedBytesWritten": 58618
+              },
+              "protocol-mls": {
+                "rowsRead": 1,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 4967,
+                "sealedBytesWritten": 4956
+              },
+              "receipt": {
+                "rowsRead": 1,
+                "rowsWritten": 0,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 62,
+                "sealedBytesWritten": 0
+              }
+            },
+            "examinedThrough": 3,
+            "providerCalls": {
+              "buffered_replay_page": 1,
+              "get_message": 12,
+              "list_messages": 7,
+              "put_message": 23,
+              "update_message_state": 4
+            }
+          },
+          {
+            "revision": 18,
+            "total": {
+              "rowsRead": 50,
+              "rowsWritten": 26,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 276935,
+              "sealedBytesWritten": 209036
+            },
+            "families": {
+              "authority": {
+                "rowsRead": 1,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 1781,
+                "sealedBytesWritten": 1927
+              },
+              "mdk-message": {
+                "rowsRead": 4,
+                "rowsWritten": 2,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 14818,
+                "sealedBytesWritten": 7409
+              },
+              "mdk-replay": {
+                "rowsRead": 1,
+                "rowsWritten": 2,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 351,
+                "sealedBytesWritten": 465
+              },
+              "mdk-selector": {
+                "rowsRead": 24,
+                "rowsWritten": 16,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 8578,
+                "sealedBytesWritten": 5731
+              },
+              "mls-item": {
+                "rowsRead": 13,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 33797,
+                "sealedBytesWritten": 14603
+              },
+              "prepared": {
+                "rowsRead": 2,
+                "rowsWritten": 0,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 42720,
+                "sealedBytesWritten": 0
+              },
+              "protocol-account": {
+                "rowsRead": 1,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 1423,
+                "sealedBytesWritten": 1423
+              },
+              "protocol-group": {
+                "rowsRead": 1,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 113486,
+                "sealedBytesWritten": 113890
+              },
+              "protocol-messages": {
+                "rowsRead": 1,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 54963,
+                "sealedBytesWritten": 58624
+              },
+              "protocol-mls": {
+                "rowsRead": 1,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 4956,
+                "sealedBytesWritten": 4964
+              },
+              "receipt": {
+                "rowsRead": 1,
+                "rowsWritten": 0,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 62,
+                "sealedBytesWritten": 0
+              }
+            },
+            "examinedThrough": 7,
+            "providerCalls": {
+              "buffered_replay_page": 1,
+              "get_message": 12,
+              "list_messages": 7,
+              "put_message": 25,
+              "update_message_state": 4
+            }
+          },
+          {
+            "revision": 20,
+            "total": {
+              "rowsRead": 40,
+              "rowsWritten": 17,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 270734,
+              "sealedBytesWritten": 204124
+            },
+            "families": {
+              "authority": {
+                "rowsRead": 1,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 1767,
+                "sealedBytesWritten": 1927
+              },
+              "mdk-message": {
+                "rowsRead": 2,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 7384,
+                "sealedBytesWritten": 3692
+              },
+              "mdk-replay": {
+                "rowsRead": 1,
+                "rowsWritten": 2,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 349,
+                "sealedBytesWritten": 377
+              },
+              "mdk-selector": {
+                "rowsRead": 16,
+                "rowsWritten": 8,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 5734,
+                "sealedBytesWritten": 2868
+              },
+              "mls-item": {
+                "rowsRead": 13,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 33817,
+                "sealedBytesWritten": 14329
+              },
+              "prepared": {
+                "rowsRead": 2,
+                "rowsWritten": 0,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 42720,
+                "sealedBytesWritten": 0
+              },
+              "protocol-account": {
+                "rowsRead": 1,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 1423,
+                "sealedBytesWritten": 1423
+              },
+              "protocol-group": {
+                "rowsRead": 1,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 113890,
+                "sealedBytesWritten": 114093
+              },
+              "protocol-messages": {
+                "rowsRead": 1,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 58624,
+                "sealedBytesWritten": 60451
+              },
+              "protocol-mls": {
+                "rowsRead": 1,
+                "rowsWritten": 1,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 4964,
+                "sealedBytesWritten": 4964
+              },
+              "receipt": {
+                "rowsRead": 1,
+                "rowsWritten": 0,
+                "rowsDeleted": 0,
+                "sealedBytesRead": 62,
+                "sealedBytesWritten": 0
+              }
+            },
+            "examinedThrough": 7,
+            "providerCalls": {
+              "buffered_replay_page": 1,
+              "get_message": 6,
+              "list_messages": 5,
+              "put_message": 14,
+              "update_message_state": 2
+            }
+          }
+        ],
+        "idleWake": {
+          "revision": 23,
+          "total": {
+            "rowsRead": 40,
+            "rowsWritten": 17,
+            "rowsDeleted": 0,
+            "sealedBytesRead": 272520,
+            "sealedBytesWritten": 206488
+          },
+          "families": {
+            "authority": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 1773,
+              "sealedBytesWritten": 1922
+            },
+            "mdk-message": {
+              "rowsRead": 2,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 7378,
+              "sealedBytesWritten": 3689
+            },
+            "mdk-replay": {
+              "rowsRead": 1,
+              "rowsWritten": 2,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 348,
+              "sealedBytesWritten": 382
+            },
+            "mdk-selector": {
+              "rowsRead": 16,
+              "rowsWritten": 8,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 5762,
+              "sealedBytesWritten": 2891
+            },
+            "mls-item": {
+              "rowsRead": 13,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 33543,
+              "sealedBytesWritten": 14633
+            },
+            "prepared": {
+              "rowsRead": 2,
+              "rowsWritten": 0,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 42720,
+              "sealedBytesWritten": 0
+            },
+            "protocol-account": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 1423,
+              "sealedBytesWritten": 1423
+            },
+            "protocol-group": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 114093,
+              "sealedBytesWritten": 114294
+            },
+            "protocol-messages": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 60454,
+              "sealedBytesWritten": 62292
+            },
+            "protocol-mls": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 4964,
+              "sealedBytesWritten": 4962
+            },
+            "receipt": {
+              "rowsRead": 1,
+              "rowsWritten": 0,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 62,
+              "sealedBytesWritten": 0
+            }
+          }
+        },
+        "abort": {
+          "revision": 13,
+          "total": {
+            "rowsRead": 50,
+            "rowsWritten": 24,
+            "rowsDeleted": 0,
+            "sealedBytesRead": 275470,
+            "sealedBytesWritten": 206605
+          },
+          "families": {
+            "authority": {
+              "rowsRead": 1,
+              "rowsWritten": 0,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 1602,
+              "sealedBytesWritten": 0
+            },
+            "mdk-message": {
+              "rowsRead": 4,
+              "rowsWritten": 2,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 14798,
+              "sealedBytesWritten": 7399
+            },
+            "mdk-replay": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 346,
+              "sealedBytesWritten": 116
+            },
+            "mdk-selector": {
+              "rowsRead": 24,
+              "rowsWritten": 16,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 9210,
+              "sealedBytesWritten": 6136
+            },
+            "mls-item": {
+              "rowsRead": 13,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 32631,
+              "sealedBytesWritten": 14583
+            },
+            "prepared": {
+              "rowsRead": 2,
+              "rowsWritten": 0,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 42720,
+              "sealedBytesWritten": 0
+            },
+            "protocol-account": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 1423,
+              "sealedBytesWritten": 1423
+            },
+            "protocol-group": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 112785,
+              "sealedBytesWritten": 113367
+            },
+            "protocol-messages": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 54926,
+              "sealedBytesWritten": 58618
+            },
+            "protocol-mls": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 4967,
+              "sealedBytesWritten": 4963
+            },
+            "receipt": {
+              "rowsRead": 1,
+              "rowsWritten": 0,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 62,
+              "sealedBytesWritten": 0
+            }
+          }
+        },
+        "pendingOutputRecovery": {
+          "revision": 14,
+          "total": {
+            "rowsRead": 3,
+            "rowsWritten": 0,
+            "rowsDeleted": 0,
+            "sealedBytesRead": 2242,
+            "sealedBytesWritten": 0
+          },
+          "families": {
+            "authority": {
+              "rowsRead": 1,
+              "rowsWritten": 0,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 1779,
+              "sealedBytesWritten": 0
+            },
+            "mdk-replay": {
+              "rowsRead": 2,
+              "rowsWritten": 0,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 463,
+              "sealedBytesWritten": 0
+            }
+          }
+        },
+        "completed": {
+          "revision": 24,
+          "total": {
+            "rowsRead": 2,
+            "rowsWritten": 0,
+            "rowsDeleted": 0,
+            "sealedBytesRead": 2048,
+            "sealedBytesWritten": 0
+          },
+          "families": {
+            "authority": {
+              "rowsRead": 1,
+              "rowsWritten": 0,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 1762,
+              "sealedBytesWritten": 0
+            },
+            "mdk-replay": {
+              "rowsRead": 1,
+              "rowsWritten": 0,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 286,
+              "sealedBytesWritten": 0
+            }
+          }
+        },
+        "olderRowBecameEligible": true,
+        "rediscovery": {
+          "missStayedPending": true,
+          "behindOrdinaryCursor": true,
+          "outputsCommitted": 1
+        }
+      },
+      "replacementWelcome": {
+        "abortedCommit": {
+          "revision": 1,
+          "rolledBack": true
+        },
+        "abortedRepair": {
+          "revision": 2,
+          "rolledBack": true
+        },
+        "delivered": 5,
+        "installed": {
+          "epoch": 3,
+          "floor": 2,
+          "repairPending": true,
+          "revision": 2
+        },
+        "orderedRepair": [
+          {
+            "before": 7,
+            "remaining": 62,
+            "reopened": 2,
+            "repairPending": true,
+            "revision": 3
+          },
+          {
+            "before": 5,
+            "remaining": 60,
+            "reopened": 2,
+            "repairPending": true,
+            "revision": 4
+          },
+          {
+            "before": null,
+            "remaining": 59,
+            "reopened": 1,
+            "repairPending": false,
+            "revision": 5
+          }
+        ],
+        "legacyFailedState": "Fixture state applied to encrypted raw messages retained by the real removed copy.",
+        "scopeFence": "Local installation epoch, admission generation and exact Welcome identity.",
+        "defaultNativeInlineRepairRegression": "rejoin_reopens_refused_rows_and_catches_up_without_redelivery"
+      },
+      "images": {
+        "protocolSeal": {
+          "plainBytes": 174579,
+          "sealedBytes": 27931
+        },
+        "typedImport": {
+          "revision": 2,
+          "total": {
+            "rowsRead": 19,
+            "rowsWritten": 8,
+            "rowsDeleted": 0,
+            "sealedBytesRead": 118886,
+            "sealedBytesWritten": 155493
+          },
+          "families": {
+            "authority": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 1114,
+              "sealedBytesWritten": 1126
+            },
+            "mls-item": {
+              "rowsRead": 13,
+              "rowsWritten": 3,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 26803,
+              "sealedBytesWritten": 787
+            },
+            "prepared": {
+              "rowsRead": 1,
+              "rowsWritten": 0,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 37048,
+              "sealedBytesWritten": 0
+            },
+            "protocol-account": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 1422,
+              "sealedBytesWritten": 1422
+            },
+            "protocol-group": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 29011,
+              "sealedBytesWritten": 127567
+            },
+            "protocol-messages": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 18522,
+              "sealedBytesWritten": 18522
+            },
+            "protocol-mls": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 4966,
+              "sealedBytesWritten": 6069
+            }
+          }
+        },
+        "typedRestore": {
+          "revision": 3,
+          "total": {
+            "rowsRead": 22,
+            "rowsWritten": 5,
+            "rowsDeleted": 2,
+            "sealedBytesRead": 219344,
+            "sealedBytesWritten": 153959
+          },
+          "families": {
+            "authority": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 1126,
+              "sealedBytesWritten": 1117
+            },
+            "mls-item": {
+              "rowsRead": 16,
+              "rowsWritten": 0,
+              "rowsDeleted": 2,
+              "sealedBytesRead": 27590,
+              "sealedBytesWritten": 0
+            },
+            "prepared": {
+              "rowsRead": 1,
+              "rowsWritten": 0,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 37048,
+              "sealedBytesWritten": 0
+            },
+            "protocol-account": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 1422,
+              "sealedBytesWritten": 1422
+            },
+            "protocol-group": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 127567,
+              "sealedBytesWritten": 127567
+            },
+            "protocol-messages": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 18522,
+              "sealedBytesWritten": 18522
+            },
+            "protocol-mls": {
+              "rowsRead": 1,
+              "rowsWritten": 1,
+              "rowsDeleted": 0,
+              "sealedBytesRead": 6069,
+              "sealedBytesWritten": 5331
+            }
+          }
+        },
+        "peerDecrypted": true
+      }
+    },
+    "fixtureEnvelopes": {
+      "ordinaryRows": 2,
+      "ordinarySealedBytes": 262144,
+      "individualPlainBytes": 524288,
+      "selectorBranchPlainBytes": 8192,
+      "selectorDepth": 8
+    },
+    "productionReadOnly": {
+      "timestampUtc": "2026-12-27T07:56:55.977654+00:00",
+      "release": "v0.5.4",
+      "releaseId": 498822217,
+      "revision": "09cb6818f57367d7902c38e929687cafaeb6b5b0",
+      "workerVersion": "0e96b42f-0ed4-4fb0-b06e-46691671cf77",
+      "trafficPercent": 100,
+      "readiness": {
+        "ready": true,
+        "scheduler": "fresh",
+        "transports": {
+          "marmot": "ready",
+          "nip17": "ready",
+          "telegram": "intentionally_disabled"
+        },
+        "pendingRecovery": 0
+      },
+      "accounts": {
+        "nostrmash": {
+          "storageFormat": "granular_publications_v5_outcomes",
+          "activeGeneration": 1,
+          "committedRevision": 79797,
+          "groups": {
+            "limit": 64,
+            "used": 2
+          },
+          "granularProtocolSealedBytes": {
+            "limit": 1900000,
+            "used": 386096
+          },
+          "sqliteDatabaseBytes": 3354624,
+          "activeJournal": {
+            "limit": 128,
+            "used": 64
+          },
+          "unresolvedJournal": {
+            "limit": 128,
+            "used": 0
+          },
+          "retiredOperations": 69,
+          "welcomeRecords": 2,
+          "settlementReserveDeficitBytes": 0,
+          "lastSuccessfulSync": "2026-12-27T07:56:33.057Z",
+          "keyPackageReady": true,
+          "accountAndConversationContinuity": true
+        },
+        "smartflowsocial": {
+          "storageFormat": "granular_publications_v5_outcomes",
+          "activeGeneration": 1,
+          "committedRevision": 79679,
+          "groups": {
+            "limit": 64,
+            "used": 2
+          },
+          "granularProtocolSealedBytes": {
+            "limit": 1900000,
+            "used": 234871
+          },
+          "sqliteDatabaseBytes": 2703360,
+          "activeJournal": {
+            "limit": 128,
+            "used": 59
+          },
+          "unresolvedJournal": {
+            "limit": 128,
+            "used": 0
+          },
+          "retiredOperations": 0,
+          "welcomeRecords": 2,
+          "settlementReserveDeficitBytes": 0,
+          "lastSuccessfulSync": "2026-12-27T07:56:32.536Z",
+          "keyPackageReady": true,
+          "accountAndConversationContinuity": true
+        }
+      }
+    },
+    "remaining": [
+      "Complete authoritative point-by-ID membership and absence, including all canonical writes",
+      "Remove the complete compatibility message snapshot from replay hydration",
+      "Real hosted or workerd context-changing and partial-fork coverage, generic error policy and durable reactivation",
+      "Bounded atomic replacement Welcome supersession and repair allowance exhaustion with authoritative release and host receipts",
+      "Real multi-group typed import and bounded retained image storage",
+      "Bounded startup output and exact deferred accounting",
+      "Admitted oversized-row progress and production numerical envelopes",
+      "Independent architecture approval, final adapter, compatibility, migration and hosted qualification"
+    ]
+  },
+  "authoritativeMessageLedger": {
+    "sourceRevision": "2d7c95789bfc88712f3b9eeb972206d5ad6c1061",
+    "archivedProduct": "09cb6818f57367d7902c38e929687cafaeb6b5b0",
+    "upstreamPins": {
+      "mdk": "ca52a04718628f08ed76b777df9c444594074182",
+      "openMls": "6100df3fb1d8c3eeab53e349fcbd621f98c44fe2"
+    },
+    "environment": {
+      "host": "Darwin arm64",
+      "wasmBytes": 14586303,
+      "wasmSha256": "ea94a368b61f41d5cca4a3cedad72c4a888c2a61ff2da82060a4326d68de6f6d",
+      "terminalHistoryRows": 1024
+    },
+    "workerdTests": [
+      "canonical_mdk_buffered_replay_restarts_through_authenticated_pages",
+      "typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer",
+      "replacement_welcome_commits_a_bounded_refused_repair_wake",
+      "authoritative_replay_completes_previously_admitted_large_record"
+    ],
+    "nativeTest": "superseded_invite_retains_recovery_material_after_reporting",
+    "nativeTestResult": "passed on the pinned native SQLCipher provider",
+    "firstReplayPage": {
+      "messageMutations": 4,
+      "totals": {
+        "rowsRead": 45,
+        "rowsWritten": 17,
+        "sealedBytesRead": 283142,
+        "sealedBytesWritten": 171035
+      },
+      "byFamily": {
+        "authority": {
+          "plainBytesWritten": 1581,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1467,
+          "sealedBytesWritten": 1611
+        },
+        "mdk-message": {
+          "plainBytesWritten": 11024,
+          "rowsDeleted": 0,
+          "rowsRead": 7,
+          "rowsWritten": 4,
+          "sealedBytesRead": 30223,
+          "sealedBytesWritten": 11144
+        },
+        "mdk-message-id": {
+          "plainBytesWritten": 6420,
+          "rowsDeleted": 0,
+          "rowsRead": 9,
+          "rowsWritten": 2,
+          "sealedBytesRead": 25724,
+          "sealedBytesWritten": 6480
+        },
+        "mdk-replay": {
+          "plainBytesWritten": 788,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 2,
+          "sealedBytesRead": 738,
+          "sealedBytesWritten": 848
+        },
+        "mdk-selector": {
+          "plainBytesWritten": 16919,
+          "rowsDeleted": 0,
+          "rowsRead": 8,
+          "rowsWritten": 4,
+          "sealedBytesRead": 30833,
+          "sealedBytesWritten": 17039
+        },
+        "mls-item": {
+          "plainBytesWritten": 14467,
+          "rowsDeleted": 0,
+          "rowsRead": 13,
+          "rowsWritten": 1,
+          "sealedBytesRead": 32525,
+          "sealedBytesWritten": 14497
+        },
+        "prepared": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 2,
+          "rowsWritten": 0,
+          "sealedBytesRead": 42740,
+          "sealedBytesWritten": 0
+        },
+        "protocol-account": {
+          "plainBytesWritten": 1388,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 1418,
+          "sealedBytesWritten": 1418
+        },
+        "protocol-group": {
+          "plainBytesWritten": 113022,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 112465,
+          "sealedBytesWritten": 113052
+        },
+        "protocol-mls": {
+          "plainBytesWritten": 4916,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 1,
+          "sealedBytesRead": 4947,
+          "sealedBytesWritten": 4946
+        },
+        "receipt": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 62,
+          "sealedBytesWritten": 0
+        }
+      }
+    },
+    "coldSend": {
+      "coldBefore": {
+        "databaseBytes": 405504,
+        "maxSelectorNodeJsonBytes": 12903,
+        "totals": {
+          "rowsRead": 37,
+          "rowsWritten": 27,
+          "sealedBytesRead": 254034,
+          "sealedBytesWritten": 163472
+        },
+        "byFamily": {
+          "authority": {
+            "plainBytesWritten": 1731,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 1462,
+            "sealedBytesWritten": 1761
+          },
+          "mdk-message": {
+            "plainBytesWritten": 7476,
+            "rowsDeleted": 0,
+            "rowsRead": 2,
+            "rowsWritten": 2,
+            "sealedBytesRead": 16034,
+            "sealedBytesWritten": 7536
+          },
+          "mdk-message-id": {
+            "plainBytesWritten": 8491,
+            "rowsDeleted": 0,
+            "rowsRead": 6,
+            "rowsWritten": 13,
+            "sealedBytesRead": 24047,
+            "sealedBytesWritten": 8881
+          },
+          "mdk-replay": {
+            "plainBytesWritten": 636,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 669,
+            "sealedBytesWritten": 666
+          },
+          "mdk-selector": {
+            "plainBytesWritten": 3982,
+            "rowsDeleted": 0,
+            "rowsRead": 8,
+            "rowsWritten": 4,
+            "sealedBytesRead": 15048,
+            "sealedBytesWritten": 4102
+          },
+          "mls-item": {
+            "plainBytesWritten": 14935,
+            "rowsDeleted": 0,
+            "rowsRead": 13,
+            "rowsWritten": 1,
+            "sealedBytesRead": 33435,
+            "sealedBytesWritten": 14965
+          },
+          "prepared": {
+            "plainBytesWritten": 4557,
+            "rowsDeleted": 0,
+            "rowsRead": 2,
+            "rowsWritten": 1,
+            "sealedBytesRead": 42740,
+            "sealedBytesWritten": 4587
+          },
+          "protocol-account": {
+            "plainBytesWritten": 1757,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 1418,
+            "sealedBytesWritten": 1787
+          },
+          "protocol-group": {
+            "plainBytesWritten": 114145,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 114175,
+            "sealedBytesWritten": 114175
+          },
+          "protocol-mls": {
+            "plainBytesWritten": 4914,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 4944,
+            "sealedBytesWritten": 4944
+          },
+          "receipt": {
+            "plainBytesWritten": 38,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 62,
+            "sealedBytesWritten": 68
+          }
+        }
+      },
+      "coldAfter": {
+        "databaseBytes": 3932160,
+        "maxSelectorNodeJsonBytes": 12903,
+        "totals": {
+          "rowsRead": 54,
+          "rowsWritten": 22,
+          "sealedBytesRead": 289642,
+          "sealedBytesWritten": 172371
+        },
+        "byFamily": {
+          "authority": {
+            "plainBytesWritten": 2056,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 1763,
+            "sealedBytesWritten": 2086
+          },
+          "mdk-message": {
+            "plainBytesWritten": 7481,
+            "rowsDeleted": 0,
+            "rowsRead": 2,
+            "rowsWritten": 2,
+            "sealedBytesRead": 16034,
+            "sealedBytesWritten": 7541
+          },
+          "mdk-message-id": {
+            "plainBytesWritten": 11800,
+            "rowsDeleted": 0,
+            "rowsRead": 18,
+            "rowsWritten": 6,
+            "sealedBytesRead": 34776,
+            "sealedBytesWritten": 11980
+          },
+          "mdk-replay": {
+            "plainBytesWritten": 640,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 674,
+            "sealedBytesWritten": 670
+          },
+          "mdk-selector": {
+            "plainBytesWritten": 9032,
+            "rowsDeleted": 0,
+            "rowsRead": 12,
+            "rowsWritten": 6,
+            "sealedBytesRead": 33945,
+            "sealedBytesWritten": 9212
+          },
+          "mls-item": {
+            "plainBytesWritten": 14927,
+            "rowsDeleted": 0,
+            "rowsRead": 13,
+            "rowsWritten": 1,
+            "sealedBytesRead": 34155,
+            "sealedBytesWritten": 14957
+          },
+          "prepared": {
+            "plainBytesWritten": 4564,
+            "rowsDeleted": 0,
+            "rowsRead": 3,
+            "rowsWritten": 1,
+            "sealedBytesRead": 47327,
+            "sealedBytesWritten": 4594
+          },
+          "protocol-account": {
+            "plainBytesWritten": 2109,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 1787,
+            "sealedBytesWritten": 2139
+          },
+          "protocol-group": {
+            "plainBytesWritten": 114145,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 114175,
+            "sealedBytesWritten": 114175
+          },
+          "protocol-mls": {
+            "plainBytesWritten": 4913,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 4944,
+            "sealedBytesWritten": 4943
+          },
+          "receipt": {
+            "plainBytesWritten": 44,
+            "rowsDeleted": 0,
+            "rowsRead": 1,
+            "rowsWritten": 1,
+            "sealedBytesRead": 62,
+            "sealedBytesWritten": 74
+          }
+        }
+      }
+    },
+    "scopeRevisions": {
+      "nestedRefused": true,
+      "revision": 26,
+      "separateScope": true,
+      "staleRefused": true
+    },
+    "nonChatExactRediscovery": {
+      "disposition": "Processed",
+      "pendingRelease": false,
+      "projectedChat": false,
+      "durableProcessedTransportVerified": true
+    },
+    "replacement": {
+      "abortedCommit": {
+        "revision": 1,
+        "rolledBack": true
+      },
+      "abortedRepair": {
+        "revision": 2,
+        "rolledBack": true
+      },
+      "delivered": 64,
+      "installed": {
+        "epoch": 3,
+        "floor": 2,
+        "repairPending": true,
+        "revision": 2
+      },
+      "missingBeforeRelayPublication": {
+        "behindCursor": true,
+        "deferred": true,
+        "releasePending": true,
+        "revision": 100
+      },
+      "oldestReleasedRediscovered": 2,
+      "released": 2,
+      "remaining": 0,
+      "reopened": 64
+    },
+    "largerRecord": {
+      "applied": true,
+      "nextInputApplied": true,
+      "ordinaryPageBytes": 262144,
+      "sealedRecordBytes": 272574
+    },
+    "review": {
+      "earlyExactHead": "8953a6f60c949dd69e5b74a53b4d2a8bb308599b",
+      "focusedRetestHead": "4eb8991fae909539dbbac46c8a7cfc14f917f3ce",
+      "decision": "Continue isolated qualification. Production adapter and authoritative format approval withheld.",
+      "followup": "Local four-test run includes zero-chat Processed rediscovery, output reopen and release debt across both roots."
+    },
+    "remaining": [
+      "Single-group scope and account-wide cold startup",
+      "Unbounded native atomic replacement supersession and consent semantics",
+      "Second repair installation interleaving and Buffered ownership transfer",
+      "Full retained images and old-reader refusal",
+      "Bounded native startup outputs and deferred accounting",
+      "Hosted tests, migration and production integration after independent architecture approval"
+    ],
+    "fixtureSources": [
+      {
+        "file": ".github/workflows/ci.yml",
+        "sha256": "c343ffe7b46ecdb1256ab80b8dc5a3137c69f28925fa0744922fad8003379cb2"
+      },
+      {
+        "file": "probes/marmot-phase3/buffered-provider.rs",
+        "sha256": "bedb5377c6c138267774890a3b001f0cc68eba1b5fe5aa95a02a12b12c03d2eb"
+      },
+      {
+        "file": "probes/marmot-phase3/buffered-replay.patch",
+        "sha256": "330ce2d922e4a1a5ca050244dbddf7dcfc0f222aa5963a97a54f49568b7dfe06"
+      },
+      {
+        "file": "probes/marmot-phase3/buffered-workerd-test.rs",
+        "sha256": "fa4fd1e5283959744de2dbdac2f4e7ebbd91a4c5e53be5e72c605b8365b869d6"
+      },
+      {
+        "file": "probes/marmot-phase3/cold-hydration.patch",
+        "sha256": "8e3ffa33e68f38162162bb9b763683c43596dd376d8a1b106f221ffe16641259"
+      },
+      {
+        "file": "probes/marmot-phase3/dynamic-replay.rs",
+        "sha256": "5dd7e994c67ace3da1bb8ba2ee749538759ed9c9bb7073dea77923635c5f4f90"
+      },
+      {
+        "file": "probes/marmot-phase3/epoch-key-test.rs",
+        "sha256": "fedb180163038bae07010eeea5ba684fd305166ec77eb795db306293c324b54a"
+      },
+      {
+        "file": "probes/marmot-phase3/install-buffered.py",
+        "sha256": "d0d463b32f792474eb93f1dfdd9efc373d94377f19328640cbf7a9769c59b071"
+      },
+      {
+        "file": "probes/marmot-phase3/install-ledger.py",
+        "sha256": "2595241cb8205660a3a737f92b3e3f73b878354ad216fa477b9c80121f27afd5"
+      },
+      {
+        "file": "probes/marmot-phase3/install-openmls-memory.py",
+        "sha256": "07b2cd5fddc63f4e471e12dc75c68a4eaa02da06e3608185212391ca3a3165aa"
+      },
+      {
+        "file": "probes/marmot-phase3/install-upstream-tests.py",
+        "sha256": "2e0f2aef2e907a201d3f1447b4f6eb9af0d724b42ecdfb57a72ca2771f5afdd9"
+      },
+      {
+        "file": "probes/marmot-phase3/install.py",
+        "sha256": "09819ee5beaac88a023bac699eb48c5b244c90e0573da49bbc6d35343726ed70"
+      },
+      {
+        "file": "probes/marmot-phase3/message-identities.rs",
+        "sha256": "8c18658189c9246a71aa4a01b0f8c7c1a2cd748db9cc54b21f84e8a5937f8c52"
+      },
+      {
+        "file": "probes/marmot-phase3/message-ledger.rs",
+        "sha256": "217f36279c60202ec2f7a7c6611ab0baedd7566bbdb086b86bcfac3330060215"
+      },
+      {
+        "file": "probes/marmot-phase3/message-overlay.rs",
+        "sha256": "08d4b58f621d6e2bd5f88233e09e304f27dcef5b5f1e20382d26737d3fdbdf68"
+      },
+      {
+        "file": "probes/marmot-phase3/native-replay-test.rs",
+        "sha256": "9a3a68927d3a4e5888f470aa118a2fc0ba6eef0cf47beb369df3285434367caa"
+      },
+      {
+        "file": "probes/marmot-phase3/openmls-epoch-tuples.patch",
+        "sha256": "dc65efcf584dc4870ad4721c9b63e7930c4618c3c8da142c662d2909414d6fe3"
+      },
+      {
+        "file": "probes/marmot-phase3/openmls-keys.rs",
+        "sha256": "309150e69e7d15be4f38518200253defa774d0f46f62d5777dced426c9de0c4a"
+      },
+      {
+        "file": "probes/marmot-phase3/output-page-test.rs",
+        "sha256": "bb787d3e82d673d54d2a79aec73d1f157b22096af58f922ea637dc2dd9b0f9d3"
+      },
+      {
+        "file": "probes/marmot-phase3/provider_trace.rs",
+        "sha256": "aa84dc9b18ec05576d6ad0a2644b816ea3a340c223f23653f7973d40d25b4b08"
+      },
+      {
+        "file": "probes/marmot-phase3/replay-proof.rs",
+        "sha256": "3b5a2fbc50ab32aa98891797885136a69c5cb8e145b4fe15db686ebbb6fdc587"
+      },
+      {
+        "file": "probes/marmot-phase3/run.sh",
+        "sha256": "1c4e631813201a9dd219e5214852bdbd7f4b4e6a0a4abd6acb5e766989318992"
+      },
+      {
+        "file": "probes/marmot-phase3/semantic-queries.patch",
+        "sha256": "78ed6fef59650a2d8ef6686613755e35d1ce718466a7c26beaa01fed51feb911"
+      },
+      {
+        "file": "probes/marmot-phase3/typed-images.rs",
+        "sha256": "106f37d5f58dbc1b24efd5b9eb9ad976a0b0bf46243a9a287747fd6edb592d1a"
+      },
+      {
+        "file": "probes/marmot-phase3/verify-experiment-lock.py",
+        "sha256": "4db4b72ee402b6b8eb3f0fcd72455cad5bad8b4e151481170558b5bb5b7cbb4c"
+      },
+      {
+        "file": "probes/marmot-phase3/vertical.rs",
+        "sha256": "97f1ce018100b8eb40c50d0abc4f59fa5679ad0dab3f77ee60bc163ca2b64a75"
+      },
+      {
+        "file": "probes/marmot-phase3/workerd-test.rs",
+        "sha256": "ca02ac1eebbc177f052fb8aa8bfc5be6033b2bf362beaac9c27a334c7befeaf4"
+      }
+    ]
+  },
+  "replacementCutover": {
+    "sourceRevision": "68e8094f45225c39b923d5028644618a95768a7a",
+    "workerdTests": [
+      "canonical_mdk_buffered_replay_restarts_through_authenticated_pages",
+      "typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer",
+      "replacement_welcome_commits_a_bounded_refused_repair_wake",
+      "authoritative_replay_completes_previously_admitted_large_record",
+      "authoritative_two_group_replay_isolates_pending_pages",
+      "authoritative_replay_leaves_native_output_in_its_own_group",
+      "authoritative_consent_cutover_replaces_newer_copy_and_accepts_fresh_commit"
+    ],
+    "testedEnvironment": "local optimized workerd using disposable pinned sources",
+    "replacementWelcome": {
+      "abortedCommit": {
+        "revision": 1,
+        "rolledBack": true
+      },
+      "abortedRepair": {
+        "revision": 2,
+        "rolledBack": true
+      },
+      "delivered": 64,
+      "installed": {
+        "epoch": 3,
+        "floor": 2,
+        "repairPending": true,
+        "revision": 2,
+        "supersessionPending": true
+      },
+      "missingBeforeRelayPublication": {
+        "behindCursor": true,
+        "deferred": true,
+        "releasePending": true,
+        "revision": 118
+      },
+      "oldestReleasedRediscovered": 2,
+      "released": 2,
+      "remaining": 0,
+      "reopened": 64,
+      "supersession": {
+        "audited": 66,
+        "logicalInvalidations": 66,
+        "maximumProofNodes": 3,
+        "physicalPages": 16,
+        "physicalRows": 64,
+        "writeThrough": 2
+      }
+    },
+    "explicitConsent": {
+      "auditCount": 3,
+      "before": 5,
+      "installed": 3,
+      "postCutover": 4,
+      "restart": true,
+      "retired": 3,
+      "staleRefused": true
+    },
+    "trustedFixtureIdentities": {
+      "originalNative": 1,
+      "syntheticUsingAuthenticCommitBytes": 65
+    },
+    "replayProof": "Mixed Created and Retryable superseded prefix, two genuine reopened raw inputs selected from the active tail before materialization.",
+    "projectionLimit": "The Worker exercises the native consent seam. Production host epoch projection remains open.",
+    "reviewDecision": "The focused independent review permits isolated draft publication. Final production provider and format approval remain outstanding."
+  },
+  "consolidatedProvider": {
+    "combined": {
+      "revision": "cfe8f2f7ec87840f9850162ba4536b1e344e415a",
+      "namedTests": [
+        "canonical_mdk_buffered_replay_restarts_through_authenticated_pages",
+        "typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer",
+        "replacement_welcome_commits_a_bounded_refused_repair_wake",
+        "authoritative_replay_completes_previously_admitted_large_record",
+        "authoritative_two_group_replay_isolates_pending_pages",
+        "authoritative_replay_leaves_native_output_in_its_own_group",
+        "authoritative_consent_cutover_replaces_newer_copy_and_accepts_fresh_commit",
+        "authoritative_exact_raw_recovery_transfers_to_replay_atomically",
+        "authoritative_ordinary_watchdog_sync_wins_exact_recovery_race",
+        "authoritative_prior_repair_progresses_after_a_second_real_removal"
+      ],
+      "phase3_repeat_replacement": [
+        {
+          "firstEpoch": 3,
+          "peerDelivered": true,
+          "priorReleaseTickets": 2,
+          "reopenedWithRemovedCopy": 62,
+          "secondEpoch": 5,
+          "secondSignedRetry": true
+        }
+      ],
+      "phase3_raw_recovery_handoff": [
+        {
+          "abortPreservesTicket": true,
+          "canonicalSettlements": 1,
+          "needsRelayAfterHandoff": false,
+          "ordinaryWon": false,
+          "realSyncDispatch": true,
+          "restartPreservesOwner": true
+        },
+        {
+          "abortPreservesTicket": false,
+          "canonicalSettlements": 1,
+          "needsRelayAfterHandoff": false,
+          "ordinaryWon": true,
+          "realSyncDispatch": true,
+          "restartPreservesOwner": true
+        }
+      ],
+      "phase3_explicit_consent_cutover": [
+        {
+          "auditCount": 3,
+          "before": 5,
+          "installed": 3,
+          "postCutover": 4,
+          "restart": true,
+          "retired": 3,
+          "staleRefused": true
+        }
+      ]
+    },
+    "typedDense": {
+      "revision": "94239b19de86c28ad4034662bf83f85779874e14",
+      "namedTests": [
+        "canonical_mdk_buffered_replay_restarts_through_authenticated_pages",
+        "typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer",
+        "replacement_welcome_commits_a_bounded_refused_repair_wake",
+        "authoritative_replay_completes_previously_admitted_large_record",
+        "authoritative_two_group_replay_isolates_pending_pages",
+        "authoritative_replay_leaves_native_output_in_its_own_group",
+        "authoritative_consent_cutover_replaces_newer_copy_and_accepts_fresh_commit"
+      ],
+      "phase3_dense_supersession": [
+        {
+          "activeTail": 2,
+          "firstMaterialization": 4,
+          "oldRows": 3971,
+          "payloadRows": 3,
+          "selectorRows": 10,
+          "typedSelectors": {
+            "absent": true,
+            "combinedPayloadRows": 6,
+            "combinedProofRows": 25
+          }
+        }
+      ],
+      "phase3_explicit_consent_cutover": [
+        {
+          "auditCount": 3,
+          "before": 5,
+          "installed": 3,
+          "postCutover": 4,
+          "restart": true,
+          "retired": 3,
+          "staleRefused": true
+        }
+      ]
+    },
+    "lateRefusal": {
+      "revision": "e4096c40c29b52a55ebe3c5470eaa53b8f7540a7",
+      "namedTests": [
+        "canonical_mdk_buffered_replay_restarts_through_authenticated_pages",
+        "typed_protocol_image_import_reopens_with_legacy_keys_and_native_peer",
+        "replacement_welcome_commits_a_bounded_refused_repair_wake",
+        "authoritative_replay_completes_previously_admitted_large_record",
+        "authoritative_two_group_replay_isolates_pending_pages",
+        "authoritative_replay_leaves_native_output_in_its_own_group",
+        "authoritative_consent_cutover_replaces_newer_copy_and_accepts_fresh_commit",
+        "authoritative_prior_repair_progresses_after_a_second_real_removal"
+      ],
+      "successiveReplacement": {
+        "firstEpoch": 3,
+        "laterOldOrdinalExcluded": true,
+        "peerDelivered": true,
+        "priorReleaseTickets": 2,
+        "reopenedWithRemovedCopy": 62,
+        "secondEpoch": 5,
+        "secondSignedRetry": true
+      }
+    },
+    "pinnedNative": {
+      "revision": "4f39bfcafbe1d8568c96fbe1cfb699b318d179c5",
+      "result": [
+        "test phase3_explicit_consent_supersedes_newer_copy_without_fencing_new_ingress ... phase3_pinned_consent prior_epoch=5 installed_epoch=3 invalidated=3 post_cutover_epoch=4",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 147 filtered out; finished in 0.46s"
+      ]
+    },
+    "groupPayload": {
+      "byField": {
+        "admissions": 245,
+        "authorities": 2,
+        "changes": 2,
+        "checkpoints": 32303,
+        "deferred": 2,
+        "disband_candidates": 2,
+        "disband_requests": 2,
+        "evolutions": 638,
+        "expectations": 2,
+        "fanouts": 2,
+        "features": 2,
+        "floors": 84,
+        "forgotten": 2,
+        "group_maintenance": 249,
+        "groups": 856,
+        "history_keys": 2,
+        "leaves": 2,
+        "markers": 194,
+        "obligations": 2,
+        "observed_leaves": 177,
+        "own_commits": 2,
+        "passes": 2,
+        "pending_events": 2,
+        "processed": 409,
+        "queued": 2,
+        "rosters": 322,
+        "routes": 222,
+        "snapshots": 76567,
+        "sync_cursors": 2,
+        "tombstones": 2,
+        "transport_fanouts": 2,
+        "wakes": 2,
+        "welcomes": 2
+      },
+      "plainBytes": 112768,
+      "revision": 14,
+      "trace": {
+        "authority": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 1938,
+          "sealedBytesWritten": 0
+        },
+        "mdk-replay": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 3,
+          "rowsWritten": 0,
+          "sealedBytesRead": 897,
+          "sealedBytesWritten": 0
+        },
+        "protocol-group": {
+          "plainBytesWritten": 0,
+          "rowsDeleted": 0,
+          "rowsRead": 1,
+          "rowsWritten": 0,
+          "sealedBytesRead": 112798,
+          "sealedBytesWritten": 0
+        }
+      },
+      "firstPageProtocolGroup": {
+        "plainBytesWritten": 112768,
+        "rowsDeleted": 0,
+        "rowsRead": 1,
+        "rowsWritten": 1,
+        "sealedBytesRead": 112220,
+        "sealedBytesWritten": 112798
+      }
+    },
+    "scope": "Local optimized workerd archive tests except pinnedNative. Synthetic authority and locally reproduced data. Neither hosted qualification nor production deployment."
+  }
+}

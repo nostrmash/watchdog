@@ -1,6 +1,10 @@
-use cgka_traits::{KeyPackageSource, MessageId};
+use cgka_traits::{EpochId, GroupId, KeyPackageSource, MessageId};
+use cgka_traits::storage::{GroupStateCheckpointRef, MessageStorage, StorageError, StorageProvider};
 use marmot_worker_interop::OfficialRecipient;
-use marmot_worker_runtime::Session;
+use marmot_worker_runtime::{
+    RecordCipher, RecordCommitment, RetainedImageAuthority, RetainedImageBase, RetainedImageDirectory, RetainedImageEdit, RetainedImageKind, RetainedImageMember,
+    RetainedImageRecord, SealBinding, Session,
+};
 use storage_sqlite::SqliteAccountStorage;
 
 #[tokio::test]
@@ -901,5 +905,501 @@ async fn a_direct_conversation_refuses_a_roster_transition() {
     assert!(
         error.contains("direct_conversation_roster_fixed"),
         "{error}"
+    );
+}
+
+#[tokio::test]
+async fn retained_image_scope_reopens_two_real_groups_and_only_loads_selected_images() {
+    use cgka_traits::{
+        GroupEvent,
+        message::{MessageRecord, MessageState},
+    };
+    let welcome_source = |group: &GroupId, id| MessageRecord {
+        id: MessageId::new(vec![id; 32]),
+        group_id: group.clone(),
+        epoch: EpochId(0),
+        state: MessageState::Processed,
+        payload: vec![id],
+        deferred_peel: None,
+    };
+    let join_output = |row: &MessageRecord| GroupEvent::GroupJoined {
+        group_id: row.group_id.clone(),
+        via_welcome: row.id.clone(),
+        welcomer: None,
+        explicitly_confirmed: false,
+        forwarded: Default::default(),
+    };
+
+    let owner = Session::generate().unwrap();
+    let peer = OfficialRecipient::generate().unwrap();
+    let peer_hex = peer.public_key_hex();
+    let relays = vec!["wss://relay.example".to_owned()];
+    owner
+        .configure("image-fixture", &peer_hex, &relays, false)
+        .unwrap();
+    let mut groups = Vec::new();
+    for index in 0..2 {
+        let mut package = peer.fresh_key_package().await.unwrap();
+        package.source = Some(cgka_traits::KeyPackageSource {
+            event_id: cgka_traits::MessageId::new(vec![index; 32]),
+        });
+        let source = groups
+            .first()
+            .map(|group: &GroupId| hex::encode(group.as_slice()));
+        let migration = source
+            .as_deref()
+            .map(|source| ("fixture-second-group", source));
+        let (group, mut offer) = owner
+            .create_conversation(
+                &format!("welcome-{index}"),
+                "fixture",
+                vec![package],
+                relays.clone(),
+                migration,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.join_welcome(offer.pop().unwrap()).await.unwrap(),
+            group
+        );
+        let chat = peer.send_chat(&group, "message before image import").await.unwrap();
+        assert_eq!(owner.ingest(chat).await.unwrap(), ["message before image import"]);
+        let store = owner.storage();
+        store
+            .put_message(&welcome_source(&group, 90 + index))
+            .unwrap();
+        peer.storage()
+            .put_message(&welcome_source(&group, 90 + index))
+            .unwrap();
+        peer.storage()
+            .create_group_snapshot(&group, "native-full")
+            .unwrap();
+        store.create_group_snapshot(&group, "full").unwrap();
+        store.create_group_state_snapshot(&group, "state").unwrap();
+        store
+            .create_group_state_checkpoint(
+                &group,
+                &GroupStateCheckpointRef {
+                    id: "named-checkpoint".into(),
+                    resulting_epoch: EpochId(owner.epoch(&group).unwrap()),
+                },
+            )
+            .unwrap();
+        groups.push(group);
+    }
+
+    let source_journal = owner.storage().publications().unwrap();
+    let account = owner.public_key_hex();
+    let master = [87; 32];
+    let binding = SealBinding {
+        project_id: "image-fixture",
+        account_hex: &account,
+    };
+    let cipher = RecordCipher::new(&master, binding).unwrap();
+    let sealed = owner
+        .seal_protocol_state(&master, binding.project_id)
+        .unwrap();
+    let (base, records) = Session::split_retained_image_source(&master, binding, &sealed).unwrap();
+    for group in &groups {
+        for name in ["full", "state", "named-checkpoint"] {
+            assert!(
+                records
+                    .iter()
+                    .any(|record| record.entry.id.group == *group && record.entry.id.name == name)
+            );
+        }
+    }
+    let mut encoded = std::collections::HashMap::new();
+    for image in &records {
+        let bytes = image.seal(&cipher, 1, 7).unwrap();
+        encoded.insert(image.entry.id.clone(), bytes);
+    }
+    let directory = |group: &GroupId| RetainedImageDirectory {
+        group: group.clone(),
+        entries: records
+            .iter()
+            .filter(|row| &row.entry.id.group == group)
+            .map(|row| RetainedImageMember {
+                entry: row.entry.clone(),
+                pointer: RecordCommitment::from_sealed(7, &encoded[&row.entry.id]),
+                messages: None,
+            })
+            .collect(),
+    };
+    let authority = RetainedImageAuthority::new(&cipher, 1, 7);
+    let next_authority = RetainedImageAuthority::new(&cipher, 1, 8);
+    let open_directory = |directory: RetainedImageDirectory, revision, view| {
+        let bytes = directory.seal(&cipher, 1, revision).unwrap();
+        let pointer = RecordCommitment::from_sealed(revision, &bytes);
+        RetainedImageDirectory::open(view, &directory.group, &pointer, &bytes).unwrap()
+    };
+    let base_plain = serde_json::to_vec(&base).unwrap().len();
+    let base = base.seal(&cipher, 1, 7).unwrap();
+    let base_pointer = RecordCommitment::from_sealed(7, &base);
+    let reopen_base = || RetainedImageBase::open(authority, &base_pointer, &base).unwrap();
+
+    let selected = &groups[0];
+    let other = &groups[1];
+    let complete = directory(selected).seal(&cipher, 1, 7).unwrap();
+    let pointer = RecordCommitment::from_sealed(7, &complete);
+    let mut omitted = directory(selected);
+    omitted.entries.pop().unwrap();
+    let partial = omitted.seal(&cipher, 1, 7).unwrap();
+    assert!(RetainedImageDirectory::open(authority, selected, &pointer, &partial).is_err());
+    assert!(RetainedImageDirectory::open(authority, other, &pointer, &complete).is_err());
+    let foreign_binding = SealBinding {
+        project_id: binding.project_id,
+        account_hex: &peer_hex,
+    };
+    let foreign_cipher = RecordCipher::new(&master, foreign_binding).unwrap();
+    let foreign_bytes = directory(selected).seal(&foreign_cipher, 1, 7).unwrap();
+    let foreign_pointer = RecordCommitment::from_sealed(7, &foreign_bytes);
+    let foreign_directory = RetainedImageDirectory::open(
+        RetainedImageAuthority::new(&foreign_cipher, 1, 7),
+        selected,
+        &foreign_pointer,
+        &foreign_bytes,
+    )
+    .unwrap();
+    assert!(
+        Session::open_retained_image_view(
+            &account,
+            authority,
+            reopen_base(),
+            vec![foreign_directory],
+            Vec::new(),
+            Vec::new(),
+        )
+        .is_err()
+    );
+    assert!(Session::open_retained_image_view(
+        &account, next_authority, reopen_base(),
+        vec![open_directory(directory(selected), 7, next_authority)],
+        Vec::new(), Vec::new(),
+    ).is_err());
+    let older_proof = open_directory(directory(selected), 7, authority);
+    assert!(Session::open_retained_image_view(
+        &account, next_authority, RetainedImageBase::open(next_authority, &base_pointer, &base).unwrap(),
+        vec![older_proof], Vec::new(), Vec::new(),
+    ).is_err());
+    let missing = Session::open_retained_image_view(
+        &account,
+        authority,
+        reopen_base(),
+        vec![open_directory(directory(selected), 7, authority)],
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap();
+    let processed = [MessageState::Processed];
+    let all = missing.storage().list_messages_in_states(selected, &processed, EpochId(0)).unwrap();
+    let remaining = missing.storage().list_openmls_messages_in_states(
+        selected, &processed, EpochId(0),
+        cgka_traits::storage::OpenMlsContentFilter::WithoutProcessedApplications,
+    ).unwrap();
+    // The classified application can be skipped. The undecodable historical
+    // row must still reach the engine for canonical interpretation.
+    assert_eq!(all.len(), 2);
+    assert_eq!(remaining, [welcome_source(selected, 90)]);
+    let names = |session: &Session, group: &GroupId| {
+        session
+            .storage()
+            .list_group_snapshots(group)
+            .unwrap()
+            .into_iter()
+            .filter(|name| matches!(name.as_str(), "full" | "state"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&missing, selected), ["full", "state"]);
+    assert!(
+        missing
+            .storage()
+            .list_group_state_checkpoints(selected)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.id == "named-checkpoint")
+    );
+    assert!(matches!(
+        missing
+            .storage()
+            .rollback_group_to_snapshot(selected, "absent"),
+        Err(StorageError::SnapshotMissing(_))
+    ));
+    assert!(
+        missing
+            .storage()
+            .retained_image_commit()
+            .unwrap()
+            .edits
+            .is_empty()
+    );
+    let caught: Result<(), StorageError> = missing.storage().with_transaction(|store| {
+        let _caught = store
+            .rollback_group_to_snapshot(selected, "full")
+            .unwrap_err();
+        Ok(())
+    });
+    caught.unwrap();
+    assert!(missing.storage().retained_image_commit().is_err());
+
+    let foreign = directory(other).entries.pop().unwrap();
+    let foreign_body =
+        RetainedImageRecord::open(authority, &foreign, &encoded[&foreign.entry.id]).unwrap();
+    assert!(
+        Session::open_retained_image_view(
+            &account,
+            authority,
+            reopen_base(),
+            vec![open_directory(directory(selected), 7, authority)],
+            vec![foreign_body],
+            Vec::new(),
+        )
+        .is_err()
+    );
+    let unchecked_scope = Session::open_retained_image_view(
+        &account,
+        authority,
+        reopen_base(),
+        vec![open_directory(directory(selected), 7, authority)],
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap();
+    assert!(
+        unchecked_scope
+            .storage()
+            .list_group_snapshots(other)
+            .is_err()
+    );
+    assert!(unchecked_scope.storage().retained_image_commit().is_err());
+
+    let selected_records = directory(selected)
+        .entries
+        .into_iter()
+        .map(|member| {
+            let bytes = &encoded[&member.entry.id];
+            let same_scope = records
+                .iter()
+                .find(|row| row.entry.id == member.entry.id)
+                .unwrap()
+                .seal(&cipher, 1, 7)
+                .unwrap();
+            assert!(RetainedImageRecord::open(authority, &member, &same_scope).is_err());
+            if let Some(wrong_group) = directory(other)
+                .entries
+                .into_iter()
+                .find(|other| other.entry.id.name == member.entry.id.name)
+            {
+                assert!(RetainedImageRecord::open(authority, &wrong_group, bytes).is_err());
+            }
+            let mut stale = member.clone();
+            stale.pointer.revision += 1;
+            assert!(RetainedImageRecord::open(authority, &stale, bytes).is_err());
+            RetainedImageRecord::open(authority, &member, bytes).unwrap()
+        })
+        .collect();
+    let view = Session::open_retained_image_view(
+        &account,
+        authority,
+        reopen_base(),
+        vec![
+            open_directory(directory(selected), 7, authority),
+            open_directory(directory(other), 7, authority),
+        ],
+        selected_records,
+        source_journal.clone(),
+    )
+    .unwrap();
+    let store = view.storage();
+    let failed: Result<(), StorageError> = store.with_transaction(|store| {
+        store.release_group_snapshot(selected, "state")?;
+        assert_eq!(names(&view, selected), ["full"]);
+        Err(StorageError::Backend("fixture abort".into()))
+    });
+    assert!(failed.is_err());
+    assert_eq!(names(&view, selected), ["full", "state"]);
+    // A real authenticated message changes the receive ratchet and leaves a
+    // canonical message record. State-only restore preserves that record.
+    let old_messages = store.list_messages(selected, EpochId(0)).unwrap();
+    let inbound = peer
+        .send_chat(selected, "state-only restore keeps history")
+        .await
+        .unwrap();
+    assert_eq!(
+        view.ingest(inbound).await.unwrap(),
+        ["state-only restore keeps history"]
+    );
+    let after_input = store.list_messages(selected, EpochId(0)).unwrap();
+    assert!(after_input.len() > old_messages.len());
+    let ids = |messages: &[cgka_traits::message::MessageRecord]| {
+        messages
+            .iter()
+            .map(|message| message.id.clone())
+            .collect::<Vec<_>>()
+    };
+    store
+        .rollback_group_state_keeping_live_records(selected, "state")
+        .unwrap();
+    assert_eq!(
+        ids(&store.list_messages(selected, EpochId(0)).unwrap()),
+        ids(&after_input)
+    );
+    store
+        .restore_group_state_checkpoint(selected, "named-checkpoint")
+        .unwrap();
+    assert_eq!(
+        ids(&store.list_messages(selected, EpochId(0)).unwrap()),
+        ids(&after_input)
+    );
+    let keep = welcome_source(selected, 90);
+    let unrelated = welcome_source(other, 91);
+    let discard = welcome_source(selected, 92);
+    for backend in [
+        store as &dyn MessageStorage,
+        peer.storage() as &dyn MessageStorage,
+    ] {
+        backend.put_message(&discard).unwrap();
+        for row in [&keep, &unrelated, &discard] {
+            backend
+                .put_pending_application_event(&join_output(row))
+                .unwrap();
+        }
+    }
+    store.rollback_group_to_snapshot(selected, "full").unwrap();
+    assert_eq!(
+        ids(&store.list_messages(selected, EpochId(0)).unwrap()),
+        ids(&old_messages)
+    );
+    peer.storage()
+        .rollback_group_to_snapshot(selected, "native-full")
+        .unwrap();
+    let pending = |backend: &dyn MessageStorage| {
+        backend
+            .list_pending_application_events()
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event {
+                GroupEvent::GroupJoined { via_welcome, .. } => Some(via_welcome),
+                _ => None,
+            })
+            .filter(|id| id == &keep.id || id == &unrelated.id || id == &discard.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pending(store), vec![keep.id.clone(), unrelated.id.clone()]);
+    assert_eq!(pending(store), pending(peer.storage()));
+    assert!(
+        view.seal_protocol_state(&master, binding.project_id)
+            .is_err()
+    );
+    assert!(store.retained_image_commit().unwrap().edits.is_empty());
+
+    let event = view
+        .send_chat("after-image-restore", selected, "restored peer exchange")
+        .await
+        .unwrap();
+    assert!(store.retained_image_commit().unwrap().edits.is_empty());
+    store.release_group_snapshot(selected, "state").unwrap();
+    store
+        .create_group_state_snapshot(selected, "new-image")
+        .unwrap();
+    let mut commit = store.retained_image_commit().unwrap();
+    assert_eq!(commit.edits.len(), 2);
+    let mut selected_directory = directory(selected);
+    let mut wrote = false;
+    let mut deleted = false;
+    for edit in commit.edits {
+        match edit {
+            RetainedImageEdit::Delete(id) => {
+                assert_eq!(id.kind, RetainedImageKind::Snapshot);
+                assert_eq!(id.name, "state");
+                assert_eq!(&id.group, selected);
+                selected_directory
+                    .entries
+                    .retain(|entry| entry.entry.id != id);
+                deleted = true;
+            }
+            RetainedImageEdit::Put(image) => {
+                assert_eq!(image.entry.id.name, "new-image");
+                assert_eq!(&image.entry.id.group, selected);
+                let bytes = image.seal(&cipher, 1, 8).unwrap();
+                selected_directory.entries.push(RetainedImageMember {
+                    entry: image.entry.clone(),
+                    pointer: RecordCommitment::from_sealed(8, &bytes),
+                    messages: None,
+                });
+                wrote = true;
+            }
+        }
+    }
+    assert!(wrote && deleted);
+    assert_eq!(commit.publications.edited.len(), 1);
+    let mut journal = source_journal
+        .into_iter()
+        .map(|row| (row.alert_id.clone(), row))
+        .collect::<std::collections::HashMap<_, _>>();
+    journal.extend(std::mem::take(&mut commit.publications.edited));
+    let journal = commit
+        .publications
+        .order
+        .iter()
+        .map(|id| journal.remove(id).unwrap())
+        .collect();
+    let updated_base = commit.base.seal(&cipher, 1, 8).unwrap();
+    let updated_pointer = RecordCommitment::from_sealed(8, &updated_base);
+    assert!(RetainedImageBase::open(next_authority, &updated_pointer, &base).is_err());
+    let reopened = Session::open_retained_image_view(
+        &account,
+        next_authority,
+        RetainedImageBase::open(next_authority, &updated_pointer, &updated_base).unwrap(),
+        vec![
+            open_directory(selected_directory, 8, next_authority),
+            open_directory(directory(other), 7, next_authority),
+        ],
+        Vec::new(),
+        journal,
+    )
+    .unwrap();
+    let retry = reopened
+        .send_chat("after-image-restore", selected, "restored peer exchange")
+        .await
+        .unwrap();
+    assert_eq!(retry, event);
+    assert_eq!(
+        peer.ingest(retry).await.unwrap(),
+        ["restored peer exchange"]
+    );
+    assert!(
+        reopened
+            .storage()
+            .list_group_snapshots(selected)
+            .unwrap()
+            .iter()
+            .any(|name| name == "new-image")
+    );
+    assert_eq!(names(&reopened, selected), ["full"]);
+    assert_eq!(names(&reopened, other), ["full", "state"]);
+    println!(
+        "retained images: groups={} records={} legacy_sealed_bytes={} sealed_image_bytes={} scoped_base_json_bytes={} directory_json_bytes={} explicit_bodies={} ordinary_image_writes=0",
+        groups.len(),
+        records.len(),
+        sealed.len(),
+        encoded.values().map(Vec::len).sum::<usize>(),
+        base_plain,
+        serde_json::to_vec(&directory(selected)).unwrap().len(),
+        directory(selected).entries.len()
+    );
+    let next = reopened
+        .send_chat("after-image-reopen", selected, "latest peer exchange")
+        .await
+        .unwrap();
+    assert_eq!(peer.ingest(next).await.unwrap(), ["latest peer exchange"]);
+    assert!(
+        reopened
+            .storage()
+            .retained_image_commit()
+            .unwrap()
+            .edits
+            .is_empty()
     );
 }

@@ -11,6 +11,8 @@ const fault = process.env.RELAY_FAULT || "";
 const events = new Map();
 const attempts = new Map();
 let interruptedRecipient = "";
+let holdChatRoute = "";
+let heldChatPage = null;
 
 function address(event) {
   const d = (event.tags || []).find((tag) => tag[0] === "d");
@@ -48,7 +50,7 @@ function limited(filters, found) {
     (bound, filter) => (typeof filter.limit === "number" ? Math.min(bound, filter.limit) : bound),
     found.length,
   );
-  return found.slice(0, limit);
+  return found.slice(0, fault === "sync-cap-20" ? Math.min(limit, 20) : limit);
 }
 
 const server = createServer();
@@ -126,10 +128,19 @@ sockets.on("connection", (socket) => {
       }
       const page = limited(filters, found);
       if (fault === "sync-reverse") page.reverse();
-      for (const event of page) {
-        socket.send(JSON.stringify(["EVENT", sub, event]));
+      const sendPage = () => {
+        if (socket.readyState !== 1) return;
+        for (const event of page) {
+          socket.send(JSON.stringify(["EVENT", sub, event]));
+        }
+        socket.send(JSON.stringify(["EOSE", sub]));
+      };
+      if (holdChatRoute && filters.some((filter) => filter.kinds?.includes(445) && filter["#h"]?.includes(holdChatRoute))) {
+        holdChatRoute = "";
+        heldChatPage = sendPage;
+      } else {
+        sendPage();
       }
-      socket.send(JSON.stringify(["EOSE", sub]));
       return;
     }
     if (type === "CLOSE" && typeof rest[0] === "string") {
@@ -147,7 +158,14 @@ server.on("request", async (request, response) => {
         body += chunk;
         if (body.length > 4096) throw new Error("fixture control too large");
       }
-      interruptedRecipient = JSON.parse(body).interruptedRecipient || "";
+      const control = JSON.parse(body);
+      interruptedRecipient = control.interruptedRecipient || "";
+      if (typeof control.holdChatRoute === "string") holdChatRoute = control.holdChatRoute;
+      if (control.releaseChatPage && heldChatPage) {
+        heldChatPage();
+        heldChatPage = null;
+      }
+      for (const id of control.forgetIds || []) events.delete(id);
       response.end("{}");
     } catch {
       response.statusCode = 400;
@@ -188,7 +206,7 @@ server.on("request", async (request, response) => {
     }
   }
   response.setHeader("content-type", "application/json");
-  response.end(JSON.stringify({ counts, giftWraps, attempts: Object.fromEntries(attempts) }));
+  response.end(JSON.stringify({ counts, giftWraps, attempts: Object.fromEntries(attempts), chatPageHeld: heldChatPage !== null }));
 });
 
 server.listen(port, "127.0.0.1", () => {

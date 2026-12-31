@@ -230,6 +230,23 @@ impl Session {
         relays: Vec<String>,
         has_publication: impl Fn(&str) -> Result<bool, SessionError>,
     ) -> Result<(GroupId, Vec<TransportMessage>), SessionError> {
+        self.prepare_roster_in_scope(operation_id, name, roster, packages, relays, has_publication, None).await
+    }
+
+    /// The scoped caller has validated the source profile against the same
+    /// committed account revision before opening the provisional target.
+    #[cfg(mdk_selected_queries)]
+    pub async fn prepare_scoped_roster(
+        &self, operation_id: &str, name: &str, roster: &[String], packages: Vec<KeyPackage>, relays: Vec<String>,
+        has_publication: impl Fn(&str) -> Result<bool, SessionError>, target: &GroupId, source: &str, direct: bool,
+    ) -> Result<(GroupId, Vec<TransportMessage>), SessionError> {
+        self.prepare_roster_in_scope(operation_id, name, roster, packages, relays, has_publication, Some((target, source, direct))).await
+    }
+
+    async fn prepare_roster_in_scope(
+        &self, operation_id: &str, name: &str, roster: &[String], packages: Vec<KeyPackage>, relays: Vec<String>,
+        has_publication: impl Fn(&str) -> Result<bool, SessionError>, scoped: Option<(&GroupId, &str, bool)>,
+    ) -> Result<(GroupId, Vec<TransportMessage>), SessionError> {
         if !transition_id_ok(operation_id) {
             return Err(SessionError::Roster("roster_transition_id_invalid"));
         }
@@ -238,11 +255,16 @@ impl Session {
             .group_id_hex
             .clone()
             .ok_or(SessionError::Roster("conversation_unavailable"))?;
-        let source_id = group_from_hex(&source_group)?;
-        let profile = self
-            .conversation_profile(&source_id)?
-            .ok_or(SessionError::Roster("conversation_projection_unavailable"))?;
-        let direct = profile.mode == super::MarmotConversationMode::Direct;
+        let direct = match scoped {
+            Some((_, source, direct)) if source == source_group => direct,
+            Some(_) => return Err(SessionError::Roster("active_conversation_changed")),
+            None => {
+                let source_id = group_from_hex(&source_group)?;
+                let profile = self.conversation_profile(&source_id)?
+                    .ok_or(SessionError::Roster("conversation_projection_unavailable"))?;
+                profile.mode == super::MarmotConversationMode::Direct
+            }
+        };
         let source = super::authorized_recipient_hexes(&binding);
         let (_, target) =
             authorize_roster_transition(direct, &self.public_key_hex(), &source, roster)
@@ -274,15 +296,17 @@ impl Session {
         if packages.len() != target.len() {
             return Err(SessionError::Roster("recipient_device_absent"));
         }
-        let (group, welcomes) = self
-            .create_conversation(
-                &welcome_id(operation_id),
-                name,
-                packages,
-                relays,
-                Some((&format!("roster:{operation_id}"), source_group.as_str())),
-            )
-            .await?;
+        let welcome = welcome_id(operation_id);
+        let transition = format!("roster:{operation_id}");
+        let migration = Some((transition.as_str(), source_group.as_str()));
+        #[cfg(mdk_selected_queries)]
+        let (group, welcomes) = if let Some((target, _, _)) = scoped {
+            self.create_scoped_conversation(target, &welcome, name, packages, relays, migration).await?
+        } else {
+            self.create_conversation(&welcome, name, packages, relays, migration).await?
+        };
+        #[cfg(not(mdk_selected_queries))]
+        let (group, welcomes) = self.create_conversation(&welcome, name, packages, relays, migration).await?;
         let mut binding = self.binding()?;
         for intent in &mut binding.membership_intents {
             if intent.group_id_hex == source_group && !has_publication(&intent.alert_id)? {
@@ -330,6 +354,7 @@ impl Session {
             return Err(SessionError::Roster("roster_transition_committed"));
         }
         saved.cancelled = true;
+        binding.reconcile_roster_routes();
         for intent in &mut binding.membership_intents {
             if intent.withheld && !has_publication(&intent.alert_id)? {
                 intent.withheld = false;
@@ -440,6 +465,7 @@ impl Session {
         binding
             .roster_transitions
             .insert(operation_id.to_owned(), saved);
+        binding.reconcile_roster_routes();
         self.storage
             .commit_membership(binding)
             .map_err(map_storage)?;

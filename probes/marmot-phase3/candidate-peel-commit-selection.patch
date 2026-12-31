@@ -1,0 +1,437 @@
+diff --git a/crates/cgka-engine/src/openmls_projection.rs b/crates/cgka-engine/src/openmls_projection.rs
+index d74a5c7..fa034a0 100644
+--- a/crates/cgka-engine/src/openmls_projection.rs
++++ b/crates/cgka-engine/src/openmls_projection.rs
+@@ -16,7 +16,7 @@ use cgka_traits::engine::CommitOrderingPriority;
+ use cgka_traits::error::EngineError;
+ use cgka_traits::group::{Member, ProtocolProfile};
+ use cgka_traits::message::{MessageState, OwnApplicationConvergenceStamp, StoredMessagePayload};
+-use cgka_traits::storage::{StorageError, StorageProvider};
++use cgka_traits::storage::{OpenMlsContentFilter, StorageError, StorageProvider};
+ use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage};
+ use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
+ use openmls::group::{
+@@ -1497,6 +1497,22 @@ fn seed_stored_openmls_graph_inputs<S: StorageProvider>(
+     group_id: &GroupId,
+     retained_anchor_epoch: u64,
+     admitted_message_ids: Option<&[MessageId]>,
++) -> Result<StoredOpenMlsGraphInputs, OpenMlsProjectionError> {
++    seed_stored_openmls_graph_inputs_with_filter(
++        storage,
++        group_id,
++        retained_anchor_epoch,
++        admitted_message_ids,
++        None,
++    )
++}
++
++fn seed_stored_openmls_graph_inputs_with_filter<S: StorageProvider>(
++    storage: &S,
++    group_id: &GroupId,
++    retained_anchor_epoch: u64,
++    admitted_message_ids: Option<&[MessageId]>,
++    filter: Option<OpenMlsContentFilter>,
+ ) -> Result<StoredOpenMlsGraphInputs, OpenMlsProjectionError> {
+     // Keep the group epoch and message records in the same read snapshot.
+     let (current_epoch, records) = storage
+@@ -1520,11 +1536,15 @@ fn seed_stored_openmls_graph_inputs<S: StorageProvider>(
+                 } else {
+                     0
+                 };
+-                records.extend(storage.list_messages_in_states(
+-                    group_id,
+-                    &[state],
+-                    EpochId(floor),
+-                )?);
++                records.extend(match filter {
++                    Some(filter) => storage.list_openmls_messages_in_states(
++                        group_id,
++                        &[state],
++                        EpochId(floor),
++                        filter,
++                    )?,
++                    None => storage.list_messages_in_states(group_id, &[state], EpochId(floor))?,
++                });
+             }
+             Ok::<_, StorageError>((current_epoch, records))
+         })
+@@ -2165,12 +2185,14 @@ pub(crate) fn candidate_branch_peel<S: StorageProvider>(
+ ) -> Result<CandidateBranchPeel, CandidateBranchPeelFailure> {
+     use crate::snapshot_guard::SnapshotRollbackGuard;
+ 
+-    let inputs = seed_stored_openmls_graph_inputs(storage, group_id, retained_anchor_epoch, None)
++    if !peel_graph_contested(storage, group_id, retained_anchor_epoch)
++        .map_err(|error| CandidateBranchPeelFailure::new(error, 0))?
++    {
++        return Ok(CandidateBranchPeel::UNCONTESTED);
++    }
++    let inputs = seed_candidate_peel_inputs(storage, group_id, retained_anchor_epoch)
+         .map_err(|error| CandidateBranchPeelFailure::new(error, 0))?;
+-    // Cheap contested-graph gate ahead of any replay: competing branches exist
+-    // only where two commits share a source epoch. An uncontested graph pays
+-    // the seeding scan and nothing more. This is also the ONLY answer to
+-    // "contested?"; everything past it can only lose contexts.
++    // Recheck the fork predicate in the same graph used for enumeration.
+     if !commits_share_a_source_epoch(&inputs.commit_messages) {
+         return Ok(CandidateBranchPeel::UNCONTESTED);
+     }
+@@ -2272,6 +2294,43 @@ impl SourceEpochForkDetector {
+     }
+ }
+ 
++// Candidate peel replay ranks branch tips using commits and their proposal
++// dependencies. The canonical convergence scorer separately loads application
++// witnesses for branch choice and delivery reconciliation.
++fn seed_candidate_peel_inputs<S: StorageProvider>(
++    storage: &S,
++    group_id: &GroupId,
++    retained_anchor_epoch: u64,
++) -> Result<StoredOpenMlsGraphInputs, OpenMlsProjectionError> {
++    seed_stored_openmls_graph_inputs_with_filter(
++        storage,
++        group_id,
++        retained_anchor_epoch,
++        None,
++        Some(OpenMlsContentFilter::CommitsAndProposalsBetween {
++            from: EpochId(0),
++            through: EpochId(u64::MAX),
++        }),
++    )
++}
++
++// Use the original commit classifier and replay floor without reading application
++// witnesses. A contested graph is rechecked in the same graph as its proposal dependencies.
++fn peel_graph_contested<S: StorageProvider>(
++    storage: &S,
++    group: &GroupId,
++    retained_anchor_epoch: u64,
++) -> Result<bool, OpenMlsProjectionError> {
++    let inputs = seed_stored_openmls_graph_inputs_with_filter(
++        storage,
++        group,
++        retained_anchor_epoch,
++        None,
++        Some(OpenMlsContentFilter::Commits),
++    )?;
++    Ok(commits_share_a_source_epoch(&inputs.commit_messages))
++}
++
+ /// Whether two distinct stored commits fork from the same source epoch — the
+ /// structural precondition for more than one candidate branch.
+ fn commits_share_a_source_epoch(commits: &[StoredCommitMessage]) -> bool {
+diff --git a/crates/cgka-engine/src/openmls_projection/resumable.rs b/crates/cgka-engine/src/openmls_projection/resumable.rs
+index 41238ab..ff2f2c2 100644
+--- a/crates/cgka-engine/src/openmls_projection/resumable.rs
++++ b/crates/cgka-engine/src/openmls_projection/resumable.rs
+@@ -309,8 +309,14 @@ impl ReplaySource {
+         anchor: u64,
+         admitted: Option<&[MessageId]>,
+     ) -> Result<Self, OpenMlsProjectionError> {
++        let graph = seed_stored_openmls_graph_inputs(storage, group, anchor, admitted)?;
++        Self::with_graph(storage, group, graph)
++    }
++
++    #[allow(clippy::disallowed_methods)]
++    fn with_graph<S: StorageProvider>(storage: &S, group: &GroupId, graph: StoredOpenMlsGraphInputs) -> Result<Self, OpenMlsProjectionError> {
+         Ok(Self {
+-            graph: seed_stored_openmls_graph_inputs(storage, group, anchor, admitted)?,
++            graph,
+             group: storage.get_group(group)?,
+             snapshots: storage.list_group_snapshots(group)?,
+             write_generation: storage.mls_write_generation(),
+@@ -640,7 +646,12 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
+         )
+         .map(Some);
+     }
+-    let mut source = ReplaySource::load(storage, group, anchor, None).map_err(fail)?;
++    if !super::peel_graph_contested(storage, group, anchor).map_err(fail)? {
++        *slot = None;
++        return Ok(Some(CandidateBranchPeel::UNCONTESTED));
++    }
++    let graph = super::seed_candidate_peel_inputs(storage, group, anchor).map_err(fail)?;
++    let mut source = ReplaySource::with_graph(storage, group, graph).map_err(fail)?;
+     if !commits_share_a_source_epoch(&source.graph.commit_messages) {
+         *slot = None;
+         return Ok(Some(CandidateBranchPeel::UNCONTESTED));
+diff --git a/crates/cgka-engine/src/distributed_convergence.rs b/crates/cgka-engine/src/distributed_convergence.rs
+index f29cf21b..f0b9dc84 100644
+--- a/crates/cgka-engine/src/distributed_convergence.rs
++++ b/crates/cgka-engine/src/distributed_convergence.rs
+@@ -315,6 +315,36 @@ impl From<StorageError> for FrozenPassVerificationError {
+     }
+ }
+
++fn project_convergence_seed_input(
++    record: &cgka_traits::message::MessageRecord,
++) -> Result<Option<cgka_traits::convergence_pass::ConvergenceSeedInput>, StorageError> {
++    let payload = StoredMessagePayload::decode(&record.payload)
++        .map_err(|error| StorageError::Serialization(format!("{error:?}")))?;
++    let Some(message) = payload.as_openmls_wire() else {
++        return Ok(None);
++    };
++    let projection = project_mls_message(&message.payload)
++        .map_err(|error| StorageError::Serialization(error.to_string()))?;
++    let Some(source_epoch) = projection.source_epoch else {
++        return Ok(None);
++    };
++    Ok(ClassifiedConvergenceInput::from_projection(
++        projection.kind,
++        source_epoch,
++        record.state,
++        projection.message_digest,
++    ).map(|input| cgka_traits::convergence_pass::ConvergenceSeedInput {
++        member: ConvergencePassMember {
++            message_id: record.id.clone(),
++            payload_digest: input.digest,
++            role: input.role,
++            source_epoch,
++        },
++        state: record.state,
++        own_application: payload.own_application_stamp().is_some(),
++    }))
++}
++
+ impl<S: StorageProvider> Engine<S> {
+     /// Prepare a group's durable pass for runtime scheduling and return its
+     /// remaining process-local cutoff delay.
+@@ -1289,52 +1319,30 @@ impl<S: StorageProvider> Engine<S> {
+         let witness_floor = self.seeded_witness_floor(group_id, base_epoch, floor, ceiling)?;
+         let projected = self
+             .storage
+-            .list_openmls_messages_in_states(
++            .project_convergence_seed(
+                 group_id,
+                 &crate::openmls_projection::OPENMLS_GRAPH_INPUT_STATES,
+                 EpochId(floor),
+                 OpenMlsContentFilter::WithoutProcessedApplicationsThrough(EpochId(witness_floor)),
++                project_convergence_seed_input,
+             )
+             .map_err(storage_projection_error)?
+             .into_iter()
+-            .filter_map(|record| {
+-                let payload = match StoredMessagePayload::decode(&record.payload) {
+-                    Ok(payload) => payload,
+-                    Err(error) => {
+-                        return Some(Err(OpenMlsProjectionError::Serialize(format!("{error:?}"))));
+-                    }
+-                };
+-                let message = payload.as_openmls_wire()?;
+-                let projection = match project_mls_message(&message.payload) {
+-                    Ok(projection) => projection,
+-                    Err(error) => return Some(Err(error)),
+-                };
+-                let source_epoch = projection.source_epoch?;
+-                if source_epoch < floor || source_epoch > ceiling {
++            .filter_map(|projected| {
++                let member = projected.member;
++                if !(floor..=ceiling).contains(&member.source_epoch) {
+                     return None;
+                 }
+-                let input = ClassifiedConvergenceInput::from_projection(
+-                    projection.kind,
+-                    source_epoch,
+-                    record.state,
+-                    projection.message_digest,
+-                )?;
+-                if input.is_inert_delivered_witness(witness_floor) {
+-                    return None;
+-                }
+-                let own_application = payload.own_application_stamp().is_some();
+-                Some(Ok((
+-                    ConvergencePassMember {
+-                        message_id: record.id,
+-                        payload_digest: projection.message_digest,
+-                        role: input.role,
+-                        source_epoch,
+-                    },
+-                    input,
+-                    own_application,
+-                )))
++                let input = ClassifiedConvergenceInput {
++                    role: member.role,
++                    source_epoch: member.source_epoch,
++                    state: projected.state,
++                    digest: member.payload_digest,
++                };
++                (!input.is_inert_delivered_witness(witness_floor))
++                    .then_some((member, input, projected.own_application))
+             })
+-            .collect::<Result<Vec<_>, _>>()?;
++            .collect::<Vec<_>>();
+         let context =
+             ConvergenceInputContext::from_inputs(projected.iter().map(|(_, input, _)| *input));
+         let has_terminal_trigger = projected
+diff --git a/crates/traits/src/convergence_pass.rs b/crates/traits/src/convergence_pass.rs
+index a204fca7..c332a3dd 100644
+--- a/crates/traits/src/convergence_pass.rs
++++ b/crates/traits/src/convergence_pass.rs
+@@ -55,6 +55,15 @@ pub struct ConvergencePassMember {
+     pub source_epoch: u64,
+ }
+
++/// The small native projection needed to decide frozen-pass membership.
++/// The exact message bodies remain in MessageStorage and are verified before replay.
++#[derive(Clone, Debug)]
++pub struct ConvergenceSeedInput {
++    pub member: ConvergencePassMember,
++    pub state: crate::message::MessageState,
++    pub own_application: bool,
++}
++
+ /// The step at which an attempt to resolve a frozen pass failed (mdk#2684).
+ ///
+ /// Aggregate only: it names where the attempt stopped, never what it read.
+diff --git a/crates/traits/src/storage.rs b/crates/traits/src/storage.rs
+index d6045291..e13b4654 100644
+--- a/crates/traits/src/storage.rs
++++ b/crates/traits/src/storage.rs
+@@ -733,6 +733,24 @@ pub trait MessageStorage {
+         self.list_messages_in_states(group_id, states, at_or_after_epoch)
+     }
+
++    /// Return the native projections used by convergence seeding. A provider
++    /// may prepare an authenticated projection a page at a time. It must use
++    /// the supplied classifier, preserve insertion order and never expose an
++    /// incomplete projection to the reducer.
++    fn project_convergence_seed(
++        &self,
++        group: &GroupId,
++        states: &[MessageState],
++        floor: EpochId,
++        filter: OpenMlsContentFilter,
++        classify: fn(&MessageRecord) -> StorageResult<Option<crate::convergence_pass::ConvergenceSeedInput>>,
++    ) -> StorageResult<Vec<crate::convergence_pass::ConvergenceSeedInput>> {
++        self.list_openmls_messages_in_states(group, states, floor, filter)?
++            .iter()
++            .filter_map(|record| classify(record).transpose())
++            .collect()
++    }
++
+     /// Visit matching rows in insertion order (see the trait doc), stopping as
+     /// soon as `visitor` returns false. Backends should stream rows so early
+     /// termination avoids reading or decoding the remainder. The callback must not call back into storage:
+diff --git a/crates/cgka-engine/src/engine.rs b/crates/cgka-engine/src/engine.rs
+index c5f01cff..fa7da0a5 100644
+--- a/crates/cgka-engine/src/engine.rs
++++ b/crates/cgka-engine/src/engine.rs
+@@ -916,6 +916,29 @@ impl<S: StorageProvider> EngineBuilder<S> {
+ }
+
+ impl<S: StorageProvider> Engine<S> {
++    /// Restore speculative native replay work when the host reopens an
++    /// operation-scoped engine. The replay slice revalidates its own source.
++    pub fn resume_background_replay(
++        &mut self, group: &GroupId, continuation: crate::openmls_projection::ReplayContinuation,
++    ) {
++        if let Some(work) = continuation.canonical {
++            self.canonical_replays.insert(group.clone(), work);
++        }
++        if let Some(work) = continuation.peel {
++            self.peel_replays.insert(group.clone(), work);
++        }
++    }
++
++    pub fn take_background_replay(
++        &mut self, group: &GroupId,
++    ) -> Option<crate::openmls_projection::ReplayContinuation> {
++        let canonical = self.canonical_replays.remove(group);
++        let peel = self.peel_replays.remove(group);
++        (canonical.is_some() || peel.is_some()).then_some(crate::openmls_projection::ReplayContinuation {
++            canonical, peel,
++        })
++    }
++
+     /// Change the explicit replay-probe ceiling for a running exhaustion
+     /// campaign. Production builds do not expose this method.
+     #[cfg(feature = "test-policy-overrides")]
+diff --git a/crates/cgka-engine/src/openmls_projection.rs b/crates/cgka-engine/src/openmls_projection.rs
+index fa034a05..57d5cd4a 100644
+--- a/crates/cgka-engine/src/openmls_projection.rs
++++ b/crates/cgka-engine/src/openmls_projection.rs
+@@ -48,6 +48,7 @@ mod graph_tests;
+
+ pub(crate) mod group_activity;
+ mod resumable;
++pub use resumable::ReplayContinuation;
+ pub(crate) use resumable::{
+     CanonicalReplay, PeelReplay, ReplaySlice, candidate_peel_slice, canonicalize_stored_slice,
+ };
+diff --git a/crates/cgka-engine/src/openmls_projection/resumable.rs b/crates/cgka-engine/src/openmls_projection/resumable.rs
+index ff2f2c2f..fce2e016 100644
+--- a/crates/cgka-engine/src/openmls_projection/resumable.rs
++++ b/crates/cgka-engine/src/openmls_projection/resumable.rs
+@@ -377,6 +377,21 @@ fn with_anchor<S: StorageProvider, T>(
+     result
+ }
+
++/// Speculative native replay work for one group. This value is process-local
++/// and can be dropped at any time. The frozen pass and exact inputs remain
++/// the recovery authority after a cold restart.
++pub struct ReplayContinuation {
++    pub(crate) canonical: Option<CanonicalReplay>,
++    pub(crate) peel: Option<PeelReplay>,
++}
++
++impl ReplayContinuation {
++    pub fn completed_probes(&self) -> u64 {
++        self.canonical.as_ref().map_or(0, |work| work.budget.consumed)
++            + self.peel.as_ref().map_or(0, |work| work.budget.consumed)
++    }
++}
++
+ pub(crate) struct CanonicalReplay {
+     source: ReplaySource,
+     pass_generation: u64,
+@@ -413,7 +428,7 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
+     slot: &mut Option<CanonicalReplay>,
+     slice: &mut ReplaySlice<'_>,
+ ) -> Result<Option<CanonicalizationResult>, OpenMlsProjectionError> {
+-    if storage.mls_write_generation().is_none() {
++    if !storage.supports_replay_slices() {
+         *slot = None;
+         return canonicalize_stored_openmls_messages_with_profile_policy(
+             storage,
+@@ -633,7 +648,7 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
+     slice: &mut ReplaySlice<'_>,
+ ) -> Result<Option<CandidateBranchPeel>, CandidateBranchPeelFailure> {
+     let fail = |error| CandidateBranchPeelFailure::new(error, 0);
+-    if storage.mls_write_generation().is_none() {
++    if !storage.supports_replay_slices() {
+         *slot = None;
+         return candidate_branch_peel(
+             storage,
+diff --git a/crates/traits/src/storage.rs b/crates/traits/src/storage.rs
+index e13b4654..585b5101 100644
+--- a/crates/traits/src/storage.rs
++++ b/crates/traits/src/storage.rs
+@@ -1849,6 +1849,13 @@ pub trait StorageProvider:
+         None
+     }
+
++    /// Background replay can also use content validation without enabling
++    /// cache reuse for live MLS objects. Such a provider must supply the
++    /// exact group replay-state fingerprint on every continuation check.
++    fn supports_replay_slices(&self) -> bool {
++        self.mls_write_generation().is_some()
++    }
++
+     /// Where `group_id`'s durable answer inputs stand, when the backend
+     /// counts its own writes; see [`GroupWriteGeneration`]. `None` means the
+     /// backend does not count, and every answer must be treated as changed.
+diff --git a/crates/cgka-engine/src/engine.rs b/crates/cgka-engine/src/engine.rs
+index fa7da0a5..7e518c01 100644
+--- a/crates/cgka-engine/src/engine.rs
++++ b/crates/cgka-engine/src/engine.rs
+@@ -916,6 +916,12 @@ impl<S: StorageProvider> EngineBuilder<S> {
+ }
+
+ impl<S: StorageProvider> Engine<S> {
++    /// Let a host request a smaller background scheduling quantum. The
++    /// cumulative native replay budget and default remain unchanged.
++    pub fn limit_background_replay_probes(&mut self, probes: usize) {
++        self.replay_slice_probe_limit = self.replay_slice_probe_limit.min(probes.max(1));
++    }
++
+     /// Restore speculative native replay work when the host reopens an
+     /// operation-scoped engine. The replay slice revalidates its own source.
+     pub fn resume_background_replay(

@@ -65,8 +65,8 @@ pub(super) fn window_elapsed(publication: &PreparedPublication, now: u64) -> boo
     elapsed(publication.started_at_ms, now) && independent_chat(publication)
 }
 
-/// A pending conversation transition owns its test publication. Open the
-/// protocol snapshot only if a scan encounters one of these derived IDs.
+/// A pending conversation transition owns its test publication. Read the
+/// binding only if a scan encounters one of these derived IDs.
 pub(super) struct TransitionEvidence<'a> {
     row: &'a Row,
     project: &'a str,
@@ -84,8 +84,7 @@ impl<'a> TransitionEvidence<'a> {
             return Ok(false);
         }
         if self.operations.is_none() {
-            let session = store.open_protocol(self.row, head, self.key, self.project, Vec::new())?;
-            let binding = session.binding().map_err(|error| error.to_string())?;
+            let binding = self.binding(store, head)?;
             let roster = binding.roster_transitions.iter().filter(|(_, row)| row.pending())
                 .map(|(id, _)| marmot_worker_runtime::roster_test_id(id));
             let migrations = binding.migrations.iter().filter(|(_, row)| row.pending())
@@ -94,11 +93,19 @@ impl<'a> TransitionEvidence<'a> {
         }
         Ok(self.operations.as_ref().is_some_and(|ids| ids.contains(operation)))
     }
+
+    fn binding(&self, store: &mut Store<'_>, head: &Head) -> Result<marmot_worker_runtime::AccountBinding> {
+        #[cfg(mdk_selected_queries)]
+        if head.retained_images.is_some() {
+            return Ok(store.retained_sync_state(self.row, head)?.binding);
+        }
+        let session = store.open_protocol(self.row, head, self.key, self.project, Vec::new())?;
+        session.binding().map_err(|error| error.to_string())
+    }
 }
 
 fn open_candidate(store: &mut Store<'_>, slot: usize, entry: Entry) -> Result<RetirementCandidate> {
-    let material: Map<String, Value> =
-        store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+    let material = store.prepared_fields(&entry)?;
     preparation_schema(&material)?;
     let receipt: Receipt = store.read_receipt(&entry)?;
     let mut fields = receipt.fields.clone();
@@ -332,12 +339,17 @@ pub(in crate::durable) fn settle_due(
     command: &Command,
     now: u64,
     fault: Option<&str>,
+    _allow_loopback: bool,
 ) -> Result<Value> {
-    if !row.sealed.starts_with(OUTCOMES_MAGIC) {
+    #[cfg(mdk_selected_queries)]
+    let retained = retained_runtime(row, _allow_loopback);
+    #[cfg(not(mdk_selected_queries))]
+    let retained = false;
+    if !row.sealed.starts_with(OUTCOMES_MAGIC) && !retained {
         return Ok(json!({"ok":true,"settled":0}));
     }
     let mut store = Store::new(sql, &key, project, row)?;
-    let mut head = store.head(row)?;
+    let mut head = if retained { store.retained_rehearsal_head(row)? } else { store.head(row)? };
     let Readiness { body, .. } = store.read("readiness", ACCOUNT, &head.readiness, RECORD_LIMIT)?;
     if command
         .sender_pubkey

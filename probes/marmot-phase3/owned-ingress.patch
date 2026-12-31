@@ -1,0 +1,30 @@
+--- a/crates/traits/src/storage.rs
++++ b/crates/traits/src/storage.rs
+@@ -472,6 +472,13 @@
+ /// and the removed copy's retention ring treats the first row visited as the
+ /// oldest. A backend that cannot retain arrival order is not conforming.
+ pub trait MessageStorage {
++    /// A transport that this account already accepted under an authenticated
++    /// group owner. Scoped recovery uses this binding if routing moved since
++    /// acceptance. Normal transport ingestion must return `None`.
++    fn owned_transport_group(&self, _transport_id: &MessageId) -> StorageResult<Option<GroupId>> {
++        Ok(None)
++    }
++
+     /// A transactional provider may make eager supersession immediately visible
+     /// through a durable cutover and own bounded physical and forensic work.
+     fn stage_replacement_supersession(
+--- a/crates/cgka-engine/src/message_processor/ingest.rs
++++ b/crates/cgka-engine/src/message_processor/ingest.rs
+@@ -621,7 +621,10 @@
+         sweep: DeferredPeelSweep<'_>,
+     ) -> Result<GroupMessageIngestOutcome, EngineError> {
+         let reported = |outcome| Ok(GroupMessageIngestOutcome::Outcome(outcome));
+-        let group_id = self.resolve_or_backfill_group_id_for_transport(&transport_group_id)?;
++        let group_id = match self.storage.owned_transport_group(&msg.id)? {
++            Some(owned) => owned,
++            None => self.resolve_or_backfill_group_id_for_transport(&transport_group_id)?,
++        };
+ 
+         // Before a fresh Welcome, no group message may restart abandoned work.
+         // After joining, use MLS validation and its join-epoch bound: outer

@@ -1,0 +1,240 @@
+--- a/crates/traits/src/storage.rs
++++ b/crates/traits/src/storage.rs
+@@ -475,6 +475,21 @@
+             .collect())
+     }
+ 
++    /// Return all records in the requested states at the exact stored epoch,
++    /// preserving arrival order. Both selectors concern stored metadata.
++    fn list_messages_in_states_at_epoch(
++        &self,
++        group_id: &GroupId,
++        states: &[MessageState],
++        epoch: EpochId,
++    ) -> StorageResult<Vec<MessageRecord>> {
++        Ok(self
++            .list_messages_in_states(group_id, states, epoch)?
++            .into_iter()
++            .filter(|record| record.epoch == epoch)
++            .collect())
++    }
++
+     /// [`Self::list_messages_in_states`], from which the backend may leave out
+     /// the rows `filter` excludes, in the same order.
+     ///
+@@ -541,6 +556,17 @@
+ 
+     /// Return pending app-visible outputs in deterministic ingress order.
+     fn list_pending_application_events(&self) -> StorageResult<Vec<GroupEvent>>;
++
++    /// Return the oldest `limit` unacknowledged application outputs in ingress
++    /// order. Reading does not consume output. Older inputs can become
++    /// eligible between reads, so callers must re-read the head and fence an
++    /// acknowledgement to the output they projected.
++    fn pending_application_events_page(&self, limit: usize) -> StorageResult<Vec<GroupEvent>> {
++        if limit == 0 {
++            return Ok(Vec::new());
++        }
++        Ok(self.list_pending_application_events()?.into_iter().take(limit).collect())
++    }
+ 
+     /// Bounded source-authority retries. Requests survive app-output
+     /// acknowledgement without retaining decrypted report explanations.
+--- a/crates/storage-sqlite/src/protocol/storage/messages.rs
++++ b/crates/storage-sqlite/src/protocol/storage/messages.rs
+@@ -561,25 +561,16 @@
+         states: &[MessageState],
+         at_or_after_epoch: EpochId,
+     ) -> StorageResult<Vec<MessageRecord>> {
+-        if states.is_empty() {
+-            return Ok(Vec::new());
+-        }
+-        let sql = state_filtered_message_sql(states);
+-        let conn = self.lock()?;
+-        let mut stmt = conn.prepare_cached(&sql).storage()?;
+-        let records = stmt
+-            .query_map(
+-                rusqlite::params_from_iter(state_query_params(
+-                    group_id,
+-                    at_or_after_epoch,
+-                    states,
+-                )?),
+-                message_columns,
+-            )
+-            .storage()?
+-            .collect::<Result<Vec<_>, _>>()
+-            .storage()?;
+-        records.into_iter().map(decode_message_columns).collect()
++        self.list_state_filtered_messages(group_id, states, at_or_after_epoch, false)
++    }
++
++    fn list_messages_in_states_at_epoch(
++        &self,
++        group_id: &GroupId,
++        states: &[MessageState],
++        epoch: EpochId,
++    ) -> StorageResult<Vec<MessageRecord>> {
++        self.list_state_filtered_messages(group_id, states, epoch, true)
+     }
+ 
+     fn list_openmls_messages_in_states(
+@@ -621,7 +612,7 @@
+         if states.is_empty() {
+             return Ok(());
+         }
+-        let sql = state_filtered_message_sql(states);
++        let sql = state_filtered_message_sql(states, false);
+         let conn = self.lock()?;
+         let mut stmt = conn.prepare_cached(&sql).storage()?;
+         let rows = stmt
+@@ -752,16 +743,23 @@
+     }
+ 
+     fn list_pending_application_events(&self) -> StorageResult<Vec<GroupEvent>> {
++        self.pending_application_events_page(usize::MAX)
++    }
++
++    fn pending_application_events_page(&self, limit: usize) -> StorageResult<Vec<GroupEvent>> {
++        if limit == 0 {
++            return Ok(Vec::new());
++        }
+         let conn = self.lock()?;
+         let mut statement = conn
+             .prepare_cached(
+                 "SELECT record
+                  FROM pending_application_events
+-                 ORDER BY message_insert_order, message_id",
++                 ORDER BY message_insert_order, message_id LIMIT ?1",
+             )
+             .storage()?;
+         let rows = statement
+-            .query_map([], |row| row.get::<_, Vec<u8>>(0))
++            .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| row.get::<_, Vec<u8>>(0))
+             .storage()?
+             .collect::<Result<Vec<_>, _>>()
+             .storage()?;
+@@ -1155,12 +1153,39 @@
+ /// skip a sort, so a listing of a rare state paid for the group's whole
+ /// delivered history. Rows are still read one at a time, so a visitor that
+ /// stops early leaves the remaining payloads unread.
+-fn state_filtered_message_sql(states: &[MessageState]) -> String {
++impl SqliteAccountStorage {
++    fn list_state_filtered_messages(
++        &self,
++        group_id: &GroupId,
++        states: &[MessageState],
++        epoch: EpochId,
++        exact_epoch: bool,
++    ) -> StorageResult<Vec<MessageRecord>> {
++        if states.is_empty() {
++            return Ok(Vec::new());
++        }
++        let sql = state_filtered_message_sql(states, exact_epoch);
++        let conn = self.lock()?;
++        let mut stmt = conn.prepare_cached(&sql).storage()?;
++        let columns = stmt
++            .query_map(
++                rusqlite::params_from_iter(state_query_params(group_id, epoch, states)?),
++                message_columns,
++            )
++            .storage()?
++            .collect::<Result<Vec<_>, _>>()
++            .storage()?;
++        columns.into_iter().map(decode_message_columns).collect()
++    }
++}
++
++fn state_filtered_message_sql(states: &[MessageState], exact_epoch: bool) -> String {
++    let epoch_relation = if exact_epoch { "=" } else { ">=" };
+     format!(
+         "SELECT {MESSAGE_COLUMNS} FROM cgka_messages
+          WHERE insert_order IN (
+              SELECT insert_order FROM cgka_messages
+-             WHERE group_id = ?1 AND state IN ({}) AND epoch >= ?2
++             WHERE group_id = ?1 AND state IN ({}) AND epoch {epoch_relation} ?2
+          )
+          ORDER BY insert_order",
+         state_placeholders(states)
+--- a/crates/cgka-engine/src/openmls_projection.rs
++++ b/crates/cgka-engine/src/openmls_projection.rs
+@@ -599,7 +599,11 @@
+     }
+     let consumed: BTreeSet<&str> = consumed_proposal_refs.iter().map(String::as_str).collect();
+     let provider = EngineOpenMlsProvider::<S>::new(crypto, storage.mls_storage());
+-    for record in storage.list_messages(group_id, source_epoch)? {
++    for record in storage.list_messages_in_states_at_epoch(
++        group_id,
++        &[MessageState::Created, MessageState::Retryable],
++        source_epoch,
++    )? {
+         if record.epoch != source_epoch
+             || !matches!(
+                 record.state,
+@@ -754,7 +758,20 @@
+     replacement_epoch: u64,
+ ) -> Result<Vec<(MessageId, EpochId)>, cgka_traits::error::EngineError> {
+     let mut retired = Vec::new();
+-    for record in storage.list_messages(group_id, EpochId(0))? {
++    for record in storage.list_openmls_messages_in_states(
++        group_id,
++        &[
++            MessageState::Sent,
++            MessageState::Created,
++            MessageState::Retryable,
++            MessageState::ConvergenceDeferred,
++        ],
++        EpochId(0),
++        cgka_traits::storage::OpenMlsContentFilter::CommitsAndProposalsBetween {
++            from: EpochId(0),
++            through: EpochId(replacement_epoch.saturating_sub(1)),
++        },
++    )? {
+         if record.state != MessageState::Sent && !unresolved_commit_state(record.state) {
+             continue;
+         }
+--- a/crates/cgka-engine/src/message_processor/store.rs
++++ b/crates/cgka-engine/src/message_processor/store.rs
+@@ -87,7 +87,11 @@
+     state: MessageState,
+ ) -> Result<(), EngineError> {
+     debug_assert!(matches!(state, MessageState::Sent | MessageState::Failed));
+-    for mut record in storage.list_messages(group_id, source_epoch)? {
++    for mut record in storage.list_messages_in_states_at_epoch(
++        group_id,
++        &[MessageState::Sent],
++        source_epoch,
++    )? {
+         if record.epoch != source_epoch || record.state != MessageState::Sent {
+             continue;
+         }
+--- a/crates/cgka-engine/src/message_processor/mod.rs
++++ b/crates/cgka-engine/src/message_processor/mod.rs
+@@ -3821,14 +3821,10 @@
+         let mut peak_group_rows = 0_usize;
+         let mut peak_group_bytes = 0_usize;
+         for group_id in self.storage.list_groups()? {
+-            let records = self.storage.list_messages_in_states(
+-                &group_id,
+-                &[MessageState::PeelDeferred],
+-                EpochId(0),
+-            )?;
++            let records = self.storage.list_deferred_message_metadata(&group_id)?;
+             let rows = records.len();
+             let bytes = records.iter().fold(0_usize, |sum, record| {
+-                sum.saturating_add(record.payload.len())
++                sum.saturating_add(record.payload_len)
+             });
+             // Per-group state is reconstructed for every group; only the
+             // account total is scoped to sweepable ones.
+@@ -3838,10 +3834,7 @@
+             state.deferred_bytes = bytes;
+             state.deferred_payload_bytes_by_id = records
+                 .into_iter()
+-                .map(|record| {
+-                    let payload_bytes = record.payload.len();
+-                    (record.id, payload_bytes)
+-                })
++                .map(|record| (record.id, record.payload_len))
+                 .collect();
+             if !sweep_is_blocked {
+                 account_bytes = account_bytes.saturating_add(bytes);

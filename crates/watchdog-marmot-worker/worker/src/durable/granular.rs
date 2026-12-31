@@ -1,7 +1,7 @@
 //! Phase 2A. `marmot_account` remains the only write authority.
 use super::*;
 use marmot_worker_runtime::{
-    split_sealed, verify_split_protocol, PreparedPublication, RecordCipher, RecordScope,
+    split_sealed, verify_split_protocol, PreparedPublication, RecordCipher, RecordCommitment, RecordScope,
     SealBinding,
 };
 use serde::{de::DeserializeOwned, Serialize};
@@ -11,16 +11,35 @@ mod attempts;
 mod history;
 mod scoped;
 mod outcomes;
+mod prepared;
 mod settlement;
 pub(super) use settlement::{settle_due, settled_preparation};
 
-pub(super) use scoped::{mutate_attempt, ScopedAccount, ScopedPush};
+pub(super) use scoped::{mutate_attempt, retained_rehearsal, ScopedAccount, ScopedPush};
+#[cfg(mdk_selected_queries)]
+pub(super) use scoped::{ingest_direct, ingest_sync, recover, rejoin, retained_sync_metadata};
+#[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
+pub(super) use scoped::retained_migration;
 
 const MAGIC: &[u8] = b"MWGP";
 const ADAPTIVE_MAGIC: &[u8] = b"MWG2";
 const SEGMENTED_MAGIC: &[u8] = b"MWG3";
 const INDEXED_MAGIC: &[u8] = b"MWG4";
 const OUTCOMES_MAGIC: &[u8] = b"MWG5";
+// The inactive workerd rehearsal has a distinct envelope. Only its explicit
+// loopback entry point accepts this marker.
+#[cfg(mdk_selected_queries)]
+const LIVE_REHEARSAL_MAGIC: &[u8] = b"MWIL\x05";
+#[cfg(mdk_selected_queries)]
+const LIVE_REHEARSAL_SCOPE: &str = "head_live_rehearsal_v5";
+#[cfg(mdk_selected_queries)]
+const SEGMENTED_WELCOME_MAGIC: &[u8] = b"MWIL\x06";
+#[cfg(mdk_selected_queries)]
+const SEGMENTED_WELCOME_SCOPE: &str = "head_live_rehearsal_v6";
+#[cfg(not(mdk_selected_queries))]
+const LIVE_REHEARSAL_MAGIC: &[u8] = b"MWIL\x03";
+#[cfg(not(mdk_selected_queries))]
+const LIVE_REHEARSAL_SCOPE: &str = "head_live_rehearsal_v3";
 // Earlier MWG5 experiments never served an authoritative production account.
 // The authenticated head pins the supported attempt and expiry evidence shape.
 const OUTCOME_EVIDENCE_SCHEMA: u8 = 1;
@@ -35,6 +54,22 @@ const PAGE_LIMIT: usize = 4096;
 // The ordered keys and slot map both hold all 128 64-character tags.
 const DIRECTORY_LIMIT: usize = 24 * 1024;
 const HISTORY_LIMIT: usize = 32 * 1024;
+#[cfg(mdk_selected_queries)]
+pub(super) fn is_retained_rehearsal(row: &Row) -> bool {
+    retained_envelope(&row.sealed).is_some()
+}
+pub(super) fn retained_runtime(row: &Row, allow_loopback: bool) -> bool {
+    cfg!(mdk_selected_queries)
+        && (allow_loopback || cfg!(marmot_compatible_reader))
+        && retained_envelope(&row.sealed).is_some()
+}
+fn retained_envelope(sealed: &[u8]) -> Option<(&'static [u8], &'static str)> {
+    #[cfg(mdk_selected_queries)]
+    if sealed.starts_with(SEGMENTED_WELCOME_MAGIC) {
+        return Some((SEGMENTED_WELCOME_MAGIC, SEGMENTED_WELCOME_SCOPE));
+    }
+    sealed.starts_with(LIVE_REHEARSAL_MAGIC).then_some((LIVE_REHEARSAL_MAGIC, LIVE_REHEARSAL_SCOPE))
+}
 const RECORD_LIMIT: usize = 512 * 1024;
 const PROTOCOL_LIMIT: usize = 1_900_000;
 pub(super) const INTEGRITY: &str = "granular account integrity check failed";
@@ -87,18 +122,17 @@ const RECEIPT_FIELDS: &[&str] = &[
 
 type Result<T> = std::result::Result<T, String>;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Pointer {
-    revision: u64,
-    digest: String,
-    sealed_bytes: usize,
-}
+type Pointer = RecordCommitment;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Head {
     generation: u64,
     writer: String,
     protocol: Pointer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained_images: Option<Pointer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live_protocol: Option<Pointer>,
     history: Pointer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     adaptive: Option<history::History>,
@@ -244,7 +278,12 @@ pub(super) struct Trace {
     reads_by_family: BTreeMap<String, usize>,
     read_bytes_by_family: BTreeMap<String, usize>,
     writes_by_family: BTreeMap<String, usize>,
+    write_bytes_by_family: BTreeMap<String, usize>,
     unrelated_attempt_reads: usize,
+    selected_message_reads: usize,
+    unrelated_message_reads: usize,
+    selected_openmls_reads: usize,
+    unrelated_openmls_reads: usize,
 }
 
 struct Store<'a> {
@@ -253,9 +292,31 @@ struct Store<'a> {
     trace: Trace,
     attempt_owner: Option<String>,
     indexed_outcomes: bool,
+    segmented_welcomes: bool,
 }
 
 impl Trace {
+    fn merge_records(&mut self, other: Self) {
+        self.record_reads += other.record_reads;
+        self.payload_read += other.payload_read;
+        self.records_written += other.records_written;
+        self.selected_message_reads += other.selected_message_reads;
+        self.unrelated_message_reads += other.unrelated_message_reads;
+        self.payload_written += other.payload_written;
+        for (key, count) in other.reads_by_family {
+            *self.reads_by_family.entry(key).or_default() += count;
+        }
+        for (key, bytes) in other.read_bytes_by_family {
+            *self.read_bytes_by_family.entry(key).or_default() += bytes;
+        }
+        for (key, count) in other.writes_by_family {
+            *self.writes_by_family.entry(key).or_default() += count;
+        }
+        for (key, bytes) in other.write_bytes_by_family {
+            *self.write_bytes_by_family.entry(key).or_default() += bytes;
+        }
+    }
+
     pub(super) fn legacy_write(bytes: usize) -> Self {
         Self {
             payload_written: bytes,
@@ -378,6 +439,17 @@ pub(super) fn legacy_guard(sql: &AccountSql) -> Result<()> {
 }
 
 impl<'a> Store<'a> {
+    fn scoped_records(&self) -> Self {
+        Self {
+            sql: self.sql,
+            cipher: self.cipher.clone(),
+            trace: Trace::default(),
+            attempt_owner: None,
+            indexed_outcomes: self.indexed_outcomes,
+            segmented_welcomes: self.segmented_welcomes,
+        }
+    }
+
     fn new(sql: &'a AccountSql, key: &[u8; 32], project: &str, row: &Row) -> Result<Self> {
         let cipher = RecordCipher::new(
             key,
@@ -393,6 +465,8 @@ impl<'a> Store<'a> {
             trace: Trace::default(),
             attempt_owner: None,
             indexed_outcomes: row.sealed.starts_with(OUTCOMES_MAGIC),
+            segmented_welcomes: retained_envelope(&row.sealed)
+                .is_some_and(|(marker, _)| marker != LIVE_REHEARSAL_MAGIC),
         })
     }
 
@@ -448,10 +522,7 @@ impl<'a> Store<'a> {
         limit: usize,
     ) -> Result<Vec<u8>> {
         let (revision, bytes) = self.raw(family, name, limit)?.ok_or_else(corrupt)?;
-        if point.revision != revision
-            || point.digest != digest(&bytes)
-            || point.sealed_bytes != bytes.len()
-        {
+        if !point.matches(revision, &bytes) {
             return Err(corrupt());
         }
         Ok(bytes)
@@ -477,16 +548,13 @@ impl<'a> Store<'a> {
         revision: u64,
         bytes: Vec<u8>,
     ) -> Result<Pointer> {
-        let point = Pointer {
-            revision,
-            digest: digest(&bytes),
-            sealed_bytes: bytes.len(),
-        };
+        let point = Pointer::from_sealed(revision, &bytes);
         self.trace.payload_written += bytes.len();
         self.trace.records_written += 1;
         *self.trace.writes_by_family.entry(family.into()).or_default() += 1;
+        *self.trace.write_bytes_by_family.entry(family.into()).or_default() += bytes.len();
         self.trace.prepared_writes += usize::from(family == "prepared");
-        self.trace.protocol_writes += usize::from(family == "protocol");
+        self.trace.protocol_writes += usize::from(matches!(family, "protocol" | "retained_metadata"));
         self.sql.exec(
             "INSERT INTO marmot_granular VALUES (?, ?, ?, ?, ?)
              ON CONFLICT(generation, family, name) DO UPDATE SET revision=excluded.revision,sealed=excluded.sealed",
@@ -511,20 +579,32 @@ impl<'a> Store<'a> {
     }
 
     fn head(&mut self, row: &Row) -> Result<Head> {
-        let outcomes = row.sealed.starts_with(OUTCOMES_MAGIC);
+        self.decode_head(row, false)
+    }
+
+    fn retained_rehearsal_head(&mut self, row: &Row) -> Result<Head> {
+        let head = self.decode_head(row, true)?;
+        self.indexed_outcomes = true;
+        Ok(head)
+    }
+
+    fn decode_head(&mut self, row: &Row, retained: bool) -> Result<Head> {
+        let outcomes = retained || row.sealed.starts_with(OUTCOMES_MAGIC);
         let indexed = outcomes || row.sealed.starts_with(INDEXED_MAGIC);
         let segmented = indexed || row.sealed.starts_with(SEGMENTED_MAGIC);
         let adaptive = segmented || row.sealed.starts_with(ADAPTIVE_MAGIC);
-        let marker = if outcomes {
-            OUTCOMES_MAGIC
+        let (marker, scope) = if retained {
+            retained_envelope(&row.sealed).ok_or_else(corrupt)?
+        } else if outcomes {
+            (OUTCOMES_MAGIC, OUTCOME_HEAD_SCOPE)
         } else if indexed {
-            INDEXED_MAGIC
+            (INDEXED_MAGIC, "head")
         } else if segmented {
-            SEGMENTED_MAGIC
+            (SEGMENTED_MAGIC, "head")
         } else if adaptive {
-            ADAPTIVE_MAGIC
+            (ADAPTIVE_MAGIC, "head")
         } else {
-            MAGIC
+            (MAGIC, "head")
         };
         let sealed = row.sealed.strip_prefix(marker).ok_or_else(corrupt)?;
         self.trace.record_reads += 1;
@@ -535,12 +615,14 @@ impl<'a> Store<'a> {
         let head: Head = self
             .cipher
             .open(
-                Self::scope(if outcomes { OUTCOME_HEAD_SCOPE } else { "head" }, ACCOUNT, row.revision as u64),
+                Self::scope(scope, ACCOUNT, row.revision as u64),
                 sealed,
                 HEAD_LIMIT,
             )
             .map_err(|_| corrupt())?;
-        if outcomes != head.indexed_outcomes
+        if retained != head.retained_images.is_some()
+            || retained != head.live_protocol.is_some()
+            || outcomes != head.indexed_outcomes
             || head.outcome_evidence != outcomes.then_some(OUTCOME_EVIDENCE_SCHEMA)
             || indexed != head.indexed_attempts
             || segmented != head.segmented
@@ -666,7 +748,7 @@ impl<'a> Store<'a> {
         &mut self,
         entry: &Entry,
     ) -> Result<(Map<String, Value>, Receipt, PreparedPublication)> {
-        let material = self.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+        let material = self.prepared_fields(entry)?;
         let receipt: Receipt =
             self.read_receipt(entry)?;
         self.complete_publication(entry, material, receipt)
@@ -701,27 +783,38 @@ impl<'a> Store<'a> {
 
     fn set_head(&mut self, previous: &Row, next: u64, floors: &str, head: &Head) -> Result<()> {
         verify_history_hold(self.sql)?;
-        let mut bytes = if head.indexed_outcomes {
-            OUTCOMES_MAGIC
+        let (marker, scope) = if head.retained_images.is_some() {
+            #[cfg(mdk_selected_queries)]
+            let envelope = if self.segmented_welcomes {
+                (SEGMENTED_WELCOME_MAGIC, SEGMENTED_WELCOME_SCOPE)
+            } else {
+                (LIVE_REHEARSAL_MAGIC, LIVE_REHEARSAL_SCOPE)
+            };
+            #[cfg(not(mdk_selected_queries))]
+            let envelope = (LIVE_REHEARSAL_MAGIC, LIVE_REHEARSAL_SCOPE);
+            envelope
+        } else if head.indexed_outcomes {
+            (OUTCOMES_MAGIC, OUTCOME_HEAD_SCOPE)
         } else if head.indexed_attempts {
-            INDEXED_MAGIC
+            (INDEXED_MAGIC, "head")
         } else if head.segmented {
-            SEGMENTED_MAGIC
+            (SEGMENTED_MAGIC, "head")
         } else if head.adaptive.is_some() {
-            ADAPTIVE_MAGIC
+            (ADAPTIVE_MAGIC, "head")
         } else {
-            MAGIC
-        }
-        .to_vec();
+            (MAGIC, "head")
+        };
+        let mut bytes = marker.to_vec();
         bytes.extend(
             self.cipher
-                .seal(Self::scope(if head.indexed_outcomes { OUTCOME_HEAD_SCOPE } else { "head" }, ACCOUNT, next), head, HEAD_LIMIT)
+                .seal(Self::scope(scope, ACCOUNT, next), head, HEAD_LIMIT)
                 .map_err(|error| error.to_string())?,
         );
         self.trace.authority_bytes = bytes.len();
         self.trace.payload_written += bytes.len();
         self.trace.records_written += 1;
         *self.trace.writes_by_family.entry("head".into()).or_default() += 1;
+        *self.trace.write_bytes_by_family.entry("head".into()).or_default() += bytes.len();
         let rows = self
             .sql
             .exec(
@@ -1109,6 +1202,7 @@ impl Store<'_> {
                             self.write("retired_receipt", key, revision, &attempts, 1024)?;
                         }
                     }
+                    self.delete_preparation_parts(entry)?;
                     self.sql.exec("DELETE FROM marmot_granular WHERE generation=? AND name=? AND family IN ('prepared','receipt')",
                         vec![(GENERATION as i64).into(), key.as_str().into()]).map_err(|error| error.to_string())?;
                     pages[slot / WIDTH][slot % WIDTH] = None;
@@ -1131,6 +1225,7 @@ impl Store<'_> {
             return Err(KEY_PACKAGE_SLOT_CAPACITY.into());
         }
         head.active = assigned.len();
+        let split_welcome = cfg!(mdk_selected_queries) && head.retained_images.is_some() && head.indexed_outcomes;
         for (key, publication) in assigned {
             let existing_slot = directory.slots.get(&key).copied().map(usize::from);
             let Some(publication) = publication else {
@@ -1168,8 +1263,8 @@ impl Store<'_> {
                 } else {
                     let (_, exact) = split(&publication)?;
                     receipt = exact;
-                    self.write("prepared", &key, revision, &material, RECORD_LIMIT)
-                        .map_err(publication_envelope_error)?
+                    self.delete_preparation_parts(old)?;
+                    self.write_preparation(&key, revision, &material, split_welcome)?
                 }
             } else {
                 if self.raw("prepared", &key, RECORD_LIMIT + 30)?.is_some()
@@ -1177,8 +1272,7 @@ impl Store<'_> {
                 {
                     return Err(corrupt());
                 }
-                self.write("prepared", &key, revision, &material, RECORD_LIMIT)
-                    .map_err(publication_envelope_error)?
+                self.write_preparation(&key, revision, &material, split_welcome)?
             };
             let (receipt, attempt_bytes) = self.write_receipt(
                 &key,
@@ -1544,14 +1638,15 @@ pub(super) fn reconcile_operation(
     command: &Command,
     allow_loopback: bool,
 ) -> std::result::Result<Option<Gate>, GateFailure> {
-    if !format(row).map_err(GateFailure::at(Stage::VerifyHistory))? { return Ok(None); }
+    let retained = retained_runtime(row, allow_loopback);
+    if !retained && !format(row).map_err(GateFailure::at(Stage::VerifyHistory))? { return Ok(None); }
     if command.sender_pubkey.as_ref().is_some_and(|sender| sender != &row.account_hex) {
         return Err("sender identity mismatch".into());
     }
     let id = command.operation_id.as_deref().or(command.operation_id_camel.as_deref()).ok_or("operationId is required")?;
     let history_error = GateFailure::at(Stage::VerifyHistory);
     let mut store = Store::new(sql, &key, project, row).map_err(history_error)?;
-    let head = store.head(row).map_err(history_error)?;
+    let head = if retained { store.retained_rehearsal_head(row) } else { store.head(row) }.map_err(history_error)?;
     let (active, retired) = find_operation(&mut store, row, &head, project, &key, id).map_err(history_error)?;
     if let Some((slot, page)) = active {
         if head.indexed_outcomes && command.op == "inspect_operation" {
@@ -1567,7 +1662,7 @@ pub(super) fn reconcile_operation(
             return Ok(None);
         }
         let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt).map_err(history_error)?;
-        let material: Map<String, Value> = store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT).map_err(history_error)?;
+        let material: Map<String, Value> = store.prepared_fields(entry).map_err(history_error)?;
         preparation_schema(&material).map_err(history_error)?;
         if material["alert_id"].as_str() != Some(id) {
             return Err(history_error(corrupt()));
@@ -1585,6 +1680,9 @@ pub(super) fn reconcile_operation(
         })).map_err(|_| history_error(corrupt()))?;
         let mut response = commands::reconciliation_outcome(id, evidence);
         let publish = publish_job(|| {
+            if retained {
+                return store.retained_sync_state(row, &head).map(|state| state.binding.relays);
+            }
             let session = store.open_protocol(row, &head, &key, project, Vec::new())?;
             session.binding().map_err(|error| error.to_string()).map(|binding| binding.relays)
         }, command, &response, allow_loopback).map_err(GateFailure::at(Stage::PublishMessage))?;
@@ -1619,12 +1717,14 @@ pub(super) fn project(
     project: &str,
     account: &Row,
     operation: &str,
+    allow_loopback: bool,
 ) -> Result<Option<(Value, Trace)>> {
-    if !format(account)? {
+    let retained = retained_runtime(account, allow_loopback);
+    if !retained && !format(account)? {
         return Ok(None);
     }
     let mut store = Store::new(sql, &key, project, account)?;
-    let head = store.head(account)?;
+    let head = if retained { store.retained_rehearsal_head(account)? } else { store.head(account)? };
     let (selected, retired) = find_operation(&mut store, account, &head, project, &key, operation)?;
     if let Some((slot, page)) = selected {
         let entry = page[slot % WIDTH].as_ref().ok_or_else(corrupt)?;
@@ -1647,7 +1747,7 @@ fn project_selected(
     if head.indexed_outcomes {
         use marmot_worker_runtime::{LivePublicationEvidence, project_publication_evidence};
         store.attempt_owner = Some(entry.key.clone());
-        let material = store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+        let material = store.prepared_fields(entry)?;
         let mut receipt: Receipt = store.read_receipt(&entry)?;
         let Some(tree) = receipt.attempts.take() else {
             let publication = join(&material, &receipt)?;
@@ -1680,7 +1780,7 @@ fn project_selected(
         return Ok((body, publication.group_id));
     }
     let publication = if head.indexed_attempts {
-        let material: Map<String, Value> = store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+        let material: Map<String, Value> = store.prepared_fields(entry)?;
         let mut receipt: Receipt = store.read_receipt(&entry)?;
         if receipt.fields.get("message_phase").and_then(Value::as_str) != Some("completion_unknown")
             && receipt.acceptance.as_ref().is_some_and(|summary| !summary.has_push)
@@ -1730,7 +1830,7 @@ pub(super) fn settle_indexed_message(
     };
     let mut entry = page[slot % WIDTH].clone().ok_or_else(corrupt)?;
     let material: Map<String, Value> =
-        store.read("prepared", &entry.key, &entry.prepared, RECORD_LIMIT)?;
+        store.prepared_fields(&entry)?;
     let mut receipt: Receipt = store.read_receipt(&entry)?;
     if material.get("operation_kind").and_then(Value::as_str) != Some("chat")
         || receipt.fields.get("message_phase").and_then(Value::as_str) == Some("relay_accepted")
@@ -1816,6 +1916,7 @@ pub(super) enum Mutation<T> {
     Receipt(T),
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum AttemptMutation<'a> {
     Start,
     Receipt { outcome: &'a str, reason: &'a str },
@@ -1851,6 +1952,7 @@ pub(super) fn qualify_push_index(
 }
 
 pub(super) enum AttemptMutationResult {
+    PendingSelector(Value),
     Start(bool),
     Receipt(String),
 }
@@ -2290,6 +2392,8 @@ pub(super) fn migrate(
             generation: GENERATION,
             writer: row.writer.clone(),
             protocol: placeholder.clone(),
+            retained_images: None,
+            live_protocol: None,
             history: placeholder.clone(),
             adaptive: None,
             admission_budget: None,
@@ -2554,7 +2658,7 @@ pub(super) fn qualify_corruption(
             rejected = if test == "orphan" {
                 absent(&mut store).err().as_deref() == Some(INTEGRITY)
             } else {
-                project(sql, key, project_id, &row, operation).err().as_deref() == Some(INTEGRITY)
+                project(sql, key, project_id, &row, operation, false).err().as_deref() == Some(INTEGRITY)
             };
             Err("rollback integrity qualification".into())
         });
@@ -2574,7 +2678,7 @@ pub(super) fn qualify_corruption(
             vec![(GENERATION as i64).into(), ACCOUNT.into()],
         ).map_err(|error| error.to_string())?;
         let command: Command = serde_json::from_value(json!({"op":"readiness"})).map_err(|_| corrupt())?;
-        let projected = readiness(sql, key, project_id, &row, &command)?.ok_or_else(corrupt)?;
+        let projected = readiness(sql, key, project_id, &row, &command, false)?.ok_or_else(corrupt)?;
         scoped_integrity = projected["storageIntegrity"] == "authenticated_projection"
             && store.bytes("protocol", ACCOUNT, &head.protocol, PROTOCOL_LIMIT).err().as_deref() == Some(INTEGRITY);
         Err("rollback protocol integrity qualification".into())
@@ -2635,14 +2739,17 @@ pub(super) fn readiness(
     project_id: &str,
     row: &Row,
     command: &Command,
+    allow_loopback: bool,
 ) -> Result<Option<Value>> {
-    if !format(row)? {
+    let retained = retained_runtime(row, allow_loopback);
+    if !retained && !format(row)? {
         return Ok(None);
     }
     let mut store = Store::new(sql, &key, project_id, row)?;
-    let head = store.head(row)?;
-    let protocol = sql.exec("SELECT revision,length(sealed) FROM marmot_granular WHERE generation=? AND family='protocol' AND name=?",
-        vec![(GENERATION as i64).into(), ACCOUNT.into()]).map_err(|error| error.to_string())?
+    let head = if retained { store.retained_rehearsal_head(row)? } else { store.head(row)? };
+    let family = if retained { "retained_metadata" } else { "protocol" };
+    let protocol = sql.exec("SELECT revision,length(sealed) FROM marmot_granular WHERE generation=? AND family=? AND name=?",
+        vec![(GENERATION as i64).into(), family.into(), ACCOUNT.into()]).map_err(|error| error.to_string())?
         .raw().next().transpose().map_err(|error| error.to_string())?.ok_or_else(corrupt)?;
     if sql_i64(&protocol[0])? != head.protocol.revision as i64
         || sql_i64(&protocol[1])? != head.protocol.sealed_bytes as i64
@@ -2827,7 +2934,9 @@ pub(super) fn readiness(
     }
     let warnings = json!(warnings);
     capacity.insert("warnings".into(), warnings);
-    body["storageFormat"] = json!(if head.indexed_outcomes {
+    body["storageFormat"] = json!(if retained {
+        "granular_live_v5_inactive"
+    } else if head.indexed_outcomes {
         "granular_publications_v5_outcomes"
     } else if head.indexed_attempts {
         "granular_publications_v4_indexed_attempts"
@@ -2838,6 +2947,10 @@ pub(super) fn readiness(
     } else {
         "granular_publications_v1"
     });
+    if retained {
+        let (magic, _) = retained_envelope(&row.sealed).ok_or_else(corrupt)?;
+        body["storageFormatVersion"] = json!(magic[4]);
+    }
     body["storageIntegrity"] = json!("authenticated_projection");
     body["storageIntegrityScope"] =
         json!("head, readiness, publication pages and protocol row metadata");

@@ -1,0 +1,93 @@
+diff --git a/crates/cgka-engine/src/group_lifecycle.rs b/crates/cgka-engine/src/group_lifecycle.rs
+index e4fa352..82d43ee 100644
+--- a/crates/cgka-engine/src/group_lifecycle.rs
++++ b/crates/cgka-engine/src/group_lifecycle.rs
+@@ -2059,16 +2059,13 @@ impl<S: StorageProvider> Engine<S> {
+                 // `MissingRetainedAnchor` — re-halting the group this
+                 // Welcome just repaired. The epoch bound is the new copy's
+                 // own authenticated epoch, never an inbound claim.
+-                superseded =
+-                    crate::openmls_projection::retire_commits_superseded_by_replacement_welcome(
+-                        storage,
+-                        &group_id,
+-                        if consent.is_some() {
+-                            u64::MAX
+-                        } else {
+-                            mls_group.epoch().as_u64()
+-                        },
++                let discard_fork = consent.is_some();
++                let before_epoch = if discard_fork { u64::MAX } else { mls_group.epoch().as_u64() };
++                if !storage.stage_replacement_supersession(&group_id, &welcome_id, before_epoch, discard_fork)? {
++                    superseded = crate::openmls_projection::retire_commits_superseded_by_replacement_welcome(
++                        storage, &group_id, before_epoch,
+                     )?;
++                }
+             }
+             crate::capability_manager::check_own_leaf(
+                 &mls_group,
+diff --git a/crates/cgka-engine/src/openmls_projection.rs b/crates/cgka-engine/src/openmls_projection.rs
+index 24e62f8..d017000 100644
+--- a/crates/cgka-engine/src/openmls_projection.rs
++++ b/crates/cgka-engine/src/openmls_projection.rs
+@@ -775,30 +775,24 @@ pub(crate) fn retire_commits_superseded_by_replacement_welcome<S: StorageProvide
+-        if record.state != MessageState::Sent && !unresolved_commit_state(record.state) {
+-            continue;
+-        }
+-        // Fail open on unreadable rows, exactly as the stale-deferred sweep
+-        // does: this maintenance path must not turn unrelated storage damage
+-        // into a failed repair.
+-        let Ok(payload) = StoredMessagePayload::decode(&record.payload) else {
++        let Some(source_epoch) = replacement_superseded_source_epoch(&record, replacement_epoch) else {
+             continue;
+         };
+-        let Some(message) = payload.as_openmls_wire() else {
+-            continue;
+-        };
+-        let Ok(projection) = project_mls_message(&message.payload) else {
+-            continue;
+-        };
+-        let Some(source_epoch) = projection.source_epoch else {
+-            continue;
+-        };
+-        if projection.kind != OpenMlsContentKind::Commit || source_epoch >= replacement_epoch {
+-            continue;
+-        }
+         storage.update_message_state(&record.id, MessageState::EpochInvalidated)?;
+         retired.push((record.id, EpochId(source_epoch)));
+     }
+     Ok(retired)
+ }
+-
++
++/// Classify a retained record using the same evidence as eager replacement.
++pub fn replacement_superseded_source_epoch(record: &cgka_traits::message::MessageRecord, before_epoch: u64) -> Option<u64> {
++    if record.state != MessageState::Sent && !unresolved_commit_state(record.state) {
++        return None;
++    }
++    let payload = StoredMessagePayload::decode(&record.payload).ok()?;
++    let message = payload.as_openmls_wire()?;
++    let projection = project_mls_message(&message.payload).ok()?;
++    let source_epoch = projection.source_epoch?;
++    (projection.kind == OpenMlsContentKind::Commit && source_epoch < before_epoch).then_some(source_epoch)
++}
++
+ /// Re-open the raw transport rows the eviction era refused, so the join's own
+ /// replay can process them.
+ ///
+diff --git a/crates/traits/src/storage.rs b/crates/traits/src/storage.rs
+index ab4eae0..30f0939 100644
+--- a/crates/traits/src/storage.rs
++++ b/crates/traits/src/storage.rs
+@@ -459,6 +459,12 @@ pub struct RefusedRepairProgress {
+ /// and the removed copy's retention ring treats the first row visited as the
+ /// oldest. A backend that cannot retain arrival order is not conforming.
+ pub trait MessageStorage {
++    /// A transactional provider may make eager supersession immediately visible
++    /// through a durable cutover and own bounded physical and forensic work.
++    fn stage_replacement_supersession(
++        &self, _group: &GroupId, _welcome: &MessageId, _before_epoch: u64, _discard_fork: bool,
++    ) -> StorageResult<bool> { Ok(false) }
++
+     /// A host with durable replay scheduling can accept the wake inside the
+     /// lifecycle transaction. Returning false keeps the existing inline path.
+     fn stage_buffered_replay_wake(&self, _group: &GroupId) -> StorageResult<bool> {

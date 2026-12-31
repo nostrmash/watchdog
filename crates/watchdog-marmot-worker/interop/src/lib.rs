@@ -108,6 +108,11 @@ impl OfficialRecipient {
         &self.storage
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub fn qualification_engine(&self) -> Result<Engine<SqliteAccountStorage>, String> {
+        self.engine()
+    }
+
     pub fn public_key_hex(&self) -> String {
         hex::encode(self.keys.public_key().to_bytes())
     }
@@ -326,3 +331,7 @@ impl AccountIdentityProofSigner for ProofSigner {
 fn _epoch(epoch: EpochId) -> u64 {
     epoch.0
 }
+
+#[cfg(test)]
+#[path = "../tests/fixtures/large_lifecycle_native.rs"]
+mod large_lifecycle_native;

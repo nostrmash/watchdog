@@ -1,0 +1,359 @@
+diff --git a/crates/cgka-engine/src/engine.rs b/crates/cgka-engine/src/engine.rs
+index c2b96087..73e01239 100644
+--- a/crates/cgka-engine/src/engine.rs
++++ b/crates/cgka-engine/src/engine.rs
+@@ -2484,6 +2484,7 @@ impl<S: StorageProvider> Engine<S> {
+     fn hydrate_one_stored_group(
+         &mut self,
+         group_id: &GroupId,
++        restore_auto_commit_schedules: bool,
+     ) -> Result<EpochId, GroupHydrationQuarantineReason> {
+         // Hydration and repair replace the live OpenMLS projection. Any
+         // exporter-bearing candidate contexts from the prior projection are
+@@ -2846,38 +2847,70 @@ impl<S: StorageProvider> Engine<S> {
+                 });
+         }
+
+-        // Keep the relative arrival order of locally sent proposals. The
+-        // remaining consumers test for wakeups or rebuild schedules by id.
+-        // Read all three selectors from one view, as the full scan did.
+-        let (stored_message_records, has_deferred_peels) = self
++        // Keep arrival order for the leave probe, but hydrate each source of
++        // work independently. Settled commits matter to a live witness's
++        // branch context and not to application replay or proposal timers.
++        let (
++            sent_proposals,
++            possible_self_removes,
++            has_canonical_applications,
++            has_deferred_peels,
++            has_convergence_inputs,
++        ) = self
+             .storage
+             .with_read_snapshot(|storage| {
+-                let mut records = storage.list_openmls_messages_in_states(
++                let sent = storage.list_openmls_messages_in_states(
+                     group_id,
+                     &[MessageState::Sent],
+                     EpochId(0),
+-                    OpenMlsContentFilter::CommitsAndProposalsBetween {
+-                        from: EpochId(0),
+-                        through: EpochId(u64::MAX),
+-                    },
++                    OpenMlsContentFilter::Proposals,
+                 )?;
+-                records.extend(storage.list_openmls_messages_in_states(
+-                    group_id,
+-                    &[
+-                        MessageState::Created,
+-                        MessageState::Retryable,
+-                        MessageState::ConvergenceDeferred,
+-                        MessageState::Processed,
+-                    ],
+-                    EpochId(0),
+-                    OpenMlsContentFilter::WithoutProcessedApplications,
+-                )?);
++                let proposals = if restore_auto_commit_schedules {
++                    storage.list_openmls_messages_in_states(
++                        group_id,
++                        &[
++                            MessageState::Created,
++                            MessageState::Retryable,
++                            MessageState::ConvergenceDeferred,
++                            MessageState::Processed,
++                        ],
++                        group.epoch,
++                        OpenMlsContentFilter::Proposals,
++                    )?
++                } else {
++                    Vec::new()
++                };
++                let has_applications = !group.is_terminal()
++                    && !group.unrecoverable
++                    && storage
++                        .list_openmls_messages_in_states(
++                            group_id,
++                            &[
++                                MessageState::Created,
++                                MessageState::Retryable,
++                                MessageState::ConvergenceDeferred,
++                            ],
++                            EpochId(0),
++                            OpenMlsContentFilter::ApplicationsThrough(group.epoch),
++                        )?
++                        .iter()
++                        .any(|record| {
++                            Self::canonical_application_from_record(record, group.epoch.0).is_some()
++                        });
+                 let has_deferred = storage.has_messages_in_states(
+                     group_id,
+                     &[MessageState::PeelDeferred],
+                     EpochId(0),
+                 )?;
+-                Ok::<_, StorageError>((records, has_deferred))
++                let has_convergence = self.has_unresolved_non_record_convergence_state(group_id)?
++                    || self.has_unresolved_record_convergence_inputs(storage, group_id, &group)?;
++                Ok::<_, EngineError>((
++                    sent,
++                    proposals,
++                    has_applications,
++                    has_deferred,
++                    has_convergence,
++                ))
+             })
+             .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
+
+@@ -2891,7 +2924,7 @@ impl<S: StorageProvider> Engine<S> {
+                 &mut mls_group,
+                 &group,
+                 &provider,
+-                &stored_message_records,
++                &sent_proposals,
+             )
+             .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
+
+@@ -2904,14 +2937,6 @@ impl<S: StorageProvider> Engine<S> {
+             .list_queued_outbound_intents(group_id)
+             .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
+         let has_queued_intents = !queued_intents.is_empty();
+-        let has_convergence_inputs = self
+-            .has_unresolved_convergence_inputs_in_records(group_id, &group, &stored_message_records)
+-            .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
+-        let has_canonical_applications = !group.is_terminal()
+-            && !group.unrecoverable
+-            && stored_message_records.iter().any(|record| {
+-                Self::canonical_application_from_record(record, group.epoch.0).is_some()
+-            });
+         // The MLS state is final here, and nothing below changes its
+         // membership; the roster can still fail closed before any recovered
+         // state is exposed. A Disbanded group that has not settled takes its
+@@ -3035,7 +3060,7 @@ impl<S: StorageProvider> Engine<S> {
+                 group_id,
+                 group.epoch,
+                 self.convergence_now_ms(),
+-                &stored_message_records,
++                &possible_self_removes,
+             )
+             .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
+         // An accepted disband may have no commit or ordinary queued intent
+@@ -3863,6 +3888,21 @@ impl<S: StorageProvider> Engine<S> {
+     /// caller observes `UnknownGroup` — the same view a quarantined group
+     /// has always presented.
+     pub fn ensure_hydrated(&mut self, group_id: &GroupId) -> Result<(), EngineError> {
++        self.ensure_hydrated_with_auto_commit_schedules(group_id, true)
++    }
++
++    /// Hydrate for a host that advances received canonical inputs without
++    /// driving local SelfRemove auto-commit timers. Keep proposal evidence and
++    /// all normal input, leave-request and pending-publication recovery.
++    pub fn ensure_hydrated_for_inputs(&mut self, group_id: &GroupId) -> Result<(), EngineError> {
++        self.ensure_hydrated_with_auto_commit_schedules(group_id, false)
++    }
++
++    fn ensure_hydrated_with_auto_commit_schedules(
++        &mut self,
++        group_id: &GroupId,
++        restore_auto_commit_schedules: bool,
++    ) -> Result<(), EngineError> {
+         // Settle any failed rewind restore first, so a path that starts here
+         // sees the group quarantined with the side effects that brings, even
+         // after a panic unwound past the call that would have (mdk#3272).
+@@ -3877,7 +3917,7 @@ impl<S: StorageProvider> Engine<S> {
+         // over a pending evolution, so leaving the seed in place would hand
+         // `restore_pending` a wrong `begin_pending` base.
+         self.epoch_manager.clear_group_state(group_id);
+-        match self.hydrate_one_stored_group(group_id) {
++        match self.hydrate_one_stored_group(group_id, restore_auto_commit_schedules) {
+             Ok(_epoch) => {
+                 self.route_backfill_pending.remove(group_id);
+                 Ok(())
+@@ -3958,7 +3998,7 @@ impl<S: StorageProvider> Engine<S> {
+             }
+             Some(_) => {}
+         }
+-        match self.hydrate_one_stored_group(group_id) {
++        match self.hydrate_one_stored_group(group_id, true) {
+             Ok(recovered_epoch) => {
+                 self.leave_hydration_quarantine(group_id);
+                 let reason_tag = "recovered";
+diff --git a/crates/cgka-engine/src/message_processor/mod.rs b/crates/cgka-engine/src/message_processor/mod.rs
+index fd2ea394..a740ad72 100644
+--- a/crates/cgka-engine/src/message_processor/mod.rs
++++ b/crates/cgka-engine/src/message_processor/mod.rs
+@@ -2203,48 +2203,68 @@ impl<S: StorageProvider> Engine<S> {
+             }
+             Err(e) => return Err(e),
+         };
+-        let (anchor, ceiling) = self.convergence_gate_horizon(group_id, &group)?;
++        self.storage.with_read_snapshot(|storage| {
++            self.has_unresolved_record_convergence_inputs(storage, group_id, &group)
++        })
++    }
++
++    pub(crate) fn has_unresolved_record_convergence_inputs(
++        &self,
++        storage: &S,
++        group_id: &GroupId,
++        group: &cgka_traits::group::Group,
++    ) -> Result<bool, EngineError> {
++        use crate::convergence_input::OUTBOUND_GATING_STATES;
++        use crate::openmls_projection::OpenMlsContentKind;
++
++        let (anchor, ceiling) = self.convergence_gate_horizon(group_id, group)?;
+         // Indexed fast path: `any_gating_convergence_input` can only report a
+         // gate when some retained row is in an outbound-gating state
+         // (`ClassifiedConvergenceInput::can_gate_outbound`). This runs on
+         // every send, so answer the common no-gating-work case with one
+         // existence probe instead of listing and decoding the group's whole
+         // retained window.
+-        if !self.storage.has_messages_in_states(
+-            group_id,
+-            &crate::convergence_input::OUTBOUND_GATING_STATES,
+-            EpochId(anchor),
+-        )? {
++        if !storage.has_messages_in_states(group_id, &OUTBOUND_GATING_STATES, EpochId(anchor))? {
+             return Ok(false);
+         }
+-        // A delivered application neither gates nor adds a commit edge, so
+-        // storage need not hand back the group's delivered history.
+-        let records = self.storage.list_openmls_messages_in_states(
++        // A runnable commit already proves the gate. Only an unresolved
++        // application can make settled commits relevant to this decision.
++        let commits = storage.list_openmls_messages_in_states(
+             group_id,
+-            &GATE_CLASSIFIER_STATES,
++            &OUTBOUND_GATING_STATES,
+             EpochId(anchor),
+-            OpenMlsContentFilter::WithoutProcessedApplications,
++            OpenMlsContentFilter::Commits,
+         )?;
+-        Ok(self.any_gating_convergence_input(anchor, ceiling, &records))
+-    }
+-
+-    /// [`Self::has_unresolved_convergence_inputs`] over an already-fetched
+-    /// full record list, so session-open hydration can share one
+-    /// `list_messages` scan across every work-detection pass (mdk#1161).
+-    pub(crate) fn has_unresolved_convergence_inputs_in_records(
+-        &self,
+-        group_id: &GroupId,
+-        group: &cgka_traits::group::Group,
+-        records: &[MessageRecord],
+-    ) -> Result<bool, EngineError> {
+-        if self.has_unresolved_non_record_convergence_state(group_id)? {
++        if self.any_gating_convergence_input(anchor, ceiling, &commits) {
+             return Ok(true);
+         }
+-        let (anchor, ceiling) = self.convergence_gate_horizon(group_id, group)?;
+-        Ok(self.any_gating_convergence_input(anchor, ceiling, records))
++        let mut witnesses = storage.list_openmls_messages_in_states(
++            group_id,
++            &OUTBOUND_GATING_STATES,
++            EpochId(anchor),
++            OpenMlsContentFilter::ApplicationsThrough(EpochId(ceiling)),
++        )?;
++        witnesses.retain(|record| {
++            decode_openmls_wire_projection(&record.payload).is_some_and(|(_, projection)| {
++                projection.kind == OpenMlsContentKind::Application
++                    && projection
++                        .source_epoch
++                        .is_some_and(|epoch| epoch <= ceiling)
++            })
++        });
++        if witnesses.is_empty() {
++            return Ok(false);
++        }
++        witnesses.extend(storage.list_openmls_messages_in_states(
++            group_id,
++            &GATE_CLASSIFIER_STATES,
++            EpochId(anchor),
++            OpenMlsContentFilter::Commits,
++        )?);
++        Ok(self.any_gating_convergence_input(anchor, ceiling, &witnesses))
+     }
+
+-    fn has_unresolved_non_record_convergence_state(
++    pub(crate) fn has_unresolved_non_record_convergence_state(
+         &self,
+         group_id: &GroupId,
+     ) -> Result<bool, EngineError> {
+diff --git a/crates/cgka-engine/tests/distributed_convergence/delivered_witnesses.rs b/crates/cgka-engine/tests/distributed_convergence/delivered_witnesses.rs
+index f2bc5586..2858adb5 100644
+--- a/crates/cgka-engine/tests/distributed_convergence/delivered_witnesses.rs
++++ b/crates/cgka-engine/tests/distributed_convergence/delivered_witnesses.rs
+@@ -305,6 +305,13 @@ fn engine_keeps(record: &MessageRecord, filter: OpenMlsContentFilter) -> bool {
+         OpenMlsContentFilter::Commits => {
+             projection.kind == cgka_engine::openmls_projection::OpenMlsContentKind::Commit
+         }
++        OpenMlsContentFilter::Proposals => {
++            projection.kind == cgka_engine::openmls_projection::OpenMlsContentKind::Proposal
++        }
++        OpenMlsContentFilter::ApplicationsThrough(through) => {
++            projection.kind == cgka_engine::openmls_projection::OpenMlsContentKind::Application
++                && epoch <= through.0
++        }
+         OpenMlsContentFilter::WithoutProcessedApplicationsThrough(through) => {
+             !(delivered_application && epoch <= through.0)
+         }
+@@ -419,6 +426,8 @@ async fn sqlite_content_listing_matches_the_engines_projection() {
+     let tip = alice.epoch(&group_id).unwrap();
+     for filter in [
+         OpenMlsContentFilter::Commits,
++        OpenMlsContentFilter::Proposals,
++        OpenMlsContentFilter::ApplicationsThrough(EpochId(tip.0 - 1)),
+         OpenMlsContentFilter::WithoutProcessedApplications,
+         OpenMlsContentFilter::WithoutProcessedApplicationsThrough(EpochId(tip.0 - 1)),
+         OpenMlsContentFilter::WithoutProcessedApplicationsThrough(tip),
+diff --git a/crates/storage-sqlite/src/protocol/storage/messages.rs b/crates/storage-sqlite/src/protocol/storage/messages.rs
+index 0404dd48..3f30cbe9 100644
+--- a/crates/storage-sqlite/src/protocol/storage/messages.rs
++++ b/crates/storage-sqlite/src/protocol/storage/messages.rs
+@@ -1233,15 +1233,33 @@ fn openmls_filtered_message_sql(
+                 ));
+             }
+         }
+-        OpenMlsContentFilter::Commits => {
++        OpenMlsContentFilter::Commits | OpenMlsContentFilter::Proposals => {
+             let all: Vec<_> = states.iter().collect();
+             if !all.is_empty() {
++                let kind = if filter == OpenMlsContentFilter::Commits {
++                    OPENMLS_CONTENT_COMMIT
++                } else {
++                    OPENMLS_CONTENT_PROPOSAL
++                };
+                 arms.push(id_query(
+                     &state_list(&all),
+-                    &format!("{OPENMLS_CONTENT_COMMIT}, {unknown}"),
++                    &format!("{kind}, {unknown}"),
+                 ));
+             }
+         }
++        OpenMlsContentFilter::ApplicationsThrough(through) => {
++            let all: Vec<_> = states.iter().collect();
++            if all.is_empty() {
++                return None;
++            }
++            let all = state_list(&all);
++            arms.push(id_query(&all, &unknown));
++            filter_epochs.push(i64::try_from(through.0).unwrap_or(i64::MAX));
++            arms.push(format!(
++                "{} AND openmls_epoch <= ?3",
++                id_query(&all, &OPENMLS_CONTENT_APPLICATION.to_string())
++            ));
++        }
+         OpenMlsContentFilter::WithoutProcessedApplicationsThrough(_)
+         | OpenMlsContentFilter::WithoutProcessedApplications => {
+             let other: Vec<_> = states
+diff --git a/crates/traits/src/storage.rs b/crates/traits/src/storage.rs
+index 5386a45d..a03f69dd 100644
+--- a/crates/traits/src/storage.rs
++++ b/crates/traits/src/storage.rs
+@@ -375,6 +375,10 @@ pub struct TransportGroupRoute {
+ pub enum OpenMlsContentFilter {
+     /// Only commits.
+     Commits,
++    /// Only proposals. The consumer still authenticates the proposal.
++    Proposals,
++    /// Only applications whose wire epoch is at or below this one.
++    ApplicationsThrough(EpochId),
+     /// Every OpenMLS message except `Processed` applications whose epoch is
+     /// at or below this one.
+     WithoutProcessedApplicationsThrough(EpochId),

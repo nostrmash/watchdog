@@ -1,0 +1,58 @@
+--- a/crates/cgka-engine/src/engine.rs
++++ b/crates/cgka-engine/src/engine.rs
+@@ -1849,12 +1849,27 @@
+         let chosen = crate::group_lifecycle::ChosenGroup {
+             group_id,
+             roster_update,
+-            welcome_deliver_until,
++            welcome_deliver_until: Some(welcome_deliver_until),
+         };
+         self.create_group_audited(req, Vec::new(), Vec::new(), Some(chosen), None, context)
+             .await
+     }
+ 
++    /// Create an ordinary conversation under a fresh id already scoped by the host.
++    /// KeyPackage validation, Welcome lifetimes and creation use the ordinary path.
++    pub async fn create_conversation_with_id(
++        &mut self,
++        req: CreateGroupRequest,
++        group_id: GroupId,
++    ) -> Result<(GroupId, SendResult), EngineError> {
++        let chosen = crate::group_lifecycle::ChosenGroup {
++            group_id,
++            roster_update: None,
++            welcome_deliver_until: None,
++        };
++        self.create_group_audited(req, Vec::new(), Vec::new(), Some(chosen), None, None).await
++    }
++
+     async fn create_group_audited(
+         &mut self,
+         req: CreateGroupRequest,
+--- a/crates/cgka-engine/src/group_lifecycle.rs
++++ b/crates/cgka-engine/src/group_lifecycle.rs
+@@ -327,7 +327,7 @@
+ pub(crate) struct ChosenGroup {
+     pub(crate) group_id: GroupId,
+     pub(crate) roster_update: Option<Vec<u8>>,
+-    pub(crate) welcome_deliver_until: Timestamp,
++    pub(crate) welcome_deliver_until: Option<Timestamp>,
+ }
+ 
+ impl<S: StorageProvider> Engine<S> {
+@@ -1026,14 +1026,13 @@
+                                         .as_slice()
+                                         .to_vec(),
+                                 ),
+-                                Some(chosen.as_ref().map_or_else(
++                                Some(chosen.as_ref().and_then(|chosen| chosen.welcome_deliver_until).unwrap_or_else(
+                                     || {
+                                         crate::welcome_deadline::welcome_deliver_until(
+                                             enrolled_at,
+                                             parsed_kp.life_time().not_after(),
+                                         )
+                                     },
+-                                    |chosen| chosen.welcome_deliver_until,
+                                 )),
+                             )
+                             .with_key_package_event_id(

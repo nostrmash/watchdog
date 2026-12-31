@@ -1,0 +1,201 @@
+--- a/crates/traits/src/storage.rs
++++ b/crates/traits/src/storage.rs
+@@ -435,6 +435,29 @@
+     Parked { after: u64, forked: bool },
+ }
+ 
++/// Newest-first repair owned by the installation that discarded these rows.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct RefusedRepairWindow {
++    pub floor: EpochId,
++    pub before: u64,
++    pub through: u64,
++    pub source_revision: u64,
++    pub rows: usize,
++    pub bytes: usize,
++    pub reopen_remaining: usize,
++}
++
++pub struct RefusedRepairPage {
++    pub records: Vec<(u64, MessageRecord)>,
++    pub before: Option<u64>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct RefusedRepairProgress {
++    pub before: Option<u64>,
++    pub reopen_remaining: usize,
++}
++
+ /// Messages + epoch-scoped snapshot/rollback hooks.
+ ///
+ /// Snapshots are name-keyed per-group: the engine's `EpochManager` creates
+@@ -469,6 +492,17 @@
+         _window: BufferedReplayWindow,
+     ) -> StorageResult<BufferedReplayPage> {
+         Err(StorageError::Backend("bounded buffered replay is not supported".into()))
++    }
++
++    /// Schedule post-replacement refused-row repair within the join write.
++    fn stage_refused_repair_wake(&self, _group: &GroupId, _floor: EpochId) -> StorageResult<bool> {
++        Ok(false)
++    }
++
++    fn refused_raw_repair_page(
++        &self, _group: &GroupId, _window: RefusedRepairWindow,
++    ) -> StorageResult<RefusedRepairPage> {
++        Err(StorageError::Backend("bounded refused repair is not supported".into()))
+     }
+ 
+     fn put_message(&self, record: &MessageRecord) -> StorageResult<()>;
+--- a/crates/cgka-engine/src/openmls_projection.rs
++++ b/crates/cgka-engine/src/openmls_projection.rs
+@@ -861,26 +861,41 @@
+     // failed join. Those rows are left alone entirely — neither re-opened nor
+     // released — because a payload this cannot decode is not evidence that the
+     // row is ours to retire.
+-    let mut eligible_newest_first = candidates.into_iter().rev().filter(|record| {
+-        StoredMessagePayload::decode(&record.payload)
+-            .is_ok_and(|payload| payload.as_raw_transport().is_some())
+-    });
++    let eligible_newest_first = candidates.into_iter().rev().filter(is_refused_raw_wrapper);
+     let mut repair = RefusedRowRepair::default();
+     // One pass over one iterator: the newest rows fill the replay budget, and
+     // whatever the budget could not take continues from where it stopped, so
+     // no row is both re-opened and released and none is skipped between them.
+-    for record in eligible_newest_first
+-        .by_ref()
+-        .take(crate::message_processor::MAX_DEFERRED_ROWS_PER_SWEEP)
+-    {
+-        storage.update_message_state(&record.id, MessageState::Retryable)?;
+-        repair.reopened += 1;
+-    }
++    let mut remaining = refused_repair_allowance();
+     for record in eligible_newest_first {
+-        storage.release_message_for_replay(&record)?;
+-        repair.released += 1;
++        if repair_refused_raw_wrapper(storage, &record, &mut remaining)? {
++            repair.reopened += 1;
++        } else {
++            repair.released += 1;
++        }
+     }
+     Ok(repair)
++}
++
++pub fn refused_repair_allowance() -> usize {
++    crate::message_processor::MAX_DEFERRED_ROWS_PER_SWEEP
++}
++
++pub(crate) fn is_refused_raw_wrapper(record: &cgka_traits::message::MessageRecord) -> bool {
++    StoredMessagePayload::decode(&record.payload)
++        .is_ok_and(|payload| payload.as_raw_transport().is_some())
++}
++
++pub(crate) fn repair_refused_raw_wrapper<S: StorageProvider>(
++    storage: &S, record: &cgka_traits::message::MessageRecord, remaining: &mut usize,
++) -> Result<bool, cgka_traits::error::EngineError> {
++    if *remaining == 0 {
++        storage.release_message_for_replay(record)?;
++        return Ok(false);
++    }
++    storage.update_message_state(&record.id, MessageState::Retryable)?;
++    *remaining -= 1;
++    Ok(true)
+ }
+ 
+ /// What [`reopen_rows_refused_by_the_removed_copy`] did, as aggregate counts
+--- a/crates/cgka-engine/src/group_lifecycle.rs
++++ b/crates/cgka-engine/src/group_lifecycle.rs
+@@ -2137,6 +2137,10 @@
+             let reopen_refused_rows_at_or_above = discarded
+                 .filter(|group| group.removed)
+                 .map(|group| group.epoch);
++            let host_owns_refused_repair = reopen_refused_rows_at_or_above
++                .map(|floor| storage.stage_refused_repair_wake(&group_id, floor))
++                .transpose()?.unwrap_or(false);
++            let host_owns_replay = storage.stage_buffered_replay_wake(&group_id)?;
+ 
+             Ok::<_, EngineError>((
+                 group_id,
+@@ -2145,6 +2149,8 @@
+                 repaired_unrecoverable,
+                 superseded,
+                 reopen_refused_rows_at_or_above,
++                host_owns_refused_repair,
++                host_owns_replay,
+             ))
+         });
+         if let Some(candidate) = pending_rejoin {
+@@ -2199,6 +2205,8 @@
+             repaired_unrecoverable,
+             superseded,
+             reopen_refused_rows_at_or_above,
++            host_owns_refused_repair,
++            host_owns_replay,
+         ) = result?;
+ 
+         // #740: index this joined group's transport routing id for O(1) inbound
+@@ -2329,7 +2337,7 @@
+                 });
+         }
+ 
+-        if let Some(floor) = reopen_refused_rows_at_or_above {
++        if !host_owns_refused_repair && let Some(floor) = reopen_refused_rows_at_or_above {
+             // Best-effort, deliberately: the join above has already committed,
+             // and this repair's failure mode is the status quo — the rows stay
+             // `Failed`, exactly as they were before the re-join. Failing the
+@@ -2359,7 +2367,7 @@
+                 ),
+             }
+         }
+-        if let Err(error) = self.replay_buffered_messages(&group_id).await {
++        if !host_owns_replay && let Err(error) = self.replay_buffered_messages(&group_id).await {
+             // The join is durable; replay owns its background retry.
+             tracing::warn!(
+                 target: "cgka_engine::group_lifecycle",
+--- a/crates/cgka-engine/src/message_processor/mod.rs
++++ b/crates/cgka-engine/src/message_processor/mod.rs
+@@ -4554,6 +4554,42 @@
+         })
+     }
+ 
++    /// Apply a bounded, authenticated newest-first part of replacement repair.
++    pub fn advance_refused_repair_page(
++        &self, group: &GroupId, window: cgka_traits::storage::RefusedRepairWindow,
++    ) -> Result<cgka_traits::storage::RefusedRepairProgress, EngineError> {
++        use crate::openmls_projection::{is_refused_raw_wrapper, refused_repair_allowance, repair_refused_raw_wrapper};
++        if window.before == 0 || window.rows == 0 || window.rows > 64
++            || window.bytes == 0 || window.reopen_remaining > refused_repair_allowance()
++        {
++            return Err(StorageError::Backend("invalid refused repair window".into()).into());
++        }
++        let page = self.storage.refused_raw_repair_page(group, window)?;
++        let mut previous = window.before;
++        let mut bytes = 0usize;
++        if page.records.len() > window.rows {
++            return Err(StorageError::Backend("invalid refused repair page size".into()).into());
++        }
++        for (ordinal, record) in &page.records {
++            bytes = bytes.saturating_add(record.payload.len());
++            if *ordinal >= previous || *ordinal > window.through || &record.group_id != group
++                || record.state != MessageState::Failed || record.epoch < window.floor
++                || bytes > window.bytes || !is_refused_raw_wrapper(record)
++            {
++                return Err(StorageError::Backend("invalid refused repair page binding".into()).into());
++            }
++            previous = *ordinal;
++        }
++        if page.before.is_some_and(|before| before == 0 || before >= window.before || before > previous) {
++            return Err(StorageError::Backend("refused repair proof did not advance".into()).into());
++        }
++        let mut remaining = window.reopen_remaining;
++        for (_, record) in &page.records {
++            repair_refused_raw_wrapper(&self.storage, record, &mut remaining)?;
++        }
++        Ok(cgka_traits::storage::RefusedRepairProgress { before:page.before, reopen_remaining:remaining })
++    }
++
+     /// Examine one input using the single canonical replay disposition reducer.
+     /// Removal parks the pass; it never terminalizes unopened wrappers.
+     async fn replay_buffered_record(

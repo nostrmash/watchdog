@@ -8,14 +8,32 @@ pub mod clock;
 mod roster;
 use roster::Admission;
 pub use roster::{test_id as roster_test_id, welcome_id as roster_welcome_id};
+pub use mdk_do_storage::{
+    LiveOpenMlsRecord, LiveProtocolRecords, LiveProtocolView, MessageContent, MessageMutation,
+    MessageQuery, MessageRead, MessageReadResult, MessageSelection, OrderedMessage, SupersessionDraft, message_content, pending_output_identity, with_message_reader,
+    RetainedImageAuthority, RetainedImageBase, RetainedImageCommit, RetainedImageDirectory, RetainedImageEdit,
+    RetainedImageEntry, RetainedImageId, RetainedImageKind, RetainedImageMember, RetainedImageRecord,
+    VerifiedRetainedImageBase, VerifiedRetainedImageDirectory, VerifiedRetainedImageRecord,
+};
 pub use mdk_do_storage::{AccountBinding, SyncCursor};
+#[cfg(mdk_selected_queries)]
+pub use cgka_engine::openmls_projection::{ReplayContinuation, refused_repair_allowance, retained_anchor_epoch_from_snapshot_name, replacement_superseded_source_epoch};
+#[cfg(mdk_selected_queries)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConvergenceStep {
+    Settled,
+    Continue,
+    Yielded,
+    WaitingForInput,
+}
+
 pub use watchdog_core::marmot_failure;
 pub mod inbox;
 pub mod publication;
 pub mod push;
 
 pub use mdk_do_storage::{
-    CapacityReading, HistoryManifest, MAX_DOCUMENT_BYTES, PreparedPublication, RecordCipher, RecordScope, SealBinding, split_sealed, verify_split_protocol,
+    CapacityReading, HistoryManifest, MAX_DOCUMENT_BYTES, MAX_INGRESS_MARKERS, PreparedPublication, RecordCipher, RecordCommitment, RecordScope, SealBinding, split_sealed, verify_split_protocol,
     verify_tombstone, stamp_tombstone, publication_tombstone, is_terminal_push_target, ConversationMigration, OperationTombstone, PublicationChanges, PublicationRecord, ServerRelays, StoredWake,
     KEY_PACKAGE_OPERATION, KEY_PACKAGE_RECOVERY,
 };
@@ -36,7 +54,7 @@ use cgka_traits::app_components::{
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::ingest::IngestOutcome;
 use cgka_traits::maintenance::PeriodicMaintenancePolicy;
-use cgka_traits::storage::{CommittedRosterStorage, GroupStorage, MaintenanceStorage, MessageStorage};
+use cgka_traits::storage::{CommittedRosterStorage, GroupStorage, MaintenanceStorage};
 use cgka_traits::{
     CgkaEngine, CreateGroupRequest, EpochId, GroupEvent, GroupId, KeyPackage, MemberId,
     PendingStateRef, SendIntent, SendResult, TransportMessage,
@@ -52,6 +70,9 @@ use transport_nostr_peeler::NostrMlsPeeler;
 
 pub use nostr::filter::Filter as RelayFilter;
 
+#[cfg(mdk_selected_queries)]
+use cgka_traits::storage::MessageStorage;
+
 /// A relay page may advance only when MDK owns every recoverable input.
 #[derive(Debug)]
 pub struct RelayIngress {
@@ -61,6 +82,14 @@ pub struct RelayIngress {
     pub outcome: Option<IngestOutcome>,
     pub chats: Vec<String>,
     pub needs_relay_retry: bool,
+}
+
+#[derive(Clone, Copy)]
+enum IngressProjection {
+    Immediate,
+    Deferred,
+    #[cfg(mdk_selected_queries)]
+    Custody,
 }
 
 pub struct PreparedChat {
@@ -85,6 +114,23 @@ pub enum SyncPage<'a> {
 pub struct VerifiedRelayEvent {
     pub position: (u64, String),
     message: Option<TransportMessage>,
+}
+
+impl VerifiedRelayEvent {
+    pub fn is_group_transport_for(&self, route: &[u8]) -> bool {
+        self.message.as_ref().is_some_and(|message| matches!(
+            &message.envelope,
+            cgka_traits::TransportEnvelope::GroupMessage { transport_group_id }
+                if transport_group_id == route
+        ))
+    }
+
+    pub fn is_account_transport_for(&self, account: &[u8]) -> bool {
+        self.message.as_ref().is_some_and(|message| matches!(
+            &message.envelope,
+            cgka_traits::TransportEnvelope::Welcome { recipient } if recipient.as_slice() == account
+        ))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -229,11 +275,71 @@ impl Session {
 
     fn open_document(document: mdk_do_storage::Document, plain_bytes: usize, account_hex: &str) -> Result<Self, SessionError> {
         let storage = MemoryMdkStorage::from_document(document).map_err(persist)?;
+        Self::bind_committed_storage(storage, Some(plain_bytes), account_hex)
+    }
+
+    pub fn split_retained_image_source(
+        storage_key: &[u8; 32],
+        binding: SealBinding<'_>,
+        sealed: &[u8],
+    ) -> Result<(RetainedImageBase, Vec<RetainedImageRecord>), SessionError> {
+        mdk_do_storage::open_sealed(storage_key, binding, sealed)
+            .and_then(|document| document.split_retained_images(binding))
+            .map_err(persist)
+    }
+
+    /// Capture the already verified live state for the inactive image importer.
+    /// The caller commits the original sealed source separately from this view.
+    pub fn retained_image_import(
+        &self,
+        binding: SealBinding<'_>,
+    ) -> Result<(RetainedImageBase, Vec<RetainedImageRecord>), SessionError> {
+        let mut document = self.storage.to_document().map_err(persist)?;
+        drop(document.take_publications());
+        document.split_retained_images(binding).map_err(persist)
+    }
+
+    /// Open an inactive granular retained-image view with the real MDK engine.
+    /// The caller authenticates its directories against the current authority.
+    pub fn open_retained_image_view(
+        account_hex: &str,
+        authority: RetainedImageAuthority<'_>,
+        base: VerifiedRetainedImageBase<'_>,
+        directories: Vec<VerifiedRetainedImageDirectory<'_>>,
+        records: Vec<VerifiedRetainedImageRecord<'_>>,
+        journal: Vec<PreparedPublication>,
+    ) -> Result<Self, SessionError> {
+        let storage = MemoryMdkStorage::from_retained_image_base(authority, base, directories, records, journal)
+            .map_err(persist)?;
+        Self::bind_committed_storage(storage, None, account_hex)
+    }
+
+    /// Open the inactive granular authority before starting a canonical engine.
+    pub fn open_live_retained_view(
+        account_hex: &str,
+        authority: RetainedImageAuthority<'_>,
+        base: VerifiedRetainedImageBase<'_>,
+        directories: Vec<VerifiedRetainedImageDirectory<'_>>,
+        records: Vec<VerifiedRetainedImageRecord<'_>>,
+        journal: Vec<PreparedPublication>,
+        live: LiveProtocolView,
+    ) -> Result<Self, SessionError> {
+        let storage = MemoryMdkStorage::open_retained_scope(
+            authority, base, directories, records, journal, Some(live),
+        ).map_err(persist)?;
+        Self::bind_committed_storage(storage, None, account_hex)
+    }
+
+    fn bind_committed_storage(
+        storage: MemoryMdkStorage,
+        plain_bytes: Option<usize>,
+        account_hex: &str,
+    ) -> Result<Self, SessionError> {
         let secret = storage
             .account_secret()
             .ok_or_else(|| SessionError::Storage("account secret is missing".into()))?;
         let mut session = Self::bind(storage, secret)?;
-        session.committed_plain_bytes = Some(plain_bytes);
+        session.committed_plain_bytes = plain_bytes;
         if session.public_key_hex() != account_hex.to_ascii_lowercase() {
             return Err(SessionError::IdentityMismatch);
         }
@@ -292,7 +398,9 @@ impl Session {
     }
 
     pub fn binding(&self) -> Result<AccountBinding, SessionError> {
-        self.storage.binding().map_err(map_storage)
+        let mut binding = self.storage.binding().map_err(map_storage)?;
+        binding.reconcile_roster_routes();
+        Ok(binding)
     }
 
     /// Bind this Durable Object to one project, recipient, and relay set.
@@ -366,7 +474,11 @@ impl Session {
     }
 
     pub async fn fresh_key_package(&self) -> Result<KeyPackage, SessionError> {
-        let mut engine = self.engine()?;
+        let mut engine = if self.storage.message_ledger_bound().map_err(map_storage)? {
+            self.build_engine(self.storage.scoped_startup(None))?
+        } else {
+            self.engine()?
+        };
         let package = engine.fresh_key_package().await.map_err(map_engine)?;
         self.note_epochs()?;
         Ok(package)
@@ -389,6 +501,27 @@ impl Session {
         members: Vec<KeyPackage>,
         relays: Vec<String>,
         migration: Option<(&str, &str)>,
+    ) -> Result<(GroupId, Vec<TransportMessage>), SessionError> {
+        self.create_conversation_in_scope(operation_id, name, members, relays, migration, None).await
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub async fn create_scoped_conversation(
+        &self, group: &GroupId, operation_id: &str, name: &str, members: Vec<KeyPackage>, relays: Vec<String>,
+        migration: Option<(&str, &str)>,
+    ) -> Result<(GroupId, Vec<TransportMessage>), SessionError> {
+        self.storage.require_provisional_live_group(group).map_err(map_storage)?;
+        self.create_conversation_in_scope(operation_id, name, members, relays, migration, Some(group)).await
+    }
+
+    async fn create_conversation_in_scope(
+        &self,
+        operation_id: &str,
+        name: &str,
+        members: Vec<KeyPackage>,
+        relays: Vec<String>,
+        migration: Option<(&str, &str)>,
+        _scoped: Option<&GroupId>,
     ) -> Result<(GroupId, Vec<TransportMessage>), SessionError> {
         if let Some(existing) = self.storage.publication(operation_id).map_err(map_storage)? {
             if existing.operation_kind != "welcome" {
@@ -415,21 +548,26 @@ impl Session {
             .map_err(|error| SessionError::Engine(error))?;
         let routing_bytes = encode_nostr_routing_v1(&routing)
             .map_err(|error| SessionError::Engine(error))?;
-        let mut engine = self.engine()?;
-        let (group_id, result) = engine
-            .create_group(CreateGroupRequest {
-                name: name.to_owned(),
-                description: String::new(),
-                members,
-                required_features: Vec::new(),
-                app_components: vec![AppComponentData {
-                    component_id: NOSTR_ROUTING_COMPONENT_ID,
-                    data: routing_bytes,
-                }],
-                initial_admins: Vec::new(),
-            })
-            .await
-            .map_err(map_engine)?;
+        let request = CreateGroupRequest {
+            name: name.to_owned(),
+            description: String::new(),
+            members,
+            required_features: Vec::new(),
+            app_components: vec![AppComponentData {
+                component_id: NOSTR_ROUTING_COMPONENT_ID,
+                data: routing_bytes,
+            }],
+            initial_admins: Vec::new(),
+        };
+        #[cfg(mdk_selected_queries)]
+        let (group_id, result) = if let Some(group) = _scoped {
+            self.build_engine(self.storage.scoped_startup(None))?
+                .create_conversation_with_id(request, group.clone()).await.map_err(map_engine)?
+        } else {
+            self.engine()?.create_group(request).await.map_err(map_engine)?
+        };
+        #[cfg(not(mdk_selected_queries))]
+        let (group_id, result) = self.engine()?.create_group(request).await.map_err(map_engine)?;
         let (welcomes, pending, needs_confirm) = match result {
             SendResult::FoundingGroupCreated { welcomes } => (welcomes, None, false),
             SendResult::GroupCreated { welcomes, pending } => {
@@ -441,7 +579,6 @@ impl Session {
                 )));
             }
         };
-        drop(engine);
         let welcome = welcomes
             .first()
             .cloned()
@@ -489,7 +626,7 @@ impl Session {
             return Ok(None);
         }
         // Hydration gates access to committed state after a partial restore.
-        self.engine()?.epoch(group_id).map_err(map_engine)?;
+        self.engine_for(group_id)?.epoch(group_id).map_err(map_engine)?;
         let name = group.name.trim().to_owned();
         let roster = self.storage.committed_roster(group_id).map_err(map_storage)?
             .ok_or_else(|| SessionError::Engine("committed conversation roster is unavailable".into()))?;
@@ -551,11 +688,16 @@ impl Session {
     }
 
     pub fn conversation_route(&self, id: &GroupId) -> Result<(String, Vec<String>), SessionError> {
-        let engine = self.engine()?;
+        let engine = self.engine_for(id)?;
         let bytes = engine.app_component(id, NOSTR_ROUTING_COMPONENT_ID).map_err(map_engine)?
             .ok_or_else(|| SessionError::Engine("conversation routing is unavailable".into()))?;
         let routing = decode_nostr_routing_v1(&bytes).map_err(SessionError::Engine)?;
         Ok((hex::encode(routing.nostr_group_id), routing.relays))
+    }
+
+    /// Apply MDK's local-forget transition in an isolated retained rehearsal.
+    pub fn forget_retained_rehearsal_group(&self, group: &GroupId) -> Result<bool, SessionError> {
+        self.engine_for(group)?.forget_group_local(group).map_err(map_engine)
     }
 
     pub async fn join_welcome(&self, welcome: TransportMessage) -> Result<(), SessionError> {
@@ -608,28 +750,339 @@ impl Session {
         Ok(ingress)
     }
 
+    pub async fn ingest_verified_relay_event_in_group(
+        &self, group: &GroupId, event: VerifiedRelayEvent, _convergence_parked: bool,
+    ) -> Result<RelayIngress, SessionError> {
+        let VerifiedRelayEvent { position, message } = event;
+        let mut ingress = match message {
+            Some(message) if matches!(message.envelope, cgka_traits::TransportEnvelope::GroupMessage { .. }) => {
+                #[cfg(mdk_selected_queries)]
+                if _convergence_parked && self.storage.message_ledger_bound().map_err(map_storage)? {
+                    if let Some(owner) = self.storage.processed_transport_owner(&message.id).map_err(map_storage)? {
+                        if &owner != group {
+                            return Err(SessionError::Storage("processed transport belongs to another group".into()));
+                        }
+                        // The transport can be owned before its MLS work is
+                        // settled. Avoid repeating a wake only where the
+                        // authoritative pass has already parked.
+                        return Ok(RelayIngress {
+                            position: Some(position),
+                            outcome: Some(IngestOutcome::Ignored {
+                                category: cgka_traits::ingest::InputRejectionCategory::Duplicate,
+                            }),
+                            chats: Vec::new(),
+                            needs_relay_retry: false,
+                        });
+                    }
+                }
+                self.ingest_in_group(group, message, false).await?
+            }
+            // The selected scope cannot own a Welcome or another account
+            // envelope. Keep the relay window until that path can own it.
+            Some(_) => RelayIngress { position: None, outcome: None, chats: Vec::new(), needs_relay_retry: true },
+            None => RelayIngress { position: None, outcome: None, chats: Vec::new(), needs_relay_retry: false },
+        };
+        ingress.position = Some(position);
+        Ok(ingress)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub async fn ingest_owned_relay_event(
+        &self, group: &GroupId, event: VerifiedRelayEvent, ordinal: Option<u64>,
+    ) -> Result<RelayIngress, SessionError> {
+        let VerifiedRelayEvent { position, message } = event;
+        let message = message.ok_or_else(|| SessionError::Engine("owned transport envelope is missing".into()))?;
+        if !matches!(&message.envelope, cgka_traits::TransportEnvelope::GroupMessage { .. }) {
+            return Err(SessionError::Engine("owned transport is outside the group scope".into()));
+        }
+        self.storage.scope_owned_ingress(message.id.clone(), group.clone(), ordinal).map_err(map_storage)?;
+        let mut ingress = self.ingest_group_with_projection(group, message, IngressProjection::Custody).await?;
+        ingress.position = Some(position);
+        Ok(ingress)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub async fn ingest_scoped_account_event(&self, event: VerifiedRelayEvent) -> Result<RelayIngress, SessionError> {
+        let VerifiedRelayEvent { position, message } = event;
+        let message = message.ok_or_else(|| SessionError::Engine("account envelope is missing".into()))?;
+        if !matches!(&message.envelope, cgka_traits::TransportEnvelope::Welcome { recipient }
+            if recipient.as_slice() == self.keys.public_key().to_bytes())
+        {
+            return Err(SessionError::Engine("account envelope has another recipient".into()));
+        }
+        let mut engine = self.build_engine(self.storage.scoped_startup(None))?;
+        engine.hydrate_stable_groups_from_storage().map_err(|error| SessionError::protocol("seed_groups", error))?;
+        let mut outcome = self.ingest_with_engine(engine, message, IngressProjection::Deferred).await?;
+        outcome.position = Some(position);
+        Ok(outcome)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub fn pending_rejoins(&self, group: &GroupId) -> Result<Vec<serde_json::Value>, SessionError> {
+        self.engine_for(group)?.pending_group_rejoins_for(Some(group)).map_err(map_engine)
+            .map(|offers| offers.into_iter().filter_map(|offer| {
+                let rejoin = offer.rejoin?;
+                Some(serde_json::json!({
+                    "welcomeId":hex::encode(offer.message_id.as_slice()),
+                    "groupIdHex":hex::encode(offer.group_id.as_slice()),
+                    "offeredEpoch":rejoin.epoch.0,
+                    "localStateToken":hex::encode(rejoin.local_state_token),
+                }))
+            }).collect())
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub async fn confirm_rejoin(
+        &self, group: &GroupId, welcome: &cgka_traits::MessageId, token: &[u8],
+    ) -> Result<(), SessionError> {
+        let mut engine = self.engine_for(group)?;
+        let prior = engine.drain_events();
+        let confirmed = engine.confirm_group_rejoin(welcome, token).await.map_err(map_engine)?;
+        if &confirmed != group {
+            return Err(SessionError::Engine("consent installed another group".into()));
+        }
+        let events = engine.drain_events();
+        drop(engine);
+        self.storage.note_welcome_replacement(group, welcome, true).map_err(map_storage)?;
+        self.record_unqueued_group_events(prior.into_iter().chain(events))?;
+        self.note_epochs()?;
+        Ok(())
+    }
+
     pub async fn ingest(&self, message: TransportMessage) -> Result<Vec<String>, SessionError> {
         Ok(self.ingest_observed(message).await?.chats)
     }
 
+    /// The caller has already checked the authenticated transport route for this group.
+    pub async fn ingest_in_group(
+        &self, group: &GroupId, message: TransportMessage, defer_projection: bool,
+    ) -> Result<RelayIngress, SessionError> {
+        let projection = if defer_projection { IngressProjection::Deferred } else { IngressProjection::Immediate };
+        self.ingest_group_with_projection(group, message, projection).await
+    }
+
+    async fn ingest_group_with_projection(
+        &self, group: &GroupId, message: TransportMessage, projection: IngressProjection,
+    ) -> Result<RelayIngress, SessionError> {
+        #[cfg(mdk_selected_queries)]
+        let prior_epoch = self.epoch(group)?;
+        let engine = self.engine_for(group)?;
+        let ingested = self.ingest_with_engine(engine, message, projection).await?;
+        #[cfg(mdk_selected_queries)]
+        if self.epoch(group)? != prior_epoch {
+            self.storage.stage_buffered_replay_wake(group).map_err(map_storage)?;
+        }
+        Ok(ingested)
+    }
+
     async fn ingest_observed(&self, message: TransportMessage) -> Result<RelayIngress, SessionError> {
-        let mut engine = self.engine()?;
+        self.ingest_with_engine(self.engine()?, message, IngressProjection::Immediate).await
+    }
+
+    async fn ingest_with_engine(
+        &self, mut engine: Engine<MemoryMdkStorage>, message: TransportMessage, projection: IngressProjection,
+    ) -> Result<RelayIngress, SessionError> {
         let prior = engine.drain_events();
+        #[cfg(mdk_selected_queries)]
+        let welcome = matches!(&message.envelope, cgka_traits::TransportEnvelope::Welcome{..}).then(|| message.id.clone());
         let outcome = engine.ingest(message).await.map_err(map_engine)?;
+        #[cfg(mdk_selected_queries)]
+        if let Some(welcome) = welcome {
+            if let Some(draft) = self.storage.live_supersession().map_err(map_storage)? {
+                let group = draft.group.as_ref().ok_or_else(|| SessionError::Engine("replacement group missing".into()))?;
+                self.storage.note_welcome_replacement(group, &welcome, false).map_err(map_storage)?;
+            }
+        }
+        #[cfg(mdk_selected_queries)]
+        if !matches!(projection, IngressProjection::Deferred) {
+            // Native hosts schedule buffered outcomes alongside the engine's
+            // supplemental pending-group signals.
+            let mut pending = engine.drain_pending_convergence_groups();
+            if let IngestOutcome::Buffered { group_id, .. } = &outcome {
+                pending.push(group_id.clone());
+            }
+            self.storage.stage_live_convergence(pending).map_err(map_storage)?;
+        }
         let needs_relay_retry = engine.last_ingest_left_object_unpersisted();
         let events = engine.drain_events();
         drop(engine);
-        self.record_group_events(prior)?;
-        let chats = self.record_group_events(events)?.chats;
+        let chats = if !matches!(projection, IngressProjection::Immediate) {
+            self.record_unqueued_group_events(prior.into_iter().chain(events))?.chats
+        } else {
+            self.record_group_events(prior)?;
+            self.record_group_events(events)?.chats
+        };
         self.note_epochs()?;
         let _ = self.storage.bump_revision().map_err(map_storage)?;
         Ok(RelayIngress { position: None, outcome: Some(outcome), chats, needs_relay_retry })
     }
 
-    fn record_group_events(&self, events: Vec<GroupEvent>) -> Result<GroupProjection, SessionError> {
-        let ids = application_event_ids(&events);
-        let mut projection = GroupProjection::default();
+    #[cfg(mdk_selected_queries)]
+    pub fn advance_refused_repair(&self, group: &GroupId, window: cgka_traits::storage::RefusedRepairWindow)
+        -> Result<cgka_traits::storage::RefusedRepairProgress, SessionError>
+    {
+        self.engine_for(group)?.advance_refused_repair_page(group, window).map_err(map_engine)
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub async fn advance_scoped_convergence(&self, group: &GroupId) -> Result<ConvergenceStep, SessionError> {
+        self.advance_scoped_convergence_inner(group, None, None).await
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub async fn advance_scoped_replay(
+        &self, group: &GroupId, replay: &mut Option<ReplayContinuation>, probe_limit: Option<usize>,
+    ) -> Result<ConvergenceStep, SessionError> {
+        self.advance_scoped_convergence_inner(group, Some(replay), probe_limit).await
+    }
+
+    #[cfg(mdk_selected_queries)]
+    async fn advance_scoped_convergence_inner(
+        &self, group: &GroupId, replay: Option<&mut Option<ReplayContinuation>>, probe_limit: Option<usize>,
+    ) -> Result<ConvergenceStep, SessionError> {
+        let prior_epoch = self.epoch(group)?;
+        let storage = replay.as_ref().map(|_| self.storage.scoped_group_startup(group).scoped_replay_slices());
+        let mut engine = self.engine_for_with(group, storage)?;
+        if let Some(probes) = probe_limit {
+            engine.limit_background_replay_probes(probes);
+        }
+        match engine.prepare_convergence_cutoff_delay_ms(group).map_err(map_engine)? {
+            Some(0) => {},
+            Some(_) => return Ok(ConvergenceStep::Continue),
+            None if engine.convergence_pass_parked(group).map_err(map_storage)? => {
+                return Ok(ConvergenceStep::WaitingForInput);
+            },
+            None => return Ok(ConvergenceStep::Settled),
+        }
+        let mut replay = replay;
+        if let Some(continuation) = replay.as_deref_mut().and_then(Option::take) {
+            engine.resume_background_replay(group, continuation);
+        }
+        let prior = engine.drain_events();
+        let settled = engine.advance_convergence_inputs_with_row_budget(group, 8).await.map_err(map_engine)?;
+        let yielded = if let Some(slot) = replay {
+            *slot = engine.take_background_replay(group);
+            slot.is_some() && !settled
+        } else {
+            false
+        };
+        self.record_unqueued_group_events(prior.into_iter().chain(engine.drain_events()))?;
+        self.note_epochs()?;
+        if self.epoch(group)? != prior_epoch {
+            self.storage.stage_buffered_replay_wake(group).map_err(map_storage)?;
+        }
+        if settled {
+            // A settled native pass can leave later inputs outside its frozen
+            // membership. Give native scheduling a fresh scoped transaction
+            // to check for another pass. The early idle/parked return above
+            // does not stage another wake.
+            self.storage.stage_live_convergence(vec![group.clone()]).map_err(map_storage)?;
+            Ok(ConvergenceStep::Settled)
+        } else if yielded {
+            Ok(ConvergenceStep::Yielded)
+        } else if engine.convergence_pass_parked(group).map_err(map_storage)? {
+            Ok(ConvergenceStep::WaitingForInput)
+        } else {
+            Ok(ConvergenceStep::Continue)
+        }
+    }
+
+    /// Advance the pinned MDK reducer and leave app output in durable order.
+    #[cfg(mdk_selected_queries)]
+    pub async fn advance_buffered_replay(&self, group: &GroupId, window: cgka_traits::storage::BufferedReplayWindow)
+        -> Result<cgka_traits::storage::BufferedReplayProgress, SessionError>
+    {
+        let prior_epoch = self.epoch(group)?;
+        let mut engine = self.engine_for(group)?;
+        let prior = engine.drain_events();
+        let progress = engine.advance_buffered_replay_page(group, window).await.map_err(map_engine)?;
+        self.storage.stage_live_convergence(engine.drain_pending_convergence_groups()).map_err(map_storage)?;
+        self.record_unqueued_group_events(prior.into_iter().chain(engine.drain_events()))?;
+        self.note_epochs()?;
+        if self.epoch(group)? != prior_epoch {
+            self.storage.stage_buffered_replay_wake(group).map_err(map_storage)?;
+        }
+        Ok(progress)
+    }
+
+    /// Discover a group-local page without applying or acknowledging it.
+    pub fn pending_output_page(&self, group: &GroupId) -> Result<(Vec<GroupEvent>, bool), SessionError> {
+        self.storage.require_live_output_group(group).map_err(map_storage)?;
+        self.storage.scoped_output_page(group).map_err(map_storage)
+    }
+
+    /// Settle only the exact page already delivered to the consumer.
+    pub fn acknowledge_output_page(&self, group: &GroupId, projected: Vec<GroupEvent>) -> Result<bool, SessionError> {
+        let (current, _) = self.pending_output_page(group)?;
+        if projected.is_empty() || !current.starts_with(&projected) {
+            return Err(SessionError::Storage("pending output page changed".into()));
+        }
+        self.refresh_pending_output(group, projected.len())?;
+        if !self.pending_output_page(group)?.0.starts_with(&projected) {
+            // The upgraded value remains pending. In particular, do not
+            // apply side effects from the earlier projection.
+            return Ok(false);
+        }
+        self.project_pending_output(group, projected)?;
+        Ok(true)
+    }
+
+    /// The scheduled consumer applies the authoritative value and removes it
+    /// in the same account transaction. The caller commits both effects.
+    #[cfg(mdk_selected_queries)]
+    pub fn settle_pending_output(&self, group: &GroupId, observe: impl FnOnce(&[GroupEvent])) -> Result<(usize, usize), SessionError> {
+        let (page, _) = self.pending_output_page(group)?;
+        if page.is_empty() {
+            return Ok((0, 0));
+        }
+        self.refresh_pending_output(group, page.len())?;
+        let (page, _) = self.pending_output_page(group)?;
+        observe(&page);
+        let count = page.len();
+        let projected = self.project_pending_output(group, page)?;
+        Ok((count, projected.chats.len()))
+    }
+
+    fn refresh_pending_output(&self, group: &GroupId, count: usize) -> Result<(), SessionError> {
+        // The builder can upgrade an older same-ID output in this view.
+        drop(self.build_engine(self.storage.scoped_startup(Some((group, count))))?);
+        Ok(())
+    }
+
+    fn project_pending_output(&self, group: &GroupId, events: Vec<GroupEvent>) -> Result<GroupProjection, SessionError> {
+        // Old output still belongs to the consumer, but it no longer proves
+        // that its sender's leaf participates in the current group copy.
+        let active = match self.storage.get_group(group) {
+            Ok(record) if !record.removed && record.disbanded.is_none() && !record.unrecoverable => self.active_leaves(group)?,
+            Ok(_) | Err(cgka_traits::StorageError::NotFound) => Vec::new(),
+            Err(error) => return Err(map_storage(error)),
+        };
+        self.project_group_events(events, Some((group, &active)))
+    }
+
+    fn record_unqueued_group_events(
+        &self, events: impl IntoIterator<Item = GroupEvent>,
+    ) -> Result<GroupProjection, SessionError> {
+        // Only events already owned by MDK's durable output queue can wait
+        // for acknowledgement. Apply immediate host effects before commit.
+        let mut immediate = Vec::new();
         for event in events {
+            if !self.storage.owns_pending_output(&event).map_err(map_storage)? {
+                immediate.push(event);
+            }
+        }
+        self.record_group_events(immediate)
+    }
+
+    fn record_group_events(&self, events: Vec<GroupEvent>) -> Result<GroupProjection, SessionError> {
+        self.project_group_events(events, None)
+    }
+
+    fn project_group_events(
+        &self, events: Vec<GroupEvent>, active: Option<(&GroupId, &[(String, u32)])>,
+    ) -> Result<GroupProjection, SessionError> {
+        let mut projection = GroupProjection::default();
+        for event in &events {
             match event {
                 GroupEvent::GroupMemberLeavesRemoved {
                     group_id, leaves, ..
@@ -654,17 +1107,20 @@ impl Session {
                     ..
                 } => {
                     let sender_hex = hex::encode(sender.as_slice());
-                    if let Some(leaf) = sender_leaf_index {
+                    if let Some(leaf) = sender_leaf_index.as_ref().filter(|leaf| {
+                        active.is_none_or(|(group, leaves)| group == group_id
+                            && leaves.iter().any(|(member, index)| member == &sender_hex && index == *leaf))
+                    }) {
                         self.storage
                             .observe_leaf(
                                 &hex::encode(group_id.as_slice()),
                                 &sender_hex,
-                                leaf,
+                                *leaf,
                                 epoch.0,
                             )
                             .map_err(map_storage)?;
                     }
-                    if let Ok(app) = MarmotAppEvent::decode(&payload) {
+                    if let Ok(app) = MarmotAppEvent::decode(payload) {
                         if app.kind == MARMOT_APP_EVENT_KIND_CHAT {
                             projection.chats.push(app.content.clone());
                         }
@@ -677,11 +1133,11 @@ impl Session {
                                 continue;
                             };
                             self.observe_gossip(
-                                &group_id,
+                                group_id,
                                 records,
-                                sender_leaf_index,
+                                *sender_leaf_index,
                                 &sender_hex,
-                                epoch,
+                                *epoch,
                             )?;
                         }
                     }
@@ -690,7 +1146,7 @@ impl Session {
             }
         }
         self.storage
-            .delete_pending_application_events(&ids)
+            .acknowledge_projected_application_events(&events)
             .map_err(map_storage)?;
         Ok(projection)
     }
@@ -756,7 +1212,12 @@ impl Session {
         if binding.recipient_hex.len() != 64 {
             return Err(SessionError::RecipientAbsent);
         }
-        let mut engine = self.engine()?;
+        if self.storage.message_ledger_bound().map_err(map_storage)?
+            && self.storage.has_pending_group_output(group_id).map_err(map_storage)?
+        {
+            return Err(SessionError::Storage("selected group has pending application output".into()));
+        }
+        let mut engine = self.engine_for(group_id)?;
         let allowed = member_ids_for(&self.public_key_hex(), &admission.roster);
         let app = MarmotAppEvent::new(
             self.public_key_hex(),
@@ -843,6 +1304,59 @@ impl Session {
         Ok(PreparedChat { message: msg, skipped_notification_outputs: projection.skipped_notification_outputs })
     }
 
+    #[cfg(all(mdk_selected_queries, not(target_arch = "wasm32")))]
+    pub async fn qualification_evolve_membership(
+        &self, intent: SendIntent,
+    ) -> Result<(TransportMessage, Vec<TransportMessage>), SessionError> {
+        let mut engine = self.engine()?;
+        let SendResult::GroupEvolution { msg, welcomes, pending, .. } = engine.send(intent).await.map_err(map_engine)? else {
+            return Err(SessionError::Engine("qualification expected a prepared evolution".into()));
+        };
+        engine.confirm_published(pending).await.map_err(map_engine)?;
+        Ok((msg, welcomes))
+    }
+
+    #[cfg(all(mdk_selected_queries, not(target_arch = "wasm32")))]
+    pub async fn qualification_cancelled_invite(
+        &self, group_id: &GroupId, packages: Vec<KeyPackage>,
+    ) -> Result<Vec<cgka_traits::message::MessageRecord>, SessionError> {
+        let mut engine = self.engine()?;
+        let SendResult::GroupEvolution { welcomes, pending, .. } = engine.send(SendIntent::Invite {
+            group_id: group_id.clone(), key_packages: packages, initial_admins: Vec::new(),
+        }).await.map_err(map_engine)? else {
+            return Err(SessionError::Engine("qualification expected a staged invitation".into()));
+        };
+        let before = welcomes.iter().map(|message| self.storage.get_message(&message.id))
+            .collect::<Result<Vec<_>, _>>().map_err(map_storage)?;
+        engine.publish_failed(pending).await.map_err(map_engine)?;
+        Ok(before)
+    }
+
+    /// Stage a native invite for the inactive Worker qualification route.
+    /// The fixture journals the commit and reads Welcome delivery artifacts
+    /// from MDK after settlement.
+    #[cfg(mdk_selected_queries)]
+    pub async fn qualification_stage_invite(
+        &self, operation: &str, group: &GroupId, packages: Vec<KeyPackage>,
+    ) -> Result<(TransportMessage, Vec<cgka_traits::MessageId>), SessionError> {
+        if self.storage.publication(operation).map_err(map_storage)?.is_some() {
+            return Err(SessionError::OperationConflict { operation_id: operation.to_owned() });
+        }
+        let mut engine = self.engine_for(group)?;
+        let SendResult::GroupEvolution { msg, welcomes, pending } = engine.send(SendIntent::Invite {
+            group_id: group.clone(), key_packages: packages, initial_admins: Vec::new(),
+        }).await.map_err(map_engine)? else {
+            return Err(SessionError::Engine("qualification expected a staged invitation".into()));
+        };
+        engine.retain_journaled_invite(pending, &msg).map_err(map_engine)?;
+        let ids = welcomes.into_iter().map(|message| message.id).collect();
+        self.storage.put_publication(blank_publication(
+            operation, "self_update", hash_text(operation), group.clone(), msg.clone(),
+            Some(pending.as_u64()), true, Vec::new(), "not_required",
+        )).map_err(map_storage)?;
+        Ok((msg, ids))
+    }
+
     pub async fn self_update(
         &self,
         operation_id: &str,
@@ -860,7 +1374,7 @@ impl Session {
             })?;
             return Ok((existing.message, pending));
         }
-        let mut engine = self.engine()?;
+        let mut engine = self.engine_for(group_id)?;
         let result = engine
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
@@ -920,7 +1434,7 @@ impl Session {
         let stored_pending = existing.pending_ref.ok_or_else(|| {
             SessionError::Engine("publication has no pending reference".into())
         })?;
-        let mut engine = self.engine()?;
+        let mut engine = self.engine_for(&existing.group_id)?;
         // A restarted engine restores a staged evolution under a new pending
         // reference and queues the original ciphertext on the auto-publish
         // buffer. Confirm that reference. The ciphertext does not change.
@@ -1074,7 +1588,7 @@ impl Session {
     }
 
     pub fn member_ids(&self, group_id: &GroupId) -> Result<Vec<String>, SessionError> {
-        let engine = self.engine()?;
+        let engine = self.engine_for(group_id)?;
         Ok(engine
             .members(group_id)
             .map_err(map_engine)?
@@ -1433,7 +1947,7 @@ impl Session {
     }
 
     fn active_leaves(&self, group_id: &GroupId) -> Result<Vec<(String, u32)>, SessionError> {
-        let engine = self.engine()?;
+        let engine = self.engine_for(group_id)?;
         let membership = engine.canonical_group_membership(group_id).map_err(map_engine)?;
         if !membership.local_leaf_active {
             return Ok(Vec::new());
@@ -1741,7 +2255,41 @@ impl Session {
     }
 
     fn engine(&self) -> Result<Engine<MemoryMdkStorage>, SessionError> {
-        let mut engine = EngineBuilder::new(self.storage.clone())
+        let mut engine = self.build_engine(self.storage.clone())?;
+        engine.hydrate_all_stored_groups()
+            .map_err(|error| SessionError::protocol("hydrate_groups", error))?;
+        Ok(engine)
+    }
+
+    fn engine_for(&self, group: &GroupId) -> Result<Engine<MemoryMdkStorage>, SessionError> {
+        self.engine_for_with(group, None)
+    }
+
+    fn engine_for_with(&self, group: &GroupId, storage: Option<MemoryMdkStorage>)
+        -> Result<Engine<MemoryMdkStorage>, SessionError>
+    {
+        if !self.storage.message_ledger_bound().map_err(map_storage)? {
+            return self.engine();
+        }
+        self.storage.require_live_group(group).map_err(map_storage)?;
+        #[cfg(mdk_selected_queries)]
+        let storage = storage.unwrap_or_else(|| self.storage.scoped_group_startup(group));
+        #[cfg(not(mdk_selected_queries))]
+        let storage = storage.unwrap_or_else(|| self.storage.scoped_startup(None));
+        let mut engine = self.build_engine(storage)?;
+        engine.hydrate_stable_groups_from_storage()
+            .map_err(|error| SessionError::protocol("seed_groups", error))?;
+        // Forget can address a stored group whose native state was already
+        // quarantined. Preserve the eager opener's handling of that result.
+        #[cfg(mdk_selected_queries)]
+        let _ = engine.ensure_hydrated_for_inputs(group);
+        #[cfg(not(mdk_selected_queries))]
+        let _ = engine.ensure_hydrated(group);
+        Ok(engine)
+    }
+
+    fn build_engine(&self, storage: MemoryMdkStorage) -> Result<Engine<MemoryMdkStorage>, SessionError> {
+        EngineBuilder::new(storage)
             .identity(self.keys.public_key().to_bytes().to_vec())
             .account_identity_proof_signer(self.proof.clone())
             .feature_registry(FeatureRegistry::new())
@@ -1754,10 +2302,7 @@ impl Session {
             .monotonic_clock(Arc::new(clock::PortableMonotonic::new()))
             .convergence_clock(Arc::new(clock::PortableConvergence::new()))
             .build()
-            .map_err(|error| SessionError::protocol("open_engine", error))?;
-        engine.hydrate_all_stored_groups()
-            .map_err(|error| SessionError::protocol("hydrate_groups", error))?;
-        Ok(engine)
+            .map_err(|error| SessionError::protocol("open_engine", error))
     }
 
     fn note_epochs(&self) -> Result<(), SessionError> {
@@ -1805,17 +2350,6 @@ fn supported_components() -> Vec<cgka_traits::app_components::AppComponentId> {
     let mut components = default_group_components();
     components.insert(NOSTR_ROUTING_COMPONENT_ID);
     components.into_iter().collect()
-}
-
-fn application_event_ids(events: &[GroupEvent]) -> Vec<cgka_traits::MessageId> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            GroupEvent::MessageReceived { message_id, .. } => Some(message_id.clone()),
-            GroupEvent::GroupJoined { via_welcome, .. } => Some(via_welcome.clone()),
-            _ => None,
-        })
-        .collect()
 }
 
 fn hash_text(text: &str) -> [u8; 32] {
@@ -2825,6 +3359,88 @@ mod tests {
         assert_eq!(peer.ingest(retry.message).await.unwrap(), ["normal alert"]);
     }
 
+    #[tokio::test]
+    async fn staged_ingress_retires_removed_leaves_before_output_acknowledgement() {
+        verify_staged_removal(true).await;
+        verify_staged_removal(false).await;
+    }
+
+    async fn verify_staged_removal(preobserved: bool) {
+        let owner = Session::generate().unwrap();
+        let observer = Session::generate().unwrap();
+        let removed = Session::generate().unwrap();
+        let relays = vec!["wss://relay.example".to_owned()];
+        owner.configure("staged-removal", &observer.public_key_hex(), &relays, false).unwrap();
+        owner.note_explicit_members(&[removed.public_key_hex()]).unwrap();
+        let mut packages = Vec::new();
+        for (index, peer) in [&observer, &removed].into_iter().enumerate() {
+            let mut package = peer.fresh_key_package().await.unwrap();
+            package.source = Some(cgka_traits::KeyPackageSource {
+                event_id: cgka_traits::MessageId::new(vec![10 + index as u8; 32]),
+            });
+            packages.push(package);
+        }
+        let (group, welcomes) = owner.create_group("welcome", "staged removal", packages, relays).await.unwrap();
+        observer.join_welcome(welcomes[0].clone()).await.unwrap();
+        removed.join_welcome(welcomes[1].clone()).await.unwrap();
+        owner.note_publication("welcome", true).await.unwrap();
+        let group_hex = hex::encode(group.as_slice());
+        let member = MemberId::new(hex::decode(removed.public_key_hex()).unwrap());
+        let leaf = observer.engine().unwrap().canonical_group_membership(&group).unwrap()
+            .member_leaves.into_iter().find(|leaf| leaf.member == member).unwrap().leaf_index;
+        if preobserved {
+        observer.storage().observe_leaf(&group_hex, &removed.public_key_hex(), leaf, observer.epoch(&group).unwrap()).unwrap();
+        }
+        observer.storage().put_wakes(vec![StoredWake {
+            group_id_hex: group_hex.clone(), member_id_hex: removed.public_key_hex(), leaf_index: leaf,
+            platform: "ios".into(), token_fingerprint: "synthetic-token".into(), server_pubkey_hex: owner.public_key_hex(),
+            relay_hint: None, owner_ts: 1, encrypted_token: vec![1], owner_sig: String::new(), removed: false, leaf_retired: false,
+        }]).unwrap();
+        let old_chat = MarmotAppEvent::new(removed.public_key_hex(), unix_now(), MARMOT_APP_EVENT_KIND_CHAT, vec![], "message before removal");
+        let SendResult::ApplicationMessage { msg: old_chat, .. } = removed.engine().unwrap().send(SendIntent::AppMessage {
+            group_id: group.clone(), payload: old_chat.encode().unwrap(), expected_epoch: None, only_to_members: None,
+        }).await.unwrap() else { panic!("expected a canonical application message") };
+        let staged = observer.ingest_with_engine(
+            observer.engine().unwrap(), old_chat, IngressProjection::Deferred,
+        ).await.unwrap();
+        assert_eq!(staged.outcome, Some(IngestOutcome::Processed));
+        assert!(staged.chats.is_empty());
+        let (old_page, more) = observer.pending_output_page(&group).unwrap();
+        assert!(!more);
+        assert!(old_page.iter().any(|event| matches!(event, GroupEvent::MessageReceived { .. })));
+        assert_eq!(observer.storage().observed_leaves().unwrap().iter()
+            .any(|row| row.member_id_hex == removed.public_key_hex()), preobserved);
+        let mut engine = owner.engine().unwrap();
+        let SendResult::GroupEvolution { msg, pending, .. } = engine.send(SendIntent::RemoveMembers {
+            group_id: group.clone(), members: vec![member],
+        }).await.unwrap() else { panic!("expected a canonical removal commit") };
+        engine.confirm_published(pending).await.unwrap();
+
+        let prior_epoch = observer.epoch(&group).unwrap();
+        let mut engine = observer.engine().unwrap();
+        engine.ingest(msg).await.unwrap();
+        if let Some(wait) = engine.prepare_convergence_cutoff_delay_ms(&group).unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(wait + 50)).await;
+        }
+        engine.advance_convergence(&group).await.unwrap();
+        let events = engine.drain_events();
+        assert!(events.iter().any(|event| matches!(event,
+            GroupEvent::GroupMemberLeavesRemoved { leaves, .. } if leaves.iter().any(|item| item.leaf_index == leaf)
+        )));
+        assert_eq!(observer.epoch(&group).unwrap(), prior_epoch + 1);
+        observer.record_unqueued_group_events(events).unwrap();
+        observer.note_epochs().unwrap();
+        let key = [29; 32];
+        let sealed = observer.seal(&key, "staged-removal").unwrap();
+        let reopened = Session::open(&key, "staged-removal", &observer.public_key_hex(), &sealed).unwrap();
+        reopened.acknowledge_output_page(&group, old_page).unwrap();
+        assert!(reopened.pending_output_page(&group).unwrap().0.is_empty());
+        let observed = reopened.storage().observed_leaves().unwrap();
+        let retired = observed.iter().find(|row| row.member_id_hex == removed.public_key_hex());
+        assert_eq!(retired.map(|row| row.removed), preobserved.then_some(true));
+        assert!(reopened.storage().wakes().unwrap()[0].leaf_retired);
+    }
+
     #[test]
     fn admission_observation_names_typed_errors_without_their_details() {
         let error = SessionError::protocol("send_application", cgka_traits::EngineError::Storage(
@@ -2834,6 +3450,95 @@ mod tests {
         assert_eq!(SessionError::TransitionPending.admission_observation(), ("roster_admission", "transition_pending"));
         assert_eq!(SessionError::Provider(cgka_traits::StorageError::Busy("fixture database detail".into()))
             .admission_observation(), ("chat_storage", "storage_busy"));
+    }
+
+    #[tokio::test]
+    async fn scoped_deferred_metadata_preserves_lengths_and_overlay_rollback() {
+        use cgka_traits::message::{MessageRecord, MessageState};
+        use cgka_traits::storage::{MessageStorage, StorageError, StorageProvider};
+        use cgka_traits::MessageId;
+
+        let store = MemoryMdkStorage::empty();
+        let group = GroupId::new(vec![77]);
+        let initial = MessageRecord {
+            id: MessageId::new(vec![1]), group_id: group.clone(), epoch: EpochId(3),
+            state: MessageState::PeelDeferred, payload: vec![8; 1025], deferred_peel: None,
+        };
+        store.bind_live_message_ledger([(group.clone(), 1)], 1).unwrap();
+        let committed = initial.clone();
+        mdk_do_storage::with_message_reader(&store, move |query, _| {
+            match query {
+                MessageRead::Deferred(group) if group == committed.group_id => {
+                    Ok(MessageReadResult::Deferred(vec![(1, committed.clone().into())]))
+                }
+                MessageRead::Point(id) if id == committed.id => Ok(MessageReadResult::Records(vec![(1, committed.clone())])),
+                MessageRead::Point(_) => Ok(MessageReadResult::Records(Vec::new())),
+                _ => Err(StorageError::Backend("unexpected payload query".into())),
+            }
+        }, async {
+            let lengths = || store.list_deferred_message_metadata(&group).unwrap().into_iter()
+                .map(|row| row.payload_len).collect::<Vec<_>>();
+            assert_eq!(lengths(), [1025]);
+            let failed: Result<(), StorageError> = store.with_transaction(|tx| {
+                let mut next = initial.clone();
+                next.id = MessageId::new(vec![2]);
+                next.payload.truncate(27);
+                tx.put_message(&next)?;
+                assert_eq!(lengths(), [1025, 27]);
+                tx.update_message_state(&initial.id, MessageState::Processed)?;
+                assert_eq!(lengths(), [27]);
+                Err(StorageError::Backend("injected rollback".into()))
+            });
+            assert!(failed.is_err());
+            assert_eq!(lengths(), [1025]);
+        }).await.unwrap();
+    }
+
+    #[test]
+    fn a_stale_host_projection_does_not_acknowledge_a_newer_same_id_output() {
+        use cgka_traits::app_event::{AppMessageAuthority, MARMOT_APP_EVENT_KIND_REVIEW};
+        use cgka_traits::message::{MessageRecord, MessageState};
+        use cgka_traits::storage::MessageStorage;
+
+        let session = Session::import([8; 32]).unwrap();
+        let group = GroupId::new(vec![2; 32]);
+        let id = cgka_traits::MessageId::new(vec![3; 32]);
+        let epoch = EpochId(1);
+        session.storage().put_message(&MessageRecord {
+            id: id.clone(),
+            group_id: group.clone(),
+            epoch,
+            state: MessageState::Processed,
+            payload: vec![4],
+            deferred_peel: None,
+        }).unwrap();
+        let actor = vec![5; 32];
+        let payload = MarmotAppEvent::new(hex::encode(&actor), 1, MARMOT_APP_EVENT_KIND_REVIEW, vec![], "review")
+            .encode().unwrap();
+        let output = |authority| GroupEvent::MessageReceived {
+            group_id: group.clone(),
+            message_id: id.clone(),
+            sender: cgka_traits::MemberId::new(actor.clone()),
+            sender_leaf_index: None,
+            epoch,
+            payload: payload.clone(),
+            retention: None,
+            authority,
+            encrypted_media_secret: None,
+        };
+        session.storage().put_pending_application_event(&output(None)).unwrap();
+        let prior = session.storage().list_pending_application_events().unwrap();
+        let resolved = output(Some(AppMessageAuthority { source_context: [6; 32], moderation_grant: true }));
+        session.storage().put_pending_application_event(&resolved).unwrap();
+        assert!(session.record_group_events(prior).unwrap().chats.is_empty());
+
+        let key = [7; 32];
+        let bytes = session.seal(&key, "output-reopen").unwrap();
+        let reopened = Session::open(&key, "output-reopen", &session.public_key_hex(), &bytes).unwrap();
+        let pending = reopened.storage().list_pending_application_events().unwrap();
+        assert_eq!(pending, [resolved]);
+        assert!(reopened.record_group_events(pending).unwrap().chats.is_empty());
+        assert!(reopened.storage().list_pending_application_events().unwrap().is_empty());
     }
 
     #[tokio::test]

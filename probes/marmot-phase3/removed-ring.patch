@@ -1,0 +1,78 @@
+--- a/crates/traits/src/storage.rs
++++ b/crates/traits/src/storage.rs
+@@ -459,4 +459,12 @@
+ }
+ 
++/// The exact native removed-copy ring predicate. Retained proposals and
++/// deferred peels do not occupy a slot in this ring.
++pub fn removed_ring_candidate(record: &MessageRecord) -> bool {
++    record.state == MessageState::Retryable
++        && crate::message::StoredMessagePayload::decode(&record.payload)
++            .is_ok_and(|payload| payload.as_raw_transport().is_some())
++}
++
+ /// Messages + epoch-scoped snapshot/rollback hooks.
+ ///
+@@ -511,4 +519,12 @@
+     ) -> StorageResult<RefusedRepairPage> {
+         Err(StorageError::Backend("bounded refused repair is not supported".into()))
++    }
++
++    /// A bounded provider can answer the native ring's count/oldest question
++    /// without visiting every retained body. None selects the normal visitor.
++    fn removed_ring_eviction(
++        &self, _group: &GroupId, _capacity: usize,
++    ) -> StorageResult<Option<Option<MessageRecord>>> {
++        Ok(None)
+     }
+ 
+--- a/crates/cgka-engine/src/message_processor/store.rs
++++ b/crates/cgka-engine/src/message_processor/store.rs
+@@ -680,25 +680,27 @@
+     /// rows hold no slot in that budget.
+     fn make_room_in_the_removed_ring(&self, group_id: &GroupId) -> Result<bool, EngineError> {
+-        let mut raw_rows = 0usize;
+-        let mut oldest_raw: Option<MessageRecord> = None;
+-        self.storage.visit_messages_in_states(
+-            group_id,
+-            &[MessageState::Retryable],
+-            EpochId(0),
+-            &mut |record| {
+-                if StoredMessagePayload::decode(&record.payload)
+-                    .is_ok_and(|payload| payload.as_raw_transport().is_some())
+-                {
+-                    raw_rows += 1;
+-                    if oldest_raw.is_none() {
+-                        oldest_raw = Some(record);
++        let capacity = super::MAX_RETAINED_ROWS_PER_REMOVED_GROUP;
++        let eviction = if let Some(record) = self.storage.removed_ring_eviction(group_id, capacity)? {
++            record
++        } else {
++            let mut raw_rows = 0usize;
++            let mut oldest_raw = None;
++            self.storage.visit_messages_in_states(
++                group_id,
++                &[MessageState::Retryable],
++                EpochId(0),
++                &mut |record| {
++                    if cgka_traits::storage::removed_ring_candidate(&record) {
++                        raw_rows += 1;
++                        if oldest_raw.is_none() {
++                            oldest_raw = Some(record);
++                        }
+                     }
+-                }
+-                raw_rows < super::MAX_RETAINED_ROWS_PER_REMOVED_GROUP
+-            },
+-        )?;
+-        let Some(record) =
+-            oldest_raw.filter(|_| raw_rows >= super::MAX_RETAINED_ROWS_PER_REMOVED_GROUP)
+-        else {
++                    raw_rows < capacity
++                },
++            )?;
++            oldest_raw.filter(|_| raw_rows >= capacity)
++        };
++        let Some(record) = eviction else {
+             return Ok(true);
+         };
