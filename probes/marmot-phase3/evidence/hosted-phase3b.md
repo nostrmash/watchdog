@@ -389,7 +389,18 @@ another chat. The pinned native reference keeps an input admitted at the
 cutoff `Created` when its frozen generation settles. Its next scheduling
 call opens another generation for that exact input. The pinned cold rebuild
 regression also processes an eligible late same-epoch Commit from the
-retained anchor after reopening. Both named native tests executed and passed.
+retained anchor after reopening. Both named native tests executed and passed. Optimized Workerd also ran the
+50-then-15 fixture against the prior runtime. It reached 1 `Processed` and 64
+`ConvergenceDeferred` in 39 simulated scheduler cycles, cold reopened and
+received a native chat. This local timing did not reproduce the Linux
+scheduling discrepancy. Workerd candidate `bb1dce5` reached the same final
+counts in 42 simulated scheduler cycles, including 16 genuine yields, cold
+recovery and a subsequent winning-peer chat. Its yield observations peaked
+at 133 application reads, 4 writes, 227,357 sealed B read and 12,889 sealed B
+written. The scheduler portion took 42.24 s on the local runner. The same
+candidate passed autonomous replay with an exact 72-output sequence and
+independent foreground delivery. The affected Linux case on the exact CI
+artifact remains the decisive hosted check.
 
 ```sh
 WATCHDOG_PHASE3_UPSTREAM_TEST=input_at_effective_cutoff_is_retained_for_the_next_generation \
@@ -407,6 +418,11 @@ checks the native cutoff against current authoritative state. The idle and
 parked paths return before arming another wake. The correction uses the
 existing replay entry, preserves pending output priority, adds no record
 family and leaves the pinned reducer and upstream patch set unchanged.
+
+The interrupted environment's Cron schedule was disabled before collecting
+its diagnostics. Cleanup was verified for the disposable qualification and
+relay Workers, their two temporary Durable Object namespaces, the D1 database
+and the schedule. The interrupted run supplies diagnostics only.
 
 For the affected hosted replay, use `--messages 12 --dense --dense-split-cold`
 with the archived CI bundle and its source and archive digest, plus the
