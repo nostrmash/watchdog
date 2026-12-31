@@ -380,6 +380,45 @@ one Processed and 64 ConvergenceDeferred commits, unchanged deferred usage
 across cold reopen, and subsequent native chat. The run took 58.26 seconds.
 The same build passed `scheduled_replay_resumes_and_settles_without_page_commands`.
 
+#### Late Commit after a frozen pass
+
+The exact Linux release run reached an apparently idle boundary with one
+`Processed`, 63 `ConvergenceDeferred` and one `Created` OpenMLS-wire record.
+All 65 identities were owned. The run stopped before the winning branch sent
+another chat. The pinned native reference keeps an input admitted at the
+cutoff `Created` when its frozen generation settles. Its next scheduling
+call opens another generation for that exact input. The pinned cold rebuild
+regression also processes an eligible late same-epoch Commit from the
+retained anchor after reopening. Both named native tests executed and passed.
+
+```sh
+WATCHDOG_PHASE3_UPSTREAM_TEST=input_at_effective_cutoff_is_retained_for_the_next_generation \
+  sh probes/marmot-phase3/run.sh native-upstream
+WATCHDOG_PHASE3_UPSTREAM_TEST=rebuilt_engine_replays_late_same_epoch_commit_from_retained_anchor \
+  sh probes/marmot-phase3/run.sh native-upstream
+WATCHDOG_PHASE3_SCHEDULER_CASES=65:0 \
+WATCHDOG_PHASE3_WORKERD_TEST=scheduled_replay::native_execution_yield_recovers_frozen_pass_after_cold_reopen \
+  sh probes/marmot-phase3/run.sh workerd-selected
+```
+
+The selected provider now records a convergence wake in the same scoped
+transaction as a real native pass settlement. Its next scheduled transaction
+checks the native cutoff against current authoritative state. The idle and
+parked paths return before arming another wake. The correction uses the
+existing replay entry, preserves pending output priority, adds no record
+family and leaves the pinned reducer and upstream patch set unchanged.
+
+For the affected hosted replay, use `--messages 12 --dense --dense-split-cold`
+with the archived CI bundle and its source and archive digest, plus the
+read-only inspection build documented above. With the split the driver waits
+for the first genuine yield under ordinary admission, reopens cold and
+services that cohort through Cron before admitting the remaining candidates.
+The driver checks all 65 canonical IDs, reports any unexpected disposition
+with its fixture index and arrival ordinal, and submits a genuine chat from
+the winning native branch through ordinary custody. The exact final CI and
+hosted measurements and the independent phase verdict belong to the
+[consolidated hosted record](https://github.com/nostrmash/watchdog/pull/192#issuecomment-8234776689).
+
 The first combined-pressure migration wrote exactly the 1,305 sealed
 pending-output bytes reported in source preflight, alongside three pending
 exact publications. A new send to the secondary group was refused by its
