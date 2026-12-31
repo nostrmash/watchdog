@@ -123,7 +123,7 @@ case "$mode" in
     native_test deferred_peel_lifecycle deferred_peel_restart_resumes_first_uncompleted_row_not_numeric_offset
     native_test deferred_peel_lifecycle deferred_peel_residence_survives_restart_and_backward_clock
     case "$selected_test" in
-      superseded_invite_retains_recovery_material_after_reporting|phase3_explicit_consent_supersedes_newer_copy_without_fencing_new_ingress|engine_replays_late_same_epoch_commit_from_retained_anchor|rebuilt_engine_replays_late_same_epoch_commit_from_retained_anchor)
+      superseded_invite_retains_recovery_material_after_reporting|phase3_explicit_consent_supersedes_newer_copy_without_fencing_new_ingress|engine_replays_late_same_epoch_commit_from_retained_anchor|rebuilt_engine_replays_late_same_epoch_commit_from_retained_anchor|input_at_effective_cutoff_is_retained_for_the_next_generation)
         native_test distributed_convergence "$selected_test"
         ;;
       resumable_slices_kill_with_live_state_restored_and_restart_from_durable_inputs)

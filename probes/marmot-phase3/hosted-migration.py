@@ -544,7 +544,7 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                         cron_recovery()
                     else:
                         result=step()
-                        if result.get('nativeYieldProbes'):
+                        if args.dense_split_cold and result.get('nativeYieldProbes'):
                             cold_reopen(result)
                 else:
                     raise RuntimeError('Native custody did not free a slot within the bounded drive')
@@ -565,12 +565,17 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                     'Read-only inspection changed authority')
             observed = {}
             rows = []
-            for item in commits:
+            unexpected = []
+            for index, item in enumerate(commits):
                 record=op('phase3_retained_rehearsal',groupIdHex=secondary_group,
                           message={'action':'fixture_message_arrival','id':item['id']})
-                state=record['state']
+                state=record.get('state') or 'absent'
                 rows.append(state)
                 observed[state]=observed.get(state,0)+1
+                if state not in ('Processed', 'ConvergenceDeferred'):
+                    unexpected.append({'inputIndex':index, 'state':state, 'ordinal':record.get('ordinal')})
+            progress.update({'finalRevision':final_revision, 'dispositions':observed,
+                             'unexpectedDispositions':unexpected})
             require(observed=={'Processed':1,'ConvergenceDeferred':64},
                     f'Hosted competing Commit dispositions diverged: {observed}')
             winning_branch = rows.index('Processed')
@@ -582,7 +587,7 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                     'Hosted final epoch disagreed with the native branch')
             require(source['revision']==final_revision,'Read-only ledger inspection changed the account revision')
             progress.update({'winningBranch':winning_branch,'winningEpoch':winner['epoch'],
-                'finalRevision':final_revision,'dispositions':observed,'deferredUsageRows':usage['rows']})
+                'deferredUsageRows':usage['rows']})
             deploy('scheduled',(sender,{'pubkey':background_recipient}))
             require(revision()==final_revision,'Switching from inspection changed authority')
             previous_lease=orders_lease()
@@ -1218,6 +1223,8 @@ if __name__=='__main__':
     parser.add_argument('--ci-source', help='verified intended release CI merge revision')
     parser.add_argument('--ci-archive-sha256', help='SHA-256 published with that CI release bundle')
     parser.add_argument('--inspection-worker', type=Path, help='selected Workerd bundle for read-only observation after recovery')
+    parser.add_argument('--dense-split-cold', action='store_true',
+                        help='reproduce cold recovery before the remaining competing commits enter custody')
     parser.add_argument('--messages', type=int, default=65, choices=(12, 65))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--pressure', action='store_true', help='qualify the isolated admission budget instead of code replacement')

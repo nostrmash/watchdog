@@ -26,6 +26,7 @@ if selected in (
     consent_boundary,
     "engine_replays_late_same_epoch_commit_from_retained_anchor",
     "rebuilt_engine_replays_late_same_epoch_commit_from_retained_anchor",
+    "input_at_effective_cutoff_is_retained_for_the_next_generation",
 ):
     shutil.copytree(source / "distributed_convergence", suite / "distributed_convergence")
     target = suite / "distributed_convergence.rs"
