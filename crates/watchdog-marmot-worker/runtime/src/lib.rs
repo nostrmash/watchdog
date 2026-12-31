@@ -895,7 +895,13 @@ impl Session {
         }
         #[cfg(mdk_selected_queries)]
         if !matches!(projection, IngressProjection::Deferred) {
-            self.storage.stage_live_convergence(engine.drain_pending_convergence_groups()).map_err(map_storage)?;
+            // Native hosts schedule buffered outcomes alongside the engine's
+            // supplemental pending-group signals.
+            let mut pending = engine.drain_pending_convergence_groups();
+            if let IngestOutcome::Buffered { group_id, .. } = &outcome {
+                pending.push(group_id.clone());
+            }
+            self.storage.stage_live_convergence(pending).map_err(map_storage)?;
         }
         let needs_relay_retry = engine.last_ingest_left_object_unpersisted();
         let events = engine.drain_events();
