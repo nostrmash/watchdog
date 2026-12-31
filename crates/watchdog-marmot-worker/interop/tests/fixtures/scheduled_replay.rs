@@ -2022,8 +2022,7 @@ new_sqlite_classes = ["MarmotSender"]
                     let id = native_output_id(late.storage(), &commit);
                     assert!(ids.insert(id.clone()), "duplicate late native Commit");
                     branches.insert(id.clone(), late.seal(&snapshot_key, snapshot_project).unwrap());
-                    let event = marmot_worker_runtime::Session::transport_json(&commit).unwrap();
-                    assert_eq!(post(json!({"op":"ingest","message":event}))["custody"], "retained");
+                    assert_eq!(post(json!({"op":"ingest","message":commit}))["custody"], "retained");
                     assert_eq!(inspect()["lifecycle"]["custody"], true);
                     assert!(row(&id)["state"].is_null(), "late Commit entered the frozen native pass");
                     assert_eq!(&inspect()["epoch"], committed_epoch);
