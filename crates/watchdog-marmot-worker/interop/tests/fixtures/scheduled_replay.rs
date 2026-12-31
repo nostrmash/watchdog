@@ -1941,8 +1941,10 @@ new_sqlite_classes = ["MarmotSender"]
         let mut branches = std::collections::BTreeMap::new();
         let mut ids = std::collections::BTreeSet::new();
         let mut commits_per_relay_second = std::collections::BTreeMap::<u64, usize>::new();
+        let mut late_cohort = Vec::new();
+        const FIRST_COHORT: usize = 50;
         const COMMITS_PER_BATCH: usize = 8;
-        for index in 0..rows - usize::from(verify_yield) {
+        for index in 0..rows {
             // All commits share the same MLS source epoch. Spread their signed
             // relay timestamps so the 20-event inclusive backfill window can
             // expose the whole graph. Same-second saturation has its own test.
@@ -1958,7 +1960,11 @@ new_sqlite_classes = ["MarmotSender"]
             let id = native_output_id(native.storage(), &commit);
             assert!(ids.insert(id.clone()), "duplicate native commit at {index}");
             if verify_yield {
-                branches.insert(id, native.seal(&snapshot_key, snapshot_project).unwrap());
+                branches.insert(id.clone(), native.seal(&snapshot_key, snapshot_project).unwrap());
+                if index >= FIRST_COHORT {
+                    late_cohort.push((id, commit));
+                    continue;
+                }
             }
             let event = marmot_worker_runtime::Session::transport_json(&commit).unwrap();
             let created_at = event["created_at"].as_u64().unwrap();
@@ -2011,21 +2017,6 @@ new_sqlite_classes = ["MarmotSender"]
                     let committed_epoch = &observed_yields.last().unwrap()["qualificationNativeReplayEpochs"][1];
                     assert_eq!(&state["epoch"], committed_epoch);
                     assert_eq!(Some(usage()), initial_usage);
-                    // This Commit arrives after native execution has yielded.
-                    // Normal custody must retain it across the cold reopen.
-                    let late = marmot_worker_runtime::Session::open(
-                        &snapshot_key, snapshot_project, &author, &native_source,
-                    ).unwrap();
-                    let (commit, _) = late.qualification_evolve_membership(cgka_traits::SendIntent::SelfUpdate {
-                        group_id: second_group_id.clone(),
-                    }).await.unwrap();
-                    let id = native_output_id(late.storage(), &commit);
-                    assert!(ids.insert(id.clone()), "duplicate late native Commit");
-                    branches.insert(id.clone(), late.seal(&snapshot_key, snapshot_project).unwrap());
-                    assert_eq!(post(json!({"op":"ingest","message":commit}))["custody"], "retained");
-                    assert_eq!(inspect()["lifecycle"]["custody"], true);
-                    assert!(row(&id)["state"].is_null(), "late Commit entered the frozen native pass");
-                    assert_eq!(&inspect()["epoch"], committed_epoch);
                     stop_child(&mut worker.0);
                     worker = start_watchdog_workerd(&wrangler, config_path, state_path, port, &scratch.0);
                     offset = fs::metadata(&log).unwrap().len() as usize;
@@ -2035,10 +2026,24 @@ new_sqlite_classes = ["MarmotSender"]
                     continue;
                 }
             }
-            if state["replay"].is_null() && state["lifecycle"]["custody"] == false
-                && ids.iter().all(|id| !row(id)["state"].is_null())
-            {
-                break;
+            if state["replay"].is_null() && state["lifecycle"]["custody"] == false {
+                if !late_cohort.is_empty() {
+                    let late_owned = late_cohort.iter().map(|(id, _)| id).collect::<std::collections::BTreeSet<_>>();
+                    if ids.iter().filter(|id| !late_owned.contains(id)).any(|id| row(id)["state"].is_null()) {
+                        continue;
+                    }
+                    assert!(restarted_at_yield, "the first cohort completed without a cold native yield");
+                    // The hosted workload reserves 15 candidates until the
+                    // first 50 drain. Submit them through ordinary custody,
+                    // within its 16-entry bound.
+                    for (id, commit) in late_cohort.drain(..) {
+                        assert!(row(&id)["state"].is_null());
+                        assert_eq!(post(json!({"op":"ingest","message":commit}))["custody"], "retained");
+                    }
+                    assert_eq!(inspect()["lifecycle"]["custody"], true);
+                } else if ids.iter().all(|id| !row(id)["state"].is_null()) {
+                    break;
+                }
             }
         }
         let mut counts = std::collections::BTreeMap::new();
