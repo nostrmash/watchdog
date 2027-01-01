@@ -6591,6 +6591,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     let persist = TestDirectory::new();
     let control = TestDirectory::new();
     let source_case = TestDirectory::new();
+    let qualify_capacity_raise = std::env::var_os("MARMOT_INTEROP_CAPACITY_RAISE").is_some();
     let rollback = std::env::var_os("WATCHDOG_PHASE3_ROLLBACK_READER").map(|path| {
         let path = PathBuf::from(path);
         let fixture = TestDirectory::new();
@@ -6623,7 +6624,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     assert_eq!(migrate("promote")["format"], "granular");
     assert!((0..96).any(|_| post(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true));
     assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
-        "admissionBudgetBytes":900_000_000,"segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true
+        "admissionBudgetBytes":if qualify_capacity_raise {27_500_000} else {900_000_000},"segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true
     }}))["active"], true);
     let token = encrypt_token(Platform::Fcm, b"phase4-test", &peer_key).unwrap();
     let receipt = |operation: &str, role: &str, event: &Value, id: &str, outcome: &str| {
@@ -6707,6 +6708,48 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     assert_eq!(sweep()["retiredMwg5SourceBytes"], 0);
     assert_eq!(inspect()["evidence"], "relay_acknowledgement");
     assert_eq!(image("restore")["restored"], true);
+    if qualify_capacity_raise {
+        let token = "47".repeat(32);
+        let grant = json!({"token":token,"project":project,"budget":96_000_000,"mayRaiseAdmissionBudget":true});
+        writeln!(fs::OpenOptions::new().append(true).open(worker.join(".dev.vars")).unwrap(),
+            "MARMOT_PERSISTENCE_ACTIVATION_GRANT='{grant}'").unwrap();
+        stop_child(&mut server);
+        server = start_phase2a(&worker, &source_case.0, false);
+        guard.0 = server.id();
+        let initial = readiness();
+        let capacity = &initial["storageCapacity"];
+        let revision = capacity["committedRevision"].as_u64().unwrap();
+        let request = json!({"project":project,"accountHex":initial["pubkey"],"expectedGeneration":1,
+            "expectedRevision":revision,"expectedAdmissionBudgetBytes":27_500_000,
+            "source":"MWIL","target":"MWIL","action":"raise_admission_budget","approvalId":"synthetic-capacity-raise"});
+        let call = |body: &Value, approval: &str| {
+            let url = format!("https://127.0.0.1:{}/marmot/persistence-activation?sender={project}",standalone_port());
+            let output = Command::new("curl").args(["-ksS","--max-time","10","-w","\n%{http_code}",
+                "-H",&format!("Authorization: Bearer {TOKEN}"),
+                "-H",&format!("X-Watchdog-Persistence-Authorization: Bearer {approval}"),
+                "-H","content-type: application/json","--data-binary",&body.to_string(),&url]).output().unwrap();
+            assert!(output.status.success());
+            let response = std::str::from_utf8(&output.stdout).unwrap();
+            let (body, code) = response.rsplit_once('\n').unwrap();
+            (code.parse::<u16>().unwrap(), body.to_owned())
+        };
+        assert_eq!(call(&request, &"52".repeat(32)).0, 403);
+        let mut wrong_budget = request.clone();
+        wrong_budget["expectedAdmissionBudgetBytes"] = json!(27_500_001);
+        assert_eq!(call(&wrong_budget, &token).0, 409);
+        assert_eq!(readiness()["storageCapacity"]["committedRevision"], revision);
+        let (code, response) = call(&request, &token);
+        assert_eq!(code, 200, "{response}");
+        let response: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["revision"], revision + 1);
+        assert_eq!(response["admissionBudgetBytes"], 96_000_000);
+        assert_eq!(response["settlementReserveBytes"], capacity["settlementReserveBytes"]);
+        assert_eq!(call(&request, &token).0, 409);
+        assert_eq!(readiness()["storageCapacity"]["mwg5SourceRetired"], true);
+        assert_eq!(inspect()["evidence"], "relay_acknowledgement");
+        println!("phase4_capacity_raise {}", json!({"previous":27_500_000,"approved":96_000_000,
+            "revision":revision + 1,"reserve":response["settlementReserveBytes"],"replayRejected":true}));
+    }
     if let Some(reader) = &rollback {
         let revision = readiness()["storageCapacity"]["committedRevision"].clone();
         stop_child(&mut server);
