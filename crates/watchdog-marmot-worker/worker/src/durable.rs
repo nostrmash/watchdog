@@ -60,6 +60,7 @@ struct GateFailure {
     detail: String,
     admission_observation: Option<AdmissionObservation>,
     native_refusal_reason: Option<&'static str>,
+    mwg5_refusal_progress: bool,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -78,7 +79,7 @@ impl GateFailure {
                     Some(AdmissionObservation { check: "persist_admission", reason: "reserved_key_package_slot" }),
                 _ => None,
             };
-            Self { stage, detail, admission_observation, native_refusal_reason: None }
+            Self { stage, detail, admission_observation, native_refusal_reason: None, mwg5_refusal_progress: false }
         }
     }
 
@@ -89,6 +90,7 @@ impl GateFailure {
             detail: error.to_string(),
             admission_observation: Some(AdmissionObservation { check, reason }),
             native_refusal_reason: error.native_refusal_reason(),
+            mwg5_refusal_progress: error.mwg5_refusal_progress(),
         }
     }
 
@@ -140,7 +142,7 @@ impl GateFailure {
 
 impl From<String> for GateFailure {
     fn from(detail: String) -> Self {
-        Self { stage: Stage::Admit, detail, admission_observation: None, native_refusal_reason: None }
+        Self { stage: Stage::Admit, detail, admission_observation: None, native_refusal_reason: None, mwg5_refusal_progress: false }
     }
 }
 

@@ -1075,6 +1075,8 @@ impl Store<'_> {
         {
             return Err(corrupt());
         }
+        #[cfg(mdk_selected_queries)]
+        let session = if is_outcomes(row) { session.use_mwg5_convergence() } else { session };
         hydrate(&session)?;
         self.sql.protect_in_flight_publications(&session)?;
         Ok(session)

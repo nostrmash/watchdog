@@ -476,7 +476,19 @@ impl<'a> ScopedAccount<'a> {
         for (operation, retired) in history {
             session.storage().consult_history(operation, retired).map_err(|error| error.to_string())?;
         }
-        let response = dispatch(session, self.project, allow_loopback, command).await?;
+        let response = match dispatch(session, self.project, allow_loopback, command).await {
+            Err(refusal) if refusal.mwg5_refusal_progress && retained.is_none() => {
+                if command.fault.as_deref() == Some("before_store") {
+                    return Err("crash_injected:before_store".into());
+                }
+                // Persist only canonical protocol changes. The scheduler retries
+                // the same operation through normal admission on a later turn.
+                self.commit_protocol_with_fault(session, command.fault.as_deref())
+                    .map_err(GateFailure::at(Stage::PersistAdmission))?;
+                return Err(refusal);
+            }
+            result => result?,
+        };
         if command.fault.as_deref() == Some("before_store") {
             return Err("crash_injected:before_store".into());
         }

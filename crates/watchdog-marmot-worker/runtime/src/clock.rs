@@ -84,6 +84,20 @@ impl ConvergenceClock for PortableConvergence {
     }
 }
 
+#[cfg(mdk_selected_queries)]
+pub(crate) fn mwg5_convergence_clock() -> Option<(Arc<PortableConvergence>, u64)> {
+    // MWG5 opens a short-lived engine for each transaction. Reuse the same
+    // monotonic origin and ID within an isolate so each bounded slice does not
+    // restart deadline normalization. Cold reopening still rebases deadlines.
+    type ClockInstance = (Arc<PortableConvergence>, u64);
+    static CLOCK: std::sync::OnceLock<Option<ClockInstance>> = std::sync::OnceLock::new();
+    CLOCK.get_or_init(|| {
+        let mut bytes = [0; 8];
+        getrandom::getrandom(&mut bytes).ok()?;
+        Some((Arc::new(PortableConvergence::new()), u64::from_le_bytes(bytes)))
+    }).clone()
+}
+
 #[derive(Debug, Default)]
 pub struct PortableRandom;
 

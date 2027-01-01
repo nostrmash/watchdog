@@ -1,0 +1,45 @@
+--- a/crates/cgka-engine/src/engine.rs
++++ b/crates/cgka-engine/src/engine.rs
+@@ -560,6 +560,7 @@
+     monotonic: Arc<dyn MonotonicClock>,
+     maintenance_random: Arc<dyn MaintenanceRandom>,
+     convergence_clock: Arc<dyn ConvergenceClock>,
++    convergence_clock_instance: Option<u64>,
+     #[cfg(feature = "test-policy-overrides")]
+     admit_app_witnesses: bool,
+     #[cfg(feature = "test-policy-overrides")]
+@@ -586,6 +587,7 @@
+             monotonic: Arc::new(SystemMonotonicClock::default()),
+             maintenance_random: Arc::new(OsMaintenanceRandom),
+             convergence_clock: Arc::new(SystemConvergenceClock::default()),
++            convergence_clock_instance: None,
+             #[cfg(feature = "test-policy-overrides")]
+             admit_app_witnesses: true,
+             #[cfg(feature = "test-policy-overrides")]
+@@ -687,6 +689,16 @@
+     /// maintenance timestamps.
+     pub fn convergence_clock(mut self, clock: Arc<dyn ConvergenceClock>) -> Self {
+         self.convergence_clock = clock;
++        self.convergence_clock_instance = None;
++        self
++    }
++
++    /// Reuse a host-process clock when rebuilding short-lived engine views.
++    /// The ID must be unique to this clock's monotonic origin. A process
++    /// restart must use a fresh ID so persisted deadlines are rebased.
++    pub fn shared_convergence_clock(mut self, clock: Arc<dyn ConvergenceClock>, instance: u64) -> Self {
++        self.convergence_clock = clock;
++        self.convergence_clock_instance = Some(instance);
+         self
+     }
+ 
+@@ -885,7 +897,8 @@
+             #[cfg(feature = "test-conformance-snapshot")]
+             conformance_replay_probe_count: 0,
+             convergence_clock: self.convergence_clock,
+-            convergence_clock_instance_id: rand::rngs::OsRng.next_u64(),
++            convergence_clock_instance_id: self.convergence_clock_instance
++                .unwrap_or_else(|| rand::rngs::OsRng.next_u64()),
+             engine_metrics: crate::engine_metrics::EngineMetrics::default(),
+             recorder: Arc::from(self.recorder.unwrap_or_else(|| Box::new(NoopRecorder))),
+             audit_operation_counter: 0,
