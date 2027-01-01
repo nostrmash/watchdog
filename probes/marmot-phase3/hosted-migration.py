@@ -1397,7 +1397,7 @@ def main(args):
     writer_source, writer_hash, monitor_hash = release_identity(args, archive_hash)
     require(args.peer.is_file(),'Run the official SQLite peer build first')
     versions = tool_versions()
-    args.project = ('phase2b-history-scale' if args.capacity_profile else
+    args.project = ('phase4-capacity-density' if args.capacity_profile else
                     ('orders' if args.scheduled or args.cron or args.fairness or args.dense else PROJECT))
     args.rollback = not (args.pressure or args.scheduled or args.cron or args.near_profile or args.combined or args.fairness or args.combined_pressure or args.dense)
     readers = {'compatible': args.compatible, 'incompatible': args.incompatible}

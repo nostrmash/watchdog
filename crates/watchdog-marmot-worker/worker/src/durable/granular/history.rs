@@ -836,8 +836,9 @@ pub(in crate::durable) fn convert(
         return qualify_legacy(sql, master, project, &row, bucket as u8, amount as usize);
     }
     let mut store = Store::new(sql, &master, project, &row)?;
-    let selected_fixture = project == "phase2b-history-scale"
-        && matches!(action, "qualify_insert" | "qualify_lookup");
+    let selected_fixture = project == "phase4-capacity-density"
+        && matches!(action, "qualify_insert" | "qualify_lookup")
+        && qualification.and_then(|config| config["index"].as_u64()).is_some();
     let mut head = if (action == "qualify_runtime_archive" || selected_fixture) && retained_runtime(&row, true) {
         store.retained_rehearsal_head(&row)?
     } else {
@@ -845,7 +846,7 @@ pub(in crate::durable) fn convert(
     };
     if let Some(tree) = head.adaptive.clone() {
         if action.starts_with("qualify_") {
-            if project != "phase2b-history-scale" {
+            if project != "phase2b-history-scale" && !selected_fixture {
                 return Err("isolated history qualification project required".into());
             }
             return qualify(

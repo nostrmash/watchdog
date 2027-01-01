@@ -6604,7 +6604,11 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     write_dev_vars(&worker);
     let mut server = start_phase2a(&worker, &persist.0, false);
     let mut guard = KillProcess(server.id());
-    let project = "phase2b-history-scale";
+    let project = if capacity_reader.is_some() {
+        "phase4-capacity-density"
+    } else {
+        "phase2b-history-scale"
+    };
     let relay = "ws://127.0.0.1:8556";
     let peer = OfficialRecipient::generate().unwrap();
     let peer_key = peer.public_key_hex();
