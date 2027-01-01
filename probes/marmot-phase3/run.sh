@@ -219,7 +219,7 @@ if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_SCHEDULER_CASES:-}"
   fi
 fi
 if [ "$mode" = workerd-selected ]; then
-  qualify_workerd cloudflare_sender_talks_to_official_mdk_across_a_workerd_restart
+  qualify_workerd mwg5_delivery_recovers_from_a_pending_optional_notification_output
 fi
 if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_HISTORY_CASES:-}" ]; then
   for pair in $WATCHDOG_PHASE3_HISTORY_CASES; do

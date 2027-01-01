@@ -442,32 +442,6 @@ async fn cloudflare_sender_talks_to_official_mdk_across_a_workerd_restart() {
             "groupIdHex": group_hex
         }));
         assert_eq!(commit["messagePhase"], "accepted_pending", "{commit}");
-        #[cfg(mdk_selected_queries)]
-        if update == 1 {
-            stop_child(&mut workerd);
-            workerd = start_workerd_configured(&worker_dir, &persist, true);
-            workerd_guard.0 = workerd.id();
-            let status = || phase2a_https(json!({"op":"status"})).1;
-            let before = status();
-            let (code, failure) = phase2a_https(json!({
-                "op": "send", "groupIdHex": group_hex, "operationId": "epoch-refusal", "text": "test alert",
-            }));
-            assert_eq!(code, 400, "{failure}");
-            assert_eq!(failure["failure"], json!({
-                "code": "epoch_unsettled", "stage": "admit", "retryable": true, "admission": "not_attempted",
-            }));
-            assert_eq!(failure["admissionObservation"]["reason"], "app_message_epoch_unsettled");
-            assert!(failure.get("nativeRefusalReason").is_none());
-            assert_eq!(status()["revision"], before["revision"]);
-            let logs = fs::read_to_string(persist.join("wrangler.log")).unwrap();
-            assert!(logs.lines().any(|line| line.contains("\"operationId\":\"epoch-refusal\"")
-                && line.contains("\"nativeRefusalReason\":\"resolving_local_publish\"")),
-                "expected the sanitized native refusal reason in Workerd logs");
-
-            stop_child(&mut workerd);
-            workerd = start_workerd(&worker_dir, &persist);
-            workerd_guard.0 = workerd.id();
-        }
         let confirmed = post(json!({
             "op": "ack",
             "operationId": operation,
@@ -6265,6 +6239,39 @@ async fn mwg5_delivery_recovers_from_a_pending_optional_notification_output() {
     let update = post(json!({"op":"self_update","operationId":"admission-update","groupIdHex":group}));
     let update_message: TransportMessage = serde_json::from_value(update["message"].clone()).unwrap();
     let update_id = marmot_worker_runtime::Session::message_id_hex(&update_message);
+    #[cfg(mdk_selected_queries)]
+    {
+        stop_child(&mut server);
+        server = start_phase2a(&worker_dir, &persist.0, true);
+        guard.0 = server.id();
+        let revision = || {
+            let (code, status) = phase2a_https(json!({"op":"status"}));
+            assert_eq!(code, 200, "{status}");
+            status["revision"].as_u64().expect("committed revision")
+        };
+        let before = revision();
+        let (code, failure) = phase2a_https(json!({
+            "op": "deliver", "operationId": "epoch-refusal", "text": "test alert",
+        }));
+        assert_eq!(code, 400, "{failure}");
+        assert_eq!(failure["failure"], json!({
+            "code": "epoch_unsettled", "stage": "admit", "retryable": true, "admission": "not_attempted",
+        }));
+        assert_eq!(failure["admissionObservation"]["reason"], "app_message_epoch_unsettled");
+        assert!(failure.get("nativeRefusalReason").is_none());
+        let (code, absent) = phase2a_https(json!({"op":"inspect_operation","operationId":"epoch-refusal"}));
+        assert_eq!(code, 200, "{absent}");
+        assert_eq!(absent["admission"], "absent");
+        assert_eq!(revision(), before);
+        let logs = fs::read_to_string(persist.0.join("wrangler.log")).unwrap();
+        assert!(logs.lines().any(|line| line.contains("\"operationId\":\"epoch-refusal\"")
+            && line.contains("\"nativeRefusalReason\":\"resolving_local_publish\"")),
+            "expected the sanitized native refusal reason in Workerd logs");
+
+        stop_child(&mut server);
+        server = start_phase2a(&worker_dir, &persist.0, false);
+        guard.0 = server.id();
+    }
     let input = peer.send_app(&peer_group, 447, "invalid optional content").await.unwrap();
     assert_eq!(post(json!({"op":"ingest","message":input}))["chats"], json!([]));
     assert_eq!(receipt("admission-update", &update_id)["phase"], "relay_accepted");
