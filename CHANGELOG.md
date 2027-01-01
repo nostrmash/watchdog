@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.6.2 - 2027-01-01
+
+- Record the native cause of a refused epoch-pinned Marmot chat in existing Worker logs.
+
 ## 0.6.1 - 2026-12-31
 
 - Report the compiled Marmot reader revision in authenticated diagnostics so operators can verify the deployed reader during rollout and rollback.

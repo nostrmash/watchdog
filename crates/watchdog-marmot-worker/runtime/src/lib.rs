@@ -165,7 +165,7 @@ pub enum SessionError {
     #[error("group contains a member outside the authorized set")]
     UnauthorizedMember,
     #[error("group epoch is unsettled")]
-    EpochUnsettled,
+    EpochUnsettled { native_reason: Option<&'static str> },
     #[error("group epoch changed before encryption")]
     EpochChanged,
     #[error("group epoch requires repair")]
@@ -181,6 +181,13 @@ pub enum SessionError {
 }
 
 impl SessionError {
+    pub fn native_refusal_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::EpochUnsettled { native_reason } => *native_reason,
+            _ => None,
+        }
+    }
+
     fn protocol(step: &'static str, error: cgka_traits::EngineError) -> Self {
         Self::Protocol { step, error: Box::new(error) }
     }
@@ -205,7 +212,7 @@ impl SessionError {
             Self::PushBeforeAcceptance => ("prepare_chat", "push_before_acceptance"),
             Self::RecipientAbsent => ("conversation", "recipient_absent"),
             Self::UnauthorizedMember => ("conversation", "unauthorized_member"),
-            Self::EpochUnsettled => ("send_application", "app_message_epoch_unsettled"),
+            Self::EpochUnsettled { .. } => ("send_application", "app_message_epoch_unsettled"),
             Self::EpochChanged => ("send_application", "app_message_epoch_mismatch"),
             Self::EpochRepairRequired => ("send_application", "epoch_repair_required"),
             Self::MembershipHeld => ("roster_admission", "membership_held"),
@@ -1259,7 +1266,12 @@ impl Session {
         }.map_err(|error| {
             use cgka_traits::EngineError;
             match error {
-                EngineError::AppMessageEpochUnsettled { .. } => SessionError::EpochUnsettled,
+                EngineError::AppMessageEpochUnsettled { .. } => SessionError::EpochUnsettled {
+                    #[cfg(mdk_selected_queries)]
+                    native_reason: engine.last_pinned_send_refusal(),
+                    #[cfg(not(mdk_selected_queries))]
+                    native_reason: None,
+                },
                 EngineError::AppMessageEpochMismatch { .. } => SessionError::EpochChanged,
                 EngineError::AppMessageNewMembers => SessionError::UnauthorizedMember,
                 EngineError::GroupUnrecoverableRepairRequired { .. } => SessionError::EpochRepairRequired,
@@ -3295,6 +3307,35 @@ fn _epoch(epoch: EpochId) -> u64 {
 mod tests {
     use super::*;
     use cgka_traits::storage::MessageStorage;
+
+    #[cfg(mdk_selected_queries)]
+    #[tokio::test]
+    async fn native_epoch_refusal_observes_staged_publication_without_admitting_chat() {
+        let sender = Session::generate().unwrap();
+        let peer = Session::generate().unwrap();
+        let relays = vec!["wss://relay.example".to_owned()];
+        sender.configure("admission-fixture", &peer.public_key_hex(), &relays, false).unwrap();
+        let mut package = peer.fresh_key_package().await.unwrap();
+        package.source = Some(cgka_traits::KeyPackageSource {
+            event_id: cgka_traits::MessageId::new(vec![39; 32]),
+        });
+        let (group, _) = sender.create_group("welcome", "admission fixture", vec![package], relays).await.unwrap();
+        sender.note_publication("welcome", true).await.unwrap();
+        sender.self_update("update", &group).await.unwrap();
+        let key = [13; 32];
+        let committed = sender.seal(&key, "admission-fixture").unwrap();
+        let reopened = Session::open(&key, "admission-fixture", &sender.public_key_hex(), &committed).unwrap();
+
+        let Err(refusal) = reopened.prepare_chat("alert", &group, "test alert").await else {
+            panic!("chat should wait for the pending epoch publication");
+        };
+        assert_eq!(refusal.admission_observation(), ("send_application", "app_message_epoch_unsettled"));
+        assert_eq!(refusal.native_refusal_reason(), Some("resolving_local_publish"));
+        assert!(reopened.storage().publication("alert").unwrap().is_none());
+
+        reopened.note_publication("update", true).await.unwrap();
+        assert!(reopened.prepare_chat("alert", &group, "test alert").await.is_ok());
+    }
 
     #[tokio::test]
     async fn malformed_optional_notification_output_does_not_block_chat_after_reopen() {
