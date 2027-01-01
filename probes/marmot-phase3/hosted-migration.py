@@ -106,6 +106,10 @@ def entry(role, project):
     elif role == 'capacity-seed':
         wrapper = wrapper.replace('./crates/watchdog-marmot-worker/worker/build/worker/shim.mjs',
                                   './capacity-seed/worker/shim.mjs')
+        wrapper = re.sub(r"    if \(path === '/qualification-activation'\) \{.*?
+    \}", '', wrapper,
+                         flags=re.DOTALL)
+        wrapper = wrapper.replace('https://qualification.internal/marmot?', 'https://127.0.0.1/marmot?')
         wrapper = wrapper.replace(json.dumps(OPERATIONS), json.dumps(['phase2a_history']))
         wrapper = wrapper.replace("    const headers = {'content-type':", '''
     const {index, records} = body.message ?? {};
@@ -1317,11 +1321,19 @@ def main(args):
         require(set(receipt)==set(reader_files) and all(digest(args.inspection_worker/file)==checksum
                 for file,checksum in receipt.items()), 'Unexpected read-only observation build')
     if args.capacity_profile:
-        compatible_digest = digest(args.compatible/'index_bg.wasm')
-        require(compatible_digest=='22e9fefbab161a12025b3607c96e9ef3a86945bb1537f842e4664a0c8c53fb21',
+        compatible_digests = {
+            'index_bg.wasm':'22e9fefbab161a12025b3607c96e9ef3a86945bb1537f842e4664a0c8c53fb21',
+            'index.js':'3c5bfbd81459c0b8abad21192e485185edb7203b3603d1725bb004a0afa71a8e',
+            'worker/shim.mjs':READER_SHIM_HASH,
+        }
+        require(all(digest(args.compatible/file)==checksum for file,checksum in compatible_digests.items()),
                 'Capacity qualification requires the recorded deployed compatible reader')
         if args.capacity_seed_worker:
             readers['capacity-seed']=args.capacity_seed_worker
+            receipt={file:checksum for checksum,file in (row.split() for row in
+                     (args.capacity_seed_worker/'SHA256SUMS').read_text().splitlines())}
+            require(set(receipt)==set(reader_files) and all(digest(args.capacity_seed_worker/file)==checksum
+                    for file,checksum in receipt.items()), 'Unexpected synthetic seed executable')
     for role, reader in (readers.items() if args.rollback else []):
         require(digest(reader/'index_bg.wasm')==READER_HASHES[role],f'Unexpected {role} reader WASM')
         require(digest(reader/'index.js')==READER_GLUE_HASHES[role],f'Unexpected {role} reader adapter')
