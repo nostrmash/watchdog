@@ -245,10 +245,15 @@ socket.addEventListener('message', e => {
 });
 socket.addEventListener('error', () => process.exit(3));
 """
-    result=subprocess.run(['node','-e',script],input=json.dumps(filter),capture_output=True,text=True,
-        env=dict(os.environ,FIXTURE_RELAY=relay),timeout=10)
-    require(result.returncode==0,'Could not query the isolated relay')
-    return json.loads(result.stdout)
+    for attempt in range(3):
+        result=subprocess.run(['node','-e',script],input=json.dumps(filter),capture_output=True,text=True,
+            env=dict(os.environ,FIXTURE_RELAY=relay),timeout=10)
+        if result.returncode == 0:
+            return json.loads(result.stdout)
+        if result.returncode not in (2, 3) or attempt == 2:
+            break
+        time.sleep(1)
+    raise RuntimeError('Could not query the isolated relay')
 
 
 def relay_event(relay, event_id):
