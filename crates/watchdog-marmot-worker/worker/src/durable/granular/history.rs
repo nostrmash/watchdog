@@ -836,7 +836,9 @@ pub(in crate::durable) fn convert(
         return qualify_legacy(sql, master, project, &row, bucket as u8, amount as usize);
     }
     let mut store = Store::new(sql, &master, project, &row)?;
-    let mut head = if action == "qualify_runtime_archive" && retained_runtime(&row, true) {
+    let selected_fixture = project == "phase2b-history-scale"
+        && matches!(action, "qualify_insert" | "qualify_lookup");
+    let mut head = if (action == "qualify_runtime_archive" || selected_fixture) && retained_runtime(&row, true) {
         store.retained_rehearsal_head(&row)?
     } else {
         store.head(&row)?

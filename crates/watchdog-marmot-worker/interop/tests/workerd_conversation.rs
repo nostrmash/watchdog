@@ -6749,6 +6749,53 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
         assert_eq!(inspect()["evidence"], "relay_acknowledgement");
         println!("phase4_capacity_raise {}", json!({"previous":27_500_000,"approved":96_000_000,
             "revision":revision + 1,"reserve":response["settlementReserveBytes"],"replayRejected":true}));
+        if std::env::var_os("MARMOT_INTEROP_CAPACITY_PRESSURE").is_some() {
+            let mut rows = 0;
+            let mut allocated = readiness()["storageCapacity"]["sqliteDatabaseBytes"].as_u64().unwrap();
+            // Populate real authenticated history and attempt families in the
+            // isolated MWIL authority. Filler facts do not represent MLS traffic.
+            while allocated < 71_800_000 {
+                let batch = post(json!({"op":"phase2a_history","text":"qualify_insert",
+                    "message":{"index":rows,"records":128,"archive":rows % 512 == 0}}));
+                rows += 128;
+                assert!(rows <= 65_536, "fixture did not reach near-capacity allocation");
+                allocated = batch["databaseBytes"].as_u64().unwrap();
+            }
+            let find = |index| post(json!({"op":"phase2a_history","text":"qualify_lookup","message":{"index":index}}));
+            for index in [0, rows / 2, rows - 1] {
+                assert_eq!(find(index)["present"], true);
+            }
+            assert_eq!(find(rows)["present"], false);
+            let mut holds = Vec::new();
+            for i in 0..4 {
+                let operation = format!("near-capacity-hold-{i}");
+                let prepared = prepare(&operation);
+                assert!(prepared["messageEventId"].is_string(), "{prepared}");
+                holds.push((operation, prepared["messageEventId"].clone()));
+            }
+            let at_pressure = readiness();
+            assert_eq!(at_pressure["storageCapacity"]["unresolvedJournal"]["used"], 4);
+            let refused = json!({"op":"send","operationId":"near-capacity-refused","groupIdHex":group,
+                "text":"near-capacity elective request","publish":true});
+            let (code, response) = post_raw(standalone_port(),project,&serde_json::to_vec(&refused).unwrap(),true);
+            assert_eq!(code, 400, "{response}");
+            assert!(response.contains("storage_capacity_exhausted"), "{response}");
+            assert_eq!(readiness()["storageCapacity"]["committedRevision"],at_pressure["storageCapacity"]["committedRevision"]);
+            stop_child(&mut server);
+            server = start_phase2a(&worker, &source_case.0, false);
+            guard.0 = server.id();
+            for (operation,event) in &holds {
+                assert_eq!(prepare(operation)["messageEventId"], *event);
+                let accepted = receipt(operation,"message",event,"capacity-pressure-accepted","relay_accepted");
+                assert_eq!(accepted["phase"], "relay_accepted", "{accepted}");
+            }
+            let after = readiness();
+            assert_eq!(after["storageCapacity"]["unresolvedJournal"]["used"],0);
+            assert_eq!(after["storageCapacity"]["settlementReserveDeficitBytes"],0);
+            assert_eq!(after["storageCapacity"]["mwg5SourceRetired"],true);
+            println!("phase4_capacity_pressure {}",json!({"syntheticFacts":rows,"densityAllocation":allocated,
+                "atRefusal":at_pressure["storageCapacity"],"afterExactSettlements":after["storageCapacity"]}));
+        }
     }
     if let Some(reader) = &rollback {
         let revision = readiness()["storageCapacity"]["committedRevision"].clone();
