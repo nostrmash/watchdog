@@ -159,6 +159,19 @@ Run the same selected-group fixture with `MARMOT_INTEROP_CAPACITY_READER` set to
 
 The first capacity fixture correctly refused an attempted raise because the migration marker helper had only read the four-byte header prefix. The MWIL update now verifies that prefix, bounds the row length, and authenticates the full head before writing it. A separately built compatible reader performs the authorized update. The selected loopback artifact is used only for synthetic fixture setup, population, and injected acknowledgements. The trial build remains outside the protected v0.6.4 release.
 
+#### Hosted candidate and compatible rollback
+
+The isolated intended-profile bundle from `a24af0dfea9b20d18ec629c5dc293950e510916c` had archive SHA-256 `cf3613ed2f4c0417ab257d7a579253ec42e133761ebc20cd07dadea3f213d358`, Marmot WASM `ca5f43e7385c95ad7c9d9d9b1c57029c92745f5c9fd19030a94bf25f6606e59d` and monitoring WASM `3d0e0248a4f112c91c5c94193d9eff199cf0594a4871e9c952e58bf9d7e24950`. The two disposable accounts migrated 12 genuine native inputs each. A one-use, account-and-revision-bound activation raised each test account to 96 MB. The high allocation case populated 9,344 authenticated synthetic retirement facts with sampled attempt archives on a separate selected fixture reader, then cold-reopened the same authority with the intended build. Only the bounded seed wrapper accepted synthetic mutations.
+
+| Hosted profile | Allocation at refusal | Outstanding debts | Reserve at refusal | Allocation after settlement | Reserve after settlement |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Synthetic history density | 74,039,296 B | 3 | 18,092,782 B | 74,162,176 B | 3,808,192 B |
+| Low initial allocation | 495,616 B | 19 | 94,277,262 B | 1,241,088 B | 3,808,192 B |
+
+In both cases the next elective send left the authoritative revision and relay output unchanged. The actual v0.6.0 rollback reader reopened with the outstanding debts and settled every original chat and signed push. After restoring the trial writer, the account recovered an exact native input across another cold reopen and resumed elective delivery. Both ended with zero debt and zero reserve deficit. HTTP reconciliation median elapsed time was 449 ms and 344 ms respectively, including network and relay work. The high-allocation run observed 218 isolated Durable Object CPU samples across all fixture roles. Median CPU was 12 ms, p95 442 ms and maximum 669 ms. The latter figures include synthetic insertion and other setup work. They are separate from physical capacity, peak isolate memory and production billing.
+
+Run the exact compatible archive using `hosted-migration.py --pressure --capacity-profile near` with a checksummed selected seed bundle, or `--pressure --capacity-profile low` without it. Supply the actual v0.6.0 release bundle components as the compatible reader. The disposable Workers, namespaces and D1 databases were verified absent after these runs. Both schedule routes also returned 404 when checked after the runs. These cases measure ordinary publication debt at both occupancy boundaries. The mixed native obligations, physical resource limits and protected-release gate retain their separate evidence requirements.
+
 ### Reproduce and interpret qualification
 
 Use `probes/marmot-phase3/run.sh workerd-selected` with `WATCHDOG_PHASE3_MDK_SOURCE` pointing to the exact pinned native checkout. The driver runs the focused retention regression in an isolated optimized Worker. Set `WATCHDOG_PHASE3_ROLLBACK_READER` to an extracted compatible reader with its `build/` directory, and record its actual WASM digest. For the deployed v0.6.0 rollback floor, the archive SHA-256 is `dbafe14cd0ba9330bf2307e4724f2650cf3c69f9a349c8b14432827d55f46adb` and the Marmot WASM SHA-256 is `22e9fefbab161a12025b3607c96e9ef3a86945bb1537f842e4664a0c8c53fb21`.
