@@ -6715,7 +6715,9 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
         fs::copy(worker.join("wrangler.toml"), fixture.0.join("wrangler.toml")).unwrap();
         write_dev_vars(&fixture.0);
         let token = "47".repeat(32);
-        let grant = json!({"token":token,"project":project,"budget":96_000_000,"mayRaiseAdmissionBudget":true});
+        let account = readiness()["pubkey"].as_str().unwrap().to_owned();
+        let grant = json!({"token":token,"project":project,"budget":96_000_000,
+            "mayRaiseAdmissionBudget":true,"budgetAccountHex":account});
         writeln!(fs::OpenOptions::new().append(true).open(fixture.0.join(".dev.vars")).unwrap(),
             "MARMOT_PERSISTENCE_ACTIVATION_GRANT='{grant}'").unwrap();
         stop_child(&mut server);
@@ -6808,9 +6810,9 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
             server = start_phase2a(&worker, &source_case.0, false);
             guard.0 = server.id();
             for (operation,event) in &holds {
-                assert_eq!(prepare(operation)["messageEventId"], *event);
-                let accepted = receipt(operation,"message",event,"capacity-pressure-accepted","relay_accepted");
-                assert_eq!(accepted["phase"], "relay_accepted", "{accepted}");
+                let exact = prepare(operation);
+                assert_eq!(exact["messageEventId"], *event);
+                finish(operation, &exact);
             }
             let after = readiness();
             assert_eq!(after["storageCapacity"]["unresolvedJournal"]["used"],0);

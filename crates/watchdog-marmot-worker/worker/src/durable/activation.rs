@@ -12,6 +12,7 @@ pub(super) struct Activation {
     may_stage_or_promote: bool,
     #[serde(default)]
     may_raise_admission_budget: bool,
+    budget_account_hex: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -35,7 +36,10 @@ impl Activation {
         (grant.token.len() >= 32
             && valid_name(&grant.project)
             && (1..=2_000_000_000).contains(&grant.budget)
-            && !(grant.may_raise_admission_budget && grant.may_stage_or_promote))
+            && (!grant.may_raise_admission_budget || (!grant.may_stage_or_promote
+                && grant.budget_account_hex.as_ref().is_some_and(|account| {
+                    account.len() == 64 && account.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                }))))
             .then_some(grant)
     }
 
@@ -70,6 +74,9 @@ impl Activation {
                 || evidence.expected_generation != 1 || evidence.action != "raise_admission_budget"
             {
                 return Err("unsupported_action");
+            }
+            if self.budget_account_hex.as_deref() != Some(row.account_hex.as_str()) {
+                return Err("invalid_plan");
             }
             let expected = evidence.expected_admission_budget_bytes.ok_or("invalid_plan")?;
             let result = granular::raise_admission_budget(sql, key, project, &row, expected, self.budget);
