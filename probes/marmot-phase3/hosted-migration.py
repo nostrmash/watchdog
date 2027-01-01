@@ -249,7 +249,7 @@ def relay_events(relay, filter):
     script = r"""
 const socket = new WebSocket(process.env.FIXTURE_RELAY);
 const filter = JSON.parse(require('node:fs').readFileSync(0,'utf8'));
-const timer = setTimeout(() => process.exit(2), 5000);
+const timer = setTimeout(() => process.exit(2), 10000);
 const found = [];
 socket.addEventListener('open', () => socket.send(JSON.stringify(['REQ','fixture',filter])));
 socket.addEventListener('message', e => {
@@ -264,7 +264,7 @@ socket.addEventListener('error', () => process.exit(3));
 """
     for attempt in range(3):
         result=subprocess.run(['node','-e',script],input=json.dumps(filter),capture_output=True,text=True,
-            env=dict(os.environ,FIXTURE_RELAY=relay),timeout=10)
+            env=dict(os.environ,FIXTURE_RELAY=relay),timeout=15)
         if result.returncode == 0:
             return json.loads(result.stdout)
         if result.returncode not in (2, 3) or attempt == 2:
@@ -1305,8 +1305,15 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                                                   {'projectId':project,'transport':'marmot','dispatch':'scheduled'})
                     require(code in (200,202) and result.get('queued'), 'Ordinary scheduler enqueue failed')
                     alerts[project]=result['alertId']
-                for _ in range(72):
-                    code,state,_=call(origin,'/qualification-d1',operator,{})
+                print('Waiting for real Cron with two queued projects at high allocation',flush=True)
+                scheduled_deadline=time.monotonic()+18*60
+                while time.monotonic() < scheduled_deadline:
+                    try:
+                        code,state,_=call(origin,'/qualification-d1',operator,{})
+                    except RuntimeError as error:
+                        if str(error) != 'HTTPS request failed with curl exit 28':
+                            raise
+                        code,state=504,{}
                     if code==200 and len(state.get('projects',[]))==2:
                         rows={row['id']:row for row in state['orders']+state['foreground']}
                         if all(rows.get(alert,{}).get('message_state')=='relay_accepted'
