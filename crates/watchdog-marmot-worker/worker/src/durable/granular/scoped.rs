@@ -11,6 +11,7 @@ pub(in crate::durable) use retained::{ingest_direct, ingest_sync, recover, rejoi
 #[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
 pub(in crate::durable) use retained::retained_migration;
 pub(in crate::durable) use retained::retained_rehearsal;
+pub(super) use retained::{retire_source_archive, source_archive};
 use marmot_worker_runtime::{
     apply_message_receipt, apply_network_attempt, apply_trigger_receipt, set_push_outcome,
     stage_message_receipt, stage_network_attempt, stage_trigger_receipt, welcome_event_ids,

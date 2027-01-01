@@ -207,7 +207,20 @@ pub(super) async fn drive_marmot_lifecycle(
         };
         // A terminal D1 notification may still own DO delivery evidence.
         // Offer independently bounded expiry work every project cycle.
-        let _ = call("settle_due", false, Value::Null).await;
+        let settlement_started = now_ms();
+        if let MarmotCall::Response(200, value) = call("settle_due", false, Value::Null).await {
+            let omitted = value["trace"]["omittedRetiredPreparationBytes"].as_u64().unwrap_or(0);
+            let archived = value["retiredMwg5SourceBytes"].as_u64().unwrap_or(0);
+            if omitted != 0 || archived != 0 {
+                console_log!("{}", serde_json::json!({
+                    "event": "marmot_retention",
+                    "projectId": project.id,
+                    "omittedRetiredPreparationBytes": omitted,
+                    "retiredMwg5SourceBytes": archived,
+                    "elapsedMs": now_ms().saturating_sub(settlement_started),
+                }));
+            }
+        }
         let _ = call("establish", false, Value::Null).await;
         let mut synced = call("sync", false, Value::Null).await;
         if matches!(&synced, MarmotCall::Response(200, value)

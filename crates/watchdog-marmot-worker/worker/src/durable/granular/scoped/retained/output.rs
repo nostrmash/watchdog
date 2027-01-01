@@ -70,6 +70,10 @@ pub(super) fn import_body_bytes(cipher: &RecordCipher, revision: u64, events: &[
 }
 
 impl Root {
+    pub(super) fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
     #[cfg(mdk_selected_queries)]
     pub(super) fn groups(&self) -> impl Iterator<Item = (&str, u64)> {
         self.groups.iter().map(|(group, pointer)| (group.as_str(), pointer.revision))

@@ -32,6 +32,8 @@ const ROOT: &str = "retained_root_rehearsal";
 const DIRECTORY: &str = "retained_directory_rehearsal";
 const BODY: &str = "retained_body_rehearsal";
 const SOURCE: &str = "retained_mwg5_source_rehearsal";
+const RETIRED_SOURCE: &str = "retained_mwg5_source_retirement";
+const SOURCE_RETIREMENT_LIMIT: usize = 1024;
 const DIRECTORY_BYTES: usize = 32 * 1024 + 30;
 // Rehearsal budgets. The final adapter must qualify previously admitted
 // larger images and a resumable import.
@@ -86,6 +88,74 @@ impl Store<'_> {
 struct ImageRoot {
     groups: BTreeMap<String, Pointer>,
     legacy_protocol: Pointer,
+}
+
+/// Keep the original root commitment for older compatible readers. A small
+/// authenticated receipt distinguishes intentional source absence from loss.
+pub(in crate::durable::granular) fn source_archive(
+    store: &mut Store<'_>, head: &Head,
+) -> Result<(Pointer, bool)> {
+    let root: ImageRoot = store.read(
+        ROOT, ACCOUNT, head.retained_images.as_ref().ok_or_else(corrupt)?, HEAD_LIMIT,
+    )?;
+    let retired = if let Some((revision, bytes)) = store.raw(RETIRED_SOURCE, ACCOUNT, SOURCE_RETIREMENT_LIMIT + 30)? {
+        let source: Pointer = store.cipher.open(
+            Store::scope(RETIRED_SOURCE, ACCOUNT, revision), &bytes, SOURCE_RETIREMENT_LIMIT,
+        ).map_err(|_| corrupt())?;
+        if source != root.legacy_protocol || revision != source.revision {
+            return Err(corrupt());
+        }
+        history::check_absent(store, SOURCE, ACCOUNT)?;
+        true
+    } else {
+        let metadata = store.sql.exec(
+            "SELECT revision, length(sealed) FROM marmot_granular WHERE generation = ? AND family = ? AND name = ?",
+            vec![(GENERATION as i64).into(), SOURCE.into(), ACCOUNT.into()],
+        ).map_err(|error| error.to_string())?.raw().next().transpose()
+            .map_err(|error| error.to_string())?.ok_or_else(corrupt)?;
+        if sql_i64(&metadata[0])? != root.legacy_protocol.revision as i64
+            || sql_i64(&metadata[1])? != root.legacy_protocol.sealed_bytes as i64
+        {
+            return Err(corrupt());
+        }
+        false
+    };
+    Ok((root.legacy_protocol, retired))
+}
+
+/// Runs within the same revision-fenced transaction as scheduled settlement.
+pub(in crate::durable::granular) fn retire_source_archive(
+    store: &mut Store<'_>, head: &Head,
+) -> Result<usize> {
+    let (source, retired) = source_archive(store, head)?;
+    if retired {
+        return Ok(0);
+    }
+    let live: live::Root = store.read(
+        live::LIVE, ACCOUNT, head.live_protocol.as_ref().ok_or_else(corrupt)?, RECORD_LIMIT,
+    )?;
+    if live.has_active_source_retirement_blockers() {
+        return Ok(0);
+    }
+    let Some(budget) = head.admission_budget else {
+        return Ok(0);
+    };
+    let (allocated, reserve) = resources(store.sql, head)?;
+    // Leave room for the retirement receipt, authenticated head and index
+    // writes even when immediate page reuse cannot be assumed.
+    if budget.saturating_sub(allocated.saturating_add(reserve)) < 32 * 1024 {
+        return Ok(0);
+    }
+    store.bytes(SOURCE, ACCOUNT, &source, PROTOCOL_LIMIT)?;
+    let deleted = store.sql.exec(
+        "DELETE FROM marmot_granular WHERE generation = ? AND family = ? AND name = ? AND revision = ?",
+        vec![(GENERATION as i64).into(), SOURCE.into(), ACCOUNT.into(), (source.revision as i64).into()],
+    ).map_err(|error| error.to_string())?.rows_written();
+    if deleted != 1 {
+        return Err(corrupt());
+    }
+    store.write(RETIRED_SOURCE, ACCOUNT, source.revision, &source, SOURCE_RETIREMENT_LIMIT)?;
+    Ok(source.sealed_bytes)
 }
 
 pub(super) enum ProtocolWrite {
@@ -552,7 +622,11 @@ pub(in crate::durable) async fn retained_rehearsal(
             "checkpoints":session.storage().list_group_state_checkpoints(&group).map_err(|error| error.to_string())?,
             "epoch":session.epoch(&group).map_err(|error| error.to_string())?,
             "replay":directories.live.as_ref().and_then(|view| view.root.replay.get(&hex::encode(group.as_slice()))),
-            "archivedSourceBytes":directories.root.legacy_protocol.sealed_bytes,
+            "archivedSourceBytes":if source_archive(&mut scope.store, &scope.head)?.1 {
+                0
+            } else {
+                directories.root.legacy_protocol.sealed_bytes
+            },
             "databaseBytes":sql.database_bytes()?,
             "trace":scope.store.trace
             }))

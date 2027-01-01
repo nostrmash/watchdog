@@ -836,7 +836,11 @@ pub(in crate::durable) fn convert(
         return qualify_legacy(sql, master, project, &row, bucket as u8, amount as usize);
     }
     let mut store = Store::new(sql, &master, project, &row)?;
-    let mut head = store.head(&row)?;
+    let mut head = if action == "qualify_runtime_archive" && retained_runtime(&row, true) {
+        store.retained_rehearsal_head(&row)?
+    } else {
+        store.head(&row)?
+    };
     if let Some(tree) = head.adaptive.clone() {
         if action.starts_with("qualify_") {
             if project != "phase2b-history-scale" {

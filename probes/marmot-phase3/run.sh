@@ -208,7 +208,7 @@ qualify_workerd() {
   cat "$scratch/workerd.log"
   grep -q '^test result: ok\. 1 passed;' "$scratch/workerd.log"
 }
-if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_SCHEDULER_CASES:-}" ]; then
+if [ "$mode" = workerd-selected ] && { [ -n "${WATCHDOG_PHASE3_SCHEDULER_CASES:-}" ] || [ "${WATCHDOG_PHASE4_RETENTION_RUN:-0}" = 1 ]; }; then
   # The monitoring Worker uses the repository lock and its ordinary build.
   # Only the Marmot bundle applies the selected inactive MDK patches.
   if [ -n "${WATCHDOG_PHASE3_MONITOR_BUNDLE:-}" ]; then
@@ -228,6 +228,13 @@ if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_SCHEDULER_CASES:-}"
 fi
 if [ "$mode" = workerd-selected ]; then
   qualify_workerd mwg5_delivery_recovers_from_a_pending_optional_notification_output
+  qualify_workerd settled_chat_retirement_omits_only_the_redundant_preparation
+  if [ "${WATCHDOG_PHASE4_RETENTION_RUN:-0}" = 1 ]; then
+    for setting in off on; do
+      MARMOT_INTEROP_RETENTION_RUN="$setting" MARMOT_INTEROP_SQLITE_PROFILE=1 \
+        qualify_workerd scheduled_replay::ordinary_mwil_alert_publishes_chat_and_push_through_d1
+    done
+  fi
 fi
 if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_HISTORY_CASES:-}" ]; then
   for pair in $WATCHDOG_PHASE3_HISTORY_CASES; do

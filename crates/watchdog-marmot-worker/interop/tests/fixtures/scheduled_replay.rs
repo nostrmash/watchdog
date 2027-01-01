@@ -510,6 +510,21 @@ tag = "test-v1"
 new_sqlite_classes = ["MarmotSender"]
 "#, entry = entry.display(), migrations = root.join("migrations").display(), fixture = relay.http, relay = relay.url,
         trace_sync = usize::from(std::env::var("MARMOT_INTEROP_TRACE_SYNC").as_deref() == Ok("1")));
+    let retention_run = if scenario == Scenario::Ordinary {
+        match std::env::var("MARMOT_INTEROP_RETENTION_RUN").as_deref() {
+            Ok("on") => Some(true),
+            Ok("off") => Some(false),
+            Err(_) => None,
+            _ => panic!("retention run must be on or off"),
+        }
+    } else {
+        None
+    };
+    let config_text = if retention_run == Some(true) {
+        config_text.replace("[vars]", "[vars]\nMARMOT_COMPACT_SETTLED_CHAT_PROJECTS = \"orders\"")
+    } else {
+        config_text
+    };
     let config_text = if matches!(scenario, Scenario::Ordinary | Scenario::Outbound) {
         config_text.replace("DROP_RECOVERY_RESPONSE = \"1\"", "DROP_RECOVERY_RESPONSE = \"1\"\nDROP_FOREGROUND_PREPARE = \"1\"")
     } else if matches!(scenario, Scenario::Repair | Scenario::RepeatedRemoval) {
@@ -1473,7 +1488,71 @@ new_sqlite_classes = ["MarmotSender"]
                 assert_eq!(output()["events"], json!([]));
             }
         }
+        if let Some(enabled) = retention_run {
+            // Advance the actual scheduled handler without waiting for wall
+            // clock lease intervals. Keep the workload and restart identical
+            // for the enabled and disabled runs.
+            const ALERTS: usize = 80;
+            let started = Instant::now();
+            let mut queue_latency_ms = Vec::new();
+            for index in 0..ALERTS {
+                if index == ALERTS / 2 {
+                    stop_child(&mut worker.0);
+                    worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
+                }
+                // Seed the normal outbox shape in the synthetic database. The
+                // operator test endpoint is deliberately limited to three
+                // alerts, so use the same dispatch boundary without changing
+                // its rate limit or pretending this burst is wall-clock load.
+                let id = format!("alt_6728f069-ae70-4e56-aeee-{index:012x}");
+                let now = marmot_worker_runtime::clock::unix_ms();
+                query(&format!("INSERT INTO alert_outbox (id, alert_class, monitor_id, project_id, dedupe_key,
+                    destination, severity, state, payload_text, attempt_count, next_attempt_at, created_at,
+                    updated_at, logical_id) VALUES ('{id}', 'test', 'test-orders', 'orders', 'phase4:{id}',
+                    'marmot', 'info', 'queued', 'Phase 4 retention sample {index}', 0, {now}, {now}, {now}, '{id}')"));
+                let sql = format!("SELECT payload_text,message_state,push_state,message_event_id,push_event_id,transport_disposition,message_updated_at-created_at AS ms FROM alert_outbox WHERE id='{id}'");
+                let mut row = Value::Null;
+                for _ in 0..5 {
+                    query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+                    query(&format!("UPDATE alert_outbox SET next_attempt_at = 0 WHERE id='{id}'"));
+                    tick();
+                    row = query(&sql)[0].clone();
+                    if row["transport_disposition"] == "settled" {
+                        break;
+                    }
+                }
+                assert_eq!(row["transport_disposition"], "settled", "{row}");
+                assert_eq!(row["message_state"], "relay_accepted", "{row}");
+                assert_eq!(row["push_state"], "relay_accepted", "{row}");
+                let chat = query_relay(&worker_dir, &relay.url, &json!({"ids":[row["message_event_id"]]}));
+                assert_eq!(chat.len(), 1);
+                assert_eq!(orders.ingest(retrieved_transport(chat[0].clone())).await.unwrap(),
+                    [row["payload_text"].as_str().unwrap()]);
+                let push = query_relay(&worker_dir, &relay.url, &json!({"ids":[row["push_event_id"]]}));
+                assert_eq!(push.len(), 1);
+                let event: nostr::prelude::Event = serde_json::from_value(push[0].clone()).unwrap();
+                event.verify().unwrap();
+                assert_eq!(UnwrappedGift::from_gift_wrap(&server, &event).unwrap().rumor.kind, Kind::Custom(446));
+                queue_latency_ms.push(row["ms"].as_u64().unwrap());
+            }
+            query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
+            tick();
+            let capacity = post(json!({"op":"readiness"}))["storageCapacity"].clone();
+            assert_eq!(capacity["retentionPolicy"]["compactSettledChat"], enabled);
+            assert_eq!(capacity["activeJournal"]["used"], 64);
+            assert_eq!(capacity["unresolvedJournal"]["used"], 0);
+            assert_eq!(capacity["settlementReserveDeficitBytes"], 0);
+            queue_latency_ms.sort_unstable();
+            println!("phase4_scheduled_retention {}", json!({"alerts":ALERTS,"compactEnabled":enabled,
+                "elapsedMs":started.elapsed().as_millis(),"queueP50Ms":queue_latency_ms[ALERTS / 2],
+                "queueMaxMs":queue_latency_ms.last(),"activeJournal":capacity["activeJournal"]["used"],
+                "retiredOperations":capacity["retiredOperations"],"sqliteBytes":capacity["sqliteDatabaseBytes"],
+                "settlementReserveBytes":capacity["settlementReserveBytes"]}));
+        }
         stop_child(&mut worker.0);
+        if let Some(enabled) = retention_run {
+            profile_phase3_sqlite(&persist, if enabled { "sched-retention-on" } else { "sched-retention-off" }, false);
+        }
         return;
     }
     if matches!(scenario, Scenario::IncomingRemovals | Scenario::ProposalHydration) {

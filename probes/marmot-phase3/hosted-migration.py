@@ -10,6 +10,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -85,7 +86,9 @@ def entry(role, project):
       const leases = await env.DB.prepare("SELECT job_name, lease_until FROM scheduler_leases WHERE job_name IN ('marmot-sync:orders','marmot-sync:qualification-foreground') ORDER BY job_name").all();
       const foreground = await env.DB.prepare("SELECT id, monitor_id, state, message_state, push_state, message_event_id, created_at, updated_at, message_updated_at, push_updated_at, attempt_count FROM alert_outbox WHERE project_id='qualification-foreground' AND destination='marmot' ORDER BY created_at,id").all();
       const scheduled = await env.DB.prepare("SELECT state, COUNT(*) AS count FROM alert_outbox WHERE project_id='orders' AND destination='marmot' GROUP BY state").all();
-      return Response.json({leases:row.leases, states:scheduled.results, projects:leases.results, foreground:foreground.results});
+      const orders = await env.DB.prepare("SELECT id, state, message_state, push_state, message_event_id, push_event_id FROM alert_outbox WHERE project_id='orders' AND destination='marmot' ORDER BY created_at,id LIMIT 2").all();
+      return Response.json({leases:row.leases, states:scheduled.results, orders:orders.results,
+        projects:leases.results, foreground:foreground.results});
     }
     if (path === '/qualification-activation')''')
     elif role == 'inspection':
@@ -188,7 +191,7 @@ def tail_summary(path):
     if not path.exists(): return {'sampleCount':0}
     data=path.read_text(errors='replace')
     decoder=json.JSONDecoder()
-    cpu=[]; wall=[]; events=0; replay=[]; scheduled=[]
+    cpu=[]; wall=[]; events=0; replay=[]; scheduled=[]; retention=[]
     index=0
     while (start:=data.find('{',index))!=-1:
         try: event,index=decoder.raw_decode(data,start)
@@ -215,8 +218,12 @@ def tail_summary(path):
                             ('projectId','state','steps','batches','settledOutputs','settledChats',
                              'custodyTransferred','elapsedMs','reads','writes','readBytes','writtenBytes',
                              'nativeYields','maxNativeYieldProbes')}})
+                    if parsed.get('event')=='marmot_retention':
+                        retention.append({'timestamp':timestamp,**{key:parsed.get(key) for key in
+                            ('projectId','omittedRetiredPreparationBytes','retiredMwg5SourceBytes','elapsedMs')}})
     return {'eventCount':events,'cpuSampleCount':len(cpu),'cpuMaxMs':max(cpu,default=None),
-        'wallSampleCount':len(wall),'wallMaxMs':max(wall,default=None),'recoveryCycles':replay,'scheduled':scheduled}
+        'wallSampleCount':len(wall),'wallMaxMs':max(wall,default=None),'recoveryCycles':replay,
+        'scheduled':scheduled,'retention':retention}
 
 
 def relay_events(relay, filter):
@@ -849,6 +856,62 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                 foreground_native.stdin.close()
 
         if args.scheduled or args.cron:
+            def settle_migration_publication():
+                accepted = op('reconcile', operationId=params['operationId'], publish=True)
+                require(accepted.get('messageEventId') == event_id
+                        and accepted.get('messagePhase') == 'relay_accepted',
+                        'Migration publication did not settle with its exact original event')
+                require(peer('ingest', message=relay_event(relay, event_id))['chats'] == [params['text']],
+                        'Native peer could not decrypt the migrated pending publication')
+
+            if args.compact_settled_chat:
+                # Settle real native chat and push publications before starting
+                # Cron. Their ordinary journal commits supply the pressure;
+                # the actual scheduled handler must perform the retirement.
+                settle_migration_publication()
+                before = op('readiness')['storageCapacity']
+                require(before['unresolvedJournal']['used'] == 0,
+                        'Pressure preparation requires a settled starting journal')
+                target = before['targetJournal']['limit']
+                pressure = before
+                history = []
+                for index in range(target + 3):
+                    content = f'hosted retention history {index}'
+                    operation = f'alt_{uuid.uuid4()}'
+                    event = op('deliver', operationId=operation, text=content, publish=True)
+                    require(event.get('messagePhase') == 'relay_accepted'
+                            and event.get('pushPhase') == 'relay_accepted',
+                            'Pressure preparation did not settle chat and push')
+                    history.append((operation, content, event['messageEventId'], event['pushEventId']))
+                    pressure = op('readiness')['storageCapacity']
+                    if pressure['activeJournal']['used'] == target + 3:
+                        break
+                require(pressure['activeJournal']['used'] == target + 3
+                        and pressure['unresolvedJournal']['used'] == 0,
+                        'Pressure preparation must leave retirement to Cron')
+                for start in range(0, len(history), 8):
+                    page = history[start:start + 8]
+                    ids = {identity for _, _, chat, push in page for identity in (chat, push)}
+                    published = {entry['id']:entry for entry in relay_events(relay, {'ids':sorted(ids)})}
+                    require(len(ids) == len(page) * 2 and published.keys() == ids,
+                            'Isolated relay did not retain the exact pressure events')
+                    for _, content, chat, push in page:
+                        require(peer('ingest', message=published[chat])['chats'] == [content],
+                                'Pressure preparation did not preserve its native chat')
+                        require(peer('inspect_trigger', message=published[push])['kind'] == 446,
+                                'Pressure preparation did not preserve its signed push')
+                fill = len(history)
+                summary['settledChatCompaction'] = {'preparedChats':fill, 'target':target,
+                    'journalBeforeCron':pressure['activeJournal']['used'],
+                    'retiredBeforeCron':pressure['retiredOperations'],
+                    'allocatedBeforeCron':pressure['sqliteDatabaseBytes']}
+                print(f'Settled {fill} signed history chats and pushes before Cron', flush=True)
+            if args.retire_mwg5_source:
+                source_before = op('readiness')['storageCapacity']
+                require(source_before.get('archivedMwg5SourceSealedBytes', 0) > 0
+                        and source_before.get('mwg5SourceRetired') is False
+                        and source_before['unresolvedJournal']['used'] == 1,
+                        'Source retirement requires one exact pending migration publication')
             owned_input = peer('send', group=group, text='scheduler owned cold input')['message']
             require(op('ingest', message=owned_input).get('custody') == 'retained',
                     'Fixture needs a durable unprocessed input')
@@ -897,14 +960,115 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                 if new_wraps and new_chats:
                     require(d1['states'] == [{'state':'relay_accepted', 'count':1}],
                             'Scheduled outbox did not record the expected relay acceptance')
+                    require(len(d1['orders']) == len(new_wraps) == len(new_chats) == 1,
+                            'Scheduled outbox must identify one chat and one push')
+                    row = d1['orders'][0]
+                    evidence = op('inspect_operation', operationId=row['id'], senderPubkey=sender['pubkey'])
+                    require(row['message_state'] == row['push_state'] == 'relay_accepted'
+                            and row['message_event_id'] == evidence.get('messageEventId') == new_chats[0]['id']
+                            and row['push_event_id'] == evidence.get('pushEventId') == new_wraps[0]['id'],
+                            'Scheduled outbox, authenticated journal and relay evidence did not match')
                     rendered = sum(len(peer('ingest', message=e)['chats']) for e in new_chats)
                     require(rendered == 1, 'Native peer did not decrypt exactly one scheduled alert')
                     require(all(peer('inspect_trigger', message=e)['kind'] == 446 for e in new_wraps),
                             'Synthetic push server did not unwrap the scheduled push')
                     measured['nativeRenderedAlerts'] = rendered
+                    measured['exactD1AndJournalDelivery'] = True
                     break
                 time.sleep(15 if args.cron else 31)
             require(measured.get('nativeRenderedAlerts') == 1, 'Hosted scheduled alert did not complete')
+            if args.compact_settled_chat:
+                result = summary['settledChatCompaction']
+                samples = result['settlementSamples'] = []
+                last_lease = None
+                # Count actual project service rather than Cron invocations.
+                # A trigger can arrive before the prior one-minute lease expires.
+                for _ in range(72):
+                    code, d1, _ = scheduled_request('/qualification-d1', {})
+                    require(code == 200 and len(d1['projects']) == 1,
+                            'Pressure observation lost the isolated project lease')
+                    lease = d1['projects'][0]['lease_until']
+                    after = op('readiness')['storageCapacity']
+                    if lease != last_lease:
+                        last_lease = lease
+                        samples.append({'leaseUntil':lease, 'revision':after['committedRevision'],
+                            'active':after['activeJournal']['used'], 'unresolved':after['unresolvedJournal']['used'],
+                            'retired':after['retiredOperations'], 'allocation':after['sqliteDatabaseBytes']})
+                    if (after['activeJournal']['used'] <= result['target']
+                            and after['unresolvedJournal']['used'] == 0):
+                        break
+                    if len(samples) >= 5:
+                        raise RuntimeError('Five eligible project leases did not drain settled journal pressure')
+                    time.sleep(5)
+                else:
+                    raise RuntimeError('Hosted Cron did not drain settled journal pressure')
+                require(after['retiredOperations'] > result['retiredBeforeCron']
+                        and after['settlementReserveDeficitBytes'] == 0,
+                        'Pressure retirement did not preserve exact history and reserve')
+                restart()
+                reopened = op('readiness')['storageCapacity']
+                require(reopened['activeGeneration'] == after['activeGeneration']
+                        and reopened['retiredOperations'] == after['retiredOperations']
+                        and reopened['committedRevision'] >= after['committedRevision'],
+                        'Cold reopen lost the current retired authority')
+                result.update({'journalAfterCron':after['activeJournal']['used'],
+                    'retiredAfterCron':after['retiredOperations'],
+                    'allocatedAfterCron':after['sqliteDatabaseBytes'],
+                    'settlementReserveBytes':after['settlementReserveBytes'],
+                    'coldReopenRevision':reopened['committedRevision']})
+                # The existing authenticated pressure cursor may start away
+                # from the earliest admission. Verify the bounded fixture's
+                # exact identities instead of inferring the chosen records.
+                verified = 0
+                for operation, _, chat, _ in history:
+                    evidence = op('inspect_operation', operationId=operation)
+                    require(evidence.get('admission') == 'admitted'
+                            and evidence.get('messageEventId') == chat,
+                            'Cold storage did not preserve an exact pressure operation')
+                    if evidence.get('evidence') == 'retired':
+                        verified += 1
+                require(verified > 0, 'No signed pressure chat could be verified as retired after cold reopen')
+                result['exactRetiredIdentitiesOnColdReopen'] = verified
+            if args.retire_mwg5_source:
+                # The isolated preparation has no D1 outbox owner. Confirm the
+                # lease preserved it and the archive, then settle the exact
+                # event through the ordinary publication path.
+                blocked = op('readiness')['storageCapacity']
+                require(blocked.get('mwg5SourceRetired') is False
+                        and blocked['retentionPolicy']['retireMwg5Source'] is True
+                        and blocked['unresolvedJournal']['used'] == 1,
+                        'The first scheduled delivery did not preserve the unrelated pending publication')
+                settle_migration_publication()
+                summary['mwg5SourceRetirement'] = {
+                    'blockedRevision':blocked['committedRevision'],
+                    'blockedUnresolvedPublications':blocked['unresolvedJournal']['used'],
+                    'exactPendingPublicationSettled':True,
+                }
+                for _ in range(26):
+                    after = op('readiness')['storageCapacity']
+                    if after.get('mwg5SourceRetired') is True:
+                        break
+                    time.sleep(5)
+                else:
+                    raise RuntimeError('Hosted Cron did not retire the qualified inactive MWG5 source')
+                require(after.get('archivedMwg5SourceSealedBytes') == 0
+                        and after.get('settlementReserveDeficitBytes') == 0
+                        and after['unresolvedJournal']['used'] == 0,
+                        'Archive retirement left an unexpected settlement obligation')
+                restart()
+                reopened = op('readiness')['storageCapacity']
+                require(reopened.get('mwg5SourceRetired') is True
+                        and reopened['activeGeneration'] == after['activeGeneration']
+                        and reopened['committedRevision'] >= after['committedRevision'],
+                        'Cold reopen lost the current authority or retirement evidence')
+                summary['mwg5SourceRetirement'].update({
+                    'before': {key:source_before.get(key) for key in
+                        ('committedRevision', 'sqliteDatabaseBytes', 'archivedMwg5SourceSealedBytes')},
+                    'after': {key:after.get(key) for key in
+                        ('committedRevision', 'sqliteDatabaseBytes', 'archivedMwg5SourceSealedBytes',
+                         'settlementReserveBytes', 'settlementReserveDeficitBytes')},
+                    'coldReopenRevision': reopened['committedRevision'],
+                })
 
         if args.rollback:
             deploy('incompatible')
@@ -1010,19 +1174,22 @@ def diagnostic_release_manifest(archive):
 
 
 def release_identity(args, archive_hash):
-    if args.ci_source or args.ci_archive_sha256:
-        require(re.fullmatch(r'[a-f0-9]{40}', args.ci_source or '')
-                and archive_hash==args.ci_archive_sha256,
-                'Provide the verified CI merge revision and production bundle SHA-256 together')
+    if args.ci_source or args.ci_archive_sha256 or args.local_source or args.local_archive_sha256:
+        require(not ((args.ci_source or args.ci_archive_sha256) and (args.local_source or args.local_archive_sha256)),
+                'Provide a single CI or locally built release identity')
+        source = args.ci_source or args.local_source
+        checksum = args.ci_archive_sha256 or args.local_archive_sha256
+        require(re.fullmatch(r'[a-f0-9]{40}', source or '') and archive_hash == checksum,
+                'Provide the exact release source revision and archive SHA-256 together')
         with tarfile.open(args.archive) as bundle:
             manifest = bundle.extractfile(READER_BUILD).read().decode().splitlines()
-            require({f'watchdog_source={args.ci_source}', 'profile=marmot-compatible-reader',
+            require({f'watchdog_source={source}', 'profile=marmot-compatible-reader',
                      'mdk=ca52a04718628f08ed76b777df9c444594074182',
                      'openmls=6100df3fb1d8c3eeab53e349fcbd621f98c44fe2'}.issubset(manifest),
-                    'CI release source or reader profile differs from the intended build')
+                    'Release source or reader profile differs from the intended build')
             writer, monitor = (hashlib.sha256(bundle.extractfile(name).read()).hexdigest()
                                for name in (WRITER_WASM, MONITOR_WASM))
-        return args.ci_source, writer, monitor
+        return source, writer, monitor
     if archive_hash==ARCHIVE_HASH:
         require(not args.dense,'Dense qualification needs the reviewed yield diagnostic')
         return None, WASM_HASH, None
@@ -1034,6 +1201,12 @@ def release_identity(args, archive_hash):
 def main(args):
     os.umask(0o077)
     require(re.fullmatch(r'[a-f0-9]{32}', ACCOUNT_ID), 'Select the authorized qualification account explicitly.')
+    require(not args.retire_mwg5_source or args.cron,
+            'Source retirement qualification requires a real disposable Cron schedule')
+    require(not args.compact_settled_chat or args.cron,
+            'Compaction qualification requires a real disposable Cron schedule')
+    require(not (args.compact_settled_chat and args.retire_mwg5_source),
+            'Qualify the two maintenance policies in separate disposable accounts')
     credentials()
     archive_hash = digest(args.archive)
     writer_source, writer_hash, monitor_hash = release_identity(args, archive_hash)
@@ -1073,7 +1246,7 @@ def main(args):
     secret_path=secrets.token_hex(24)
     relay=f'wss://{relay_name}.{subdomain}.workers.dev/{secret_path}'
     operator,grant=secrets.token_hex(32),secrets.token_hex(32)
-    summary={'worker':name,'relayWorker':relay_name,'writerWasmSha256':writer_hash,'writerArchiveSha256':archive_hash,'readers':READER_HASHES,
+    summary={'worker':name,'relayWorker':relay_name,'writerWasmSha256':writer_hash,'writerArchiveSha256':archive_hash,'writerArtifactOrigin':'local' if args.local_source else 'ci','readers':READER_HASHES,
         'nativePeerSha256':digest(args.peer), 'toolVersions':versions}
     if not args.rollback:
         summary.pop('readers')
@@ -1134,6 +1307,10 @@ def main(args):
                             'senderSecret':'QUALIFICATION_FOREGROUND_NSEC'})
                         flags['ENABLE_ORDERS_API']='false'
                         flags['WATCHDOG_CATALOG']=json.dumps(catalog)
+                    if args.retire_mwg5_source:
+                        flags['MARMOT_RETIRE_MWG5_SOURCE_PROJECTS'] = args.project
+                    if args.compact_settled_chat:
+                        flags['MARMOT_COMPACT_SETTLED_CHAT_PROJECTS'] = args.project
                     if args.cron or args.fairness or args.dense:
                         flags['QUALIFICATION_CRON'] = 'true'
                         config += '\n[triggers]\ncrons = ["* * * * *"]\n'
@@ -1184,6 +1361,11 @@ def main(args):
                         os.killpg(process.pid,signal.SIGTERM)
                         process.wait(timeout=6)
             summary['timing']=tail_summary(work/'tail.json')
+            if args.compact_settled_chat and 'settledChatCompaction' in summary:
+                summary['settledChatCompaction']['loggedOmittedBytes'] = sum(
+                    item['omittedRetiredPreparationBytes'] or 0
+                    for item in summary['timing'].get('retention', [])
+                    if item['projectId'] == args.project)
             timing_errors=work/'tail.errors'
             if timing_errors.exists():
                 raw=timing_errors.read_text(errors='replace').lower()
@@ -1205,9 +1387,14 @@ def main(args):
             (out/'measurements.json').write_text(json.dumps(summary,indent=2)+'\n')
             print('Hosted migration evidence:',out.name,flush=True)
             print(json.dumps({key:summary[key] for key in ('workerRemoved','relayRemoved','databaseRemoved',
-                'nativeMessagesBeforeMigration','migrationSteps','exactRollbackSettlement','pressure','scheduledPilot','cloudflareCronPilot','combinedProfile','combinedPressure','fairnessCycles','fairnessBackground','denseGraph','timing') if key in summary}),flush=True)
+                'nativeMessagesBeforeMigration','migrationSteps','exactRollbackSettlement','pressure','scheduledPilot',
+                'cloudflareCronPilot','settledChatCompaction','mwg5SourceRetirement','combinedProfile','combinedPressure',
+                'fairnessCycles','fairnessBackground','denseGraph','timing') if key in summary}),flush=True)
             require(all(value for key, value in summary.items() if key.endswith('Removed')),
                     'Disposable cleanup did not verify')
+            if args.compact_settled_chat and 'coldReopenRevision' in summary.get('settledChatCompaction', {}):
+                require(summary['settledChatCompaction']['loggedOmittedBytes'] > 0,
+                        'Scheduled compaction produced no positive omitted-preparation measurement')
 
 
 
@@ -1222,6 +1409,12 @@ if __name__=='__main__':
     parser.add_argument('evidence', type=Path, help='private local evidence directory')
     parser.add_argument('--ci-source', help='verified intended release CI merge revision')
     parser.add_argument('--ci-archive-sha256', help='SHA-256 published with that CI release bundle')
+    parser.add_argument('--local-source', help='source revision used by the local intended release build')
+    parser.add_argument('--local-archive-sha256', help='verified SHA-256 of the locally built release archive')
+    parser.add_argument('--retire-mwg5-source', action='store_true',
+                        help='qualify archive retirement on the disposable project under actual Cron')
+    parser.add_argument('--compact-settled-chat', action='store_true',
+                        help='qualify settled journal pressure retirement on the disposable project under actual Cron')
     parser.add_argument('--inspection-worker', type=Path, help='selected Workerd bundle for read-only observation after recovery')
     parser.add_argument('--dense-split-cold', action='store_true',
                         help='reproduce cold recovery before the remaining competing commits enter custody')

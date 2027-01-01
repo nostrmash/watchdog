@@ -182,6 +182,20 @@ impl Root {
         }));
     }
 
+    pub(super) fn has_active_source_retirement_blockers(&self) -> bool {
+        if !self.replay.is_empty() || !self.outputs.is_empty() {
+            return true;
+        }
+        #[cfg(mdk_selected_queries)]
+        if !self.custody.is_empty() || !self.repairs.is_empty()
+            || !self.image_captures.is_empty() || !self.image_restores.is_empty()
+            || self.messages.detached_work().next().is_some()
+        {
+            return true;
+        }
+        false
+    }
+
     pub(super) fn open(scope: &mut ScopedAccount<'_>) -> Result<Self> {
         let revision = u64::try_from(scope.row.revision).map_err(|_| corrupt())?;
         let pointer = scope.head.live_protocol.as_ref().ok_or_else(corrupt)?;
