@@ -53,6 +53,17 @@ The first candidate limits prospective payload growth for this class. It does no
 
 The receipt is one bounded record per migrated account. Future maintenance checks it without rehydrating the source. Normal rollback continues from the latest committed MWIL state with compatible code. The policy requires a separately approved end to the operational source-recovery window, source-independent rollback and retained-image evidence, and actual physical allocation measurements. No source body has been removed from either production account.
 
+### Reproduce and interpret qualification
+
+Use `probes/marmot-phase3/run.sh workerd-selected` with `WATCHDOG_PHASE3_MDK_SOURCE` pointing to the exact pinned native checkout. The driver runs the focused retention regression in an isolated optimized Worker. Set `WATCHDOG_PHASE3_ROLLBACK_READER` to an extracted compatible reader with its `build/` directory, and record its actual WASM digest. For the deployed v0.6.0 rollback floor, the archive SHA-256 is `dbafe14cd0ba9330bf2307e4724f2650cf3c69f9a349c8b14432827d55f46adb` and the Marmot WASM SHA-256 is `22e9fefbab161a12025b3607c96e9ef3a86945bb1537f842e4664a0c8c53fb21`.
+
+Use `WATCHDOG_PHASE4_RETENTION_RUN=1` to run the matched 80-alert workload with the policy off and on. It advances the real scheduled handler using isolated D1 and a native peer, then samples the SQLite families and free pages. The accelerated local workload cannot establish hosted Cron cadence or hosted resource usage. Run hosted comparisons with the intended release artifact before proposing production policy.
+
+The authenticated readiness projection reports which policies are enabled, the pressure-retirable journal count and archived source bytes. The journal count includes ordinary retirement candidates outside the narrower compaction policy. Scheduled `marmot_retention` observations report committed omitted-preparation bytes and retired source bytes without event bodies. Compare them with SQLite allocation and settlement deficits. Cloudflare's database size is a database byte measurement. Reusable pages and billed usage need separate evidence. [SQLite storage API](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/) · [Cloudflare storage pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/).
+
+Leave both allowlists absent while qualification is pending. When an approved policy is active, remove its project from the allowlist if identity, settlement, reserve or history checks disagree. Consult the current committed authority and use only a reader qualified against that state. Removing an allowlist entry stops new maintenance and does not restore released data. No storage snapshot is part of ordinary rollback.
+
+
 
 ## Lifecycle matrix
 

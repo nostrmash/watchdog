@@ -1500,11 +1500,16 @@ new_sqlite_classes = ["MarmotSender"]
                     stop_child(&mut worker.0);
                     worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
                 }
-                let alert = worker_json(&format!("{endpoint}/v1/diagnostics/test-alert"), Some(&json!({
-                    "projectId":"orders","transport":"marmot","dispatch":"scheduled"
-                })));
-                assert_eq!(alert["queueStatus"], "queued", "{alert}");
-                let id = alert["alertId"].as_str().unwrap();
+                // Seed the normal outbox shape in the synthetic database. The
+                // operator test endpoint is deliberately limited to three
+                // alerts, so use the same dispatch boundary without changing
+                // its rate limit or pretending this burst is wall-clock load.
+                let id = format!("alt_6728f069-ae70-4e56-aeee-{index:012x}");
+                let now = marmot_worker_runtime::clock::unix_ms();
+                query(&format!("INSERT INTO alert_outbox (id, alert_class, monitor_id, project_id, dedupe_key,
+                    destination, severity, state, payload_text, attempt_count, next_attempt_at, created_at,
+                    updated_at, logical_id) VALUES ('{id}', 'test', 'test-orders', 'orders', 'phase4:{id}',
+                    'marmot', 'info', 'queued', 'Phase 4 retention sample {index}', 0, {now}, {now}, {now}, '{id}')"));
                 let sql = format!("SELECT payload_text,message_state,push_state,message_event_id,push_event_id,transport_disposition,message_updated_at-created_at AS ms FROM alert_outbox WHERE id='{id}'");
                 let mut row = Value::Null;
                 for _ in 0..5 {
