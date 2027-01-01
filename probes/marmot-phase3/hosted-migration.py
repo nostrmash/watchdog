@@ -120,7 +120,7 @@ def entry(role, project):
       return new Response('fixture range refused', {status:400});
     }
     const headers = {'content-type':''')
-    elif role != 'writer':
+    elif role not in ('writer','capacity-raise'):
         wrapper = wrapper.replace('./crates/watchdog-marmot-worker/worker/build/worker/shim.mjs', f'./{role}/worker/shim.mjs')
     return wrapper
 
@@ -1123,13 +1123,14 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
             require(peer('ingest',message=relay_event(relay,event_id))['chats']==['exact hosted pending chat'],
                     'Original exact chat changed before the capacity trial')
             before=revision()
-            deploy('writer', capacity_account=sender['pubkey'])
+            deploy('capacity-raise', capacity_account=sender['pubkey'])
             plan={'action':'raise_admission_budget', 'source':'MWIL','target':'MWIL','project':args.project,
                   'accountHex':sender['pubkey'],'expectedGeneration':1,'expectedRevision':before,
                   'expectedAdmissionBudgetBytes':27_500_000,'approvalId':'isolated-phase4-capacity'}
             code, raised, _=call(origin,'/qualification-activation',operator,plan,grant)
             require(code==200 and raised.get('revision')==before+1
-                    and raised.get('admissionBudgetBytes')==96_000_000, 'Fenced capacity raise failed')
+                    and raised.get('admissionBudgetBytes')==96_000_000,
+                    f'Fenced capacity raise failed: HTTP {code}, {raised.get("error")}')
             code, _, _=call(origin,'/qualification-activation',operator,plan,grant)
             require(code==409 and revision()==before+1, 'Replayed capacity raise changed authority')
             count=0
@@ -1495,7 +1496,7 @@ def main(args):
             deploy_command(work,out/'migrations.log','d1','migrations','apply',name,'--remote','--config','wrangler.toml')
             def deploy(role, synthetic_catalog=None, capacity_account=None):
                 nonlocal worker_attempted
-                if args.capacity_profile and role in ('writer','capacity-seed','compatible'):
+                if args.capacity_profile and role in ('writer','capacity-raise','capacity-seed','compatible'):
                     config=worker_config(name,database_id,relay)
                     if role=='capacity-seed':
                         config=config.replace('MARMOT_ALLOW_LOOPBACK = "0"', 'MARMOT_ALLOW_LOOPBACK = "1"')
