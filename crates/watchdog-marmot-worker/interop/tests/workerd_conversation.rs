@@ -6615,18 +6615,13 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
         "admissionBudgetBytes":27_500_000,"segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true
     }}))["active"], true);
-    let retained = |message| post(json!({"op":"phase3_retained_rehearsal","message":message}));
-    let source = retained(json!({"action":"preflight"}));
-    assert_eq!(retained(json!({"action":"import","sourceRevision":source["sourceRevision"],
-        "sourceGeneration":source["sourceGeneration"]}))["imported"], true);
-
     let token = encrypt_token(Platform::Fcm, b"phase4-test", &peer_key).unwrap();
     let receipt = |operation: &str, role: &str, event: &Value, id: &str, outcome: &str| {
         post(json!({"op":"phase2a_receipt","operationId":operation,"message":{
             "eventId":event,"role":role,"attemptId":id,"relay":relay,"outcome":outcome
         }}))
     };
-    let prepare = |operation| post(json!({"op":"send","operationId":operation,
+    let prepare = |operation: &str| post(json!({"op":"send","operationId":operation,
         "groupIdHex":group,"text":"retention qualification"}));
     let operation = "alt_6728f069-ae70-4e56-aeee-fa57ddf4cb00";
     let first = prepare(operation);
@@ -6654,6 +6649,13 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     }
     assert_eq!(readiness()["storageCapacity"]["activeJournal"]["used"], 65);
     assert_eq!(inspect()["evidence"], "relay_acknowledgement");
+    // Build the receipts with the existing MWG5 qualification helper.
+    // The retirement itself must run only after selecting the MWIL provider.
+    let retained = |message| post(json!({"op":"phase3_retained_rehearsal","message":message}));
+    let source = retained(json!({"action":"preflight"}));
+    assert_eq!(retained(json!({"action":"import","sourceRevision":source["sourceRevision"],
+        "sourceGeneration":source["sourceGeneration"]}))["imported"], true);
+
     stop_child(&mut server);
     copy_fixture(&persist.0, &control.0);
 
@@ -6704,6 +6706,14 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     assert_eq!(archive["archive"]["records"][2]["attempt_id"], "push-accepted");
     assert_eq!(archive["terminalOutcome"][0], "relay_accepted");
     assert_eq!(post(json!({"op":"reconcile","operationId":operation}))["resubmittable"], false);
+    let revision = readiness()["storageCapacity"]["committedRevision"].clone();
+    let late = json!({"op":"phase2a_receipt","operationId":operation,"message":{
+        "eventId":trigger,"role":"push","attemptId":"push-accepted","relay":relay,"outcome":"relay_accepted"
+    }});
+    let (status, error) = post_raw(standalone_port(), project, &serde_json::to_vec(&late).unwrap(), true);
+    assert_eq!(status, 400, "{error}");
+    assert!(error.contains("publication is retired"), "{error}");
+    assert_eq!(readiness()["storageCapacity"]["committedRevision"], revision);
     assert_eq!(sweep()["pressureRetired"], 0);
     let reply = peer.send_chat(&group_from_hex(group), "peer survives compaction").await.unwrap();
     assert_eq!(post(json!({"op":"ingest","message":reply}))["chats"], json!(["peer survives compaction"]));

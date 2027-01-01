@@ -189,9 +189,20 @@ fn due(
 // Only D1 alerts that have already lost retry eligibility through the
 // existing successful retirement path can omit the extra archive copy.
 fn can_omit_prepared_archive(publication: &PreparedPublication) -> bool {
-    // D1 alert identities are UUIDs in this namespace. Roster and migration
+    // Match the existing D1 UUIDv4 naming convention. Roster and migration
     // tests and native-generated operations have their own identities.
-    publication.alert_id.starts_with("alt_")
+    let Some(id) = publication.alert_id.strip_prefix("alt_") else {
+        return false;
+    };
+    let id = id.as_bytes();
+    if id.len() != 36 || id[14] != b'4' || !matches!(id[19], b'8' | b'9' | b'a' | b'b') {
+        return false;
+    }
+    let canonical_id = id.iter().enumerate().all(|(index, byte)| match index {
+        8 | 13 | 18 | 23 => *byte == b'-',
+        _ => byte.is_ascii_digit() || (b'a'..=b'f').contains(byte),
+    });
+    canonical_id
         && publication.operation_kind == "chat"
         && publication.message_phase == "relay_accepted"
         && matches!(publication.push_phase.as_str(), "relay_accepted" | "not_required")
