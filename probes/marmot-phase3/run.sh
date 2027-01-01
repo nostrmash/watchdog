@@ -218,6 +218,9 @@ if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_SCHEDULER_CASES:-}"
       shasum -a 256 index.js index_bg.wasm worker/shim.mjs > SHA256SUMS)
   fi
 fi
+if [ "$mode" = workerd-selected ]; then
+  qualify_workerd cloudflare_sender_talks_to_official_mdk_across_a_workerd_restart
+fi
 if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_HISTORY_CASES:-}" ]; then
   for pair in $WATCHDOG_PHASE3_HISTORY_CASES; do
     selected=${pair%:*}

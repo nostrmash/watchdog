@@ -442,6 +442,32 @@ async fn cloudflare_sender_talks_to_official_mdk_across_a_workerd_restart() {
             "groupIdHex": group_hex
         }));
         assert_eq!(commit["messagePhase"], "accepted_pending", "{commit}");
+        #[cfg(mdk_selected_queries)]
+        if update == 1 {
+            stop_child(&mut workerd);
+            workerd = start_workerd_configured(&worker_dir, &persist, true);
+            workerd_guard.0 = workerd.id();
+            let status = || phase2a_https(json!({"op":"status"})).1;
+            let before = status();
+            let (code, failure) = phase2a_https(json!({
+                "op": "send", "groupIdHex": group_hex, "operationId": "epoch-refusal", "text": "test alert",
+            }));
+            assert_eq!(code, 400, "{failure}");
+            assert_eq!(failure["failure"], json!({
+                "code": "epoch_unsettled", "stage": "admit", "retryable": true, "admission": "not_attempted",
+            }));
+            assert_eq!(failure["admissionObservation"]["reason"], "app_message_epoch_unsettled");
+            assert!(failure.get("nativeRefusalReason").is_none());
+            assert_eq!(status()["revision"], before["revision"]);
+            let logs = fs::read_to_string(persist.join("wrangler.log")).unwrap();
+            assert!(logs.lines().any(|line| line.contains("\"operationId\":\"epoch-refusal\"")
+                && line.contains("\"nativeRefusalReason\":\"resolving_local_publish\"")),
+                "expected the sanitized native refusal reason in Workerd logs");
+
+            stop_child(&mut workerd);
+            workerd = start_workerd(&worker_dir, &persist);
+            workerd_guard.0 = workerd.id();
+        }
         let confirmed = post(json!({
             "op": "ack",
             "operationId": operation,
