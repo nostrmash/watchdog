@@ -106,8 +106,7 @@ def entry(role, project):
     elif role == 'capacity-seed':
         wrapper = wrapper.replace('./crates/watchdog-marmot-worker/worker/build/worker/shim.mjs',
                                   './capacity-seed/worker/shim.mjs')
-        wrapper = re.sub(r"    if \(path === '/qualification-activation'\) \{.*?
-    \}", '', wrapper,
+        wrapper = re.sub(r"    if \(path === '/qualification-activation'\) \{.*?\n    \}", '', wrapper,
                          flags=re.DOTALL)
         wrapper = wrapper.replace('https://qualification.internal/marmot?', 'https://127.0.0.1/marmot?')
         wrapper = wrapper.replace(json.dumps(OPERATIONS), json.dumps(['phase2a_history']))
