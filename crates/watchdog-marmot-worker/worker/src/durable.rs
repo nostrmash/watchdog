@@ -59,6 +59,7 @@ struct GateFailure {
     stage: Stage,
     detail: String,
     admission_observation: Option<AdmissionObservation>,
+    native_refusal_reason: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -77,12 +78,18 @@ impl GateFailure {
                     Some(AdmissionObservation { check: "persist_admission", reason: "reserved_key_package_slot" }),
                 _ => None,
             };
-            Self { stage, detail, admission_observation }
+            Self { stage, detail, admission_observation, native_refusal_reason: None }
         }
     }
 
-    fn observed(detail: String, check: &'static str, reason: &'static str) -> Self {
-        Self { stage: Stage::Admit, detail, admission_observation: Some(AdmissionObservation { check, reason }) }
+    fn observed(error: marmot_worker_runtime::SessionError) -> Self {
+        let (check, reason) = error.admission_observation();
+        Self {
+            stage: Stage::Admit,
+            detail: error.to_string(),
+            admission_observation: Some(AdmissionObservation { check, reason }),
+            native_refusal_reason: error.native_refusal_reason(),
+        }
     }
 
     fn classified(&self) -> Failure {
@@ -133,7 +140,7 @@ impl GateFailure {
 
 impl From<String> for GateFailure {
     fn from(detail: String) -> Self {
-        Self { stage: Stage::Admit, detail, admission_observation: None }
+        Self { stage: Stage::Admit, detail, admission_observation: None, native_refusal_reason: None }
     }
 }
 
@@ -144,12 +151,13 @@ impl From<&str> for GateFailure {
 }
 
 fn failure_response(project: &str, operation: Option<&str>, status: u16, failure: Failure) -> Result<Response> {
-    observed_failure_response(project, operation, status, failure, None)
+    observed_failure_response(project, operation, status, failure, None, None)
 }
 
 fn observed_failure_response(
     project: &str, operation: Option<&str>, status: u16, failure: Failure,
     admission: Option<AdmissionObservation>,
+    native_refusal_reason: Option<&'static str>,
 ) -> Result<Response> {
     let mut response = json!({"ok": false, "projectId": project, "operationId": operation, "failure": failure});
     let mut log = json!({
@@ -159,6 +167,9 @@ fn observed_failure_response(
     if let Some(admission) = admission {
         response["admissionObservation"] = json!(admission);
         log["admissionObservation"] = json!(admission);
+    }
+    if let Some(reason) = native_refusal_reason {
+        log["nativeRefusalReason"] = json!(reason);
     }
     console_log!("{}", log);
     Ok(Response::from_json(&response)?.with_status(status))

@@ -18,7 +18,8 @@ for patch in \
     active-deferred-accounting \
     staged-welcome-selection \
     terminal-deferred-retirement \
-    candidate-peel-commit-selection
+    candidate-peel-commit-selection \
+    pinned-send-refusal-observation
 do
     path="$repo/probes/marmot-phase3/$patch.patch"
     git -C "$mdk" apply "$path"

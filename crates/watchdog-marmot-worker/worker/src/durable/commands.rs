@@ -398,10 +398,7 @@ pub(super) async fn op_send(
         Err(marmot_worker_runtime::SessionError::Retired(_)) => {
             return retired_outcome(session, &operation).map_err(GateFailure::from);
         }
-        Err(error) => {
-            let (check, reason) = error.admission_observation();
-            return Err(GateFailure::observed(error.to_string(), check, reason));
-        }
+        Err(error) => return Err(GateFailure::observed(error)),
     };
     let message = prepared.message;
     let stored = session

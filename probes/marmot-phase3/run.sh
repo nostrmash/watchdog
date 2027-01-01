@@ -166,6 +166,16 @@ else
   npm ci --no-audit --no-fund --prefix "$workspace/worker"
 fi
 node -e 'const p=require("./crates/watchdog-marmot-worker/worker/package-lock.json"); for (const n of ["wrangler", "workerd"]) console.log(`${n}=${p.packages[`node_modules/${n}`].version}`)'
+if [ "$mode" = workerd-selected ]; then
+  cargo test --manifest-path "$workspace/Cargo.toml" --locked --release \
+    -p marmot-worker-runtime --lib tests::native_epoch_refusal_observes_staged_publication_without_admitting_chat \
+    -- --exact --nocapture > "$scratch/epoch-refusal.log" 2>&1 || {
+      cat "$scratch/epoch-refusal.log"
+      exit 1
+    }
+  cat "$scratch/epoch-refusal.log"
+  grep -q '^test result: ok\. 1 passed;' "$scratch/epoch-refusal.log"
+fi
 sh "$workspace/worker/build-release.sh"
 if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_BUNDLE_OUT:-}" ]; then
   case "$WATCHDOG_PHASE3_BUNDLE_OUT" in

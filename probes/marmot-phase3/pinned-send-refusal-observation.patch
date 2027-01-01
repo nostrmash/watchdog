@@ -1,0 +1,76 @@
+--- a/crates/cgka-engine/src/engine.rs
++++ b/crates/cgka-engine/src/engine.rs
+@@ -360,6 +360,7 @@
+     /// durable trace, so only relay redelivery can present it again. See
+     /// [`Engine::last_ingest_left_object_unpersisted`].
+     pub(crate) last_ingest_left_object_unpersisted: bool,
++    pub(crate) last_pinned_send_refusal: Option<&'static str>,
+ 
+     /// MessageIds this engine has produced via `send` or `create_group` /
+     /// `invite`. Backs the typed own-echo exclusion when a message we produced
+@@ -862,6 +863,7 @@
+             seen_message_ids: BoundedIdSet::with_capacity(DEDUP_CACHE_CAPACITY),
+             retryable_unpersisted_ingest_id: None,
+             last_ingest_left_object_unpersisted: false,
++            last_pinned_send_refusal: None,
+             sent_message_ids: BoundedIdSet::with_capacity(DEDUP_CACHE_CAPACITY),
+             leave_requests: HashMap::new(),
+             leaving_groups: HashSet::new(),
+@@ -1538,6 +1540,11 @@
+     /// know.
+     pub fn last_ingest_left_object_unpersisted(&self) -> bool {
+         self.last_ingest_left_object_unpersisted
++    }
++
++    /// Sanitized category for the most recent epoch-pinned send refusal.
++    pub fn last_pinned_send_refusal(&self) -> Option<&'static str> {
++        self.last_pinned_send_refusal
+     }
+ 
+     /// Ingest a borrowed transport message with its audit provenance.
+--- a/crates/cgka-engine/src/message_processor/mod.rs
++++ b/crates/cgka-engine/src/message_processor/mod.rs
+@@ -31,8 +31,8 @@
+ }
+ 
+ impl OutboundQueueReason {
+-    fn trace(self) {
+-        let reason = match self {
++    fn label(self) -> &'static str {
++        match self {
+             Self::ResolvingLocalPublish => "resolving_local_publish",
+             Self::ConvergencePending => "convergence_pending",
+             Self::ForegroundBudgetExhausted => "foreground_budget_exhausted",
+@@ -40,11 +40,14 @@
+             Self::ReplayRotation => "replay_rotation",
+             Self::EarlierIntentQueued => "earlier_intent_queued",
+             Self::ExplicitQueueRequest => "explicit_queue_request",
+-        };
++        }
++    }
++
++    fn trace(self) {
+         tracing::debug!(
+             target: "cgka_engine::message_processor",
+             method = "queue_outbound_intent",
+-            queue_reason = reason,
++            queue_reason = self.label(),
+             "outbound intent durably queued"
+         );
+     }
+@@ -1009,6 +1012,7 @@
+     }
+ 
+     pub(crate) async fn do_send(&mut self, intent: SendIntent) -> Result<SendResult, EngineError> {
++        self.last_pinned_send_refusal = None;
+         let group_id = self.validate_send_acceptance(&intent)?;
+         // Disband is an intent-persistence operation, not a Commit-preparation
+         // operation. It remains acceptable while another staged Commit owns
+@@ -1045,6 +1049,7 @@
+                 ..
+             } = &intent
+             {
++                self.last_pinned_send_refusal = Some(reason.label());
+                 return Err(EngineError::AppMessageEpochUnsettled {
+                     expected: expected.epoch,
+                 });

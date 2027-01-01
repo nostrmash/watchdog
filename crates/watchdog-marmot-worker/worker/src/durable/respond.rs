@@ -36,6 +36,7 @@ impl MarmotSender {
             Err(error) if legacy_fixture => return Response::error(sanitize(&error.detail), 400),
             Err(error) => return observed_failure_response(
                 &project, operation.as_deref(), 400, error.classified(), error.admission_observation,
+                error.native_refusal_reason,
             ),
         };
         if gate.hide {
