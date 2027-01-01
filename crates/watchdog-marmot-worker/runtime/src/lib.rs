@@ -3391,6 +3391,16 @@ mod tests {
             messages.push(msg.id);
         }
         let original = messages.iter().map(|id| sender.storage().get_message(id).unwrap()).collect::<Vec<_>>();
+        let mut package = peer.fresh_key_package().await.unwrap();
+        package.source = Some(cgka_traits::KeyPackageSource {
+            event_id: cgka_traits::MessageId::new(vec![40; 32]),
+        });
+        let (unrelated, _) = sender.create_conversation(
+            "unrelated-welcome", "unrelated fixture group", vec![package], vec!["wss://relay.example".to_owned()],
+            Some(("unrelated-migration", &hex::encode(group.as_slice()))),
+        ).await.unwrap();
+        sender.note_publication("unrelated-welcome", true).await.unwrap();
+        let other_update = sender.self_update("unrelated-update", &unrelated).await.unwrap().0;
         let key = [13; 32];
         let committed = sender.seal(&key, "admission-fixture").unwrap();
         let account = sender.public_key_hex();
@@ -3421,6 +3431,10 @@ mod tests {
         let prepared = reopened.prepare_chat("alert", &group, "test alert").await.unwrap();
         let retry = reopened.prepare_chat("alert", &group, "test alert").await.unwrap();
         assert_eq!(prepared.message, retry.message);
+        let saved = reopened.storage().publication("unrelated-update").unwrap().unwrap();
+        assert_eq!(saved.message, other_update);
+        assert!(!saved.confirmed);
+        assert_eq!(reopened.self_update("unrelated-update", &unrelated).await.unwrap().0, other_update);
     }
 
     #[cfg(mdk_selected_queries)]
