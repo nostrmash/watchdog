@@ -195,6 +195,17 @@ impl OfficialRecipient {
         }
     }
 
+    #[cfg(mdk_selected_queries)]
+    pub async fn self_update_for_qualification(&self, group_id: &GroupId) -> Result<(), String> {
+        let mut engine = self.engine()?;
+        let result = engine.send(SendIntent::SelfUpdate { group_id: group_id.clone() })
+            .await.map_err(|error| error.to_string())?;
+        let SendResult::GroupEvolution { pending, .. } = result else {
+            return Err("native peer did not stage a self-update".into());
+        };
+        engine.confirm_published(pending).await.map(|_| ()).map_err(|error| error.to_string())
+    }
+
     pub fn own_leaf(&self, group_id: &GroupId) -> Result<u32, String> {
         self.engine()?
             .own_leaf_index(group_id)

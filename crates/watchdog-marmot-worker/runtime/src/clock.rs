@@ -84,6 +84,49 @@ impl ConvergenceClock for PortableConvergence {
     }
 }
 
+#[cfg(mdk_selected_queries)]
+#[derive(Debug)]
+pub(crate) struct Mwg5ConvergenceClock {
+    origin_ms: u64,
+    high_water_ms: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(mdk_selected_queries)]
+impl ConvergenceClock for Mwg5ConvergenceClock {
+    fn now(&self) -> ConvergenceTime {
+        use std::sync::atomic::Ordering;
+        let wall_ms = unix_ms();
+        let high_water = self.high_water_ms.fetch_max(wall_ms, Ordering::Relaxed).max(wall_ms);
+        ConvergenceTime {
+            monotonic_ms: high_water.saturating_sub(self.origin_ms),
+            wall_ms,
+        }
+    }
+}
+
+#[cfg(mdk_selected_queries)]
+pub(crate) fn mwg5_convergence_clock() -> Option<(Arc<Mwg5ConvergenceClock>, u64)> {
+    use std::sync::atomic::Ordering;
+    // The host gives rebuilt engines the same origin and ID within an isolate.
+    // A cold reopen or a backwards wall clock starts a fresh ID so MDK rebases
+    // persisted deadlines instead of reading them against a different origin.
+    type ClockInstance = (Arc<Mwg5ConvergenceClock>, u64);
+    static CLOCK: std::sync::Mutex<Option<ClockInstance>> = std::sync::Mutex::new(None);
+    let mut slot = CLOCK.lock().ok()?;
+    let now = unix_ms();
+    if let Some((clock, _)) = slot.as_ref().filter(|(clock, _)| now >= clock.high_water_ms.load(Ordering::Relaxed)) {
+        clock.high_water_ms.fetch_max(now, Ordering::Relaxed);
+    } else {
+        let mut bytes = [0; 8];
+        getrandom::getrandom(&mut bytes).ok()?;
+        *slot = Some((Arc::new(Mwg5ConvergenceClock {
+            origin_ms: now,
+            high_water_ms: std::sync::atomic::AtomicU64::new(now),
+        }), u64::from_le_bytes(bytes)));
+    }
+    slot.clone()
+}
+
 #[derive(Debug, Default)]
 pub struct PortableRandom;
 

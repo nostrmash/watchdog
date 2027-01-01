@@ -165,7 +165,7 @@ pub enum SessionError {
     #[error("group contains a member outside the authorized set")]
     UnauthorizedMember,
     #[error("group epoch is unsettled")]
-    EpochUnsettled { native_reason: Option<&'static str> },
+    EpochUnsettled { native_reason: Option<&'static str>, mwg5_progress: bool },
     #[error("group epoch changed before encryption")]
     EpochChanged,
     #[error("group epoch requires repair")]
@@ -183,9 +183,13 @@ pub enum SessionError {
 impl SessionError {
     pub fn native_refusal_reason(&self) -> Option<&'static str> {
         match self {
-            Self::EpochUnsettled { native_reason } => *native_reason,
+            Self::EpochUnsettled { native_reason, .. } => *native_reason,
             _ => None,
         }
+    }
+
+    pub fn mwg5_refusal_progress(&self) -> bool {
+        matches!(self, Self::EpochUnsettled { mwg5_progress: true, .. })
     }
 
     fn protocol(step: &'static str, error: cgka_traits::EngineError) -> Self {
@@ -228,6 +232,8 @@ pub struct Session {
     keys: Keys,
     proof: Arc<ProofSigner>,
     committed_plain_bytes: Option<usize>,
+    #[cfg(mdk_selected_queries)]
+    mwg5: bool,
 }
 
 impl Session {
@@ -1253,6 +1259,15 @@ impl Session {
                 only_to_members: Some(allowed.clone()),
             })
         };
+        #[cfg(mdk_selected_queries)]
+        if self.mwg5 {
+            // These are notifications of durable work restored at hydration.
+            // Reconciliation can reopen the exact publication independently.
+            // Anything generated after this point needs an owner before a
+            // protocol-only refusal transaction can be committed.
+            let _ = engine.drain_auto_publish();
+            let _ = engine.drain_auto_proposals();
+        }
         let result = engine.send(intent(&engine)?).await;
         // MDK may fold a retained commit or select a different branch in send's
         // preflight. This specific refusal guarantees that encryption never
@@ -1263,15 +1278,35 @@ impl Session {
                 engine.send(intent(&engine)?).await
             }
             result => result,
-        }.map_err(|error| {
+        };
+        if matches!(result, Err(cgka_traits::EngineError::AppMessageEpochUnsettled { .. })) {
+            #[cfg(mdk_selected_queries)]
+            let native_reason = engine.last_pinned_send_refusal();
+            #[cfg(not(mdk_selected_queries))]
+            let native_reason = None;
+            let mwg5_progress = false;
+            #[cfg(mdk_selected_queries)]
+            let mwg5_progress = if self.mwg5 && native_reason == Some("foreground_budget_exhausted") {
+                // Run one native background input slice, without draining or
+                // staging outbound intents. Leave the guarded chat refused.
+                engine.advance_convergence_inputs(group_id).await
+                    .map_err(|error| SessionError::protocol("mwg5_deferred_recovery", error))?;
+                if engine.drain_auto_publish().is_empty() && engine.drain_auto_proposals().is_empty() {
+                    self.record_unqueued_group_events(engine.drain_events())?;
+                    self.note_epochs()?;
+                    true
+                } else {
+                    // This protocol-only transaction cannot own publications.
+                    false
+                }
+            } else {
+                mwg5_progress
+            };
+            return Err(SessionError::EpochUnsettled { native_reason, mwg5_progress });
+        }
+        let result = result.map_err(|error| {
             use cgka_traits::EngineError;
             match error {
-                EngineError::AppMessageEpochUnsettled { .. } => SessionError::EpochUnsettled {
-                    #[cfg(mdk_selected_queries)]
-                    native_reason: engine.last_pinned_send_refusal(),
-                    #[cfg(not(mdk_selected_queries))]
-                    native_reason: None,
-                },
                 EngineError::AppMessageEpochMismatch { .. } => SessionError::EpochChanged,
                 EngineError::AppMessageNewMembers => SessionError::UnauthorizedMember,
                 EngineError::GroupUnrecoverableRepairRequired { .. } => SessionError::EpochRepairRequired,
@@ -2263,7 +2298,15 @@ impl Session {
             keys,
             proof: Arc::new(proof),
             committed_plain_bytes: None,
+            #[cfg(mdk_selected_queries)]
+            mwg5: false,
         })
+    }
+
+    #[cfg(mdk_selected_queries)]
+    pub fn use_mwg5_convergence(mut self) -> Self {
+        self.mwg5 = true;
+        self
     }
 
     fn engine(&self) -> Result<Engine<MemoryMdkStorage>, SessionError> {
@@ -2301,7 +2344,7 @@ impl Session {
     }
 
     fn build_engine(&self, storage: MemoryMdkStorage) -> Result<Engine<MemoryMdkStorage>, SessionError> {
-        EngineBuilder::new(storage)
+        let builder = EngineBuilder::new(storage)
             .identity(self.keys.public_key().to_bytes().to_vec())
             .account_identity_proof_signer(self.proof.clone())
             .feature_registry(FeatureRegistry::new())
@@ -2312,8 +2355,15 @@ impl Session {
             ))
             .maintenance_sources(Arc::new(clock::PortableWallClock), Arc::new(clock::PortableRandom))
             .monotonic_clock(Arc::new(clock::PortableMonotonic::new()))
-            .convergence_clock(Arc::new(clock::PortableConvergence::new()))
-            .build()
+            .convergence_clock(Arc::new(clock::PortableConvergence::new()));
+        #[cfg(mdk_selected_queries)]
+        let builder = if self.mwg5 {
+            let (clock, instance) = clock::mwg5_convergence_clock().ok_or(SessionError::Random)?;
+            builder.shared_convergence_clock(clock, instance)
+        } else {
+            builder
+        };
+        builder.build()
             .map_err(|error| SessionError::protocol("open_engine", error))
     }
 
@@ -3307,6 +3357,85 @@ fn _epoch(epoch: EpochId) -> u64 {
 mod tests {
     use super::*;
     use cgka_traits::storage::MessageStorage;
+
+    #[cfg(mdk_selected_queries)]
+    #[tokio::test]
+    async fn mwg5_refused_chat_commits_bounded_native_deferred_progress() {
+        let sender = Session::generate().unwrap();
+        let peer = Session::generate().unwrap();
+        let relays = vec!["wss://relay.example".to_owned()];
+        sender.configure("admission-fixture", &peer.public_key_hex(), &relays, false).unwrap();
+        let mut package = peer.fresh_key_package().await.unwrap();
+        package.source = Some(cgka_traits::KeyPackageSource {
+            event_id: cgka_traits::MessageId::new(vec![39; 32]),
+        });
+        let (group, mut welcomes) = sender.create_group("welcome", "admission fixture", vec![package], relays).await.unwrap();
+        peer.join_welcome(welcomes.pop().unwrap()).await.unwrap();
+        sender.note_publication("welcome", true).await.unwrap();
+        for _ in 0..2 {
+            peer.qualification_evolve_membership(SendIntent::SelfUpdate { group_id: group.clone() }).await.unwrap();
+        }
+
+        // Authentic traffic from the peer's later epoch remains opaque until
+        // the missing commits arrive. Its identity must survive the sweep.
+        let mut messages = Vec::new();
+        let mut engine = peer.engine().unwrap();
+        for index in 0..9 {
+            let payload = MarmotAppEvent::new(peer.public_key_hex(), unix_now(), MARMOT_APP_EVENT_KIND_CHAT,
+                vec![], &format!("later epoch {index}")).encode().unwrap();
+            let SendResult::ApplicationMessage { msg, .. } = engine.send(SendIntent::AppMessage {
+                group_id: group.clone(), payload, expected_epoch: None, only_to_members: None,
+            }).await.unwrap() else { panic!("native peer must send") };
+            let ingress = sender.ingest_observed(msg.clone()).await.unwrap();
+            assert!(matches!(ingress.outcome, Some(IngestOutcome::TransportDeferred { .. })));
+            messages.push(msg.id);
+        }
+        let original = messages.iter().map(|id| sender.storage().get_message(id).unwrap()).collect::<Vec<_>>();
+        let mut package = peer.fresh_key_package().await.unwrap();
+        package.source = Some(cgka_traits::KeyPackageSource {
+            event_id: cgka_traits::MessageId::new(vec![40; 32]),
+        });
+        let (unrelated, _) = sender.create_conversation(
+            "unrelated-welcome", "unrelated fixture group", vec![package], vec!["wss://relay.example".to_owned()],
+            Some(("unrelated-migration", &hex::encode(group.as_slice()))),
+        ).await.unwrap();
+        sender.note_publication("unrelated-welcome", true).await.unwrap();
+        let other_update = sender.self_update("unrelated-update", &unrelated).await.unwrap().0;
+        let key = [13; 32];
+        let committed = sender.seal(&key, "admission-fixture").unwrap();
+        let account = sender.public_key_hex();
+        let reopen = |snapshot| Session::open(&key, "admission-fixture", &account, snapshot).unwrap();
+
+        // Without persisting native progress, a cold reopen hits the same guard.
+        for _ in 0..2 {
+            let refused = reopen(&committed).prepare_chat("alert", &group, "test alert").await.err().unwrap();
+            assert_eq!(refused.native_refusal_reason(), Some("foreground_budget_exhausted"));
+            assert!(!refused.mwg5_refusal_progress());
+        }
+
+        let candidate = reopen(&committed).use_mwg5_convergence();
+        let refusal = candidate.prepare_chat("alert", &group, "test alert").await.err().unwrap();
+        assert_eq!(refusal.native_refusal_reason(), Some("foreground_budget_exhausted"));
+        assert!(refusal.mwg5_refusal_progress());
+        assert!(candidate.storage().publication("alert").unwrap().is_none());
+        let next = candidate.seal(&key, "admission-fixture").unwrap();
+        let reopened = reopen(&next).use_mwg5_convergence();
+        let retained = reopened.storage().list_messages(&group, cgka_traits::EpochId(0)).unwrap()
+            .into_iter().filter(|row| messages.contains(&row.id)).collect::<Vec<_>>();
+        assert_eq!(retained.len(), original.len());
+        for (actual, expected) in retained.iter().zip(original.iter()) {
+            assert_eq!(actual.id, expected.id);
+            assert_eq!(actual.payload, expected.payload);
+            assert_eq!(actual.state, expected.state);
+        }
+        let prepared = reopened.prepare_chat("alert", &group, "test alert").await.unwrap();
+        let retry = reopened.prepare_chat("alert", &group, "test alert").await.unwrap();
+        assert_eq!(prepared.message, retry.message);
+        let saved = reopened.storage().publication("unrelated-update").unwrap().unwrap();
+        assert_eq!(saved.message, other_update);
+        assert!(!saved.confirmed);
+        assert_eq!(reopened.self_update("unrelated-update", &unrelated).await.unwrap().0, other_update);
+    }
 
     #[cfg(mdk_selected_queries)]
     #[tokio::test]
