@@ -1259,6 +1259,15 @@ impl Session {
                 only_to_members: Some(allowed.clone()),
             })
         };
+        #[cfg(mdk_selected_queries)]
+        if self.mwg5 {
+            // These are notifications of durable work restored at hydration.
+            // Reconciliation can reopen the exact publication independently.
+            // Anything generated after this point needs an owner before a
+            // protocol-only refusal transaction can be committed.
+            let _ = engine.drain_auto_publish();
+            let _ = engine.drain_auto_proposals();
+        }
         let result = engine.send(intent(&engine)?).await;
         // MDK may fold a retained commit or select a different branch in send's
         // preflight. This specific refusal guarantees that encryption never
@@ -1282,7 +1291,7 @@ impl Session {
                 // staging outbound intents. Leave the guarded chat refused.
                 engine.advance_convergence_inputs(group_id).await
                     .map_err(|error| SessionError::protocol("mwg5_deferred_recovery", error))?;
-                if engine.drain_auto_publish().is_empty() {
+                if engine.drain_auto_publish().is_empty() && engine.drain_auto_proposals().is_empty() {
                     self.record_unqueued_group_events(engine.drain_events())?;
                     self.note_epochs()?;
                     true

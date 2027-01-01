@@ -6318,6 +6318,60 @@ async fn mwg5_delivery_recovers_from_a_pending_optional_notification_output() {
     let (http, after) = phase2a_https(json!({"op":"inspect_operation","operationId":"admission-chat"}));
     assert_eq!(http, 200);
     assert_eq!(after["messageEventId"], committed["messageEventId"]);
+
+    #[cfg(mdk_selected_queries)]
+    {
+        stop_child(&mut server);
+        server = start_phase2a(&worker_dir, &persist.0, false);
+        guard.0 = server.id();
+        // Advance the genuine native peer without delivering those updates to
+        // Watchdog. Its later-epoch chats must stay owned while the sweep runs.
+        for _ in 0..2 {
+            peer.self_update_for_qualification(&peer_group).await.unwrap();
+        }
+        for index in 0..9 {
+            let input = peer.send_chat(&peer_group, &format!("later epoch {index}")).await.unwrap();
+            assert_eq!(post(json!({"op":"ingest","message":input}))["chats"], json!([]));
+        }
+        let outgoing = json!({"op":"deliver","operationId":"deferred-budget-alert","text":"after deferred sweep"});
+        let status = || post(json!({"op":"status"}))["revision"].as_u64().unwrap();
+        let inspect = || post(json!({"op":"inspect_operation","operationId":"deferred-budget-alert"}));
+        let before = status();
+        let mut interrupted = outgoing.clone();
+        interrupted["fault"] = json!("before_head");
+        let (http, failed) = post_status(interrupted);
+        assert_eq!(http, 400, "{failed}");
+        assert!(failed.contains("crash_injected:before_head"), "{failed}");
+        assert_eq!(status(), before);
+        assert_eq!(inspect()["admission"], "absent");
+
+        let (http, refused) = post_status(outgoing.clone());
+        assert_eq!(http, 400, "{refused}");
+        assert!(refused.contains("group epoch is unsettled"), "{refused}");
+        assert!(status() > before);
+        assert_eq!(inspect()["admission"], "absent");
+
+        stop_child(&mut server);
+        server = start_phase2a(&worker_dir, &persist.0, false);
+        guard.0 = server.id();
+        let prepared = (0..4).find_map(|_| {
+            let (http, body) = post_status(outgoing.clone());
+            if http == 200 {
+                Some(serde_json::from_str::<Value>(&body).unwrap())
+            } else {
+                assert_eq!(http, 400, "{body}");
+                assert!(body.contains("group epoch is unsettled"), "{body}");
+                assert_eq!(inspect()["admission"], "absent");
+                None
+            }
+        }).expect("ordinary retry must complete after cold reopen");
+        assert!(prepared["messageEventId"].is_string());
+        assert_eq!(post(outgoing)["messageEventId"], prepared["messageEventId"]);
+        let publication = post(json!({"op":"publication","operationId":"deferred-budget-alert"}));
+        let message = serde_json::from_value(publication["message"].clone()).unwrap();
+        assert_eq!(peer.ingest(message).await.unwrap(), ["after deferred sweep"]);
+    }
+
     stop_child(&mut server);
     stop_child(&mut relay.child);
 }

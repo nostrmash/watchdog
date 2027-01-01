@@ -175,6 +175,14 @@ if [ "$mode" = workerd-selected ]; then
     }
   cat "$scratch/epoch-refusal.log"
   grep -q '^test result: ok\. 1 passed;' "$scratch/epoch-refusal.log"
+  cargo test --manifest-path "$workspace/Cargo.toml" --locked --release \
+    -p marmot-worker-runtime --lib tests::mwg5_refused_chat_commits_bounded_native_deferred_progress \
+    -- --exact --nocapture > "$scratch/mwg5-deferred.log" 2>&1 || {
+      cat "$scratch/mwg5-deferred.log"
+      exit 1
+    }
+  cat "$scratch/mwg5-deferred.log"
+  grep -q '^test result: ok\. 1 passed;' "$scratch/mwg5-deferred.log"
 fi
 sh "$workspace/worker/build-release.sh"
 if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_BUNDLE_OUT:-}" ]; then
