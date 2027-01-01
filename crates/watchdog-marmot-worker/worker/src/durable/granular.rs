@@ -2285,7 +2285,38 @@ pub(super) fn activation_preflight(
     }))
 }
 
+#[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
+pub(super) fn raise_admission_budget(
+    sql: &AccountSql, key: [u8; 32], project: &str, row: &Row, expected: u64, approved: u64,
+) -> Result<Value> {
+    // The total allocation ceiling does not change record or execution limits.
+    if !(27_500_000..96_000_000).contains(&expected) || approved != 96_000_000 {
+        return Err("unsupported capacity envelope".into());
+    }
+    let next = next_revision(row)?;
+    sql.transaction(|| {
+        let mut store = Store::new(sql, &key, project, row)?;
+        let mut head = store.retained_rehearsal_head(row)?;
+        if head.admission_budget != Some(expected) {
+            return Err("revision_conflict".into());
+        }
+        head.admission_budget = Some(approved);
+        head.writer = writer_id()?;
+        head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
+        store.set_head(row, next, &row.floors, &head)?;
+        let (used, reserve) = resources(sql, &head)?;
+        if used.saturating_add(reserve) > approved {
+            return Err(ELECTIVE_CAPACITY.into());
+        }
+        Ok(json!({"revision":next,"admissionBudgetBytes":approved,
+            "sqliteDatabaseBytes":used,"settlementReserveBytes":reserve}))
+    })
+}
+
 pub(super) fn activation_marker(row: &Row) -> Result<&'static str> {
+    if retained_runtime(row, false) {
+        return Ok("MWIL");
+    }
     match row.sealed.get(..4) {
         Some(b"MWDO") => Ok("MWDO"),
         Some(MAGIC) => Ok("MWGP"),
