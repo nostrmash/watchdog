@@ -1283,17 +1283,26 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                 other_group=other_peer('join',message=relay_event(relay,welcome['messageEventId']))['group']
                 op('ingest',project=FOREGROUND,message=other_peer('register_push',group=other_group,relay=relay)['message'])
                 deploy('scheduled',(sender,package,other,other_package))
+                def scheduled_request(path, body):
+                    for _ in range(6):
+                        code,result,_=call(origin,path,operator,body)
+                        if result or code not in (404,500,502,503,504):
+                            return code,result
+                        time.sleep(2)
+                    return code,result
+
                 for project in (args.project,FOREGROUND):
-                    code,result,_=call(origin,'/v1/diagnostics/marmot/onboard',operator,
-                                      {'projectId':project,'operationId':f'cron-onboard-{project}'})
-                    require(code in (200,202) and result.get('connected'), 'Scheduler onboarding failed')
+                    code,result=scheduled_request('/v1/diagnostics/marmot/onboard',
+                                                  {'projectId':project,'operationId':f'cron-onboard-{project}'})
+                    require(code in (200,202) and result.get('connected'),
+                            f'Scheduler onboarding failed for {project}: HTTP {code}, {result.get("error")}')
                 pending=peer('send',group=group,text='scheduler owned input at high allocation')['message']
                 require(op('ingest',message=pending).get('custody')=='retained', 'Native custody missing')
                 restart()
                 alerts={}
                 for project in (args.project,FOREGROUND):
-                    code,result,_=call(origin,'/v1/diagnostics/test-alert',operator,
-                                      {'projectId':project,'transport':'marmot','dispatch':'scheduled'})
+                    code,result=scheduled_request('/v1/diagnostics/test-alert',
+                                                  {'projectId':project,'transport':'marmot','dispatch':'scheduled'})
                     require(code in (200,202) and result.get('queued'), 'Ordinary scheduler enqueue failed')
                     alerts[project]=result['alertId']
                 for _ in range(72):
@@ -1494,7 +1503,8 @@ def main(args):
                     sender, package, *foreground = synthetic_catalog
                     catalog = json.loads(tracked('examples/orders/catalog.json'))
                     catalog['projects'][0]['id'] = args.project
-                    catalog['monitors'][0]['project'] = args.project
+                    for item in catalog['monitors']:
+                        item['project'] = args.project
                     catalog['monitors'][0]['http']['path'] = '/qualification-synthetic-monitor'
                     config = worker_config(name, database_id, relay)
                     config = config.replace('WATCHDOG_ENABLED = "false"', 'WATCHDOG_ENABLED = "true"')
