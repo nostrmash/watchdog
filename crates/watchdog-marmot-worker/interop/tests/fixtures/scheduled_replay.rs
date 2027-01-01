@@ -1492,12 +1492,17 @@ new_sqlite_classes = ["MarmotSender"]
             // Advance the actual scheduled handler without waiting for wall
             // clock lease intervals. Keep the workload and restart identical
             // for the enabled and disabled runs.
-            const ALERTS: usize = 80;
+            let alerts = std::env::var("MARMOT_INTEROP_RETENTION_ALERTS").map_or(80, |value| {
+                let count = value.parse::<usize>().expect("retention alert count");
+                assert!(matches!(count, 80 | 240));
+                count
+            });
             let started = Instant::now();
             let mut queue_latency_ms = Vec::new();
-            for index in 0..ALERTS {
-                if index == ALERTS / 2 {
+            for index in 0..alerts {
+                if index == alerts / 2 || index == 80 || index == 160 {
                     stop_child(&mut worker.0);
+                    profile_phase3_sqlite(&persist, &format!("sched-retention-{enabled}-{index}"), false);
                     worker = start_watchdog_workerd(&wrangler, config_path, state, port, &scratch.0);
                 }
                 // Seed the normal outbox shape in the synthetic database. The
@@ -1543,8 +1548,8 @@ new_sqlite_classes = ["MarmotSender"]
             assert_eq!(capacity["unresolvedJournal"]["used"], 0);
             assert_eq!(capacity["settlementReserveDeficitBytes"], 0);
             queue_latency_ms.sort_unstable();
-            println!("phase4_scheduled_retention {}", json!({"alerts":ALERTS,"compactEnabled":enabled,
-                "elapsedMs":started.elapsed().as_millis(),"queueP50Ms":queue_latency_ms[ALERTS / 2],
+            println!("phase4_scheduled_retention {}", json!({"alerts":alerts,"compactEnabled":enabled,
+                "elapsedMs":started.elapsed().as_millis(),"queueP50Ms":queue_latency_ms[alerts / 2],
                 "queueMaxMs":queue_latency_ms.last(),"activeJournal":capacity["activeJournal"]["used"],
                 "retiredOperations":capacity["retiredOperations"],"sqliteBytes":capacity["sqliteDatabaseBytes"],
                 "settlementReserveBytes":capacity["settlementReserveBytes"]}));
