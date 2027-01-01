@@ -2287,23 +2287,34 @@ pub(super) fn activation_preflight(
 
 #[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
 pub(super) fn raise_admission_budget(
-    sql: &AccountSql, key: [u8; 32], project: &str, row: &Row, expected: u64, approved: u64,
+    sql: &AccountSql, key: [u8; 32], project: &str, identity: &Row, expected: u64, approved: u64,
 ) -> Result<Value> {
     // The total allocation ceiling does not change record or execution limits.
     if !(27_500_000..96_000_000).contains(&expected) || approved != 96_000_000 {
         return Err("unsupported capacity envelope".into());
     }
-    let next = next_revision(row)?;
     sql.transaction(|| {
-        let mut store = Store::new(sql, &key, project, row)?;
-        let mut head = store.retained_rehearsal_head(row)?;
+        let metadata = sql.exec("SELECT length(sealed) FROM marmot_account WHERE id=? AND revision=? AND writer=?",
+            vec![ACCOUNT.into(), identity.revision.into(), identity.writer.as_str().into()])
+            .map_err(|error| error.to_string())?.raw().next().transpose()
+            .map_err(|error| error.to_string())?.ok_or("revision_conflict")?;
+        if sql_i64(&metadata[0])? > (HEAD_LIMIT + 35) as i64 {
+            return Err(corrupt());
+        }
+        let row = load(sql)?.ok_or_else(corrupt)?;
+        if !retained_runtime(&row, false) || row.account_hex != identity.account_hex {
+            return Err(corrupt());
+        }
+        let next = next_revision(&row)?;
+        let mut store = Store::new(sql, &key, project, &row)?;
+        let mut head = store.retained_rehearsal_head(&row)?;
         if head.admission_budget != Some(expected) {
             return Err("revision_conflict".into());
         }
         head.admission_budget = Some(approved);
         head.writer = writer_id()?;
         head.committed_at_ms = marmot_worker_runtime::clock::unix_ms();
-        store.set_head(row, next, &row.floors, &head)?;
+        store.set_head(&row, next, &row.floors, &head)?;
         let (used, reserve) = resources(sql, &head)?;
         if used.saturating_add(reserve) > approved {
             return Err(ELECTIVE_CAPACITY.into());
@@ -2314,10 +2325,8 @@ pub(super) fn raise_admission_budget(
 }
 
 pub(super) fn activation_marker(row: &Row) -> Result<&'static str> {
-    if retained_runtime(row, false) {
-        return Ok("MWIL");
-    }
     match row.sealed.get(..4) {
+        Some(b"MWIL") if cfg!(all(mdk_selected_queries, marmot_compatible_reader)) => Ok("MWIL"),
         Some(b"MWDO") => Ok("MWDO"),
         Some(MAGIC) => Ok("MWGP"),
         Some(ADAPTIVE_MAGIC) => Ok("MWG2"),
