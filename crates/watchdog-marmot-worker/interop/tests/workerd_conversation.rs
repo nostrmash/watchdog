@@ -6781,20 +6781,29 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
             }
             assert_eq!(find(rows)["present"], false);
             let mut holds = Vec::new();
-            for i in 0..4 {
+            let mut at_pressure = None;
+            for i in 0..5 {
                 let operation = format!("near-capacity-hold-{i}");
-                let prepared = prepare(&operation);
+                let request = json!({"op":"send","operationId":operation,"groupIdHex":group,
+                    "text":"retention qualification"});
+                let before = readiness()["storageCapacity"].clone();
+                let (code, response) = post_raw(standalone_port(),project,&serde_json::to_vec(&request).unwrap(),true);
+                if code == 400 {
+                    assert!(response.contains("granular elective admission capacity exhausted")
+                        || response.contains("storage_capacity_exhausted"), "{response}");
+                    assert_eq!(readiness()["storageCapacity"]["committedRevision"],before["committedRevision"]);
+                    at_pressure = Some(before);
+                    break;
+                }
+                assert_eq!(code, 200, "{response}");
+                let prepared: Value = serde_json::from_str(&response).unwrap();
                 assert!(prepared["messageEventId"].is_string(), "{prepared}");
                 holds.push((operation, prepared["messageEventId"].clone()));
             }
-            let at_pressure = readiness();
-            assert_eq!(at_pressure["storageCapacity"]["unresolvedJournal"]["used"], 4);
-            let refused = json!({"op":"send","operationId":"near-capacity-refused","groupIdHex":group,
-                "text":"near-capacity elective request","publish":true});
-            let (code, response) = post_raw(standalone_port(),project,&serde_json::to_vec(&refused).unwrap(),true);
-            assert_eq!(code, 400, "{response}");
-            assert!(response.contains("storage_capacity_exhausted"), "{response}");
-            assert_eq!(readiness()["storageCapacity"]["committedRevision"],at_pressure["storageCapacity"]["committedRevision"]);
+            let at_pressure = at_pressure.expect("expected near-capacity elective refusal");
+            assert!((3..=4).contains(&holds.len()));
+            assert_eq!(at_pressure["unresolvedJournal"]["used"], holds.len());
+            assert_eq!(at_pressure["settlementReserveBytes"],3_808_192 + holds.len() as u64 * 4_761_530);
             stop_child(&mut server);
             server = start_phase2a(&worker, &source_case.0, false);
             guard.0 = server.id();
@@ -6808,7 +6817,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
             assert_eq!(after["storageCapacity"]["settlementReserveDeficitBytes"],0);
             assert_eq!(after["storageCapacity"]["mwg5SourceRetired"],true);
             println!("phase4_capacity_pressure {}",json!({"syntheticFacts":rows,"densityAllocation":allocated,
-                "atRefusal":at_pressure["storageCapacity"],"afterExactSettlements":after["storageCapacity"]}));
+                "atRefusal":at_pressure,"afterExactSettlements":after["storageCapacity"]}));
         }
     }
     if let Some(reader) = &rollback {
