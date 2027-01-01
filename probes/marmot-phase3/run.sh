@@ -228,6 +228,7 @@ if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_SCHEDULER_CASES:-}"
 fi
 if [ "$mode" = workerd-selected ]; then
   qualify_workerd mwg5_delivery_recovers_from_a_pending_optional_notification_output
+  qualify_workerd settled_chat_retirement_omits_only_the_redundant_preparation
 fi
 if [ "$mode" = workerd-selected ] && [ -n "${WATCHDOG_PHASE3_HISTORY_CASES:-}" ]; then
   for pair in $WATCHDOG_PHASE3_HISTORY_CASES; do

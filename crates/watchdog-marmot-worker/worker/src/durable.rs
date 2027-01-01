@@ -278,6 +278,7 @@ struct AccountSql {
     sql: SqlStorage,
     raw_storage: JsValue,
     in_flight_publications: Rc<RefCell<HashMap<String, usize>>>,
+    compact_settled_chat_projects: Vec<String>,
     #[cfg(mdk_selected_queries)]
     native_replays: Rc<RefCell<HashMap<String, marmot_worker_runtime::ReplayContinuation>>>,
 }
@@ -361,6 +362,14 @@ impl DurableObject for MarmotSender {
             sql: state.storage().sql(),
             raw_storage: state.as_raw().storage().expect("Durable Object storage").into(),
             in_flight_publications: Rc::default(),
+            compact_settled_chat_projects: env.var("MARMOT_COMPACT_SETTLED_CHAT_PROJECTS")
+                .map(|value| value.to_string())
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|value| valid_name(value))
+                .map(str::to_owned)
+                .collect(),
             #[cfg(mdk_selected_queries)]
             native_replays: Rc::default(),
         };

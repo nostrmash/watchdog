@@ -186,9 +186,22 @@ fn due(
     Ok(Some(Due::Chat(candidate)))
 }
 
-/// Preserve the original ordered archive root alongside the retirement fact
-/// and the exact preparation. The caller must supply the complete terminal
-/// evidence expected by the canonical retirement fact.
+// Only D1 alerts that have already lost retry eligibility through the
+// existing successful retirement path can omit the extra archive copy.
+fn can_omit_prepared_archive(publication: &PreparedPublication) -> bool {
+    // D1 alert identities are UUIDs in this namespace. Roster and migration
+    // tests and native-generated operations have their own identities.
+    publication.alert_id.starts_with("alt_")
+        && publication.operation_kind == "chat"
+        && publication.message_phase == "relay_accepted"
+        && matches!(publication.push_phase.as_str(), "relay_accepted" | "not_required")
+        && publication.pending_ref.is_none()
+        && !publication.needs_mdk_confirm
+        && publication.welcomes.is_empty()
+}
+
+/// Preserve the original ordered attempt archive and terminal outcomes.
+/// An eligible settled alert can retire without another copy of its payload.
 fn archive_candidate(
     store: &mut Store<'_>,
     history: &mut history::History,
@@ -196,11 +209,14 @@ fn archive_candidate(
     fact: &OperationTombstone,
     next: u64,
     fault: Option<&str>,
+    omit_preparation: bool,
 ) -> Result<()> {
     let owner = &work.entry.key;
     history::check_absent(store, "retired_prepared", owner)?;
     history::check_absent(store, "retired_receipt", owner)?;
-    let prepared = store.write("retired_prepared", owner, next, &work.material, RECORD_LIMIT)?;
+    let prepared = (!omit_preparation)
+        .then(|| store.write("retired_prepared", owner, next, &work.material, RECORD_LIMIT))
+        .transpose()?;
     let tree = match work.receipt.attempts {
         Some(tree) => Some(tree),
         None => {
@@ -210,7 +226,7 @@ fn archive_candidate(
     };
     let archive = tree.map(|tree| store.write("retired_receipt", owner, next, &tree, attempts::ARCHIVE_LIMIT)).transpose()?;
     let terminal_outcomes = work.receipt.outcomes.filter(|index| index.summary.tally.targets != 0);
-    history.insert_retirement(store, next, fact, archive, Some(prepared), terminal_outcomes)?;
+    history.insert_retirement(store, next, fact, archive, prepared, terminal_outcomes)?;
     if fault == Some("after_index_insert") {
         return Err("crash_injected:after_index_insert".into());
     }
@@ -310,7 +326,15 @@ pub(super) fn retire_under_pressure(
             marmot_worker_runtime::publication_tombstone(&work.publication, project),
             key, project, &row.account_hex, next, &head.writer,
         ).map_err(|error| error.to_string())?;
-        archive_candidate(store, &mut history, work, &fact, next, fault)?;
+        let omit_preparation = store.sql.compact_settled_chat_projects.iter().any(|id| id == project)
+            && head.live_protocol.is_some()
+            && work.receipt.attempts.is_some()
+            && can_omit_prepared_archive(&work.publication)
+            && work.receipt.acceptance.as_ref().is_some_and(|acceptance| {
+                acceptance.messages.contains(
+                    &marmot_worker_runtime::Session::message_id_hex(&work.publication.message))
+            });
+        archive_candidate(store, &mut history, work, &fact, next, fault, omit_preparation)?;
         directory.slots.remove(&owner).ok_or_else(corrupt)?;
         directory.order.retain(|key| key != &owner);
         pages[slot / WIDTH][slot % WIDTH] = None;
@@ -442,7 +466,7 @@ pub(in crate::durable) fn settle_due(
                 fact.updated_at_ms = fact.updated_at_ms.max(now);
                 let fact = stamp_tombstone(fact, &key, project, &row.account_hex, next, &head.writer)
                     .map_err(|error| error.to_string())?;
-                archive_candidate(&mut store, &mut history, work, &fact, next, fault)?;
+                archive_candidate(&mut store, &mut history, work, &fact, next, fault, false)?;
                 directory.slots.remove(&owner).ok_or_else(corrupt)?;
                 directory.order.retain(|key| key != &owner);
                 changed_pages.insert(slot / WIDTH);
@@ -487,12 +511,12 @@ pub(in crate::durable) fn settled_preparation(
     id: &str,
 ) -> Result<Value> {
     let mut store = Store::new(sql, &key, project, row)?;
-    let head = store.head(row)?;
+    let head = if retained_runtime(row, true) {
+        store.retained_rehearsal_head(row)?
+    } else {
+        store.head(row)?
+    };
     let fact = retired_fact(&mut store, row, &head, project, &key, id)?.ok_or_else(corrupt)?;
-    let prepared = head
-        .adaptive
-        .ok_or_else(corrupt)?
-        .archived_preparation(&mut store, id)?
-        .ok_or_else(corrupt)?;
-    Ok(json!({"message":prepared["message"],"messagePhase":fact.message_phase}))
+    let prepared = head.adaptive.ok_or_else(corrupt)?.archived_preparation(&mut store, id)?;
+    Ok(json!({"message":prepared.and_then(|mut row| row.remove("message")),"messagePhase":fact.message_phase}))
 }

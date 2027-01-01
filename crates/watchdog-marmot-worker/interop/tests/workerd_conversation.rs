@@ -6578,6 +6578,140 @@ async fn scoped_retained_images_and_prepared_chat_share_authority_commit() {
     scoped_retained_images_fixture(None).await;
 }
 
+
+#[cfg(mdk_selected_queries)]
+#[tokio::test]
+#[ignore = "qualifies optional terminal chat compaction on MWIL in optimized workerd"]
+async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
+    use marmot_worker_runtime::push::{Platform, encrypt_token};
+    use std::io::Write as _;
+
+    let _standalone = choose_standalone_port();
+    let worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
+    let persist = TestDirectory::new();
+    let control = TestDirectory::new();
+    write_dev_vars(&worker);
+    let mut server = start_phase2a(&worker, &persist.0, false);
+    let mut guard = KillProcess(server.id());
+    let project = "phase2b-history-scale";
+    let relay = "ws://127.0.0.1:8556";
+    let peer = OfficialRecipient::generate().unwrap();
+    let peer_key = peer.public_key_hex();
+    let package = peer.fresh_key_package().await.unwrap();
+    let post = |command| post_to(project, command);
+    assert_eq!(post(json!({"op":"onboard","generateTestIdentity":true,"recipient":peer_key,
+        "operationId":"onboard","relays":[relay]}))["ok"], true);
+    let welcome = post(json!({"op":"create_group","operationId":"welcome","relays":[relay],
+        "members":[{"bytesHex":hex::encode(package.bytes),"protocolProfile":"current","eventIdHex":"2d".repeat(32)}]}));
+    let group = welcome["groupIdHex"].as_str().unwrap();
+    let welcome_message: TransportMessage = serde_json::from_value(welcome["welcomes"][0].clone()).unwrap();
+    assert_eq!(peer.join_welcome(welcome_message).await.unwrap(), group_from_hex(group));
+
+    let migrate = |step| post(json!({"op":"phase2a_migration","text":step}));
+    assert_eq!(migrate("stage")["staged"], true);
+    assert!((0..96).any(|_| migrate("validate_history")["historyReady"] == true));
+    assert_eq!(migrate("promote")["format"], "granular");
+    assert!((0..96).any(|_| post(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true));
+    assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
+        "admissionBudgetBytes":27_500_000,"segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true
+    }}))["active"], true);
+    let retained = |message| post(json!({"op":"phase3_retained_rehearsal","message":message}));
+    let source = retained(json!({"action":"preflight"}));
+    assert_eq!(retained(json!({"action":"import","sourceRevision":source["sourceRevision"],
+        "sourceGeneration":source["sourceGeneration"]}))["imported"], true);
+
+    let token = encrypt_token(Platform::Fcm, b"phase4-test", &peer_key).unwrap();
+    let receipt = |operation: &str, role: &str, event: &Value, id: &str, outcome: &str| {
+        post(json!({"op":"phase2a_receipt","operationId":operation,"message":{
+            "eventId":event,"role":role,"attemptId":id,"relay":relay,"outcome":outcome
+        }}))
+    };
+    let prepare = |operation| post(json!({"op":"send","operationId":operation,
+        "groupIdHex":group,"text":"retention qualification"}));
+    let operation = "alt_6728f069-ae70-4e56-aeee-fa57ddf4cb00";
+    let first = prepare(operation);
+    assert_eq!(prepare(operation)["message"], first["message"]);
+    assert_eq!(receipt(operation, "message", &first["messageEventId"], "unknown", "completion_unknown")["phase"], "completion_unknown");
+    assert_eq!(prepare(operation)["message"], first["message"]);
+
+    let finish = |operation: &str, chat: &Value| {
+        assert_eq!(receipt(operation, "message", &chat["messageEventId"], "chat-accepted", "relay_accepted")["phase"], "relay_accepted");
+        let push = post(json!({"op":"stage_push","operationId":operation,
+            "serverPubkeyHex":peer_key,"encryptedTokenHex":hex::encode(&token)}));
+        assert!(push["trigger"]["id"].is_string(), "{push}");
+        assert_eq!(receipt(operation, "push", &push["trigger"]["id"], "push-accepted", "relay_accepted")["phase"], "relay_accepted");
+        push["trigger"]["id"].clone()
+    };
+    let trigger = finish(operation, &first);
+    let readiness = || post(json!({"op":"readiness"}));
+    let inspect = || post(json!({"op":"inspect_operation","operationId":operation}));
+    for index in 0..66 {
+        if readiness()["storageCapacity"]["activeJournal"]["used"].as_u64().unwrap() > 64 {
+            break;
+        }
+        let other = format!("retention-filler-{index}");
+        finish(&other, &prepare(&other));
+    }
+    assert_eq!(readiness()["storageCapacity"]["activeJournal"]["used"], 65);
+    assert_eq!(inspect()["evidence"], "relay_acknowledgement");
+    stop_child(&mut server);
+    copy_fixture(&persist.0, &control.0);
+
+    let sweep = || post(json!({"op":"settle_due"}));
+    let archived_body = || json!({"op":"phase2a_settlement_evidence","operationId":operation});
+    server = start_phase2a(&worker, &control.0, false);
+    guard.0 = server.id();
+    let baseline = sweep();
+    assert_eq!(baseline["pressureRetired"], 1, "{baseline}");
+    assert_eq!(post(archived_body())["message"], first["message"]);
+    let retired = inspect();
+    assert_eq!(retired["evidence"], "retired");
+    stop_child(&mut server);
+
+    writeln!(fs::OpenOptions::new().append(true).open(worker.join(".dev.vars")).unwrap(),
+        "MARMOT_COMPACT_SETTLED_CHAT_PROJECTS={project}").unwrap();
+    server = start_phase2a(&worker, &persist.0, false);
+    guard.0 = server.id();
+    let revision = readiness()["storageCapacity"]["committedRevision"].clone();
+    let fault = json!({"op":"phase2a_settle_due","fault":"before_head",
+        "message":{"nowMs":marmot_worker_runtime::clock::unix_ms()}});
+    let (status, error) = post_raw(standalone_port(), project, &serde_json::to_vec(&fault).unwrap(), true);
+    assert_eq!(status, 400, "{error}");
+    assert!(error.contains("crash_injected:before_head"), "{error}");
+    assert_eq!(readiness()["storageCapacity"]["committedRevision"], revision);
+    assert_eq!(inspect()["evidence"], "relay_acknowledgement");
+
+    let compact = sweep();
+    assert_eq!(compact["pressureRetired"], 1, "{compact}");
+    assert!(compact["trace"]["writesByFamily"].get("retired_prepared").is_none(), "{compact}");
+    let baseline_bytes = baseline["trace"]["writeBytesByFamily"]["retired_prepared"].as_u64().unwrap();
+    assert!(baseline_bytes > 0);
+    stop_child(&mut server);
+    // Reopen with the feature disabled. Historical lookups use the same schema.
+    write_dev_vars(&worker);
+    server = start_phase2a(&worker, &persist.0, false);
+    guard.0 = server.id();
+    let after = inspect();
+    for field in ["evidence", "messageEventId", "pushEventId", "messageState", "pushState", "disposition"] {
+        assert_eq!(after[field], retired[field], "{field}");
+    }
+    assert_eq!(post(archived_body())["message"], Value::Null);
+    let archive = post(json!({"op":"phase2a_history","text":"qualify_runtime_archive","message":{
+        "operation":operation,"terminalEvent":trigger,
+    }}));
+    assert_eq!(archive["fact"]["message_event_id"], first["messageEventId"]);
+    assert_eq!(archive["archive"]["records"][0]["attempt_id"], "unknown");
+    assert_eq!(archive["archive"]["records"][2]["attempt_id"], "push-accepted");
+    assert_eq!(archive["terminalOutcome"][0], "relay_accepted");
+    assert_eq!(post(json!({"op":"reconcile","operationId":operation}))["resubmittable"], false);
+    assert_eq!(sweep()["pressureRetired"], 0);
+    let reply = peer.send_chat(&group_from_hex(group), "peer survives compaction").await.unwrap();
+    assert_eq!(post(json!({"op":"ingest","message":reply}))["chats"], json!(["peer survives compaction"]));
+    println!("phase4_settled_chat_retirement {}", json!({"omittedSealedBytes":baseline_bytes,
+        "baselineWrittenBytes":baseline["trace"]["payloadWritten"],"compactedWrittenBytes":compact["trace"]["payloadWritten"]}));
+    stop_child(&mut server);
+}
+
 #[cfg(mdk_selected_queries)]
 #[path = "fixtures/scheduled_replay.rs"]
 mod scheduled_replay;
