@@ -107,6 +107,25 @@ The lease-instrumented repeat used Worker `ee043dd9-4f6a-425f-95df-c7f48421d2b9`
 
 The final hosted compaction case passed on Worker `0fce8a23-1a67-4777-b111-7e9556b4514e` with the same locally built archive and both WASMs. Three acquired leases reduced the 67-entry journal to 64 and retired five operations. It omitted 179,124 B of sealed preparation in total. The three settlement calls took 466, 101 and 406 ms elapsed. Observed SQLite allocation went from 3,706,880 B before Cron to 3,600,384 B at the target, across ordinary delivery and retirement. After cold reopening at revision 546, all 65 submitted identities still matched their exact signed chat events, including the five retired ones. The scheduled outbox row, authenticated journal and relay agreed on the foreground chat and push IDs, and the native peer decrypted the chat and unwrapped the signed trigger. The shared reserve remained 3,808,192 B with zero deficit or unresolved publications. Both Workers, their namespaces, D1 and Cron were removed.
 
+### Marginal growth under an accelerated 240-alert workload
+
+Both isolated Workerd arms ran the ordinary D1 scheduled handler with the same signed chat and push assertions. Each restarted after alerts 80, 120 and 160. The runs advanced the synthetic leases to accelerate the schedule. Both ended with 64 active publications, 185 authenticated retirements, 513 native message rows, no unresolved publications, and the full 3,808,192 B shared reserve. Median D1 creation to recorded chat settlement was 1,458 ms with compaction off and 1,445 ms with it on. These measurements do not establish device latency or a causal delivery speedup.
+
+| Alerts | SQLite allocation off | SQLite allocation on | Archived preparation sealed bytes off | Archived preparation sealed bytes on |
+| ---: | ---: | ---: | ---: | ---: |
+| 80 | 4,796,416 | 3,948,544 | 794,473 | 10,506 |
+| 120 | 7,032,832 | 4,681,728 | 2,216,328 | 10,506 |
+| 160 | 9,256,960 | 5,361,664 | 3,638,352 | 10,506 |
+| 240 | 13,684,736 | 6,742,016 | 6,516,568 | 10,506 |
+
+Across the two 80-alert intervals, allocation grew by 55.3–55.8 kB per alert with compaction off and 17.3–17.7 kB with it on. The enabled arm's final sample had 53,248 B of reusable pages versus 36,864 B in the control. The active preparation envelope in both arms was about 2.24–2.28 MB of sealed records. Those measurements are separate from archive savings, occupied pages and billing.
+
+In the enabled arm from 80 to 240 alerts, history facts and index nodes grew by 306,184 B, message bodies by 483,515 B, and message identity and selector records by 102,450 B. Attempt indexes, pages, terminal push evidence and retired receipt descriptors also grew. Retained image bodies and processed transport rows were stable in this ordinary-delivery workload. The owned OpenMLS records varied by tens of bytes, and the 29,845 B inactive source remained present. These observations measure this workload. They do not bound histories produced by other supported operations.
+
+An illustrative initial model uses 18 kB of incremental allocation per settled alert with compaction enabled, the existing 27,500,000 B ceiling and fully funded 3,808,192 B shared reserve. At zero publication debt, the default 80% warning is 22,000,000 B of allocated bytes plus reserve. Starting at the observed 4,116,480 B and 5,201,920 B account allocations, SmartFlowSocial and NostrMash would reach that warning after roughly 780 and 720 additional alerts. At one alert per day that is about 26 and 24 months. At five per day it is about five months in either account. At twenty per day it is about five weeks. These are synthetic scenario estimates. Temporary allocation, native lifecycle work or unresolved publications can move the warning earlier. The production forecast still requires comparable daily samples.
+
+Run the paired 240-alert fixture via `MARMOT_INTEROP_RETENTION_ALERTS=240 WATCHDOG_PHASE4_RETENTION_RUN=1 sh probes/marmot-phase3/run.sh workerd-selected` with the same pinned inputs described below. Keep the profile checkpoints for sealed family and physical page comparisons. The longer pair tests ordinary scheduled traffic and restart. Additional mixed hosted pressure and interruption coverage remains separate.
+
 ### Reproduce and interpret qualification
 
 Use `probes/marmot-phase3/run.sh workerd-selected` with `WATCHDOG_PHASE3_MDK_SOURCE` pointing to the exact pinned native checkout. The driver runs the focused retention regression in an isolated optimized Worker. Set `WATCHDOG_PHASE3_ROLLBACK_READER` to an extracted compatible reader with its `build/` directory, and record its actual WASM digest. For the deployed v0.6.0 rollback floor, the archive SHA-256 is `dbafe14cd0ba9330bf2307e4724f2650cf3c69f9a349c8b14432827d55f46adb` and the Marmot WASM SHA-256 is `22e9fefbab161a12025b3607c96e9ef3a86945bb1537f842e4664a0c8c53fb21`.
