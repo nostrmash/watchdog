@@ -849,6 +849,11 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                 foreground_native.stdin.close()
 
         if args.scheduled or args.cron:
+            if args.retire_mwg5_source:
+                source_before = op('readiness')['storageCapacity']
+                require(source_before.get('archivedMwg5SourceSealedBytes', 0) > 0
+                        and source_before.get('mwg5SourceRetired') is False,
+                        'The writer must still retain its authenticated archive')
             owned_input = peer('send', group=group, text='scheduler owned cold input')['message']
             require(op('ingest', message=owned_input).get('custody') == 'retained',
                     'Fixture needs a durable unprocessed input')
@@ -905,6 +910,32 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                     break
                 time.sleep(15 if args.cron else 31)
             require(measured.get('nativeRenderedAlerts') == 1, 'Hosted scheduled alert did not complete')
+            if args.retire_mwg5_source:
+                for _ in range(26):
+                    after = op('readiness')['storageCapacity']
+                    if after.get('mwg5SourceRetired') is True:
+                        break
+                    time.sleep(5)
+                else:
+                    raise RuntimeError('Hosted Cron did not retire the qualified inactive MWG5 source')
+                require(after.get('archivedMwg5SourceSealedBytes') == 0
+                        and after.get('settlementReserveDeficitBytes') == 0
+                        and after['unresolvedJournal']['used'] == 0,
+                        'Archive retirement left an unexpected settlement obligation')
+                restart()
+                reopened = op('readiness')['storageCapacity']
+                require(reopened.get('mwg5SourceRetired') is True
+                        and reopened['activeGeneration'] == after['activeGeneration']
+                        and reopened['committedRevision'] >= after['committedRevision'],
+                        'Cold reopen lost the current authority or retirement evidence')
+                summary['mwg5SourceRetirement'] = {
+                    'before': {key:source_before.get(key) for key in
+                        ('committedRevision', 'sqliteDatabaseBytes', 'archivedMwg5SourceSealedBytes')},
+                    'after': {key:after.get(key) for key in
+                        ('committedRevision', 'sqliteDatabaseBytes', 'archivedMwg5SourceSealedBytes',
+                         'settlementReserveBytes', 'settlementReserveDeficitBytes')},
+                    'coldReopenRevision': reopened['committedRevision'],
+                }
 
         if args.rollback:
             deploy('incompatible')
@@ -1010,19 +1041,22 @@ def diagnostic_release_manifest(archive):
 
 
 def release_identity(args, archive_hash):
-    if args.ci_source or args.ci_archive_sha256:
-        require(re.fullmatch(r'[a-f0-9]{40}', args.ci_source or '')
-                and archive_hash==args.ci_archive_sha256,
-                'Provide the verified CI merge revision and production bundle SHA-256 together')
+    if args.ci_source or args.ci_archive_sha256 or args.local_source or args.local_archive_sha256:
+        require(not ((args.ci_source or args.ci_archive_sha256) and (args.local_source or args.local_archive_sha256)),
+                'Provide a single CI or locally built release identity')
+        source = args.ci_source or args.local_source
+        checksum = args.ci_archive_sha256 or args.local_archive_sha256
+        require(re.fullmatch(r'[a-f0-9]{40}', source or '') and archive_hash == checksum,
+                'Provide the exact release source revision and archive SHA-256 together')
         with tarfile.open(args.archive) as bundle:
             manifest = bundle.extractfile(READER_BUILD).read().decode().splitlines()
-            require({f'watchdog_source={args.ci_source}', 'profile=marmot-compatible-reader',
+            require({f'watchdog_source={source}', 'profile=marmot-compatible-reader',
                      'mdk=ca52a04718628f08ed76b777df9c444594074182',
                      'openmls=6100df3fb1d8c3eeab53e349fcbd621f98c44fe2'}.issubset(manifest),
-                    'CI release source or reader profile differs from the intended build')
+                    'Release source or reader profile differs from the intended build')
             writer, monitor = (hashlib.sha256(bundle.extractfile(name).read()).hexdigest()
                                for name in (WRITER_WASM, MONITOR_WASM))
-        return args.ci_source, writer, monitor
+        return source, writer, monitor
     if archive_hash==ARCHIVE_HASH:
         require(not args.dense,'Dense qualification needs the reviewed yield diagnostic')
         return None, WASM_HASH, None
@@ -1034,6 +1068,8 @@ def release_identity(args, archive_hash):
 def main(args):
     os.umask(0o077)
     require(re.fullmatch(r'[a-f0-9]{32}', ACCOUNT_ID), 'Select the authorized qualification account explicitly.')
+    require(not args.retire_mwg5_source or args.cron,
+            'Source retirement qualification requires a real disposable Cron schedule')
     credentials()
     archive_hash = digest(args.archive)
     writer_source, writer_hash, monitor_hash = release_identity(args, archive_hash)
@@ -1073,7 +1109,7 @@ def main(args):
     secret_path=secrets.token_hex(24)
     relay=f'wss://{relay_name}.{subdomain}.workers.dev/{secret_path}'
     operator,grant=secrets.token_hex(32),secrets.token_hex(32)
-    summary={'worker':name,'relayWorker':relay_name,'writerWasmSha256':writer_hash,'writerArchiveSha256':archive_hash,'readers':READER_HASHES,
+    summary={'worker':name,'relayWorker':relay_name,'writerWasmSha256':writer_hash,'writerArchiveSha256':archive_hash,'writerArtifactOrigin':'local' if args.local_source else 'ci','readers':READER_HASHES,
         'nativePeerSha256':digest(args.peer), 'toolVersions':versions}
     if not args.rollback:
         summary.pop('readers')
@@ -1134,6 +1170,8 @@ def main(args):
                             'senderSecret':'QUALIFICATION_FOREGROUND_NSEC'})
                         flags['ENABLE_ORDERS_API']='false'
                         flags['WATCHDOG_CATALOG']=json.dumps(catalog)
+                    if args.retire_mwg5_source:
+                        flags['MARMOT_RETIRE_MWG5_SOURCE_PROJECTS'] = args.project
                     if args.cron or args.fairness or args.dense:
                         flags['QUALIFICATION_CRON'] = 'true'
                         config += '\n[triggers]\ncrons = ["* * * * *"]\n'
@@ -1222,6 +1260,10 @@ if __name__=='__main__':
     parser.add_argument('evidence', type=Path, help='private local evidence directory')
     parser.add_argument('--ci-source', help='verified intended release CI merge revision')
     parser.add_argument('--ci-archive-sha256', help='SHA-256 published with that CI release bundle')
+    parser.add_argument('--local-source', help='source revision used by the local intended release build')
+    parser.add_argument('--local-archive-sha256', help='verified SHA-256 of the locally built release archive')
+    parser.add_argument('--retire-mwg5-source', action='store_true',
+                        help='qualify archive retirement on the disposable project under actual Cron')
     parser.add_argument('--inspection-worker', type=Path, help='selected Workerd bundle for read-only observation after recovery')
     parser.add_argument('--dense-split-cold', action='store_true',
                         help='reproduce cold recovery before the remaining competing commits enter custody')

@@ -53,6 +53,24 @@ The first candidate limits prospective payload growth for this class. It does no
 
 The receipt is one bounded record per migrated account. Future maintenance checks it without rehydrating the source. Normal rollback continues from the latest committed MWIL state with compatible code. The policy requires a separately approved end to the operational source-recovery window, source-independent rollback and retained-image evidence, and actual physical allocation measurements. No source body has been removed from either production account.
 
+### Measured Phase 4 checkpoint
+
+The focused optimized Workerd regression passed at `193bfd110bf11dfac0a1f91bfa75b13a386ef2d1` with selected test WASM `ea88aa746a51f3095dcb035b5f8a043689ed067ea123d2d9ca8b3eb4baecf56d`. The control and enabled publication runs started from a copy of the same committed synthetic account. All byte counts are local.
+
+| Observation | Control or original | Candidate |
+| --- | ---: | ---: |
+| Settled retirement application bytes written | 49,958 B | 16,497 B |
+| Retired preparation body | 33,329 B | 0 B |
+| Matched SQLite allocation | 978,944 B | 946,176 B |
+| Matched SQLite reusable pages, in bytes | 32,768 B | 32,768 B |
+| Source archive body or replacement receipt | 17,431 B | 141 B |
+
+The source-retirement sample had 16,384 B of reusable pages after retirement. Its two page samples include Welcome settlement and state-image capture between measurements, so their allocation difference cannot isolate archive deletion. The test exercised a retained Welcome veto, rollback before the head write, cold idempotence, image restoration, exact retired operation evidence, late duplicate refusal and native peer delivery. The actual v0.6.0 rollback reader reopened the compacted authority, rejected conflicting reuse of the retired operation, and produced a signed preparation on the archive-free authority.
+
+The independent reviewer approved this focused synthetic scope with both production flags disabled. That decision excludes production policy approval, historical archived-preparation pruning and native message deletion.
+
+The locally built compatible release candidate used source `4c7fba395117c117a71874fd9cdb80d8914869c5`, archive SHA-256 `8eb8c68cc894021e34ef65fe8b281a1bbc801079cb6763f59fde0743192fd60f`, Marmot WASM `4fd40a7ef47c5156f9c8e2613a252cd21f014865d31a669711ab9edd92fcd6fb`, and monitoring WASM `3d0e0248a4f112c91c5c94193d9eff199cf0594a4871e9c952e58bf9d7e24950`. This is a local intended build. It is separate from the optimized test bundle and from the GitHub CI artifact.
+
 ### Reproduce and interpret qualification
 
 Use `probes/marmot-phase3/run.sh workerd-selected` with `WATCHDOG_PHASE3_MDK_SOURCE` pointing to the exact pinned native checkout. The driver runs the focused retention regression in an isolated optimized Worker. Set `WATCHDOG_PHASE3_ROLLBACK_READER` to an extracted compatible reader with its `build/` directory, and record its actual WASM digest. For the deployed v0.6.0 rollback floor, the archive SHA-256 is `dbafe14cd0ba9330bf2307e4724f2650cf3c69f9a349c8b14432827d55f46adb` and the Marmot WASM SHA-256 is `22e9fefbab161a12025b3607c96e9ef3a86945bb1537f842e4664a0c8c53fb21`.
