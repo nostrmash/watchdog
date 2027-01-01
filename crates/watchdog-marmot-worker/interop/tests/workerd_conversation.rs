@@ -6650,6 +6650,20 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     let trigger = finish(operation, &first);
     let readiness = || post(json!({"op":"readiness"}));
     let inspect = || post(json!({"op":"inspect_operation","operationId":operation}));
+    let receive = |message: &TransportMessage| {
+        assert_eq!(post(json!({"op":"ingest","message":message}))["custody"], "retained");
+        let mut chats = 0;
+        for _ in 0..8 {
+            let outcome = post(json!({"op":"recover_replay"}));
+            chats += outcome["recovery"]["chats"].as_u64().unwrap_or_default();
+            if outcome["recovery"]["state"] == "idle" {
+                assert_eq!(chats, 1, "{outcome}");
+                assert_eq!(post(json!({"op":"ingest","message":message}))["custody"], "canonical");
+                return;
+            }
+        }
+        panic!("one native chat did not reach canonical ownership");
+    };
     // Build the receipts with the existing MWG5 qualification helper.
     // The retirement itself must run only after selecting the MWIL provider.
     let retained = |message| post(json!({"op":"phase3_retained_rehearsal","message":message}));
@@ -6711,7 +6725,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
         assert_eq!(readiness()["storageCapacity"]["mwg5SourceRetired"], true);
     }
     let inbound = peer.send_chat(&group_from_hex(group), "peer survives source retirement").await.unwrap();
-    assert_eq!(post(json!({"op":"ingest","message":inbound}))["chats"], json!(["peer survives source retirement"]));
+    receive(&inbound);
     stop_child(&mut server);
 
     write_dev_vars(&worker);
@@ -6788,7 +6802,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     assert_eq!(readiness()["storageCapacity"]["committedRevision"], revision);
     assert_eq!(sweep()["pressureRetired"], 0);
     let reply = peer.send_chat(&group_from_hex(group), "peer survives compaction").await.unwrap();
-    assert_eq!(post(json!({"op":"ingest","message":reply}))["chats"], json!(["peer survives compaction"]));
+    receive(&reply);
     if let Some(reader) = &rollback {
         let revision = readiness()["storageCapacity"]["committedRevision"].clone();
         stop_child(&mut server);

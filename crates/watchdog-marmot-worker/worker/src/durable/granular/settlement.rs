@@ -345,6 +345,9 @@ pub(super) fn retire_under_pressure(
                 acceptance.messages.contains(
                     &marmot_worker_runtime::Session::message_id_hex(&work.publication.message))
             });
+        if omit_preparation {
+            store.trace.omitted_retired_preparation_bytes += work.entry.prepared.sealed_bytes;
+        }
         archive_candidate(store, &mut history, work, &fact, next, fault, omit_preparation)?;
         directory.slots.remove(&owner).ok_or_else(corrupt)?;
         directory.order.retain(|key| key != &owner);

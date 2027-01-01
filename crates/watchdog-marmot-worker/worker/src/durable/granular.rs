@@ -168,6 +168,10 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 #[derive(Serialize, Deserialize)]
 struct Readiness {
     body: Value,
@@ -271,6 +275,8 @@ pub(super) struct Trace {
     payload_written: usize,
     records_written: usize,
     prepared_writes: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    omitted_retired_preparation_bytes: usize,
     protocol_hydrations: usize,
     protocol_serializations: usize,
     protocol_writes: usize,
@@ -2833,6 +2839,11 @@ pub(super) fn readiness(
         let (source, retired) = scoped::source_archive(&mut store, &head)?;
         capacity.insert("archivedMwg5SourceSealedBytes".into(), json!(if retired { 0 } else { source.sealed_bytes }));
         capacity.insert("mwg5SourceRetired".into(), json!(retired));
+        capacity.insert("retentionPolicy".into(), json!({
+            "compactSettledChat": sql.compact_settled_chat_projects.iter().any(|id| id == project_id),
+            "retireMwg5Source": sql.retire_mwg5_source_projects.iter().any(|id| id == project_id),
+            "pressureRetirableJournalEntries": head.retirable,
+        }));
     }
     capacity.insert("retiredOperations".into(), json!(head.retired));
     if let Some(tree) = &head.adaptive {
