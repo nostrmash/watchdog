@@ -108,6 +108,16 @@ pub(in crate::durable::granular) fn source_archive(
         history::check_absent(store, SOURCE, ACCOUNT)?;
         true
     } else {
+        let metadata = store.sql.exec(
+            "SELECT revision, length(sealed) FROM marmot_granular WHERE generation = ? AND family = ? AND name = ?",
+            vec![(GENERATION as i64).into(), SOURCE.into(), ACCOUNT.into()],
+        ).map_err(|error| error.to_string())?.raw().next().transpose()
+            .map_err(|error| error.to_string())?.ok_or_else(corrupt)?;
+        if sql_i64(&metadata[0])? != root.legacy_protocol.revision as i64
+            || sql_i64(&metadata[1])? != root.legacy_protocol.sealed_bytes as i64
+        {
+            return Err(corrupt());
+        }
         false
     };
     Ok((root.legacy_protocol, retired))
@@ -612,7 +622,11 @@ pub(in crate::durable) async fn retained_rehearsal(
             "checkpoints":session.storage().list_group_state_checkpoints(&group).map_err(|error| error.to_string())?,
             "epoch":session.epoch(&group).map_err(|error| error.to_string())?,
             "replay":directories.live.as_ref().and_then(|view| view.root.replay.get(&hex::encode(group.as_slice()))),
-            "archivedSourceBytes":directories.root.legacy_protocol.sealed_bytes,
+            "archivedSourceBytes":if source_archive(&mut scope.store, &scope.head)?.1 {
+                0
+            } else {
+                directories.root.legacy_protocol.sealed_bytes
+            },
             "databaseBytes":sql.database_bytes()?,
             "trace":scope.store.trace
             }))

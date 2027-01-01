@@ -6591,6 +6591,15 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     let persist = TestDirectory::new();
     let control = TestDirectory::new();
     let source_case = TestDirectory::new();
+    let rollback = std::env::var_os("WATCHDOG_PHASE3_ROLLBACK_READER").map(|path| {
+        let path = PathBuf::from(path);
+        let fixture = TestDirectory::new();
+        std::os::unix::fs::symlink(path.join("build").canonicalize().unwrap(), fixture.0.join("build")).unwrap();
+        std::os::unix::fs::symlink(worker.join("node_modules").canonicalize().unwrap(), fixture.0.join("node_modules")).unwrap();
+        fs::copy(worker.join("wrangler.toml"), fixture.0.join("wrangler.toml")).unwrap();
+        write_dev_vars(&fixture.0);
+        fixture
+    });
     write_dev_vars(&worker);
     let mut server = start_phase2a(&worker, &persist.0, false);
     let mut guard = KillProcess(server.id());
@@ -6653,6 +6662,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
         "message":{"nowMs":marmot_worker_runtime::clock::unix_ms()}});
     stop_child(&mut server);
     copy_fixture(&persist.0, &source_case.0);
+    profile_phase3_sqlite(&source_case.0, "source-archive-present", false);
     writeln!(fs::OpenOptions::new().append(true).open(worker.join(".dev.vars")).unwrap(),
         "MARMOT_RETIRE_MWG5_SOURCE_PROJECTS={project}").unwrap();
     server = start_phase2a(&worker, &source_case.0, false);
@@ -6663,6 +6673,9 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     let welcome_event = marmot_worker_runtime::Session::message_id_hex(
         &serde_json::from_value(welcome["welcomes"][0].clone()).unwrap());
     assert_eq!(receipt("welcome", "message", &json!(welcome_event), "welcome-accepted", "relay_accepted")["phase"], "relay_accepted");
+    let image = |action| post(json!({"op":"phase3_retained_rehearsal","groupIdHex":group,
+        "message":{"action":action,"image":"source-retirement-state"}}));
+    assert_eq!(image("capture_state")["captured"], true);
     let source_revision = readiness()["storageCapacity"]["committedRevision"].clone();
     let (status, error) = post_raw(standalone_port(), project, &serde_json::to_vec(&fault()).unwrap(), true);
     assert_eq!(status, 400, "{error}");
@@ -6672,12 +6685,31 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     let source_retirement = sweep();
     assert_eq!(source_retirement["retiredMwg5SourceBytes"], source_bytes, "{source_retirement}");
     stop_child(&mut server);
+    profile_phase3_sqlite(&source_case.0, "source-archive-retired", false);
     server = start_phase2a(&worker, &source_case.0, false);
     guard.0 = server.id();
     assert_eq!(readiness()["storageCapacity"]["mwg5SourceRetired"], true);
     assert_eq!(readiness()["storageCapacity"]["archivedMwg5SourceSealedBytes"], 0);
     assert_eq!(sweep()["retiredMwg5SourceBytes"], 0);
     assert_eq!(inspect()["evidence"], "relay_acknowledgement");
+    assert_eq!(image("restore")["restored"], true);
+    if let Some(reader) = &rollback {
+        let revision = readiness()["storageCapacity"]["committedRevision"].clone();
+        stop_child(&mut server);
+        server = start_phase2a(&reader.0, &source_case.0, true);
+        guard.0 = server.id();
+        let (status, ready) = phase2a_https_for(project, json!({"op":"readiness"}));
+        assert_eq!(status, 200, "{ready}");
+        assert_eq!(ready["storageCapacity"]["committedRevision"], revision);
+        let (status, prepared) = phase2a_https_for(project, json!({"op":"send","groupIdHex":group,
+            "operationId":"archive-free-compatible-reader","text":"distinct reader after source retirement"}));
+        assert_eq!(status, 200, "{prepared}");
+        assert!(prepared["messageEventId"].is_string(), "{prepared}");
+        stop_child(&mut server);
+        server = start_phase2a(&worker, &source_case.0, false);
+        guard.0 = server.id();
+        assert_eq!(readiness()["storageCapacity"]["mwg5SourceRetired"], true);
+    }
     let inbound = peer.send_chat(&group_from_hex(group), "peer survives source retirement").await.unwrap();
     assert_eq!(post(json!({"op":"ingest","message":inbound}))["chats"], json!(["peer survives source retirement"]));
     stop_child(&mut server);
@@ -6709,6 +6741,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     let retired = inspect();
     assert_eq!(retired["evidence"], "retired");
     stop_child(&mut server);
+    profile_phase3_sqlite(&control.0, "settled-retirement-with-preparation", false);
 
     writeln!(fs::OpenOptions::new().append(true).open(worker.join(".dev.vars")).unwrap(),
         "MARMOT_COMPACT_SETTLED_CHAT_PROJECTS={project}").unwrap();
@@ -6727,6 +6760,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     let baseline_bytes = baseline["trace"]["writeBytesByFamily"]["retired_prepared"].as_u64().unwrap();
     assert!(baseline_bytes > 0);
     stop_child(&mut server);
+    profile_phase3_sqlite(&persist.0, "settled-retirement-without-preparation", false);
     // Reopen with the feature disabled. Historical lookups use the same schema.
     write_dev_vars(&worker);
     server = start_phase2a(&worker, &persist.0, false);
@@ -6755,8 +6789,33 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     assert_eq!(sweep()["pressureRetired"], 0);
     let reply = peer.send_chat(&group_from_hex(group), "peer survives compaction").await.unwrap();
     assert_eq!(post(json!({"op":"ingest","message":reply}))["chats"], json!(["peer survives compaction"]));
+    if let Some(reader) = &rollback {
+        let revision = readiness()["storageCapacity"]["committedRevision"].clone();
+        stop_child(&mut server);
+        server = start_phase2a(&reader.0, &persist.0, true);
+        guard.0 = server.id();
+        let (status, ready) = phase2a_https_for(project, json!({"op":"readiness"}));
+        assert_eq!(status, 200, "{ready}");
+        assert_eq!(ready["storageCapacity"]["committedRevision"], revision);
+        let (status, historical) = phase2a_https_for(project, json!({
+            "op":"inspect_operation","operationId":operation
+        }));
+        assert_eq!(status, 200, "{historical}");
+        assert_eq!(historical["evidence"], "retired");
+        assert_eq!(historical["messageEventId"], first["messageEventId"]);
+        let (status, conflict) = phase2a_https_for(project, json!({
+            "op":"send","operationId":operation,"groupIdHex":group,"text":"conflicting reuse"
+        }));
+        assert!(status >= 400, "{conflict}");
+        let (status, retry) = phase2a_https_for(project, json!({
+            "op":"send","operationId":"retention-filler-0","groupIdHex":group,"text":"retention qualification"
+        }));
+        assert_eq!(status, 200, "{retry}");
+        assert!(retry["messageEventId"].is_string());
+    }
+
     println!("phase4_settled_chat_retirement {}", json!({"omittedSealedBytes":baseline_bytes,
-        "archivedSourceBytesReclaimed":source_bytes,"baselineWrittenBytes":baseline["trace"]["payloadWritten"],"compactedWrittenBytes":compact["trace"]["payloadWritten"]}));
+        "archivedSourceBytesReclaimed":source_bytes,"distinctRollbackReader":rollback.is_some(),"baselineWrittenBytes":baseline["trace"]["payloadWritten"],"compactedWrittenBytes":compact["trace"]["payloadWritten"]}));
     stop_child(&mut server);
 }
 
