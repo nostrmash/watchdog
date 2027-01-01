@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.6.4 - 2027-01-01
+
+- Add account-scoped Marmot maintenance for settled alert preparations and inactive migration sources. Both policies are disabled by default.
+- Report retention policy status and authenticated migration-source size in existing diagnostics.
+
 ## 0.6.3 - 2027-01-01
 
 - Persist bounded native deferred recovery when an MWG5 Marmot alert reaches the foreground budget. The existing scheduler retries the same alert after recovery.
