@@ -6590,6 +6590,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     let worker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker");
     let persist = TestDirectory::new();
     let control = TestDirectory::new();
+    let source_case = TestDirectory::new();
     write_dev_vars(&worker);
     let mut server = start_phase2a(&worker, &persist.0, false);
     let mut guard = KillProcess(server.id());
@@ -6613,7 +6614,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     assert_eq!(migrate("promote")["format"], "granular");
     assert!((0..96).any(|_| post(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true));
     assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
-        "admissionBudgetBytes":27_500_000,"segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true
+        "admissionBudgetBytes":900_000_000,"segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true
     }}))["active"], true);
     let token = encrypt_token(Platform::Fcm, b"phase4-test", &peer_key).unwrap();
     let receipt = |operation: &str, role: &str, event: &Value, id: &str, outcome: &str| {
@@ -6640,15 +6641,6 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     let trigger = finish(operation, &first);
     let readiness = || post(json!({"op":"readiness"}));
     let inspect = || post(json!({"op":"inspect_operation","operationId":operation}));
-    for index in 0..66 {
-        if readiness()["storageCapacity"]["activeJournal"]["used"].as_u64().unwrap() > 64 {
-            break;
-        }
-        let other = format!("retention-filler-{index}");
-        finish(&other, &prepare(&other));
-    }
-    assert_eq!(readiness()["storageCapacity"]["activeJournal"]["used"], 65);
-    assert_eq!(inspect()["evidence"], "relay_acknowledgement");
     // Build the receipts with the existing MWG5 qualification helper.
     // The retirement itself must run only after selecting the MWIL provider.
     let retained = |message| post(json!({"op":"phase3_retained_rehearsal","message":message}));
@@ -6656,10 +6648,58 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     assert_eq!(retained(json!({"action":"import","sourceRevision":source["sourceRevision"],
         "sourceGeneration":source["sourceGeneration"]}))["imported"], true);
 
+    let sweep = || post(json!({"op":"settle_due"}));
+    let fault = || json!({"op":"phase2a_settle_due","fault":"before_head",
+        "message":{"nowMs":marmot_worker_runtime::clock::unix_ms()}});
+    stop_child(&mut server);
+    copy_fixture(&persist.0, &source_case.0);
+    writeln!(fs::OpenOptions::new().append(true).open(worker.join(".dev.vars")).unwrap(),
+        "MARMOT_RETIRE_MWG5_SOURCE_PROJECTS={project}").unwrap();
+    server = start_phase2a(&worker, &source_case.0, false);
+    guard.0 = server.id();
+    let source_bytes = readiness()["storageCapacity"]["archivedMwg5SourceSealedBytes"].clone();
+    assert!(source_bytes.as_u64().unwrap() > 0);
+    assert_eq!(sweep()["retiredMwg5SourceBytes"], 0, "pending Welcome must take priority");
+    let welcome_event = marmot_worker_runtime::Session::message_id_hex(
+        &serde_json::from_value(welcome["welcomes"][0].clone()).unwrap());
+    assert_eq!(receipt("welcome", "message", &json!(welcome_event), "welcome-accepted", "relay_accepted")["phase"], "relay_accepted");
+    let source_revision = readiness()["storageCapacity"]["committedRevision"].clone();
+    let (status, error) = post_raw(standalone_port(), project, &serde_json::to_vec(&fault()).unwrap(), true);
+    assert_eq!(status, 400, "{error}");
+    assert!(error.contains("crash_injected:before_head"), "{error}");
+    assert_eq!(readiness()["storageCapacity"]["committedRevision"], source_revision);
+    assert_eq!(readiness()["storageCapacity"]["archivedMwg5SourceSealedBytes"], source_bytes);
+    let source_retirement = sweep();
+    assert_eq!(source_retirement["retiredMwg5SourceBytes"], source_bytes, "{source_retirement}");
+    stop_child(&mut server);
+    server = start_phase2a(&worker, &source_case.0, false);
+    guard.0 = server.id();
+    assert_eq!(readiness()["storageCapacity"]["mwg5SourceRetired"], true);
+    assert_eq!(readiness()["storageCapacity"]["archivedMwg5SourceSealedBytes"], 0);
+    assert_eq!(sweep()["retiredMwg5SourceBytes"], 0);
+    assert_eq!(inspect()["evidence"], "relay_acknowledgement");
+    let inbound = peer.send_chat(&group_from_hex(group), "peer survives source retirement").await.unwrap();
+    assert_eq!(post(json!({"op":"ingest","message":inbound}))["chats"], json!(["peer survives source retirement"]));
+    stop_child(&mut server);
+
+    write_dev_vars(&worker);
+    server = start_phase2a(&worker, &persist.0, false);
+    guard.0 = server.id();
+    // Unresolved fillers prevent retirement of the selected operation during
+    // admission. The synthetic budget isolates journal pressure from the
+    // separate, previously qualified SQLite settlement reserve case.
+    for index in 0..66 {
+        if readiness()["storageCapacity"]["activeJournal"]["used"].as_u64().unwrap() > 64 {
+            break;
+        }
+        let other = format!("retention-filler-{index}");
+        assert_eq!(prepare(&other)["messagePhase"], "accepted_pending");
+    }
+    assert_eq!(readiness()["storageCapacity"]["activeJournal"]["used"], 65);
+    assert_eq!(inspect()["evidence"], "relay_acknowledgement");
     stop_child(&mut server);
     copy_fixture(&persist.0, &control.0);
 
-    let sweep = || post(json!({"op":"settle_due"}));
     let archived_body = || json!({"op":"phase2a_settlement_evidence","operationId":operation});
     server = start_phase2a(&worker, &control.0, false);
     guard.0 = server.id();
@@ -6675,9 +6715,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     server = start_phase2a(&worker, &persist.0, false);
     guard.0 = server.id();
     let revision = readiness()["storageCapacity"]["committedRevision"].clone();
-    let fault = json!({"op":"phase2a_settle_due","fault":"before_head",
-        "message":{"nowMs":marmot_worker_runtime::clock::unix_ms()}});
-    let (status, error) = post_raw(standalone_port(), project, &serde_json::to_vec(&fault).unwrap(), true);
+    let (status, error) = post_raw(standalone_port(), project, &serde_json::to_vec(&fault()).unwrap(), true);
     assert_eq!(status, 400, "{error}");
     assert!(error.contains("crash_injected:before_head"), "{error}");
     assert_eq!(readiness()["storageCapacity"]["committedRevision"], revision);
@@ -6718,7 +6756,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     let reply = peer.send_chat(&group_from_hex(group), "peer survives compaction").await.unwrap();
     assert_eq!(post(json!({"op":"ingest","message":reply}))["chats"], json!(["peer survives compaction"]));
     println!("phase4_settled_chat_retirement {}", json!({"omittedSealedBytes":baseline_bytes,
-        "baselineWrittenBytes":baseline["trace"]["payloadWritten"],"compactedWrittenBytes":compact["trace"]["payloadWritten"]}));
+        "archivedSourceBytesReclaimed":source_bytes,"baselineWrittenBytes":baseline["trace"]["payloadWritten"],"compactedWrittenBytes":compact["trace"]["payloadWritten"]}));
     stop_child(&mut server);
 }
 

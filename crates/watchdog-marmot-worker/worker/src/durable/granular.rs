@@ -2829,6 +2829,11 @@ pub(super) fn readiness(
         )),
     );
     capacity.insert("sqliteDatabaseBytes".into(), json!(sql.database_bytes()?));
+    if retained {
+        let (source, retired) = scoped::source_archive(&mut store, &head)?;
+        capacity.insert("archivedMwg5SourceSealedBytes".into(), json!(if retired { 0 } else { source.sealed_bytes }));
+        capacity.insert("mwg5SourceRetired".into(), json!(retired));
+    }
     capacity.insert("retiredOperations".into(), json!(head.retired));
     if let Some(tree) = &head.adaptive {
         capacity.remove("historyRecordsPerBucket");

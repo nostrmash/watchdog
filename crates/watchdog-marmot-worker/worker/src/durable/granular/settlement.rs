@@ -452,7 +452,10 @@ pub(in crate::durable) fn settle_due(
     // independently when this invocation did not settle aged debt.
     let pressure_due = selected.is_empty() && head.active > TARGET && head.retirable > 0;
     let mut pressure_retired = 0;
-    if settlement_changed || pressure_due {
+    let mut retired_source_bytes = 0;
+    let source_due = retained && head.unresolved == 0 && !settlement_changed && !pressure_due
+        && sql.retire_mwg5_source_projects.iter().any(|id| id == project);
+    if settlement_changed || pressure_due || source_due {
         head.settlement_slot = cursor;
         let next = next_revision(row)?;
         head.writer = writer_id()?;
@@ -501,17 +504,29 @@ pub(in crate::durable) fn settle_due(
                 )?;
                 pressure_retired = active.checked_sub(head.active).ok_or_else(corrupt)?;
             }
-            if settlement_changed || pressure_retired != 0 || pressure_before != head.pressure_slot {
+            if source_due {
+                retired_source_bytes = scoped::retire_source_archive(&mut store, &head)?;
+            }
+            if settlement_changed || pressure_retired != 0 || pressure_before != head.pressure_slot
+                || retired_source_bytes != 0
+            {
                 if fault == Some("before_head") {
                     return Err("crash_injected:before_head".into());
                 }
                 store.set_head(row, next, &row.floors, &head)?;
             }
+            if retired_source_bytes != 0 {
+                let (allocated, reserve) = resources(sql, &head)?;
+                if allocated.saturating_add(reserve) > head.admission_budget.ok_or_else(corrupt)? {
+                    return Err(ELECTIVE_CAPACITY.into());
+                }
+            }
             Ok(())
         })?;
     }
     Ok(json!({"ok":true,"settled":count,"pushExpired":push_expired,"moreDue":cursor.is_some(),
-        "pressureRetired":pressure_retired,"morePressure":head.pressure_slot.is_some(),"trace":store.trace}))
+        "pressureRetired":pressure_retired,"morePressure":head.pressure_slot.is_some(),
+        "retiredMwg5SourceBytes":retired_source_bytes,"trace":store.trace}))
 }
 
 pub(in crate::durable) fn settled_preparation(
