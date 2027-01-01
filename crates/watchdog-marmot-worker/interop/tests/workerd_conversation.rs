@@ -6591,7 +6591,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     let persist = TestDirectory::new();
     let control = TestDirectory::new();
     let source_case = TestDirectory::new();
-    let qualify_capacity_raise = std::env::var_os("MARMOT_INTEROP_CAPACITY_RAISE").is_some();
+    let capacity_reader = std::env::var_os("MARMOT_INTEROP_CAPACITY_READER").map(PathBuf::from);
     let rollback = std::env::var_os("WATCHDOG_PHASE3_ROLLBACK_READER").map(|path| {
         let path = PathBuf::from(path);
         let fixture = TestDirectory::new();
@@ -6624,7 +6624,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     assert_eq!(migrate("promote")["format"], "granular");
     assert!((0..96).any(|_| post(json!({"op":"phase2a_history","text":"stage"}))["ready"] == true));
     assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
-        "admissionBudgetBytes":if qualify_capacity_raise {27_500_000} else {900_000_000},"segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true
+        "admissionBudgetBytes":if capacity_reader.is_some() {27_500_000} else {900_000_000},"segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true
     }}))["active"], true);
     let token = encrypt_token(Platform::Fcm, b"phase4-test", &peer_key).unwrap();
     let receipt = |operation: &str, role: &str, event: &Value, id: &str, outcome: &str| {
@@ -6708,15 +6708,25 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     assert_eq!(sweep()["retiredMwg5SourceBytes"], 0);
     assert_eq!(inspect()["evidence"], "relay_acknowledgement");
     assert_eq!(image("restore")["restored"], true);
-    if qualify_capacity_raise {
+    if let Some(reader) = &capacity_reader {
+        let fixture = TestDirectory::new();
+        std::os::unix::fs::symlink(reader.join("build").canonicalize().unwrap(), fixture.0.join("build")).unwrap();
+        std::os::unix::fs::symlink(worker.join("node_modules").canonicalize().unwrap(), fixture.0.join("node_modules")).unwrap();
+        fs::copy(worker.join("wrangler.toml"), fixture.0.join("wrangler.toml")).unwrap();
+        write_dev_vars(&fixture.0);
         let token = "47".repeat(32);
         let grant = json!({"token":token,"project":project,"budget":96_000_000,"mayRaiseAdmissionBudget":true});
-        writeln!(fs::OpenOptions::new().append(true).open(worker.join(".dev.vars")).unwrap(),
+        writeln!(fs::OpenOptions::new().append(true).open(fixture.0.join(".dev.vars")).unwrap(),
             "MARMOT_PERSISTENCE_ACTIVATION_GRANT='{grant}'").unwrap();
         stop_child(&mut server);
-        server = start_phase2a(&worker, &source_case.0, false);
+        server = start_phase2a(&fixture.0, &source_case.0, true);
         guard.0 = server.id();
-        let initial = readiness();
+        let candidate_readiness = || {
+            let (code, response) = phase2a_https_for(project, json!({"op":"readiness"}));
+            assert_eq!(code, 200, "{response}");
+            response
+        };
+        let initial = candidate_readiness();
         let capacity = &initial["storageCapacity"];
         let revision = capacity["committedRevision"].as_u64().unwrap();
         let request = json!({"project":project,"accountHex":initial["pubkey"],"expectedGeneration":1,
@@ -6737,7 +6747,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
         let mut wrong_budget = request.clone();
         wrong_budget["expectedAdmissionBudgetBytes"] = json!(27_500_001);
         assert_eq!(call(&wrong_budget, &token).0, 409);
-        assert_eq!(readiness()["storageCapacity"]["committedRevision"], revision);
+        assert_eq!(candidate_readiness()["storageCapacity"]["committedRevision"], revision);
         let (code, response) = call(&request, &token);
         assert_eq!(code, 200, "{response}");
         let response: Value = serde_json::from_str(&response).unwrap();
@@ -6745,6 +6755,10 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
         assert_eq!(response["admissionBudgetBytes"], 96_000_000);
         assert_eq!(response["settlementReserveBytes"], capacity["settlementReserveBytes"]);
         assert_eq!(call(&request, &token).0, 409);
+        assert_eq!(candidate_readiness()["storageCapacity"]["granularAdmissionBytes"]["limit"],96_000_000);
+        stop_child(&mut server);
+        server = start_phase2a(&worker, &source_case.0, false);
+        guard.0 = server.id();
         assert_eq!(readiness()["storageCapacity"]["mwg5SourceRetired"], true);
         assert_eq!(inspect()["evidence"], "relay_acknowledgement");
         println!("phase4_capacity_raise {}", json!({"previous":27_500_000,"approved":96_000_000,
@@ -6805,6 +6819,9 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
         let (status, ready) = phase2a_https_for(project, json!({"op":"readiness"}));
         assert_eq!(status, 200, "{ready}");
         assert_eq!(ready["storageCapacity"]["committedRevision"], revision);
+        if capacity_reader.is_some() {
+            assert_eq!(ready["storageCapacity"]["granularAdmissionBytes"]["limit"],96_000_000);
+        }
         let (status, prepared) = phase2a_https_for(project, json!({"op":"send","groupIdHex":group,
             "operationId":"archive-free-compatible-reader","text":"distinct reader after source retirement"}));
         assert_eq!(status, 200, "{prepared}");
@@ -6817,6 +6834,9 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     let inbound = peer.send_chat(&group_from_hex(group), "peer survives source retirement").await.unwrap();
     receive(&inbound);
     stop_child(&mut server);
+    if capacity_reader.is_some() {
+        return;
+    }
 
     write_dev_vars(&worker);
     server = start_phase2a(&worker, &persist.0, false);
