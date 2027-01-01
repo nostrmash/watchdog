@@ -1011,20 +1011,24 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                         and reopened['retiredOperations'] == after['retiredOperations']
                         and reopened['committedRevision'] >= after['committedRevision'],
                         'Cold reopen lost the current retired authority')
-                for operation, _, chat, _ in history[:4]:
-                    evidence = op('inspect_operation', operationId=operation)
-                    if evidence.get('evidence') == 'retired':
-                        require(evidence.get('messageEventId') == chat,
-                                'Retirement did not preserve the exact historical chat identity')
-                        break
-                else:
-                    raise RuntimeError('No oldest signed chat could be verified as retired after cold reopen')
                 result.update({'journalAfterCron':after['activeJournal']['used'],
                     'retiredAfterCron':after['retiredOperations'],
                     'allocatedAfterCron':after['sqliteDatabaseBytes'],
-                    'exactRetiredIdentityOnColdReopen':True,
                     'settlementReserveBytes':after['settlementReserveBytes'],
                     'coldReopenRevision':reopened['committedRevision']})
+                # The existing authenticated pressure cursor may start away
+                # from the earliest admission. Verify the bounded fixture's
+                # exact identities instead of inferring the chosen records.
+                verified = 0
+                for operation, _, chat, _ in history:
+                    evidence = op('inspect_operation', operationId=operation)
+                    require(evidence.get('admission') == 'admitted'
+                            and evidence.get('messageEventId') == chat,
+                            'Cold storage did not preserve an exact pressure operation')
+                    if evidence.get('evidence') == 'retired':
+                        verified += 1
+                require(verified > 0, 'No signed pressure chat could be verified as retired after cold reopen')
+                result['exactRetiredIdentitiesOnColdReopen'] = verified
             if args.retire_mwg5_source:
                 # The isolated preparation has no D1 outbox owner. Confirm the
                 # lease preserved it and the archive, then settle the exact
