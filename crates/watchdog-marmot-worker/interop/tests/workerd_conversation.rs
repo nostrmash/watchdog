@@ -6626,7 +6626,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     assert_eq!(post(json!({"op":"phase2a_history","text":"promote","message":{
         "admissionBudgetBytes":if capacity_reader.is_some() {27_500_000} else {900_000_000},"segmentedAttempts":true,"indexedAttempts":true,"indexedOutcomes":true
     }}))["active"], true);
-    let token = encrypt_token(Platform::Fcm, b"phase4-test", &peer_key).unwrap();
+    let notification_token = encrypt_token(Platform::Fcm, b"phase4-test", &peer_key).unwrap();
     let receipt = |operation: &str, role: &str, event: &Value, id: &str, outcome: &str| {
         post(json!({"op":"phase2a_receipt","operationId":operation,"message":{
             "eventId":event,"role":role,"attemptId":id,"relay":relay,"outcome":outcome
@@ -6643,7 +6643,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     let finish = |operation: &str, chat: &Value| {
         assert_eq!(receipt(operation, "message", &chat["messageEventId"], "chat-accepted", "relay_accepted")["phase"], "relay_accepted");
         let push = post(json!({"op":"stage_push","operationId":operation,
-            "serverPubkeyHex":peer_key,"encryptedTokenHex":hex::encode(&token)}));
+            "serverPubkeyHex":peer_key,"encryptedTokenHex":hex::encode(&notification_token)}));
         assert!(push["trigger"]["id"].is_string(), "{push}");
         assert_eq!(receipt(operation, "push", &push["trigger"]["id"], "push-accepted", "relay_accepted")["phase"], "relay_accepted");
         push["trigger"]["id"].clone()
@@ -6716,10 +6716,14 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
         write_dev_vars(&fixture.0);
         let token = "47".repeat(32);
         let account = readiness()["pubkey"].as_str().unwrap().to_owned();
-        let grant = json!({"token":token,"project":project,"budget":96_000_000,
-            "mayRaiseAdmissionBudget":true,"budgetAccountHex":account});
-        writeln!(fs::OpenOptions::new().append(true).open(fixture.0.join(".dev.vars")).unwrap(),
-            "MARMOT_PERSISTENCE_ACTIVATION_GRANT='{grant}'").unwrap();
+        let write_grant = |account_hex: &str| {
+            let grant = json!({"token":token,"project":project,"budget":96_000_000,
+                "mayRaiseAdmissionBudget":true,"budgetAccountHex":account_hex});
+            write_dev_vars(&fixture.0);
+            writeln!(fs::OpenOptions::new().append(true).open(fixture.0.join(".dev.vars")).unwrap(),
+                "MARMOT_PERSISTENCE_ACTIVATION_GRANT='{grant}'").unwrap();
+        };
+        write_grant(&"ab".repeat(32));
         stop_child(&mut server);
         server = start_phase2a(&fixture.0, &source_case.0, true);
         guard.0 = server.id();
@@ -6745,6 +6749,14 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
             let (body, code) = response.rsplit_once('\n').unwrap();
             (code.parse::<u16>().unwrap(), body.to_owned())
         };
+        assert_eq!(call(&request, &token).0, 409);
+        let unchanged = candidate_readiness();
+        assert_eq!(unchanged["storageCapacity"]["committedRevision"], revision);
+        assert_eq!(unchanged["storageCapacity"]["granularAdmissionBytes"]["limit"], 27_500_000);
+        stop_child(&mut server);
+        write_grant(&account);
+        server = start_phase2a(&fixture.0, &source_case.0, true);
+        guard.0 = server.id();
         assert_eq!(call(&request, &"52".repeat(32)).0, 403);
         let mut wrong_budget = request.clone();
         wrong_budget["expectedAdmissionBudgetBytes"] = json!(27_500_001);
@@ -6765,12 +6777,23 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
         assert_eq!(inspect()["evidence"], "relay_acknowledgement");
         println!("phase4_capacity_raise {}", json!({"previous":27_500_000,"approved":96_000_000,
             "revision":revision + 1,"reserve":response["settlementReserveBytes"],"replayRejected":true}));
-        if std::env::var_os("MARMOT_INTEROP_CAPACITY_PRESSURE").is_some() {
+        if let Ok(profile) = std::env::var("MARMOT_INTEROP_CAPACITY_PRESSURE") {
+            assert!(matches!(profile.as_str(), "near" | "low"));
+            let near = profile == "near";
+            let mut pressure_relay = start_relay(&worker);
+            let _pressure_relay_guard = KillProcess(pressure_relay.child.id());
+            let native_group = group_from_hex(group);
+            let mut registration = token_record(group, &peer_key, peer.own_leaf(&native_group).unwrap(),
+                &peer_key, &pressure_relay.url, b"phase4-test", &notification_token);
+            registration.owner_sig = push::sign_owner_proof(peer.keys(), &registration, false).unwrap();
+            let gossip = json!({"v":"marmot-push-v1","tokens":[gossip_entry(&registration)]}).to_string();
+            publish_gossip(&worker, &pressure_relay.url, &source_case.0, &peer, &native_group, 447, &gossip).await;
+            wait_for_recipient_tokens(project, &pressure_relay.url, 1);
             let mut rows = 0;
             let mut allocated = readiness()["storageCapacity"]["sqliteDatabaseBytes"].as_u64().unwrap();
             // Populate real authenticated history and attempt families in the
             // isolated MWIL authority. Filler facts do not represent MLS traffic.
-            while allocated < 71_800_000 {
+            while near && allocated < 71_800_000 {
                 let batch = post(json!({"op":"phase2a_history","text":"qualify_insert",
                     "message":{"index":rows,"records":128,"archive":rows % 512 == 0}}));
                 rows += 128;
@@ -6778,14 +6801,16 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
                 allocated = batch["databaseBytes"].as_u64().unwrap();
             }
             let find = |index| post(json!({"op":"phase2a_history","text":"qualify_lookup","message":{"index":index}}));
-            for index in [0, rows / 2, rows - 1] {
-                assert_eq!(find(index)["present"], true);
+            if near {
+                for index in [0, rows / 2, rows - 1] {
+                    assert_eq!(find(index)["present"], true);
+                }
+                assert_eq!(find(rows)["present"], false);
             }
-            assert_eq!(find(rows)["present"], false);
             let mut holds = Vec::new();
             let mut at_pressure = None;
-            for i in 0..5 {
-                let operation = format!("near-capacity-hold-{i}");
+            for i in 0..20 {
+                let operation = format!("capacity-hold-{i}");
                 let request = json!({"op":"send","operationId":operation,"groupIdHex":group,
                     "text":"retention qualification"});
                 let before = readiness()["storageCapacity"].clone();
@@ -6802,23 +6827,52 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
                 assert!(prepared["messageEventId"].is_string(), "{prepared}");
                 holds.push((operation, prepared["messageEventId"].clone()));
             }
-            let at_pressure = at_pressure.expect("expected near-capacity elective refusal");
-            assert!((3..=4).contains(&holds.len()));
+            let at_pressure = at_pressure.expect("expected elective refusal");
+            let expected = if near { 3..=4 } else { 18..=19 };
+            assert!(expected.contains(&holds.len()), "{at_pressure}");
             assert_eq!(at_pressure["unresolvedJournal"]["used"], holds.len());
             assert_eq!(at_pressure["settlementReserveBytes"],3_808_192 + holds.len() as u64 * 4_761_530);
             stop_child(&mut server);
+            if let Some(reader) = &rollback {
+                server = start_phase2a(&reader.0, &source_case.0, true);
+                guard.0 = server.id();
+                let (code, ready) = phase2a_https_for(project, json!({"op":"readiness"}));
+                assert_eq!(code, 200, "{ready}");
+                assert_eq!(ready["storageCapacity"]["unresolvedJournal"]["used"], holds.len());
+                assert_eq!(ready["storageCapacity"]["settlementReserveBytes"], at_pressure["settlementReserveBytes"]);
+                for (operation, event) in &holds {
+                    let (code, retry) = phase2a_https_for(project, json!({"op":"publication","operationId":operation}));
+                    assert_eq!(code, 200, "{retry}");
+                    assert_eq!(retry["messageEventId"], *event);
+                }
+                stop_child(&mut server);
+            }
             server = start_phase2a(&worker, &source_case.0, false);
             guard.0 = server.id();
-            for (operation,event) in &holds {
+            for (operation, event) in &holds {
                 let exact = prepare(operation);
                 assert_eq!(exact["messageEventId"], *event);
-                finish(operation, &exact);
+                let settled = post(json!({"op":"reconcile","operationId":operation,
+                    "publish":true,"relays":[pressure_relay.url]}));
+                assert_eq!(settled["messageEventId"], *event, "{settled}");
+                assert_eq!(settled["messagePhase"], "relay_accepted", "{settled}");
+                assert_eq!(settled["pushPhase"], "relay_accepted", "{settled}");
+                let published = retrieve_public_event(&worker, &[&pressure_relay.url], json!({"ids":[event]}));
+                assert_eq!(nostr_event(&exact["message"]), published);
+                let native_message = serde_json::from_value(exact["message"].clone()).unwrap();
+                assert_eq!(peer.ingest(native_message).await.unwrap(), ["retention qualification"]);
+                let trigger = retrieve_public_event(&worker, &[&pressure_relay.url],
+                    json!({"ids":[settled["pushEventId"]]}));
+                let trigger = serde_json::from_value(trigger).unwrap();
+                assert_eq!(UnwrappedGift::from_gift_wrap(peer.keys(), &trigger).unwrap().rumor.kind,
+                    Kind::Custom(446));
             }
+            stop_child(&mut pressure_relay.child);
             let after = readiness();
             assert_eq!(after["storageCapacity"]["unresolvedJournal"]["used"],0);
             assert_eq!(after["storageCapacity"]["settlementReserveDeficitBytes"],0);
             assert_eq!(after["storageCapacity"]["mwg5SourceRetired"],true);
-            println!("phase4_capacity_pressure {}",json!({"syntheticFacts":rows,"densityAllocation":allocated,
+            println!("phase4_capacity_pressure {}",json!({"profile":profile,"syntheticFacts":rows,"densityAllocation":allocated,
                 "atRefusal":at_pressure,"afterExactSettlements":after["storageCapacity"]}));
         }
     }
