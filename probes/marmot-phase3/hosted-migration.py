@@ -38,10 +38,11 @@ READER_GLUE_HASHES = {
     'compatible': '337f40431c065503656e34a283b5d835a4292b31246f2eab56bc9d2ab881fe1d',
 }
 READER_SHIM_HASH = 'ac99177861405a6046923cbacabbd6adfa1853a56d0c679b9f5e09097c2f4728'
+CAPACITY_DENSITY_FACT_LIMIT = {96_000_000: 16_384, 1_000_000_000: 200_000}
 OPERATIONS = ['onboard','create_group','ingest','send','deliver','reconcile','publication','inspect_operation','status','readiness','recover_replay','key_package','join_welcome','self_update','settle_due']
 
 
-def entry(role, project):
+def entry(role, project, capacity_bytes):
     wrapper = WRAPPER.replace("const sender = 'phase3b-hosted-smoke';", f'const sender = {json.dumps(project)};')
     wrapper = wrapper.replace("['readiness', 'onboard', 'key_package', 'publication', 'status']", json.dumps(OPERATIONS))
     wrapper = wrapper.replace("    if (path !== '/qualification')", '''    if (path === '/qualification-activation') {
@@ -114,12 +115,12 @@ def entry(role, project):
         wrapper = wrapper.replace(json.dumps(OPERATIONS), json.dumps(['phase2a_history']))
         wrapper = wrapper.replace("    const headers = {'content-type':", '''
     const {index, records} = body.message ?? {};
-    if (!Number.isInteger(index) || index < 0 || index > 16384 ||
+    if (!Number.isInteger(index) || index < 0 || index > DENSITY_FACT_LIMIT ||
         !['qualify_insert','qualify_lookup'].includes(body.text) ||
-        (body.text === 'qualify_insert' && (records !== 128 || index + records > 16384))) {
+        (body.text === 'qualify_insert' && (records !== 128 || index + records > DENSITY_FACT_LIMIT))) {
       return new Response('fixture range refused', {status:400});
     }
-    const headers = {'content-type':''')
+    const headers = {'content-type':'''.replace('DENSITY_FACT_LIMIT', str(CAPACITY_DENSITY_FACT_LIMIT[capacity_bytes])))
     elif role not in ('writer','capacity-raise'):
         wrapper = wrapper.replace('./crates/watchdog-marmot-worker/worker/build/worker/shim.mjs', f'./{role}/worker/shim.mjs')
     return wrapper
@@ -1143,7 +1144,7 @@ def exercise(args, deploy, origin, relay, operator, grant, summary, out):
                 checkpoints = iter((500_000_000, 850_000_000) if args.capacity_bytes == 1_000_000_000 else ())
                 checkpoint = next(checkpoints, None)
                 density_samples = []
-                max_facts = 200_000 if args.capacity_bytes == 1_000_000_000 else 16_384
+                max_facts = CAPACITY_DENSITY_FACT_LIMIT[args.capacity_bytes]
                 while allocated < target and count < max_facts:
                     density=op('phase2a_history', text='qualify_insert',
                                message={'index':count,'records':128,'archive':count % 512 == 0})
@@ -1573,7 +1574,7 @@ def main(args):
                     config = worker_config(name,database_id,relay).replace('MARMOT_ALLOW_LOOPBACK = "0"',
                                                                           'MARMOT_ALLOW_LOOPBACK = "1"')
                     (work/'wrangler.toml').write_text(config + '\n[triggers]\ncrons = []\n')
-                (work/'qualification.mjs').write_text(entry(role, args.project))
+                (work/'qualification.mjs').write_text(entry(role, args.project, args.capacity_bytes))
                 worker_attempted=True
                 previous = len(list(out.glob(f'{role}-deploy*.log')))
                 deploy_log = out/(role+'-deploy.log' if not previous else f'{role}-deploy-{previous+1}.log')
