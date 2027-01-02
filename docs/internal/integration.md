@@ -1,5 +1,7 @@
 # Integration
 
+This engineering record preserves historical checkpoints and their then-current limits. For current Cloudflare production format, capacity, retention and rollback, see [Marmot persistence lifecycle](../marmot-persistence-lifecycle.md).
+
 Branch `feat/rust-integration` starts at the shared rewrite baseline `8283bdba641543eca6c13e116cbed48e7951a7d1`. The three reviewed snapshots were merged with `--no-ff`, in this order, without changing their branches:
 
 | Step                 | Reviewed commit                            | Merge commit | Result                                                                               |

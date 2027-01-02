@@ -37,15 +37,15 @@ Apply the full migration history to a new database. Before updating a populated 
 
 ## Cryptographic state
 
-On Cloudflare, the `MarmotSender` Durable Object maintains the account row and historical index in its namespace. Snapshot version 2 authenticates the revision, writer, and index commitments. The native helper stores its SQLCipher database and durable operation journal under the same state root. Each platform requires its cryptographic state and journal to restore the original conversation.
+On Cloudflare, the `MarmotSender` Durable Object maintains authenticated granular MWIL account, protocol and publication records in its namespace. Current committed revisions and history commitments remain authoritative. The native helper stores its SQLCipher database and durable operation journal under the same state root. Each platform requires its cryptographic state and journal to restore the original conversation.
 
 Keep sender secrets, MLS state, and wake capabilities in their designated cryptographic or secret stores. The operational migrations carry only the application data and sanitized transport projection needed by the watchdog.
 
 ## Production rollback
 
 1. Suspend automatic deployments during incident recovery and reconcile in-flight dispatch operations.
-2. Select a Worker version compatible with the current D1 schema, Durable Object namespace, and sealed snapshot. Use the existing storage key and preserve historical operation IDs. Cloudflare version rollback requires compatible resource bindings and Durable Object lifecycle. A version rollback does not move a Durable Object namespace back to the Worker that previously owned it. [Cloudflare rollback limits](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/#bindings)
-3. If `MarmotSender` has already moved to `watchdog`, roll the `watchdog` script back to a compatible version. To run `nostr-watchdog` again, stop the `watchdog` cron triggers, transfer `MarmotSender` back with a new migration tag on `nostr-watchdog`, and only then restore that Worker's triggers. Keep D1 database `fbb00d08-4cd1-40a3-a4c5-437a439c1a09` and the original `MARMOT_STORAGE_KEY`. Do not delete the namespace and do not restore an older MLS snapshot over the live one.
+2. Select a Worker version compatible with the current D1 schema, bindings, committed granular authority and configured capacity. The qualified 1 GB production rollback floor is v0.6.5. Preserve the existing storage key, namespace and operation identities. [Lifecycle and rollback](marmot-persistence-lifecycle.md#capacity-rollout-and-rollback)
+3. Roll back application code against the latest committed state. Do not restore an older MLS snapshot or transfer the namespace to the retired Worker name. [Cloudflare rollback limits](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/#bindings)
 4. Check health, scheduler freshness, and the configured WhiteNoise routes before resuming dispatch. Treat restored or incomplete cryptographic storage as a recovery event. Keep affected operations quarantined until the active conversation epoch and deduplication state are verified.
 
 A runtime restart uses the current data. A point-in-time restore can rewind a consistent state and requires explicit operator recovery.

@@ -17,4 +17,4 @@
 
 Start with the [README](../README.md) for install and commands.
 
-See the [Marmot persistence architecture assessment](marmot-persistence-assessment.md) for storage capacity, benchmarks, and the proposed migration.
+See [Marmot persistence lifecycle](marmot-persistence-lifecycle.md) for the qualified Cloudflare profile, retention and rollback. The [earlier assessment](marmot-persistence-assessment.md) records historical design work. See the [managed service assessment](hosted-service-assessment.md) for possible future product direction.

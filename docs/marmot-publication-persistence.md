@@ -1,5 +1,7 @@
 # Marmot Phase 2A publication persistence
 
+This engineering record preserves historical checkpoints and their then-current limits. For current Cloudflare production format, capacity, retention and rollback, see [Marmot persistence lifecycle](marmot-persistence-lifecycle.md).
+
 ## Authority and storage
 
 `marmot_account` remains the single authoritative row. Its sealed magic identifies either the existing `MWDO` snapshot or the authenticated `MWGP` version-1 publication head. Readers reject unknown formats. Only the authenticated loopback qualification command can stage or promote this draft's granular format. Ordinary onboarding and all configured production accounts use the legacy writer. Existing legacy guards and the 1,500,000-byte limit remain in effect.

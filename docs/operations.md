@@ -291,7 +291,7 @@ to the operator and waits for an eligible destination. These notifications
 are excluded from transport-health evidence and ordinary Telegram fallback.
 The hourly vendor checks and routine alert routing follow the existing policy.
 
-Capacity monitoring uses hard limits for sealed and plain snapshots, cryptographic
+Capacity monitoring uses the configured granular admission envelope for MWIL and the applicable legacy snapshot limits for earlier formats, alongside cryptographic
 provider entries, group records and history, and the active publication
 journal. Its defaults are 80% warning and 95% critical. Set
 `MARMOT_CAPACITY_WARNING_PERCENT` and `MARMOT_CAPACITY_CRITICAL_PERCENT` to

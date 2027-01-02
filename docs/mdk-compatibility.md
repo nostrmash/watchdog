@@ -29,15 +29,13 @@ Building the helper requires the Odin compiler `dev-2026-10` (`84bc3fc`) because
 
 ## Cloudflare
 
-`workers-rs` 0.9 is the SDK used by `watchdog-worker`. The scheduled handler runs the shared check cycle and then notification dispatch, and the fetch handler serves the operator routes, when a D1 binding named `DB` is present and the schema ledger matches `0008_commit_token`. Runtime requests do not apply DDL. Marmot delivery in the production Worker returns unavailable. NIP-17 publication uses the shared delivery path: gift wraps go only to validated recipient inbox relays, and the signed event is stored before the first publish. The linked watchdog bundle has been loaded by local workerd. `GET /healthz` returned the live JSON body and `GET /readyz` returned ready after Wrangler applied migrations `0001` through `0008` to a local D1 database. `GET /v1/status` reached the shared engine and returned `not_configured` because that local config has no reader token. Scheduled monitoring and gift-wrap publication were not executed in that process.
+The production Worker runs the monitoring engine and D1 scheduler alongside the per-project Marmot Durable Object. Its synchronous provider stores authenticated granular MWIL records for selected MDK/OpenMLS operations. The two migrated production accounts completed physical WhiteNoise chat and iPhone push acceptance. This evidence is specific to the Cloudflare deployment. The native helper's physical device acceptance remains a separate qualification.
 
-`probes/mls-durable` is a separate Worker. It creates an OpenMLS group, stores the `MemoryStorage` map in a SQLite Durable Object, and on the next request loads that map, advances the epoch, and creates an application message. On 2026-11-26 local workerd returned `{"created":true,"epoch":0,"messageBytes":0,"storageEntries":13}`, then `{"created":false,"epoch":1,"messageBytes":153,"storageEntries":13}`. After that process was stopped and started again, the next request returned epoch 2 and 153 message bytes. The snapshot is taken after OpenMLS returns. It is not the MDK `StorageProvider`, not a mid-operation journal, and not a WhiteNoise session. The probe is not wired into the watchdog Worker.
+The 1 GB per-account envelope was qualified with bounded operation and settlement tests on hosted Cloudflare. It is an approved operating profile for the migrated accounts, not an automatic default for every new installation. See [capacity and lifecycle](marmot-persistence-lifecycle.md) for admission, retention, recovery and compatible rollback.
 
-The production D1 database is not named in `wrangler.staging.toml`.
+## Historical native and probe evidence
 
-A Durable Object per project sender is still the intended home for a full MDK session. The probe shows that OpenMLS state can survive a workerd restart in Durable Object SQLite. It does not show that `marmot-app` can. Workers are single-threaded, and a Durable Object still needs the snapshot written before a ciphertext is treated as sent.
-
-## Evidence
+The following records describe the 2026-11-26 investigation and its then-current limitations.
 
 On 2026-11-26, with rustc 1.100.0 on `aarch64-apple-darwin`:
 
@@ -56,10 +54,10 @@ error: The target OS is "unknown" or "none", so it's unsupported by the errno cr
 
 `openssl-src` 300.6.1 was already being compiled for that target when `errno` stopped the build. The trait itself is synchronous and is implemented by `SqliteAccountStorage` only. The OpenMLS Durable Object probe does not implement this trait.
 
-## Upstream work that would unblock Workers
+## Historical upstream observations
 
 - A `StorageProvider` that is synchronous or Worker-friendly and does not require SQLCipher.
 - Publishing the current MDK crates, or a stable tag that WhiteNoise actually ships, so the pin is not an unpublished revision.
 - Moving `marmot-app` push encoding into a crate that does not depend on the CLI runtime.
 
-No patch against those crates is included in this branch.
+The production compatible reader applies the selected patches recorded in its release manifest. The probe observations above describe the earlier upstream investigation.

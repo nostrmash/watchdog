@@ -1,5 +1,7 @@
 # Security model
 
+Self-hosted operators control their own Watchdog infrastructure and credentials. Marmot encrypts alert transport to the recipient, but Watchdog constructs the alert and can access its content and monitoring configuration before encryption. A managed operator would also control the hosted infrastructure and its configured credentials. Encrypted transport alone does not make a hosted service zero-knowledge.
+
 Watchdog sends operational alerts. Treat the sender keys, operator token, vendor tokens, and stored Marmot MLS state as secrets. The service does not need the operator's personal Nostr key.
 
 ## What the native process protects
@@ -27,7 +29,7 @@ Watchdog sends operational alerts. Treat the sender keys, operator token, vendor
 ## What it does not protect
 
 - Marmot encrypts the alert for the project conversation. Optional NIP-17 delivery encrypts a separate direct message for the recipient. If Telegram paging is enabled, the Telegram Bot API receives the alert text for the configured chat.
-- D1 and SQLite are not application-level encrypted. A copy of the database is a copy of the alert history.
+- Operational D1 and native SQLite are not application-level encrypted and can contain alert text. The native Marmot helper uses SQLCipher for its separate protocol state. The Cloudflare Marmot Durable Object uses authenticated sealed protocol records.
 - Memory zeroization of secrets is limited. `nsec` values are ordinary `String`s. WASM and a moving garbage-collected host would not honor zeroize anyway. The native process drops them when the request ends, which is not a guarantee against swapping or core dumps.
 - Relay `OK` is not evidence the operator's phone showed the alert.
 - Anyone who holds `PROBE_PEER_TOKEN` can make an instance probe its own enabled monitors as often as they ask, and can read each monitor's current status one id at a time. Treat it as a secret, use a value that is not the operator token, and rate limit `/v1/probe/` at the proxy when the instance is public. A peer that answers falsely can suppress or confirm a failure, so only name peers you operate.
