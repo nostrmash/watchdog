@@ -6,6 +6,7 @@
 
 - Prepare a compatible Marmot rollback reader with an independent elective-publication limit for expanded accounts.
 - Distinguish the elective limit from total unresolved journal obligations in capacity diagnostics.
+- Accumulate daily capacity observations for MWIL accounts using their actual admission envelope.
 
 ## 0.6.4 - 2027-01-01
 

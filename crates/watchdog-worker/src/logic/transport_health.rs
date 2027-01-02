@@ -268,6 +268,14 @@ fn fallback(
         .next()
 }
 
+fn capacity_envelope(format: &str) -> &'static str {
+    match format {
+        "granular_live_v5_inactive" => "granularAdmissionBytes",
+        format if format.starts_with("granular_publications") => "granularProtocolSealedBytes",
+        _ => "sealedSnapshotBytes",
+    }
+}
+
 fn capacity_view(authority: &Value, enabled: bool, warning: u64, critical: u64) -> Value {
     let readings = &authority["storageCapacity"];
     let warnings: Vec<_> = CAPACITY_TYPES
@@ -281,13 +289,14 @@ fn capacity_view(authority: &Value, enabled: bool, warning: u64, critical: u64) 
             }))
         })
         .collect();
-    let granular = authority["storageFormat"]
+    let granular_limit_missing = authority["storageFormat"]
         .as_str()
-        .is_some_and(|format| format.starts_with("granular_publications"));
-    let protocol_limit = readings["granularProtocolSealedBytes"]["limit"].as_u64();
+        .map(capacity_envelope)
+        .filter(|&metric| metric != "sealedSnapshotBytes")
+        .is_some_and(|metric| readings[metric]["limit"].as_u64().unwrap_or(0) == 0);
     let status = if !enabled {
         Health::Disabled
-    } else if readings.is_null() || (granular && protocol_limit.unwrap_or(0) == 0) {
+    } else if readings.is_null() || granular_limit_missing {
         Health::Unverified
     } else if warnings.is_empty() {
         Health::Healthy
@@ -316,11 +325,7 @@ fn capacity_trend(authority: &Value, previous: &Value, now: i64) -> (Vec<Value>,
     let format = authority["storageFormat"]
         .as_str()
         .unwrap_or("legacy_monolithic");
-    let primary = if format.starts_with("granular_publications") {
-        "granularProtocolSealedBytes"
-    } else {
-        "sealedSnapshotBytes"
-    };
+    let primary = capacity_envelope(format);
     let envelope = &metric[primary];
     let day = now.div_euclid(DAY_MS);
     let mut days: Vec<_> = previous
