@@ -1426,10 +1426,17 @@ impl<'a> ScopedAccount<'a> {
                         return Err("storage capacity exhausted".into());
                     }
                     let mut assigned: Vec<_> = directory.order.iter().map(|key| (key.clone(), None)).collect();
-                    self.head.unresolved += usize::from(!publication.settled());
+                    let adds_debt = !publication.settled();
+                    self.head.unresolved += usize::from(adds_debt);
                     self.head.retirable += usize::from(retirable(&publication));
                     assigned.push((identity, Some(publication)));
                     new_elective = self.store.write_journal_by_key(&mut self.head, next, assigned, Some(directory))?;
+                    if adds_debt && new_elective
+                        && self.head.unresolved > EXPANDED_ELECTIVE_DEBT_LIMIT
+                        && self.head.admission_budget.is_some_and(|budget| budget > INTERMEDIATE_CAPACITY_BYTES)
+                    {
+                        return Err(ELECTIVE_CAPACITY.into());
+                    }
                     if fault == Some("after_index_insert") {
                         return Err("crash_injected:after_index_insert".into());
                     }
