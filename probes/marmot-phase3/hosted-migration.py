@@ -1172,6 +1172,11 @@ def exercise(args, deploy, origin, relay, operator, grant, summary, out):
         if args.pressure:
             requests=[]
             denied=None
+            pressure_input = None
+            if args.capacity_bytes == 1_000_000_000 and args.capacity_profile == 'near':
+                pressure_input = peer('send', group=group, text='owned native input during capacity pressure')['message']
+                require(op('ingest', message=pressure_input).get('custody') == 'retained',
+                        'Native input was not owned before pressure admission')
             for i in range(20 if args.capacity_profile else 10):
                 params={'groupIdHex':group,'operationId':f'pressure-{i}','text':f'hosted pressure alert {i}'}
                 before=revision()
@@ -1203,6 +1208,10 @@ def exercise(args, deploy, origin, relay, operator, grant, summary, out):
             pressure['coldRestart'] = True
             if args.capacity_profile:
                 expected = (3,4) if args.capacity_profile=='near' else (18,19)
+                if args.capacity_bytes == 1_000_000_000 and args.capacity_profile == 'low':
+                    expected = (19,)
+                    require(pressure['peak']['remainingElectiveBytes'] > 800_000_000,
+                            '1 GB low-allocation refusal did not isolate the elective debt limit')
                 require(len(requests) in expected, 'Capacity trial did not reach the characterized debt boundary')
                 before_rollback = revision()
                 deploy('compatible')
@@ -1215,6 +1224,18 @@ def exercise(args, deploy, origin, relay, operator, grant, summary, out):
                             and revision()==before_rollback and relay_events(relay, {'kinds':[445]})==before_events,
                             'Rollback reader did not preserve the admission boundary')
                     pressure['rollbackPreservedAdmissionBoundary']=True
+                if pressure_input is not None:
+                    recovered = 0
+                    for _ in range(12):
+                        step = op('recover_replay')['recovery']
+                        recovered += step.get('chats', 0)
+                        if step['state'] == 'idle':
+                            break
+                    require(step['state'] == 'idle' and recovered == 1
+                            and op('ingest', message=pressure_input).get('custody') == 'canonical'
+                            and capacity()['unresolvedJournal'] == pressure['peak']['unresolvedJournal'],
+                            'Already-owned native work did not settle with publication debt outstanding')
+                    pressure['nativeRecoveryWithOutstandingDebt'] = True
             wraps_before = {event['id'] for event in relay_events(relay, {'kinds':[1059]})}
             verified = set()
 
@@ -1440,9 +1461,16 @@ def main(args):
             'worker/shim.mjs':READER_SHIM_HASH,
         }
         if args.capacity_bytes == 1_000_000_000:
-            require(args.capacity_rollback_sha256 is not None
-                    and digest(args.compatible/'index_bg.wasm')==args.capacity_rollback_sha256,
-                    '1 GB qualification requires an identified rollback artifact with the independent debt limit')
+            manifest = (args.compatible/'reader-build.txt').read_text().splitlines()
+            require(re.fullmatch(r'[a-f0-9]{40}', args.capacity_rollback_source or '')
+                    and args.capacity_rollback_source != writer_source
+                    and f'watchdog_source={args.capacity_rollback_source}' in manifest
+                    and 'profile=marmot-compatible-reader' in manifest,
+                    'The rollback artifact needs a verified distinct compatible reader source')
+            artifact_wasm = digest(args.compatible/'index_bg.wasm')
+            require(artifact_wasm == args.capacity_rollback_sha256 and artifact_wasm != writer_hash
+                    and all(f'{digest(args.compatible/file)}  {file}' in manifest for file in reader_files),
+                    'The rollback artifact and its deployable components must match the pinned build')
         else:
             require(all(digest(args.compatible/file)==checksum for file,checksum in compatible_digests.items()),
                     '96 MB qualification requires the recorded deployed compatible reader')
@@ -1676,6 +1704,8 @@ if __name__=='__main__':
                         help='exercise 96 MB under bounded high allocation or maximum simultaneous publication debt')
     parser.add_argument('--capacity-bytes', type=int, default=96_000_000, choices=(96_000_000, 1_000_000_000),
                         help='admission ceiling for the isolated pressure workload')
+    parser.add_argument('--capacity-rollback-source',
+                        help='verified source revision of the compatible 1 GB rollback artifact')
     parser.add_argument('--capacity-rollback-sha256',
                         help='verified WASM digest of the compatible 1 GB rollback artifact')
     parser.add_argument('--capacity-cron', action='store_true',

@@ -2859,15 +2859,11 @@ pub(super) fn readiness(
     );
     capacity.insert(
         "unresolvedJournal".into(),
-        json!(CapacityReading::new(
-            head.unresolved,
-            if head.admission_budget.is_some_and(|budget| budget > INTERMEDIATE_CAPACITY_BYTES) {
-                EXPANDED_ELECTIVE_DEBT_LIMIT
-            } else {
-                ACTIVE
-            },
-        )),
+        json!(CapacityReading::new(head.unresolved, ACTIVE)),
     );
+    if head.admission_budget.is_some_and(|budget| budget > INTERMEDIATE_CAPACITY_BYTES) {
+        capacity.insert("electivePublicationDebtLimit".into(), json!(EXPANDED_ELECTIVE_DEBT_LIMIT));
+    }
     capacity.insert(
         "targetJournal".into(),
         json!(CapacityReading::new(head.active, TARGET)),

@@ -6840,7 +6840,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
             } else if candidate_budget == 1_000_000_000 {
                 assert!(at_pressure["remainingElectiveBytes"].as_u64().unwrap() > 800_000_000,
                     "debt refusal must be independent of available space: {at_pressure}");
-                assert_eq!(at_pressure["unresolvedJournal"]["limit"], 19);
+                assert_eq!(at_pressure["electivePublicationDebtLimit"], 19);
                 19..=19
             } else {
                 18..=19
