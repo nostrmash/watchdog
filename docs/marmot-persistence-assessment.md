@@ -1,5 +1,7 @@
 # Marmot persistence architecture assessment
 
+This engineering record preserves historical checkpoints and their then-current limits. For current Cloudflare production format, capacity, retention and rollback, see [Marmot persistence lifecycle](marmot-persistence-lifecycle.md).
+
 21 December 2026 · Repository baseline `4fd398aacddc124ace21fbe46b2efd8f1baabfd0` · Design for review
 
 ## Decision

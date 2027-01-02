@@ -1,5 +1,7 @@
 # Phase 2B execution paths
 
+This engineering record preserves historical checkpoints and their then-current limits. For current Cloudflare production format, capacity, retention and rollback, see [Marmot persistence lifecycle](marmot-persistence-lifecycle.md).
+
 This matrix takes MWG5 as the intended production candidate. MWDO hydrates its encrypted snapshot, and MWGP retains its Phase 2A compatibility path. MWG2 through MWG4 are experimental compatibility readers. Final MWG5 requires the authenticated outcome-evidence schema 1. Earlier unversioned MWG5 fixtures are outside the production reader contract. Activation remains gated. [Storage and release contract](marmot-phase2b-activation.md)
 
 The project Durable Object gates authenticated command and relay acknowledgement work. An authoritative mutation fences the prior revision and writer inside one SQLite transaction. Relay submission follows the committed preparation and attempt. A dropped or ambiguous relay response requires reconciliation. Workerd restarts and actual native SQLite quota testing cover preservation of the prior authority. A complete database restore is a separate freshness problem.

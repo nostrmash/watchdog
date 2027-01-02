@@ -1,5 +1,7 @@
 # Marmot Phase 3 architecture checkpoint
 
+This engineering record preserves historical checkpoints and their then-current limits. For current Cloudflare production format, capacity, retention and rollback, see [Marmot persistence lifecycle](marmot-persistence-lifecycle.md).
+
 ## Baseline and decision under review
 
 Phase 2B is operational. Protected main and the production release were verified at `09cb6818f57367d7902c38e929687cafaeb6b5b0` on 26 December 2026. Production served v0.5.4, immutable release ID `498822217`, at 100% on Worker `0e96b42f-0ed4-4fb0-b06e-46691671cf77`. Both accounts used MWG5 generation 1 and activation was disabled. [Deployment](https://github.com/nostrmash/watchdog/actions/runs/52003533069) · [Phase 2B production acceptance](marmot-phase2b-activation.md#production-acceptance)

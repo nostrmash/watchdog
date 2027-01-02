@@ -1,5 +1,7 @@
 # Marmot Phase 2B reader and activation qualification
 
+This engineering record preserves historical checkpoints and their then-current limits. For current Cloudflare production format, capacity, retention and rollback, see [Marmot persistence lifecycle](marmot-persistence-lifecycle.md).
+
 The production legacy envelope remains 1,500,000 sealed bytes. Phase 2B adds an adaptive authenticated history and an encrypted, ordered attempt representation in the existing project Durable Object. The operator path is disabled by default. Local diagnostic and fault-injection commands have a separate loopback guard.
 
 ## Production acceptance

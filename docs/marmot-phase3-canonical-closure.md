@@ -1,5 +1,7 @@
 # Marmot Phase 3A canonical closure register
 
+This engineering record preserves historical checkpoints and their then-current limits. For current Cloudflare production format, capacity, retention and rollback, see [Marmot persistence lifecycle](marmot-persistence-lifecycle.md).
+
 ## Supported-operation boundary
 
 The independent boundary review started from `c5e8a113`. The required

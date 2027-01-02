@@ -1,5 +1,7 @@
 # Marmot 2 MB ceiling and purge eligibility
 
+This engineering record preserves historical checkpoints and their then-current limits. For current Cloudflare production format, capacity, retention and rollback, see [Marmot persistence lifecycle](marmot-persistence-lifecycle.md).
+
 21 December 2026 · Follow-up to the [Marmot persistence architecture assessment](marmot-persistence-assessment.md)
 
 ## 2 MB guardrail rehearsal
