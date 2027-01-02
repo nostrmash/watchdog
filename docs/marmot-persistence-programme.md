@@ -1,5 +1,7 @@
 # Marmot persistence implementation programme
 
+This document records the historical programme plan. The qualified 1 GB Cloudflare rollout and the two approved retention policies are complete. Current operating guidance and acceptance evidence are in [Marmot persistence lifecycle](marmot-persistence-lifecycle.md).
+
 21 December 2026 · Design and synthetic qualification · Runtime baseline `4fd398aacddc124ace21fbe46b2efd8f1baabfd0` · Prior reviewed draft revision `b3f33d2d91ad18c508e24198cc69fa0ef4dd34de` · [Draft PR #177](https://github.com/nostrmash/watchdog/pull/177)
 
 ## Decision and scope

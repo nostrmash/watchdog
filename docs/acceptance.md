@@ -68,7 +68,7 @@ watchdog_request "$watchdog_url/v1/outbox/<alert-id>"
 
 For each foreground, background, locked-screen and post-restart send, record the returned `alertId` (the delivery operation ID), phone state, send time, observation time, elapsed seconds and duplicate count. Record any missing notification and keep accepted event IDs when available. A phone notification is the physical acceptance criterion. Automated relay and decryption tests are supporting evidence.
 
-After the first successful physical test, request separate authorization for the 100-send qualification. At the existing limit of three sends per project in a rolling hour, allow 34 rate-limit windows. Include foreground, background, locked-screen and post-restart sends. Targets are at least 99 observed deliveries under normal connectivity, median observed latency below 5 seconds, 95th-percentile latency below 15 seconds, zero unexplained duplicates, and intact cryptographic state across restart.
+For a separately authorized 100-send qualification, use the following historical test plan. The completed production acceptance for the two migrated accounts did not require repeating this extended test. At the existing limit of three sends per project in a rolling hour, allow 34 rate-limit windows. Include foreground, background, locked-screen and post-restart sends. Targets are at least 99 observed deliveries under normal connectivity, median observed latency below 5 seconds, 95th-percentile latency below 15 seconds, zero unexplained duplicates, and intact cryptographic state across restart.
 
 ### Score a recorded run
 

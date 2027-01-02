@@ -172,15 +172,9 @@ pnpm exec wrangler deploy --config wrangler.production.toml \
 
 ### Capacity and recovery
 
-Watch `authority.storageCapacity` in the authenticated project diagnostics, including sealed state size, publication journal, retired operations, and the largest history bucket. Watch pending operation age and collect CPU, wall time, exceptions, and Durable Object storage from the production account. Preserve the same namespace and storage key throughout code rollbacks and redeployments. [Rollback procedure](migration.md#production-rollback)
+Use authenticated project diagnostics to inspect the configured admission ceiling, SQLite allocation, outstanding publication debt, settlement reserve and elective headroom. The migrated Cloudflare production accounts use the independently qualified 1,000,000,000-byte profile. A new installation does not automatically inherit that account-specific configuration. Record limits and operating procedures are described in [capacity and lifecycle](marmot-persistence-lifecycle.md).
 
-The NostrMash sealed snapshot warning is a Marmot Durable Object capacity reading, not PostgreSQL storage. On 20 December 2026 the production snapshot was 1,218,667 of 1,500,000 bytes (81.2%). Earlier the same day it moved between 1,215,563 and 1,219,459 bytes. Plain snapshot use was 4,062,601 of 8,388,608 bytes. The account held 2 groups, 242 message records, a journal at the 64-entry target, and 67 retired operations. SmartFlowSocial remained below the warning line at 857,977 sealed bytes.
-
-That size includes retained MLS state, message records, processed transport identities, and the publication journal. Processed transport identities are replay protection and are not discarded to clear a warning. Message records are bounded at 4,096 per group. The last NostrMash Marmot message in the previous review was 19 December, and later samples still changed by hundreds of bytes without a matching message-count change, so sealed size can move with journal settlement and snapshot encoding as well as with new conversation traffic.
-
-Headroom from the 21:01 UTC sample is 281,333 bytes to the 1,500,000-byte cap and 206,333 bytes to the 95% critical line at 1,425,000 bytes. If sealed size resumed the earlier 1.35 KB/hour rise, the critical line would still be several days away. The warning stays visible. Do not raise the 80% or 95% thresholds, rotate the storage key, reset group membership, or compact the sealed snapshot without a verified recovery copy of the same namespace, account, and key.
-
-Operator action at this level is continued measurement of `sealedSnapshotBytes`, journal occupancy, message counts, and retired operations. If sealed use reaches 90% (1,350,000 bytes), stop adding Marmot traffic and prepare the authorized rotation procedure in [Capacity and staging measurements](#capacity-and-staging-measurements). At 95% the existing critical path applies.
+Maintenance preserves exact retry and replay evidence. Investigate sustained reserve deficits, blocked recovery or stalled settlement using the existing diagnostics. Roll back only to a compatible reader of the latest committed state. The qualified 1 GB production rollback floor is v0.6.5. [Rollback procedure](migration.md#production-rollback)
 
 ### Diagnose Marmot delivery
 

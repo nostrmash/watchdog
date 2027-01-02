@@ -1,6 +1,6 @@
 # Marmot and WhiteNoise push
 
-Marmot is the watchdog’s primary alert transport and supports lock-screen delivery in WhiteNoise. On December 2, 2026, the owner confirmed locked-screen notifications from the production SmartFlowSocial and NostrMash direct-conversation tests. The outbox records relay and trigger acknowledgements separately from phone observations.
+Marmot is the watchdog’s primary alert transport and supports lock-screen delivery in WhiteNoise. The owner confirmed WhiteNoise messages and iPhone push for both existing Cloudflare production accounts after the 1 GB capacity rollout. Native-helper physical device acceptance remains separate. The outbox records relay and trigger acknowledgements separately from phone observations.
 
 ## What the protocol requires
 
@@ -43,6 +43,6 @@ Operator diagnostics require `OPERATOR_TOKEN` and expose readiness without expos
 
 ## Direct and named conversations
 
-Both conversation modes use the same authenticated kind-447 through kind-449 token gossip and kind-446 notification triggers carried by kind-1059 gift wrap. The authorized recipient remains one account per project, and tokens are scoped to active MLS leaves. A device contributes its own token while conversation classification counts distinct accounts. Token owner proofs, revocations and notification server inbox discovery still apply.
+Both conversation modes use the same authenticated kind-447 through kind-449 token gossip and kind-446 notification triggers carried by kind-1059 gift wrap. Cloudflare named groups support up to eight configured recipient accounts. Direct conversations and the native helper use one recipient account per project. Tokens are scoped to active MLS leaves. A device contributes its own token while conversation classification counts distinct accounts. Token owner proofs, revocations and notification server inbox discovery still apply.
 
 Cloudflare confirms each exact signed trigger event and reconciles failed targets independently across restart. When changing a conversation's mode, the existing route stays active until the operator commits the candidate. A relay acknowledgement records transport acceptance. The owner verifies actual delivery on the locked iPhone. The native transport continues to report push acknowledgement as `unobservable`. [Change an active conversation's mode](deployment.md#change-an-active-conversations-mode)

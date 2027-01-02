@@ -2,6 +2,10 @@
 
 The operational store keeps a sanitized projection of each alert. Native MDK and the Cloudflare Durable Object stay authoritative for the cryptographic operation. The names below are defined once in `watchdog_core::delivery` and used by both runtimes.
 
+On Cloudflare, admission commits ownership before publication. Preparation retains the exact signed event for retry. Relay acceptance, signed push-trigger acceptance and authoritative settlement are separate observations. Recipient chat and device push require recipient-side confirmation. The migrated Cloudflare production accounts completed those physical checks; individual deliveries remain subject to client, device and network conditions.
+
+The Cloudflare scheduler resumes owned recovery and settlement after restart, including when fresh elective admission is refused. The native helper uses MDK local-send status and does not provide alert-specific push acknowledgement. NIP-17 and Telegram have independent transport paths and evidence.
+
 ## Outbox row
 
 `queued`, `relay_accepted`, `retrying`, `failed`.

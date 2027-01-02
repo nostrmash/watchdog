@@ -1,6 +1,6 @@
 # Watchdog
 
-Watchdog by NostrMash monitors your infrastructure and sends encrypted Marmot alerts to your project’s conversation in WhiteNoise. Run it on Cloudflare or on your own infrastructure. You can also enable NIP-17 direct messages for other Nostr clients and Telegram for critical pages. [Alert delivery settings](docs/configuration.md#alert-delivery)
+Watchdog monitors your infrastructure and sends encrypted Marmot alerts to your project’s conversation in WhiteNoise. Run it on Cloudflare or on your own infrastructure, independently of any particular monitored application. You can also enable NIP-17 direct messages for other Nostr clients and Telegram for critical pages. [Alert delivery settings](docs/configuration.md#alert-delivery)
 
 The default Cloudflare setup uses one Rust Worker for monitoring, alert delivery, and the internal Marmot Durable Object. New installations create their own D1 database and Durable Object namespace. [Cloudflare quick start](docs/deployment.md#cloudflare-install)
 
@@ -21,9 +21,9 @@ The native binary (`nostr-watchdog`) runs the shared monitoring core:
 - Hourly GitHub release and advisory checks for Alby Hub and BTCPay.
 - Operator routes for status, heartbeats, test alerts, failed outbox rows, and incident ack/silence.
 
-Marmot delivery on the native process goes through `watchdog-marmot`, a separate executable that links official `marmot-app` at MDK `ca52a04`. It is a separate process because that crate's SQLCipher build and the operational SQLite database both export `links = "sqlite3"`, and Cargo can link only one of them. The helper reports application-message relay acceptance and native push uncertainty separately. Physical WhiteNoise acceptance remains pending.
+Marmot delivery on the native process goes through `watchdog-marmot`, a separate executable that links official `marmot-app` at MDK `ca52a04`. It is a separate process because that crate's SQLCipher build and the operational SQLite database both export `links = "sqlite3"`, and Cargo can link only one of them. The helper reports application-message relay acceptance and native push uncertainty separately. Physical WhiteNoise acceptance for the native helper remains pending.
 
-On Cloudflare, the Worker runs the shared engine and D1 outbox and calls its internal Marmot Durable Object through `MARMOT_SENDER`. Local workerd tests exercised a scheduled incident, independent MDK decryption, trigger recovery, and restart. [Integration evidence](docs/internal/integration.md)
+On Cloudflare, the Worker runs monitoring and the D1 outbox and calls a per-project Marmot Durable Object through `MARMOT_SENDER`. Granular authenticated persistence keeps protocol state and publication evidence durable across restarts. The scheduler continues recovery and exact signed retries, and approved maintenance reduces avoidable growth. The existing production accounts were qualified at a 1 GB per-account operating envelope with a compatible current-state rollback. New installations have their own configuration and eligibility requirements. [Architecture](docs/architecture.md) · [Capacity and lifecycle](docs/marmot-persistence-lifecycle.md)
 
 New Marmot conversations are direct by default. WhiteNoise displays the project's existing Nostr identity as the chat peer. Set a project mode to `group` and supply a group name to create a named chat. Existing conversations keep receiving alerts until the operator explicitly switches the route. [Configuration and migration](docs/deployment.md#marmot-conversation-modes)
 
