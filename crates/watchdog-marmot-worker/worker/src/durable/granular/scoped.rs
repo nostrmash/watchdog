@@ -1433,7 +1433,8 @@ impl<'a> ScopedAccount<'a> {
                     new_elective = self.store.write_journal_by_key(&mut self.head, next, assigned, Some(directory))?;
                     if adds_debt && new_elective
                         && self.head.unresolved > EXPANDED_ELECTIVE_DEBT_LIMIT
-                        && self.head.admission_budget.is_some_and(|budget| budget > INTERMEDIATE_CAPACITY_BYTES)
+                        && self.head.admission_budget == Some(EXPANDED_CAPACITY_BYTES)
+                        && retained_envelope(&self.row.sealed).is_some()
                     {
                         return Err(ELECTIVE_CAPACITY.into());
                     }
