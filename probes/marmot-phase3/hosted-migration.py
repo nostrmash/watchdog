@@ -1224,6 +1224,24 @@ def exercise(args, deploy, origin, relay, operator, grant, summary, out):
                             and revision()==before_rollback and relay_events(relay, {'kinds':[445]})==before_events,
                             'Rollback reader did not preserve the admission boundary')
                     pressure['rollbackPreservedAdmissionBoundary']=True
+                    if args.capacity_profile == 'low':
+                        key_package = op('key_package', relays=[relay])
+                        key_event = key_package.get('event', {}).get('id')
+                        required = capacity()
+                        require(isinstance(key_event, str)
+                                and required['unresolvedJournal']['used'] == len(requests) + 1
+                                and required['settlementReserveBytes'] == 3_808_192 + (len(requests) + 1) * 4_761_530
+                                and required['settlementReserveDeficitBytes'] == 0,
+                                'Mandatory KeyPackage publication did not retain its reserve above the elective threshold')
+                        exact = op('key_package', relays=[relay], publish=True)
+                        require(exact.get('event', {}).get('id') == key_event
+                                and relay_event(relay, key_event)['kind'] == 30443
+                                and capacity()['unresolvedJournal']['used'] == len(requests),
+                                'Mandatory KeyPackage did not settle the exact prepared event')
+                        pressure['mandatoryKeyPackageAtElectiveBoundary'] = {
+                            'settled': True, 'peakDebt': required['unresolvedJournal']['used'],
+                            'peakReserve': required['settlementReserveBytes'],
+                        }
                 if pressure_input is not None:
                     recovered = 0
                     for _ in range(12):
