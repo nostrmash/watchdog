@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.6.5 - 2027-01-02
+
+- Prepare a compatible Marmot rollback reader with an independent elective-publication limit for expanded accounts.
+- Distinguish the elective limit from total unresolved journal obligations in capacity diagnostics.
+
 ## 0.6.4 - 2027-01-01
 
 - Add account-scoped Marmot maintenance for settled alert preparations and inactive migration sources. Both policies are disabled by default.
