@@ -6712,6 +6712,9 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     assert_eq!(sweep()["retiredMwg5SourceBytes"], 0);
     assert_eq!(inspect()["evidence"], "relay_acknowledgement");
     assert_eq!(image("restore")["restored"], true);
+    let candidate_budget = std::env::var("MARMOT_INTEROP_CAPACITY_BYTES")
+        .map_or(96_000_000, |value| value.parse::<u64>().expect("capacity bytes"));
+    assert!(matches!(candidate_budget, 96_000_000 | 1_000_000_000));
     if let Some(reader) = &capacity_reader {
         let fixture = TestDirectory::new();
         std::os::unix::fs::symlink(reader.join("build").canonicalize().unwrap(), fixture.0.join("build")).unwrap();
@@ -6721,7 +6724,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
         let token = "47".repeat(32);
         let account = readiness()["pubkey"].as_str().unwrap().to_owned();
         let write_grant = |account_hex: &str| {
-            let grant = json!({"token":token,"project":project,"budget":96_000_000,
+            let grant = json!({"token":token,"project":project,"budget":candidate_budget,
                 "mayRaiseAdmissionBudget":true,"budgetAccountHex":account_hex});
             write_dev_vars(&fixture.0);
             writeln!(fs::OpenOptions::new().append(true).open(fixture.0.join(".dev.vars")).unwrap(),
@@ -6770,16 +6773,16 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
         assert_eq!(code, 200, "{response}");
         let response: Value = serde_json::from_str(&response).unwrap();
         assert_eq!(response["revision"], revision + 1);
-        assert_eq!(response["admissionBudgetBytes"], 96_000_000);
+        assert_eq!(response["admissionBudgetBytes"], candidate_budget);
         assert_eq!(response["settlementReserveBytes"], capacity["settlementReserveBytes"]);
         assert_eq!(call(&request, &token).0, 409);
-        assert_eq!(candidate_readiness()["storageCapacity"]["granularAdmissionBytes"]["limit"],96_000_000);
+        assert_eq!(candidate_readiness()["storageCapacity"]["granularAdmissionBytes"]["limit"],candidate_budget);
         stop_child(&mut server);
         server = start_phase2a(&worker, &source_case.0, false);
         guard.0 = server.id();
         assert_eq!(readiness()["storageCapacity"]["mwg5SourceRetired"], true);
         assert_eq!(inspect()["evidence"], "relay_acknowledgement");
-        println!("phase4_capacity_raise {}", json!({"previous":27_500_000,"approved":96_000_000,
+        println!("phase4_capacity_raise {}", json!({"previous":27_500_000,"approved":candidate_budget,
             "revision":revision + 1,"reserve":response["settlementReserveBytes"],"replayRejected":true}));
         if let Ok(profile) = std::env::var("MARMOT_INTEROP_CAPACITY_PRESSURE") {
             assert!(matches!(profile.as_str(), "near" | "low"));
@@ -6797,11 +6800,11 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
             let mut allocated = readiness()["storageCapacity"]["sqliteDatabaseBytes"].as_u64().unwrap();
             // Populate real authenticated history and attempt families in the
             // isolated MWIL authority. Filler facts do not represent MLS traffic.
-            while near && allocated < 71_800_000 {
+            while near && allocated < candidate_budget - 24_200_000 {
                 let batch = post(json!({"op":"phase2a_history","text":"qualify_insert",
                     "message":{"index":rows,"records":128,"archive":rows % 512 == 0}}));
                 rows += 128;
-                assert!(rows <= 65_536, "fixture did not reach near-capacity allocation");
+                assert!(rows <= 200_000, "fixture did not reach near-capacity allocation");
                 allocated = batch["databaseBytes"].as_u64().unwrap();
             }
             let find = |index| post(json!({"op":"phase2a_history","text":"qualify_lookup","message":{"index":index}}));
@@ -6832,7 +6835,16 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
                 holds.push((operation, prepared["messageEventId"].clone()));
             }
             let at_pressure = at_pressure.expect("expected elective refusal");
-            let expected = if near { 3..=4 } else { 18..=19 };
+            let expected = if near {
+                3..=4
+            } else if candidate_budget == 1_000_000_000 {
+                assert!(at_pressure["remainingElectiveBytes"].as_u64().unwrap() > 800_000_000,
+                    "debt refusal must be independent of available space: {at_pressure}");
+                assert_eq!(at_pressure["unresolvedJournal"]["limit"], 19);
+                19..=19
+            } else {
+                18..=19
+            };
             assert!(expected.contains(&holds.len()), "{at_pressure}");
             assert_eq!(at_pressure["unresolvedJournal"]["used"], holds.len());
             assert_eq!(at_pressure["settlementReserveBytes"],3_808_192 + holds.len() as u64 * 4_761_530);
@@ -6889,7 +6901,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
         assert_eq!(status, 200, "{ready}");
         assert_eq!(ready["storageCapacity"]["committedRevision"], revision);
         if capacity_reader.is_some() {
-            assert_eq!(ready["storageCapacity"]["granularAdmissionBytes"]["limit"],96_000_000);
+            assert_eq!(ready["storageCapacity"]["granularAdmissionBytes"]["limit"],candidate_budget);
         }
         let (status, prepared) = phase2a_https_for(project, json!({"op":"send","groupIdHex":group,
             "operationId":"archive-free-compatible-reader","text":"distinct reader after source retirement"}));

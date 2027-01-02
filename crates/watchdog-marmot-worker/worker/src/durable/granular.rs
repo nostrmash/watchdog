@@ -2294,7 +2294,12 @@ pub(super) fn raise_admission_budget(
     sql: &AccountSql, key: [u8; 32], project: &str, identity: &Row, expected: u64, approved: u64,
 ) -> Result<Value> {
     // The total allocation ceiling does not change record or execution limits.
-    if !(27_500_000..96_000_000).contains(&expected) || approved != 96_000_000 {
+    let supported = match approved {
+        INTERMEDIATE_CAPACITY_BYTES => (27_500_000..INTERMEDIATE_CAPACITY_BYTES).contains(&expected),
+        1_000_000_000 => matches!(expected, 27_500_000 | INTERMEDIATE_CAPACITY_BYTES),
+        _ => false,
+    };
+    if !supported {
         return Err("unsupported capacity envelope".into());
     }
     sql.transaction(|| {

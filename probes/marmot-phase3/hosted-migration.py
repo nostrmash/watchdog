@@ -279,7 +279,7 @@ def relay_event(relay, event_id):
     return found[0]
 
 
-def exercise(args, deploy, origin, relay, operator, grant, summary):
+def exercise(args, deploy, origin, relay, operator, grant, summary, out):
     sender=make_keys()
     with subprocess.Popen([str(args.peer.resolve())],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1) as native:
         def peer(action,**fields):
@@ -1129,7 +1129,7 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                   'expectedAdmissionBudgetBytes':27_500_000,'approvalId':'isolated-phase4-capacity'}
             code, raised, _=call(origin,'/qualification-activation',operator,plan,grant)
             require(code==200 and raised.get('revision')==before+1
-                    and raised.get('admissionBudgetBytes')==96_000_000,
+                    and raised.get('admissionBudgetBytes')==args.capacity_bytes,
                     f'Fenced capacity raise failed: HTTP {code}, {raised.get("error")}')
             code, _, _=call(origin,'/qualification-activation',operator,plan,grant)
             require(code==409 and revision()==before+1, 'Replayed capacity raise changed authority')
@@ -1139,12 +1139,24 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
             if args.capacity_profile=='near':
                 seed_revision=revision()
                 deploy('capacity-seed')
-                while allocated < 71_800_000 and count < 16_384:
+                target = args.capacity_bytes - 24_200_000
+                checkpoints = iter((500_000_000, 850_000_000) if args.capacity_bytes == 1_000_000_000 else ())
+                checkpoint = next(checkpoints, None)
+                density_samples = []
+                max_facts = 200_000 if args.capacity_bytes == 1_000_000_000 else 16_384
+                while allocated < target and count < max_facts:
                     density=op('phase2a_history', text='qualify_insert',
                                message={'index':count,'records':128,'archive':count % 512 == 0})
                     allocated=density['databaseBytes']
                     count+=128
-                require(71_800_000 <= allocated <= 80_000_000, 'Unexpected synthetic density allocation')
+                    if checkpoint is not None and allocated >= checkpoint:
+                        proof = op('phase2a_history', text='qualify_lookup', message={'index':count//2})
+                        require(proof.get('present'), 'Density checkpoint lost exact history membership')
+                        density_samples.append({'allocation':allocated, 'facts':count, 'lookupTrace':proof.get('trace')})
+                        (out/'density-checkpoints.json').write_text(json.dumps(density_samples, indent=2)+'\n')
+                        checkpoint = next(checkpoints, None)
+                require(target <= allocated <= target + 8_200_000, 'Unexpected synthetic density allocation')
+                summary['densityCheckpoints'] = density_samples
                 for index in (0, count//2, count-1, count):
                     proof=op('phase2a_history',text='qualify_lookup',message={'index':index})
                     require(proof.get('present')==(index!=count), 'Large history membership was incorrect')
@@ -1196,6 +1208,12 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                 require(revision()==before_rollback and capacity()==pressure['peak'],
                         'Rollback reader changed the outstanding capacity obligations')
                 pressure['rollbackReopenedWithDebt']=True
+                if args.capacity_bytes == 1_000_000_000:
+                    refused = op('send', expected=400, publish=True, **denied)
+                    require((refused.get('failure') or {}).get('code')=='storage_capacity_exhausted'
+                            and revision()==before_rollback and relay_events(relay, {'kinds':[445]})==before_events,
+                            'Rollback reader did not preserve the admission boundary')
+                    pressure['rollbackPreservedAdmissionBoundary']=True
             wraps_before = {event['id'] for event in relay_events(relay, {'kinds':[1059]})}
             verified = set()
 
@@ -1420,8 +1438,13 @@ def main(args):
             'index.js':'3c5bfbd81459c0b8abad21192e485185edb7203b3603d1725bb004a0afa71a8e',
             'worker/shim.mjs':READER_SHIM_HASH,
         }
-        require(all(digest(args.compatible/file)==checksum for file,checksum in compatible_digests.items()),
-                'Capacity qualification requires the recorded deployed compatible reader')
+        if args.capacity_bytes == 1_000_000_000:
+            require(args.capacity_rollback_sha256 is not None
+                    and digest(args.compatible/'index_bg.wasm')==args.capacity_rollback_sha256,
+                    '1 GB qualification requires an identified rollback artifact with the independent debt limit')
+        else:
+            require(all(digest(args.compatible/file)==checksum for file,checksum in compatible_digests.items()),
+                    '96 MB qualification requires the recorded deployed compatible reader')
         if args.capacity_seed_worker:
             readers['capacity-seed']=args.capacity_seed_worker
             receipt={file:checksum for checksum,file in (row.split() for row in
@@ -1504,7 +1527,7 @@ def main(args):
                     if capacity_account:
                         settings=json.loads((work/'secrets.json').read_text())
                         settings['MARMOT_PERSISTENCE_ACTIVATION_GRANT']=json.dumps({
-                            'token':grant,'project':args.project,'budget':96_000_000,
+                            'token':grant,'project':args.project,'budget':args.capacity_bytes,
                             'budgetAccountHex':capacity_account,'mayRaiseAdmissionBudget':True})
                         (work/'secrets.json').write_text(json.dumps(settings))
                 if synthetic_catalog:
@@ -1570,7 +1593,7 @@ def main(args):
                 print(f'Isolated {role} deployed and active inside the Durable Object',flush=True)
             deploy('writer')
             tails.append(tail(work,name,work/'tail.json'))
-            exercise(args, deploy, origin, relay, operator, grant, summary)
+            exercise(args, deploy, origin, relay, operator, grant, summary, out)
         finally:
             for process in tails:
                 if process.poll() is None:
@@ -1650,6 +1673,10 @@ if __name__=='__main__':
     mode.add_argument('--pressure', action='store_true', help='qualify the isolated admission budget instead of code replacement')
     parser.add_argument('--capacity-profile', choices=('near','low'),
                         help='exercise 96 MB under bounded high allocation or maximum simultaneous publication debt')
+    parser.add_argument('--capacity-bytes', type=int, default=96_000_000, choices=(96_000_000, 1_000_000_000),
+                        help='admission ceiling for the isolated pressure workload')
+    parser.add_argument('--capacity-rollback-sha256',
+                        help='verified WASM digest of the compatible 1 GB rollback artifact')
     parser.add_argument('--capacity-cron', action='store_true',
                         help='exercise real scheduled delivery, recovery and retention at high allocation')
     parser.add_argument('--capacity-seed-worker', type=Path,
