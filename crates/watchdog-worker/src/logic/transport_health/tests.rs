@@ -1212,7 +1212,10 @@ fn capacity_trends_wait_for_recent_comparable_days() {
     assert_eq!(series["receiptBytes"], json!([12000, 12000, 12000, 12000]));
 
     current["storageFormat"] = json!("granular_live_v5_inactive");
-    current["storageCapacity"].as_object_mut().unwrap().remove("sealedSnapshotBytes");
+    current["storageCapacity"]
+        .as_object_mut()
+        .unwrap()
+        .remove("sealedSnapshotBytes");
     for day in 32..=59 {
         current["storageCapacity"]["sampledAtMs"] = json!(day * DAY_MS);
         current["storageCapacity"]["committedRevision"] = json!(day + 1);
