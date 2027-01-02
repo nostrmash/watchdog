@@ -1210,4 +1210,29 @@ fn capacity_trends_wait_for_recent_comparable_days() {
         json!([901000, 901000, 901000, 901000])
     );
     assert_eq!(series["receiptBytes"], json!([12000, 12000, 12000, 12000]));
+
+    current["storageFormat"] = json!("granular_live_v5_inactive");
+    current["storageCapacity"]
+        .as_object_mut()
+        .unwrap()
+        .remove("sealedSnapshotBytes");
+    for day in 32..=59 {
+        current["storageCapacity"]["sampledAtMs"] = json!(day * DAY_MS);
+        current["storageCapacity"]["committedRevision"] = json!(day + 1);
+        current["storageCapacity"]["granularAdmissionBytes"] =
+            json!({"used": 800_000_000 + day * 18_000, "limit": 1_000_000_000});
+        let (points, trend) = capacity_trend(&current, &daily, day * DAY_MS);
+        assert_eq!(trend["fresh"], true);
+        assert_eq!(trend["consecutiveComparableDays"], day - 31);
+        assert_eq!(trend["growth"]["admissionBytes"].is_object(), day == 59);
+        if day == 59 {
+            assert_eq!(trend["forecast"]["metric"], "granularAdmissionBytes");
+            assert_eq!(trend["forecast"]["bytesPerDay"], 18_000.0);
+            let warnings = capacity_view(&current, true, 80, 95)["warnings"].clone();
+            assert!(warnings.as_array().unwrap().iter().any(|entry| {
+                entry["type"] == "granularAdmissionBytes" && entry["level"] == "warning"
+            }));
+        }
+        daily = json!(points);
+    }
 }

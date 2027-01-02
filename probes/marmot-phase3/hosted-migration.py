@@ -84,13 +84,15 @@ def entry(role, project):
     if (path === '/qualification-d1') {
       const row = await env.DB.prepare("SELECT COUNT(*) AS leases FROM scheduler_leases WHERE job_name='marmot-sync:orders'").first();
       const leases = await env.DB.prepare("SELECT job_name, lease_until FROM scheduler_leases WHERE job_name IN ('marmot-sync:orders','marmot-sync:qualification-foreground') ORDER BY job_name").all();
-      const foreground = await env.DB.prepare("SELECT id, monitor_id, state, message_state, push_state, message_event_id, created_at, updated_at, message_updated_at, push_updated_at, attempt_count FROM alert_outbox WHERE project_id='qualification-foreground' AND destination='marmot' ORDER BY created_at,id").all();
+      const foreground = await env.DB.prepare("SELECT id, monitor_id, state, message_state, push_state, message_event_id, push_event_id, created_at, updated_at, message_updated_at, push_updated_at, attempt_count FROM alert_outbox WHERE project_id='qualification-foreground' AND destination='marmot' ORDER BY created_at,id").all();
       const scheduled = await env.DB.prepare("SELECT state, COUNT(*) AS count FROM alert_outbox WHERE project_id='orders' AND destination='marmot' GROUP BY state").all();
       const orders = await env.DB.prepare("SELECT id, state, message_state, push_state, message_event_id, push_event_id FROM alert_outbox WHERE project_id='orders' AND destination='marmot' ORDER BY created_at,id LIMIT 2").all();
       return Response.json({leases:row.leases, states:scheduled.results, orders:orders.results,
         projects:leases.results, foreground:foreground.results});
     }
     if (path === '/qualification-activation')''')
+        wrapper = wrapper.replace("marmot-sync:orders", f"marmot-sync:{project}")
+        wrapper = wrapper.replace("project_id='orders'", f"project_id='{project}'")
     elif role == 'inspection':
         wrapper = wrapper.replace('./crates/watchdog-marmot-worker/worker/build/worker/shim.mjs',
                                   './inspection/worker/shim.mjs')
@@ -103,7 +105,22 @@ def entry(role, project):
     }
     const headers = {'content-type':''')
         wrapper = wrapper.replace(json.dumps(OPERATIONS),json.dumps(['phase3_retained_rehearsal']))
-    elif role != 'writer':
+    elif role == 'capacity-seed':
+        wrapper = wrapper.replace('./crates/watchdog-marmot-worker/worker/build/worker/shim.mjs',
+                                  './capacity-seed/worker/shim.mjs')
+        wrapper = re.sub(r"    if \(path === '/qualification-activation'\) \{.*?\n    \}", '', wrapper,
+                         flags=re.DOTALL)
+        wrapper = wrapper.replace('https://qualification.internal/marmot?', 'https://127.0.0.1/marmot?')
+        wrapper = wrapper.replace(json.dumps(OPERATIONS), json.dumps(['phase2a_history']))
+        wrapper = wrapper.replace("    const headers = {'content-type':", '''
+    const {index, records} = body.message ?? {};
+    if (!Number.isInteger(index) || index < 0 || index > 16384 ||
+        !['qualify_insert','qualify_lookup'].includes(body.text) ||
+        (body.text === 'qualify_insert' && (records !== 128 || index + records > 16384))) {
+      return new Response('fixture range refused', {status:400});
+    }
+    const headers = {'content-type':''')
+    elif role not in ('writer','capacity-raise'):
         wrapper = wrapper.replace('./crates/watchdog-marmot-worker/worker/build/worker/shim.mjs', f'./{role}/worker/shim.mjs')
     return wrapper
 
@@ -232,7 +249,7 @@ def relay_events(relay, filter):
     script = r"""
 const socket = new WebSocket(process.env.FIXTURE_RELAY);
 const filter = JSON.parse(require('node:fs').readFileSync(0,'utf8'));
-const timer = setTimeout(() => process.exit(2), 5000);
+const timer = setTimeout(() => process.exit(2), 10000);
 const found = [];
 socket.addEventListener('open', () => socket.send(JSON.stringify(['REQ','fixture',filter])));
 socket.addEventListener('message', e => {
@@ -245,10 +262,15 @@ socket.addEventListener('message', e => {
 });
 socket.addEventListener('error', () => process.exit(3));
 """
-    result=subprocess.run(['node','-e',script],input=json.dumps(filter),capture_output=True,text=True,
-        env=dict(os.environ,FIXTURE_RELAY=relay),timeout=10)
-    require(result.returncode==0,'Could not query the isolated relay')
-    return json.loads(result.stdout)
+    for attempt in range(3):
+        result=subprocess.run(['node','-e',script],input=json.dumps(filter),capture_output=True,text=True,
+            env=dict(os.environ,FIXTURE_RELAY=relay),timeout=15)
+        if result.returncode == 0:
+            return json.loads(result.stdout)
+        if result.returncode not in (2, 3) or attempt == 2:
+            break
+        time.sleep(1)
+    raise RuntimeError('Could not query the isolated relay')
 
 
 def relay_event(relay, event_id):
@@ -1094,10 +1116,50 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                 require(received==1,'Hosted recovery did not settle the exact new chat')
             summary.update({'finalRevision':revision(),'incompatibleRefused':True,'exactRollbackSettlement':True,
                 'nativePeerAfterRollback':True,'stagingResumedAfterColdRestart':True})
+        if args.capacity_profile:
+            original = op('reconcile', operationId='hosted-pending', publish=True)
+            require(original['messageEventId']==event_id and original['messagePhase']=='relay_accepted'
+                    and original['pushPhase']=='relay_accepted', 'Baseline pending publication did not settle')
+            require(peer('ingest',message=relay_event(relay,event_id))['chats']==['exact hosted pending chat'],
+                    'Original exact chat changed before the capacity trial')
+            before=revision()
+            deploy('capacity-raise', capacity_account=sender['pubkey'])
+            plan={'action':'raise_admission_budget', 'source':'MWIL','target':'MWIL','project':args.project,
+                  'accountHex':sender['pubkey'],'expectedGeneration':1,'expectedRevision':before,
+                  'expectedAdmissionBudgetBytes':27_500_000,'approvalId':'isolated-phase4-capacity'}
+            code, raised, _=call(origin,'/qualification-activation',operator,plan,grant)
+            require(code==200 and raised.get('revision')==before+1
+                    and raised.get('admissionBudgetBytes')==96_000_000,
+                    f'Fenced capacity raise failed: HTTP {code}, {raised.get("error")}')
+            code, _, _=call(origin,'/qualification-activation',operator,plan,grant)
+            require(code==409 and revision()==before+1, 'Replayed capacity raise changed authority')
+            count=0
+            initial=op('readiness')['storageCapacity']['sqliteDatabaseBytes']
+            allocated=initial
+            if args.capacity_profile=='near':
+                seed_revision=revision()
+                deploy('capacity-seed')
+                while allocated < 71_800_000 and count < 16_384:
+                    density=op('phase2a_history', text='qualify_insert',
+                               message={'index':count,'records':128,'archive':count % 512 == 0})
+                    allocated=density['databaseBytes']
+                    count+=128
+                require(71_800_000 <= allocated <= 80_000_000, 'Unexpected synthetic density allocation')
+                for index in (0, count//2, count-1, count):
+                    proof=op('phase2a_history',text='qualify_lookup',message={'index':index})
+                    require(proof.get('present')==(index!=count), 'Large history membership was incorrect')
+                deploy('writer')
+                current=op('readiness')['storageCapacity']
+                require(current['committedRevision']==seed_revision+count//128
+                        and current['sqliteDatabaseBytes']==allocated,
+                        'Intended reader changed authority or allocation on cold reopen')
+            summary['capacityTrial']={'profile':args.capacity_profile, 'initialAllocation':initial,
+                   'syntheticFacts':count,'densityAllocation':allocated,'raisedRevision':before+1,
+                   'admissionBudgetBytes':raised['admissionBudgetBytes']}
         if args.pressure:
             requests=[]
             denied=None
-            for i in range(10):
+            for i in range(20 if args.capacity_profile else 10):
                 params={'groupIdHex':group,'operationId':f'pressure-{i}','text':f'hosted pressure alert {i}'}
                 before=revision()
                 code,data,_=call(origin,'/qualification',operator,{'op':'send',**params})
@@ -1126,6 +1188,14 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
             summary['pressure'] = pressure
             restart()
             pressure['coldRestart'] = True
+            if args.capacity_profile:
+                expected = (3,4) if args.capacity_profile=='near' else (18,19)
+                require(len(requests) in expected, 'Capacity trial did not reach the characterized debt boundary')
+                before_rollback = revision()
+                deploy('compatible')
+                require(revision()==before_rollback and capacity()==pressure['peak'],
+                        'Rollback reader changed the outstanding capacity obligations')
+                pressure['rollbackReopenedWithDebt']=True
             wraps_before = {event['id'] for event in relay_events(relay, {'kinds':[1059]})}
             verified = set()
 
@@ -1150,6 +1220,26 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                 require(peer('ingest',message=relay_event(relay,event))['chats']==[params['text']],
                     'Native peer could not decrypt the settled pressure publication')
             pressure['afterSettlement'] = capacity()
+            if args.capacity_profile:
+                require(pressure['afterSettlement']['unresolvedJournal']['used']==0
+                        and pressure['afterSettlement']['settlementReserveBytes']==3_808_192
+                        and pressure['afterSettlement']['settlementReserveDeficitBytes']==0,
+                        'Rollback reader left pressure obligations unsettled')
+                pressure['rollbackSettledWithDebt']=True
+                final_compatible=revision()
+                deploy('writer')
+                require(revision()==final_compatible, 'Writer did not reopen latest rollback state')
+                peer_input=peer('send',group=group,text='peer after hosted pressure settlement')['message']
+                require(op('ingest',message=peer_input).get('custody')=='retained', 'Pending peer input lost custody')
+                restart()
+                recovered=0
+                for _ in range(12):
+                    step=op('recover_replay')['recovery']
+                    recovered+=step.get('chats',0)
+                    if step['state']=='idle':
+                        break
+                require(step['state']=='idle' and recovered==1,'Cold native recovery failed after settlement')
+                pressure['nativeRecoveryAfterRollback']=True
             resumed=op('deliver', operationId=denied['operationId'], text=denied['text'], publish=True)
             require(resumed.get('messagePhase')=='relay_accepted','Previously denied work did not resume after settlement')
             require(peer('ingest',message=relay_event(relay,resumed['messageEventId']))['chats']==[denied['text']],
@@ -1161,6 +1251,96 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
             pressure.update({'electiveResumed':True, 'verifiedSignedPushTriggers':len(verified),
                 'afterResumedDelivery':capacity()})
             print('Hosted admission pressure and exact settlement passed',flush=True)
+        if args.capacity_cron:
+            target=op('readiness')['storageCapacity']['targetJournal']['limit']
+            for index in range(target+3):
+                current=op('readiness')['storageCapacity']
+                if current['activeJournal']['used'] == target+3:
+                    break
+                settled=op('deliver', operationId=f'alt_{uuid.uuid4()}', text=f'capacity retirement {index}', publish=True)
+                require(settled['messagePhase']==settled['pushPhase']=='relay_accepted',
+                        'Ordinary high-allocation preparation did not settle')
+                require(peer('ingest', message=relay_event(relay, settled['messageEventId']))['chats']
+                        == [f'capacity retirement {index}'], 'High-allocation history chat changed')
+            else:
+                raise RuntimeError('High-allocation account did not reach retirement pressure')
+            require(current['unresolvedJournal']['used']==0, 'Pre-Cron retirement fixture still has outstanding debt')
+            with subprocess.Popen([str(args.peer.resolve())],stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE,text=True,bufsize=1) as foreground_native:
+                def other_peer(action, **fields):
+                    foreground_native.stdin.write(json.dumps({'op':action, **fields})+'\n')
+                    foreground_native.stdin.flush()
+                    result=json.loads(foreground_native.stdout.readline())
+                    require('error' not in result, 'Independent native peer operation failed')
+                    return result
+
+                other=make_keys()
+                other_package=other_peer('package')
+                op('onboard',project=FOREGROUND,senderSecretHex=other['secret'],recipient=other_package['pubkey'],
+                   relays=[relay],operationId='capacity-foreground')
+                welcome=op('create_group',project=FOREGROUND,operationId='capacity-foreground-welcome',
+                           relays=[relay],publish=True,members=[{'bytesHex':other_package['bytesHex'],
+                           'protocolProfile':'current','eventIdHex':secrets.token_hex(32)}])
+                other_group=other_peer('join',message=relay_event(relay,welcome['messageEventId']))['group']
+                op('ingest',project=FOREGROUND,message=other_peer('register_push',group=other_group,relay=relay)['message'])
+                deploy('scheduled',(sender,package,other,other_package))
+                def scheduled_request(path, body):
+                    for _ in range(6):
+                        code,result,_=call(origin,path,operator,body)
+                        if result or code not in (404,500,502,503,504):
+                            return code,result
+                        time.sleep(2)
+                    return code,result
+
+                for project in (args.project,FOREGROUND):
+                    code,result=scheduled_request('/v1/diagnostics/marmot/onboard',
+                                                  {'projectId':project,'operationId':f'cron-onboard-{project}'})
+                    require(code in (200,202) and result.get('connected'),
+                            f'Scheduler onboarding failed for {project}: HTTP {code}, {result.get("error")}')
+                pending=peer('send',group=group,text='scheduler owned input at high allocation')['message']
+                require(op('ingest',message=pending).get('custody')=='retained', 'Native custody missing')
+                restart()
+                alerts={}
+                for project in (args.project,FOREGROUND):
+                    code,result=scheduled_request('/v1/diagnostics/test-alert',
+                                                  {'projectId':project,'transport':'marmot','dispatch':'scheduled'})
+                    require(code in (200,202) and result.get('queued'), 'Ordinary scheduler enqueue failed')
+                    alerts[project]=result['alertId']
+                print('Waiting for real Cron with two queued projects at high allocation',flush=True)
+                scheduled_deadline=time.monotonic()+18*60
+                while time.monotonic() < scheduled_deadline:
+                    try:
+                        code,state,_=call(origin,'/qualification-d1',operator,{})
+                    except RuntimeError as error:
+                        if str(error) != 'HTTPS request failed with curl exit 28':
+                            raise
+                        code,state=504,{}
+                    if code==200 and len(state.get('projects',[]))==2:
+                        rows={row['id']:row for row in state['orders']+state['foreground']}
+                        if all(rows.get(alert,{}).get('message_state')=='relay_accepted'
+                               and rows[alert].get('push_state')=='relay_accepted' for alert in alerts.values()):
+                            break
+                    time.sleep(10)
+                else:
+                    raise RuntimeError('Both hosted scheduled deliveries did not settle')
+                for project,receiver in ((args.project,peer),(FOREGROUND,other_peer)):
+                    alert=alerts[project]
+                    settled=op('inspect_operation',project=project,operationId=alert)
+                    require(settled['messageEventId']==rows[alert]['message_event_id']
+                            and settled['pushEventId']==rows[alert]['push_event_id']
+                            and receiver('ingest',message=relay_event(relay,settled['messageEventId']))['chats'],
+                            'Ordinary scheduled recipient did not accept its exact chat')
+                    require(receiver('inspect_trigger',message=relay_event(relay,settled['pushEventId']))['kind']==446,
+                            'Ordinary scheduled recipient did not verify its signed push')
+                require(op('ingest',message=pending).get('custody')=='canonical', 'Scheduled recovery left native input pending')
+                settled=op('readiness')['storageCapacity']
+                require(settled['retiredOperations']>current['retiredOperations']
+                        and settled['settlementReserveBytes']==3_808_192
+                        and settled['unresolvedJournal']['used']==0
+                        and settled['settlementReserveDeficitBytes']==0, 'Retirement or reserve verification failed')
+                summary['capacityCron']={'allocation':settled['sqliteDatabaseBytes'],
+                    'retiredOperationsBefore':current['retiredOperations'],'retiredOperationsAfter':settled['retiredOperations'],
+                    'projectsWithLease':2,'scheduledChatsAndPushes':2,'coldNativeRecovered':True}
         native.stdin.close()
 
 
@@ -1207,12 +1387,19 @@ def main(args):
             'Compaction qualification requires a real disposable Cron schedule')
     require(not (args.compact_settled_chat and args.retire_mwg5_source),
             'Qualify the two maintenance policies in separate disposable accounts')
+    require(not args.capacity_cron or args.capacity_profile=='near',
+            'Capacity Cron qualification requires the high-allocation profile')
+    require(not args.capacity_profile or args.pressure,
+            'Capacity qualification reuses isolated pressure mode')
+    require((args.capacity_seed_worker is not None)==(args.capacity_profile=='near'),
+            'Only high-allocation capacity qualification requires a synthetic seed build')
     credentials()
     archive_hash = digest(args.archive)
     writer_source, writer_hash, monitor_hash = release_identity(args, archive_hash)
     require(args.peer.is_file(),'Run the official SQLite peer build first')
     versions = tool_versions()
-    args.project = 'orders' if args.scheduled or args.cron or args.fairness or args.dense else PROJECT
+    args.project = ('phase4-capacity-density' if args.capacity_profile else
+                    ('orders' if args.scheduled or args.cron or args.fairness or args.dense else PROJECT))
     args.rollback = not (args.pressure or args.scheduled or args.cron or args.near_profile or args.combined or args.fairness or args.combined_pressure or args.dense)
     readers = {'compatible': args.compatible, 'incompatible': args.incompatible}
     reader_files = ('index.js', 'index_bg.wasm', 'worker/shim.mjs')
@@ -1227,6 +1414,20 @@ def main(args):
             (args.inspection_worker/'SHA256SUMS').read_text().splitlines())}
         require(set(receipt)==set(reader_files) and all(digest(args.inspection_worker/file)==checksum
                 for file,checksum in receipt.items()), 'Unexpected read-only observation build')
+    if args.capacity_profile:
+        compatible_digests = {
+            'index_bg.wasm':'22e9fefbab161a12025b3607c96e9ef3a86945bb1537f842e4664a0c8c53fb21',
+            'index.js':'3c5bfbd81459c0b8abad21192e485185edb7203b3603d1725bb004a0afa71a8e',
+            'worker/shim.mjs':READER_SHIM_HASH,
+        }
+        require(all(digest(args.compatible/file)==checksum for file,checksum in compatible_digests.items()),
+                'Capacity qualification requires the recorded deployed compatible reader')
+        if args.capacity_seed_worker:
+            readers['capacity-seed']=args.capacity_seed_worker
+            receipt={file:checksum for checksum,file in (row.split() for row in
+                     (args.capacity_seed_worker/'SHA256SUMS').read_text().splitlines())}
+            require(set(receipt)==set(reader_files) and all(digest(args.capacity_seed_worker/file)==checksum
+                    for file,checksum in receipt.items()), 'Unexpected synthetic seed executable')
     for role, reader in (readers.items() if args.rollback else []):
         require(digest(reader/'index_bg.wasm')==READER_HASHES[role],f'Unexpected {role} reader WASM')
         require(digest(reader/'index.js')==READER_GLUE_HASHES[role],f'Unexpected {role} reader adapter')
@@ -1267,6 +1468,10 @@ def main(args):
             reader_roles = ('compatible','incompatible') if args.rollback else ()
             if inspection:
                 reader_roles = ('inspection',)
+            if args.capacity_profile:
+                reader_roles = ('compatible','capacity-seed') if args.capacity_seed_worker else ('compatible',)
+                summary['capacityReaders'] = {
+                    role:{file:digest(readers[role]/file) for file in reader_files} for role in reader_roles}
             for role in reader_roles:
                 reader = readers[role]
                 (work/role).mkdir()
@@ -1289,11 +1494,25 @@ def main(args):
                 'MARMOT_STORAGE_KEY':secrets.token_hex(32), 'MARMOT_PERSISTENCE_ACTIVATION_GRANT':json.dumps({
                 'token':grant,'project':args.project,'budget':27_500_000,'mayStageOrPromote':True})}))
             deploy_command(work,out/'migrations.log','d1','migrations','apply',name,'--remote','--config','wrangler.toml')
-            def deploy(role, synthetic_catalog=None):
+            def deploy(role, synthetic_catalog=None, capacity_account=None):
                 nonlocal worker_attempted
+                if args.capacity_profile and role in ('writer','capacity-raise','capacity-seed','compatible'):
+                    config=worker_config(name,database_id,relay)
+                    if role=='capacity-seed':
+                        config=config.replace('MARMOT_ALLOW_LOOPBACK = "0"', 'MARMOT_ALLOW_LOOPBACK = "1"')
+                    (work/'wrangler.toml').write_text(config)
+                    if capacity_account:
+                        settings=json.loads((work/'secrets.json').read_text())
+                        settings['MARMOT_PERSISTENCE_ACTIVATION_GRANT']=json.dumps({
+                            'token':grant,'project':args.project,'budget':96_000_000,
+                            'budgetAccountHex':capacity_account,'mayRaiseAdmissionBudget':True})
+                        (work/'secrets.json').write_text(json.dumps(settings))
                 if synthetic_catalog:
                     sender, package, *foreground = synthetic_catalog
                     catalog = json.loads(tracked('examples/orders/catalog.json'))
+                    catalog['projects'][0]['id'] = args.project
+                    for item in catalog['monitors']:
+                        item['project'] = args.project
                     catalog['monitors'][0]['http']['path'] = '/qualification-synthetic-monitor'
                     config = worker_config(name, database_id, relay)
                     config = config.replace('WATCHDOG_ENABLED = "false"', 'WATCHDOG_ENABLED = "true"')
@@ -1309,9 +1528,9 @@ def main(args):
                         flags['WATCHDOG_CATALOG']=json.dumps(catalog)
                     if args.retire_mwg5_source:
                         flags['MARMOT_RETIRE_MWG5_SOURCE_PROJECTS'] = args.project
-                    if args.compact_settled_chat:
+                    if args.compact_settled_chat or args.capacity_cron:
                         flags['MARMOT_COMPACT_SETTLED_CHAT_PROJECTS'] = args.project
-                    if args.cron or args.fairness or args.dense:
+                    if args.cron or args.fairness or args.dense or args.capacity_cron:
                         flags['QUALIFICATION_CRON'] = 'true'
                         config += '\n[triggers]\ncrons = ["* * * * *"]\n'
                     else:
@@ -1321,7 +1540,7 @@ def main(args):
                     (work / 'wrangler.toml').write_text(config)
                     settings = json.loads((work / 'secrets.json').read_text())
                     settings['ORDERS_BOT_NSEC'] = sender['secret']
-                    recipients = {'orders':package['pubkey']}
+                    recipients = {args.project:package['pubkey']}
                     if foreground:
                         settings['QUALIFICATION_FOREGROUND_NSEC'] = foreground[0]['secret']
                         recipients[FOREGROUND] = foreground[1]['pubkey']
@@ -1366,6 +1585,10 @@ def main(args):
                     item['omittedRetiredPreparationBytes'] or 0
                     for item in summary['timing'].get('retention', [])
                     if item['projectId'] == args.project)
+            if args.capacity_cron and 'capacityCron' in summary:
+                summary['capacityCron']['loggedOmittedBytes']=sum(
+                    item['omittedRetiredPreparationBytes'] or 0
+                    for item in summary['timing'].get('retention', []) if item['projectId']==args.project)
             timing_errors=work/'tail.errors'
             if timing_errors.exists():
                 raw=timing_errors.read_text(errors='replace').lower()
@@ -1379,7 +1602,7 @@ def main(args):
             wall=summary.pop('clientWallMs',{})
             summary['clientWallMs']={label:{'samples':len(values),'max':max(values),
                 'median':sorted(values)[len(values)//2]} for label,values in wall.items()}
-            if (args.cron or args.fairness or args.dense) and worker_attempted:
+            if (args.cron or args.fairness or args.dense or args.capacity_cron) and worker_attempted:
                 try:
                     summary['cronScheduleRemoved'] = request(PREFIX + worker_path + '/schedules')[0] == 404
                 except Exception:
@@ -1389,9 +1612,13 @@ def main(args):
             print(json.dumps({key:summary[key] for key in ('workerRemoved','relayRemoved','databaseRemoved',
                 'nativeMessagesBeforeMigration','migrationSteps','exactRollbackSettlement','pressure','scheduledPilot',
                 'cloudflareCronPilot','settledChatCompaction','mwg5SourceRetirement','combinedProfile','combinedPressure',
-                'fairnessCycles','fairnessBackground','denseGraph','timing') if key in summary}),flush=True)
+                'fairnessCycles','fairnessBackground','denseGraph','capacityTrial','capacityCron','timing')
+                if key in summary}),flush=True)
             require(all(value for key, value in summary.items() if key.endswith('Removed')),
                     'Disposable cleanup did not verify')
+            if args.capacity_cron and 'capacityCron' in summary:
+                require(summary['capacityCron']['loggedOmittedBytes'] > 0,
+                        'Scheduled compaction did not report omitted preparation bytes')
             if args.compact_settled_chat and 'coldReopenRevision' in summary.get('settledChatCompaction', {}):
                 require(summary['settledChatCompaction']['loggedOmittedBytes'] > 0,
                         'Scheduled compaction produced no positive omitted-preparation measurement')
@@ -1421,6 +1648,12 @@ if __name__=='__main__':
     parser.add_argument('--messages', type=int, default=65, choices=(12, 65))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--pressure', action='store_true', help='qualify the isolated admission budget instead of code replacement')
+    parser.add_argument('--capacity-profile', choices=('near','low'),
+                        help='exercise 96 MB under bounded high allocation or maximum simultaneous publication debt')
+    parser.add_argument('--capacity-cron', action='store_true',
+                        help='exercise real scheduled delivery, recovery and retention at high allocation')
+    parser.add_argument('--capacity-seed-worker', type=Path,
+                        help='selected qualification bundle used only to populate synthetic authenticated history')
     mode.add_argument('--scheduled', action='store_true', help='manually invoke the hosted production scheduler instead of code replacement')
     mode.add_argument('--cron', action='store_true', help='wait for a real Cloudflare Cron event instead of manually invoking the handler')
     mode.add_argument('--fairness', action='store_true', help='observe two independent projects across real Cron cycles')

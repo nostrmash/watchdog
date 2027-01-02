@@ -10,6 +10,9 @@ pub(super) struct Activation {
     budget: u64,
     #[serde(default)]
     may_stage_or_promote: bool,
+    #[serde(default)]
+    may_raise_admission_budget: bool,
+    budget_account_hex: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -23,13 +26,20 @@ struct RequestBody {
     target: String,
     action: String,
     approval_id: String,
+    expected_admission_budget_bytes: Option<u64>,
 }
 
 impl Activation {
     pub(super) fn load(env: &Env) -> Option<Self> {
         let secret = env.secret("MARMOT_PERSISTENCE_ACTIVATION_GRANT").ok()?;
         let grant = serde_json::from_str::<Self>(&secret.to_string()).ok()?;
-        (grant.token.len() >= 32 && valid_name(&grant.project) && (1..=2_000_000_000).contains(&grant.budget))
+        (grant.token.len() >= 32
+            && valid_name(&grant.project)
+            && (1..=2_000_000_000).contains(&grant.budget)
+            && (!grant.may_raise_admission_budget || (!grant.may_stage_or_promote
+                && grant.budget_account_hex.as_ref().is_some_and(|account| {
+                    account.len() == 64 && account.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                }))))
             .then_some(grant)
     }
 
@@ -57,6 +67,29 @@ impl Activation {
                 != evidence.source
         {
             return Err("source_drift");
+        }
+        #[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
+        if self.may_raise_admission_budget {
+            if evidence.source != "MWIL" || evidence.target != "MWIL"
+                || evidence.expected_generation != 1 || evidence.action != "raise_admission_budget"
+            {
+                return Err("unsupported_action");
+            }
+            if self.budget_account_hex.as_deref() != Some(row.account_hex.as_str()) {
+                return Err("invalid_plan");
+            }
+            let expected = evidence.expected_admission_budget_bytes.ok_or("invalid_plan")?;
+            let result = granular::raise_admission_budget(sql, key, project, &row, expected, self.budget);
+            let outcome = match &result { Ok(_) => "applied", Err(error) => migration_error(error) };
+            console_log!("{}", json!({
+                "event":"marmot_persistence_activation", "approvalId":evidence.approval_id,
+                "projectId":project, "revision":evidence.expected_revision, "action":evidence.action,
+                "previousBudgetBytes":expected, "approvedBudgetBytes":self.budget, "outcome":outcome
+            }));
+            return result.map_err(|_| outcome);
+        }
+        if self.may_raise_admission_budget || evidence.expected_admission_budget_bytes.is_some() {
+            return Err("unsupported_action");
         }
         #[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
         if evidence.source == "MWG5" && evidence.target == "MWIL" && evidence.expected_generation == 1 {
