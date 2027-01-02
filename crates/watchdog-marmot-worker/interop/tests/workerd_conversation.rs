@@ -6814,6 +6814,14 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
                 }
                 assert_eq!(find(rows)["present"], false);
             }
+            let late_operation = "capacity-late-receipt";
+            let late_event = (candidate_budget == 1_000_000_000 && !near).then(|| {
+                let prepared = prepare(late_operation);
+                let event = prepared["messageEventId"].clone();
+                assert_eq!(receipt(late_operation, "message", &event, "known-rejection", "rejected")["phase"], "rejected");
+                assert_eq!(readiness()["storageCapacity"]["unresolvedJournal"]["used"], 0);
+                event
+            });
             let mut holds = Vec::new();
             let mut at_pressure = None;
             for i in 0..20 {
@@ -6848,6 +6856,21 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
             assert!(expected.contains(&holds.len()), "{at_pressure}");
             assert_eq!(at_pressure["unresolvedJournal"]["used"], holds.len());
             assert_eq!(at_pressure["settlementReserveBytes"],3_808_192 + holds.len() as u64 * 4_761_530);
+            let mut at_reopen = at_pressure.clone();
+            if let Some(event) = late_event {
+                let updated = receipt(late_operation, "message", &event, "late-exact-receipt", "completion_unknown");
+                assert_eq!(updated["phase"], "completion_unknown");
+                for field in ["protocolHydrations", "protocolSerializations", "protocolWrites"] {
+                    assert_eq!(updated["trace"][field], 0, "{updated}");
+                }
+                at_reopen = readiness()["storageCapacity"].clone();
+                assert_eq!(at_reopen["unresolvedJournal"]["used"], 20);
+                assert_eq!(at_reopen["settlementReserveBytes"], 3_808_192 + 20 * 4_761_530);
+                assert_eq!(at_reopen["settlementReserveDeficitBytes"], 0);
+                holds.insert(0, (late_operation.into(), event));
+                println!("phase4_capacity_late_receipt {}", json!({"debt":20,
+                    "reserve":at_reopen["settlementReserveBytes"], "trace":updated["trace"]}));
+            }
             stop_child(&mut server);
             if let Some(reader) = &rollback {
                 server = start_phase2a(&reader.0, &source_case.0, true);
@@ -6855,7 +6878,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
                 let (code, ready) = phase2a_https_for(project, json!({"op":"readiness"}));
                 assert_eq!(code, 200, "{ready}");
                 assert_eq!(ready["storageCapacity"]["unresolvedJournal"]["used"], holds.len());
-                assert_eq!(ready["storageCapacity"]["settlementReserveBytes"], at_pressure["settlementReserveBytes"]);
+                assert_eq!(ready["storageCapacity"]["settlementReserveBytes"], at_reopen["settlementReserveBytes"]);
                 for (operation, event) in &holds {
                     let (code, retry) = phase2a_https_for(project, json!({"op":"publication","operationId":operation}));
                     assert_eq!(code, 200, "{retry}");
