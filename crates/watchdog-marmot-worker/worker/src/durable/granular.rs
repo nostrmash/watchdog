@@ -49,7 +49,7 @@ const ACTIVE: usize = 128;
 const TARGET: usize = 64;
 // Preserve the highest exercised ordinary debt count from the 96 MB trial
 // when a larger ceiling leaves room for more history.
-const INTERMEDIATE_CAPACITY_BYTES: u64 = 96_000_000;
+const EXPANDED_CAPACITY_BYTES: u64 = 1_000_000_000;
 const EXPANDED_ELECTIVE_DEBT_LIMIT: usize = 19;
 const WIDTH: usize = 8;
 const PAGES: usize = ACTIVE / WIDTH;
@@ -2856,7 +2856,7 @@ pub(super) fn readiness(
         "unresolvedJournal".into(),
         json!(CapacityReading::new(head.unresolved, ACTIVE)),
     );
-    if head.admission_budget.is_some_and(|budget| budget > INTERMEDIATE_CAPACITY_BYTES) {
+    if retained && head.admission_budget == Some(EXPANDED_CAPACITY_BYTES) {
         capacity.insert("electivePublicationDebtLimit".into(), json!(EXPANDED_ELECTIVE_DEBT_LIMIT));
     }
     capacity.insert(
