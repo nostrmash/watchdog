@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add revision-fenced Marmot capacity increases for granular accounts. Expanded storage keeps a separate elective-publication limit and preserves the existing settlement reserves and maintenance policies.
+
 ## 0.6.4 - 2027-01-01
 
 - Add account-scoped Marmot maintenance for settled alert preparations and inactive migration sources. Both policies are disabled by default.
