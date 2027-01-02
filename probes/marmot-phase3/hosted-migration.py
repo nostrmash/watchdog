@@ -1173,17 +1173,14 @@ def exercise(args, deploy, origin, relay, operator, grant, summary, out):
             requests=[]
             denied=None
             pressure_input = None
-            if args.capacity_bytes == 1_000_000_000 and args.capacity_profile == 'near':
-                pressure_input = peer('send', group=group, text='owned native input during capacity pressure')['message']
-                require(op('ingest', message=pressure_input).get('custody') == 'retained',
-                        'Native input was not owned before pressure admission')
             for i in range(20 if args.capacity_profile else 10):
                 params={'groupIdHex':group,'operationId':f'pressure-{i}','text':f'hosted pressure alert {i}'}
                 before=revision()
                 code,data,_=call(origin,'/qualification',operator,{'op':'send',**params})
                 if code == 400:
-                    require((data.get('failure') or {}).get('code')=='storage_capacity_exhausted',
-                        'Elective admission failed for a reason other than the settlement budget')
+                    failure = (data.get('failure') or {}).get('code')
+                    require(failure == 'storage_capacity_exhausted',
+                        f'Elective admission failed outside the settlement budget check: {failure}')
                     denied=params
                     require(revision()==before,'Denied elective admission changed authoritative revision')
                     before_events=relay_events(relay,{'kinds':[445]})
@@ -1204,6 +1201,14 @@ def exercise(args, deploy, origin, relay, operator, grant, summary, out):
             pressure = {'refusedBeforeRelay':True, 'statePreservedOnRefusal':True,
                 'peak':capacity(), 'alreadyAdmittedChatsPublished':0, 'alreadyAdmittedPushSettled':0}
             summary['pressure'] = pressure
+            if args.capacity_bytes == 1_000_000_000 and args.capacity_profile == 'near':
+                # Raw custody deliberately wakes native recovery. Own the input
+                # after measuring the byte refusal so the epoch guard cannot
+                # obscure which admission check refused the new publication.
+                pressure_input = peer('send', group=group, text='owned native input during capacity pressure')['message']
+                require(op('ingest', message=pressure_input).get('custody') == 'retained',
+                        'Native input was not owned with pressure debts outstanding')
+            before_reopen = capacity()
             restart()
             pressure['coldRestart'] = True
             if args.capacity_profile:
@@ -1215,13 +1220,26 @@ def exercise(args, deploy, origin, relay, operator, grant, summary, out):
                 require(len(requests) in expected, 'Capacity trial did not reach the characterized debt boundary')
                 before_rollback = revision()
                 deploy('compatible')
-                require(revision()==before_rollback and capacity()==pressure['peak'],
+                require(revision()==before_rollback and capacity()==before_reopen,
                         'Rollback reader changed the outstanding capacity obligations')
                 pressure['rollbackReopenedWithDebt']=True
+                if pressure_input is not None:
+                    recovered = 0
+                    for _ in range(12):
+                        step = op('recover_replay')['recovery']
+                        recovered += step.get('chats', 0)
+                        if step['state'] == 'idle':
+                            break
+                    require(step['state'] == 'idle' and recovered == 1
+                            and op('ingest', message=pressure_input).get('custody') == 'canonical'
+                            and capacity()['unresolvedJournal'] == pressure['peak']['unresolvedJournal'],
+                            'Already-owned native work did not settle with publication debt outstanding')
+                    pressure['nativeRecoveryWithOutstandingDebt'] = True
                 if args.capacity_bytes == 1_000_000_000:
+                    before_refusal = revision()
                     refused = op('send', expected=400, publish=True, **denied)
                     require((refused.get('failure') or {}).get('code')=='storage_capacity_exhausted'
-                            and revision()==before_rollback and relay_events(relay, {'kinds':[445]})==before_events,
+                            and revision()==before_refusal and relay_events(relay, {'kinds':[445]})==before_events,
                             'Rollback reader did not preserve the admission boundary')
                     pressure['rollbackPreservedAdmissionBoundary']=True
                     if args.capacity_profile == 'low':
@@ -1242,18 +1260,6 @@ def exercise(args, deploy, origin, relay, operator, grant, summary, out):
                             'settled': True, 'peakDebt': required['unresolvedJournal']['used'],
                             'peakReserve': required['settlementReserveBytes'],
                         }
-                if pressure_input is not None:
-                    recovered = 0
-                    for _ in range(12):
-                        step = op('recover_replay')['recovery']
-                        recovered += step.get('chats', 0)
-                        if step['state'] == 'idle':
-                            break
-                    require(step['state'] == 'idle' and recovered == 1
-                            and op('ingest', message=pressure_input).get('custody') == 'canonical'
-                            and capacity()['unresolvedJournal'] == pressure['peak']['unresolvedJournal'],
-                            'Already-owned native work did not settle with publication debt outstanding')
-                    pressure['nativeRecoveryWithOutstandingDebt'] = True
             wraps_before = {event['id'] for event in relay_events(relay, {'kinds':[1059]})}
             verified = set()
 
