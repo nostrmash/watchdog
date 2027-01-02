@@ -6712,6 +6712,9 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
     assert_eq!(sweep()["retiredMwg5SourceBytes"], 0);
     assert_eq!(inspect()["evidence"], "relay_acknowledgement");
     assert_eq!(image("restore")["restored"], true);
+    let candidate_budget = std::env::var("MARMOT_INTEROP_CAPACITY_BYTES")
+        .map_or(96_000_000, |value| value.parse::<u64>().expect("capacity bytes"));
+    assert!(matches!(candidate_budget, 96_000_000 | 1_000_000_000));
     if let Some(reader) = &capacity_reader {
         let fixture = TestDirectory::new();
         std::os::unix::fs::symlink(reader.join("build").canonicalize().unwrap(), fixture.0.join("build")).unwrap();
@@ -6721,7 +6724,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
         let token = "47".repeat(32);
         let account = readiness()["pubkey"].as_str().unwrap().to_owned();
         let write_grant = |account_hex: &str| {
-            let grant = json!({"token":token,"project":project,"budget":96_000_000,
+            let grant = json!({"token":token,"project":project,"budget":candidate_budget,
                 "mayRaiseAdmissionBudget":true,"budgetAccountHex":account_hex});
             write_dev_vars(&fixture.0);
             writeln!(fs::OpenOptions::new().append(true).open(fixture.0.join(".dev.vars")).unwrap(),
@@ -6770,16 +6773,16 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
         assert_eq!(code, 200, "{response}");
         let response: Value = serde_json::from_str(&response).unwrap();
         assert_eq!(response["revision"], revision + 1);
-        assert_eq!(response["admissionBudgetBytes"], 96_000_000);
+        assert_eq!(response["admissionBudgetBytes"], candidate_budget);
         assert_eq!(response["settlementReserveBytes"], capacity["settlementReserveBytes"]);
         assert_eq!(call(&request, &token).0, 409);
-        assert_eq!(candidate_readiness()["storageCapacity"]["granularAdmissionBytes"]["limit"],96_000_000);
+        assert_eq!(candidate_readiness()["storageCapacity"]["granularAdmissionBytes"]["limit"],candidate_budget);
         stop_child(&mut server);
         server = start_phase2a(&worker, &source_case.0, false);
         guard.0 = server.id();
         assert_eq!(readiness()["storageCapacity"]["mwg5SourceRetired"], true);
         assert_eq!(inspect()["evidence"], "relay_acknowledgement");
-        println!("phase4_capacity_raise {}", json!({"previous":27_500_000,"approved":96_000_000,
+        println!("phase4_capacity_raise {}", json!({"previous":27_500_000,"approved":candidate_budget,
             "revision":revision + 1,"reserve":response["settlementReserveBytes"],"replayRejected":true}));
         if let Ok(profile) = std::env::var("MARMOT_INTEROP_CAPACITY_PRESSURE") {
             assert!(matches!(profile.as_str(), "near" | "low"));
@@ -6797,11 +6800,11 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
             let mut allocated = readiness()["storageCapacity"]["sqliteDatabaseBytes"].as_u64().unwrap();
             // Populate real authenticated history and attempt families in the
             // isolated MWIL authority. Filler facts do not represent MLS traffic.
-            while near && allocated < 71_800_000 {
+            while near && allocated < candidate_budget - 24_200_000 {
                 let batch = post(json!({"op":"phase2a_history","text":"qualify_insert",
                     "message":{"index":rows,"records":128,"archive":rows % 512 == 0}}));
                 rows += 128;
-                assert!(rows <= 65_536, "fixture did not reach near-capacity allocation");
+                assert!(rows <= 200_000, "fixture did not reach near-capacity allocation");
                 allocated = batch["databaseBytes"].as_u64().unwrap();
             }
             let find = |index| post(json!({"op":"phase2a_history","text":"qualify_lookup","message":{"index":index}}));
@@ -6811,13 +6814,23 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
                 }
                 assert_eq!(find(rows)["present"], false);
             }
+            let late_operation = "capacity-late-receipt";
+            let late_event = (candidate_budget == 1_000_000_000 && !near).then(|| {
+                let prepared = prepare(late_operation);
+                let event = prepared["messageEventId"].clone();
+                assert_eq!(receipt(late_operation, "message", &event, "known-rejection", "rejected")["phase"], "rejected");
+                assert_eq!(readiness()["storageCapacity"]["unresolvedJournal"]["used"], 0);
+                event
+            });
             let mut holds = Vec::new();
             let mut at_pressure = None;
+            let mut preparation_samples = Vec::new();
             for i in 0..20 {
                 let operation = format!("capacity-hold-{i}");
                 let request = json!({"op":"send","operationId":operation,"groupIdHex":group,
                     "text":"retention qualification"});
                 let before = readiness()["storageCapacity"].clone();
+                let started = std::time::Instant::now();
                 let (code, response) = post_raw(standalone_port(),project,&serde_json::to_vec(&request).unwrap(),true);
                 if code == 400 {
                     assert!(response.contains("granular elective admission capacity exhausted")
@@ -6829,13 +6842,58 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
                 assert_eq!(code, 200, "{response}");
                 let prepared: Value = serde_json::from_str(&response).unwrap();
                 assert!(prepared["messageEventId"].is_string(), "{prepared}");
+                if preparation_samples.len() < 3 {
+                    preparation_samples.push(json!({"elapsedMs":started.elapsed().as_millis(),"trace":prepared["trace"]}));
+                }
                 holds.push((operation, prepared["messageEventId"].clone()));
             }
             let at_pressure = at_pressure.expect("expected elective refusal");
-            let expected = if near { 3..=4 } else { 18..=19 };
+            let expected = if near {
+                3..=4
+            } else if candidate_budget == 1_000_000_000 {
+                assert!(at_pressure["remainingElectiveBytes"].as_u64().unwrap() > 800_000_000,
+                    "debt refusal must be independent of available space: {at_pressure}");
+                assert_eq!(at_pressure["electivePublicationDebtLimit"], 19);
+                19..=19
+            } else {
+                18..=19
+            };
             assert!(expected.contains(&holds.len()), "{at_pressure}");
             assert_eq!(at_pressure["unresolvedJournal"]["used"], holds.len());
             assert_eq!(at_pressure["settlementReserveBytes"],3_808_192 + holds.len() as u64 * 4_761_530);
+            let mut at_reopen = at_pressure.clone();
+            if let Some(event) = late_event {
+                let updated = receipt(late_operation, "message", &event, "late-exact-receipt", "completion_unknown");
+                assert_eq!(updated["phase"], "completion_unknown");
+                for field in ["protocolHydrations", "protocolSerializations", "protocolWrites"] {
+                    assert_eq!(updated["trace"][field], 0, "{updated}");
+                }
+                at_reopen = readiness()["storageCapacity"].clone();
+                assert_eq!(at_reopen["unresolvedJournal"]["used"], 20);
+                assert_eq!(at_reopen["settlementReserveBytes"], 3_808_192 + 20 * 4_761_530);
+                assert_eq!(at_reopen["settlementReserveDeficitBytes"], 0);
+                holds.insert(0, (late_operation.into(), event));
+                println!("phase4_capacity_late_receipt {}", json!({"debt":20,
+                    "reserve":at_reopen["settlementReserveBytes"], "trace":updated["trace"]}));
+            }
+            if candidate_budget == 1_000_000_000 {
+                let mut receipt_samples = Vec::new();
+                for (operation, event) in holds.iter().take(3) {
+                    let started = std::time::Instant::now();
+                    let updated = receipt(operation, "message", event, "capacity-unknown-reply", "completion_unknown");
+                    assert_eq!(updated["phase"], "completion_unknown");
+                    for field in ["protocolHydrations", "protocolSerializations", "protocolWrites"] {
+                        assert_eq!(updated["trace"][field], 0, "{updated}");
+                    }
+                    assert_eq!(updated["trace"]["readsByFamily"]["protocol"].as_u64().unwrap_or(0), 0);
+                    receipt_samples.push(json!({"elapsedMs":started.elapsed().as_millis(),"trace":updated["trace"]}));
+                }
+                at_reopen = readiness()["storageCapacity"].clone();
+                assert_eq!(at_reopen["unresolvedJournal"]["used"], holds.len());
+                assert_eq!(at_reopen["settlementReserveDeficitBytes"], 0);
+                println!("phase4_capacity_operation_cost {}", json!({"allocation":allocated,
+                    "preparation":preparation_samples,"receiptOnly":receipt_samples}));
+            }
             stop_child(&mut server);
             if let Some(reader) = &rollback {
                 server = start_phase2a(&reader.0, &source_case.0, true);
@@ -6843,7 +6901,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
                 let (code, ready) = phase2a_https_for(project, json!({"op":"readiness"}));
                 assert_eq!(code, 200, "{ready}");
                 assert_eq!(ready["storageCapacity"]["unresolvedJournal"]["used"], holds.len());
-                assert_eq!(ready["storageCapacity"]["settlementReserveBytes"], at_pressure["settlementReserveBytes"]);
+                assert_eq!(ready["storageCapacity"]["settlementReserveBytes"], at_reopen["settlementReserveBytes"]);
                 for (operation, event) in &holds {
                     let (code, retry) = phase2a_https_for(project, json!({"op":"publication","operationId":operation}));
                     assert_eq!(code, 200, "{retry}");
@@ -6889,7 +6947,7 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
         assert_eq!(status, 200, "{ready}");
         assert_eq!(ready["storageCapacity"]["committedRevision"], revision);
         if capacity_reader.is_some() {
-            assert_eq!(ready["storageCapacity"]["granularAdmissionBytes"]["limit"],96_000_000);
+            assert_eq!(ready["storageCapacity"]["granularAdmissionBytes"]["limit"],candidate_budget);
         }
         let (status, prepared) = phase2a_https_for(project, json!({"op":"send","groupIdHex":group,
             "operationId":"archive-free-compatible-reader","text":"distinct reader after source retirement"}));

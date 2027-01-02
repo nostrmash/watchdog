@@ -49,6 +49,8 @@ const ACTIVE: usize = 128;
 const TARGET: usize = 64;
 // Preserve the highest exercised ordinary debt count from the 96 MB trial
 // when a larger ceiling leaves room for more history.
+#[cfg(all(mdk_selected_queries, marmot_compatible_reader))]
+const INTERMEDIATE_CAPACITY_BYTES: u64 = 96_000_000;
 const EXPANDED_CAPACITY_BYTES: u64 = 1_000_000_000;
 const EXPANDED_ELECTIVE_DEBT_LIMIT: usize = 19;
 const WIDTH: usize = 8;
@@ -2294,7 +2296,12 @@ pub(super) fn raise_admission_budget(
     sql: &AccountSql, key: [u8; 32], project: &str, identity: &Row, expected: u64, approved: u64,
 ) -> Result<Value> {
     // The total allocation ceiling does not change record or execution limits.
-    if !(27_500_000..96_000_000).contains(&expected) || approved != 96_000_000 {
+    let supported = match approved {
+        INTERMEDIATE_CAPACITY_BYTES => (27_500_000..INTERMEDIATE_CAPACITY_BYTES).contains(&expected),
+        EXPANDED_CAPACITY_BYTES => matches!(expected, 27_500_000 | INTERMEDIATE_CAPACITY_BYTES),
+        _ => false,
+    };
+    if !supported {
         return Err("unsupported capacity envelope".into());
     }
     sql.transaction(|| {

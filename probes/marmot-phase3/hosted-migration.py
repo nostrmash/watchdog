@@ -38,10 +38,11 @@ READER_GLUE_HASHES = {
     'compatible': '337f40431c065503656e34a283b5d835a4292b31246f2eab56bc9d2ab881fe1d',
 }
 READER_SHIM_HASH = 'ac99177861405a6046923cbacabbd6adfa1853a56d0c679b9f5e09097c2f4728'
+CAPACITY_DENSITY_FACT_LIMIT = {96_000_000: 16_384, 1_000_000_000: 200_000}
 OPERATIONS = ['onboard','create_group','ingest','send','deliver','reconcile','publication','inspect_operation','status','readiness','recover_replay','key_package','join_welcome','self_update','settle_due']
 
 
-def entry(role, project):
+def entry(role, project, capacity_bytes):
     wrapper = WRAPPER.replace("const sender = 'phase3b-hosted-smoke';", f'const sender = {json.dumps(project)};')
     wrapper = wrapper.replace("['readiness', 'onboard', 'key_package', 'publication', 'status']", json.dumps(OPERATIONS))
     wrapper = wrapper.replace("    if (path !== '/qualification')", '''    if (path === '/qualification-activation') {
@@ -87,8 +88,14 @@ def entry(role, project):
       const foreground = await env.DB.prepare("SELECT id, monitor_id, state, message_state, push_state, message_event_id, push_event_id, created_at, updated_at, message_updated_at, push_updated_at, attempt_count FROM alert_outbox WHERE project_id='qualification-foreground' AND destination='marmot' ORDER BY created_at,id").all();
       const scheduled = await env.DB.prepare("SELECT state, COUNT(*) AS count FROM alert_outbox WHERE project_id='orders' AND destination='marmot' GROUP BY state").all();
       const orders = await env.DB.prepare("SELECT id, state, message_state, push_state, message_event_id, push_event_id FROM alert_outbox WHERE project_id='orders' AND destination='marmot' ORDER BY created_at,id LIMIT 2").all();
+      const capacity = await env.DB.prepare(
+        "SELECT json_extract(payload_json, '$.view.capacity.trend.fresh') AS fresh, " +
+        "json_extract(payload_json, '$.view.capacity.trend.consecutiveComparableDays') AS comparableDays, " +
+        "json_extract(payload_json, '$.view.capacity.trend.latestDailySummary.admissionLimit') AS admissionLimit " +
+        "FROM upstream_cache WHERE source_key=?"
+      ).bind('transport-health/v1/' + defaultSender).first();
       return Response.json({leases:row.leases, states:scheduled.results, orders:orders.results,
-        projects:leases.results, foreground:foreground.results});
+        projects:leases.results, foreground:foreground.results, capacity});
     }
     if (path === '/qualification-activation')''')
         wrapper = wrapper.replace("marmot-sync:orders", f"marmot-sync:{project}")
@@ -114,12 +121,12 @@ def entry(role, project):
         wrapper = wrapper.replace(json.dumps(OPERATIONS), json.dumps(['phase2a_history']))
         wrapper = wrapper.replace("    const headers = {'content-type':", '''
     const {index, records} = body.message ?? {};
-    if (!Number.isInteger(index) || index < 0 || index > 16384 ||
+    if (!Number.isInteger(index) || index < 0 || index > DENSITY_FACT_LIMIT ||
         !['qualify_insert','qualify_lookup'].includes(body.text) ||
-        (body.text === 'qualify_insert' && (records !== 128 || index + records > 16384))) {
+        (body.text === 'qualify_insert' && (records !== 128 || index + records > DENSITY_FACT_LIMIT))) {
       return new Response('fixture range refused', {status:400});
     }
-    const headers = {'content-type':''')
+    const headers = {'content-type':'''.replace('DENSITY_FACT_LIMIT', str(CAPACITY_DENSITY_FACT_LIMIT[capacity_bytes])))
     elif role not in ('writer','capacity-raise'):
         wrapper = wrapper.replace('./crates/watchdog-marmot-worker/worker/build/worker/shim.mjs', f'./{role}/worker/shim.mjs')
     return wrapper
@@ -279,7 +286,7 @@ def relay_event(relay, event_id):
     return found[0]
 
 
-def exercise(args, deploy, origin, relay, operator, grant, summary):
+def exercise(args, deploy, origin, relay, operator, grant, summary, out):
     sender=make_keys()
     with subprocess.Popen([str(args.peer.resolve())],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1) as native:
         def peer(action,**fields):
@@ -1129,7 +1136,7 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                   'expectedAdmissionBudgetBytes':27_500_000,'approvalId':'isolated-phase4-capacity'}
             code, raised, _=call(origin,'/qualification-activation',operator,plan,grant)
             require(code==200 and raised.get('revision')==before+1
-                    and raised.get('admissionBudgetBytes')==96_000_000,
+                    and raised.get('admissionBudgetBytes')==args.capacity_bytes,
                     f'Fenced capacity raise failed: HTTP {code}, {raised.get("error")}')
             code, _, _=call(origin,'/qualification-activation',operator,plan,grant)
             require(code==409 and revision()==before+1, 'Replayed capacity raise changed authority')
@@ -1139,12 +1146,24 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
             if args.capacity_profile=='near':
                 seed_revision=revision()
                 deploy('capacity-seed')
-                while allocated < 71_800_000 and count < 16_384:
+                target = args.capacity_bytes - 24_200_000
+                checkpoints = iter((500_000_000, 850_000_000) if args.capacity_bytes == 1_000_000_000 else ())
+                checkpoint = next(checkpoints, None)
+                density_samples = []
+                max_facts = CAPACITY_DENSITY_FACT_LIMIT[args.capacity_bytes]
+                while allocated < target and count < max_facts:
                     density=op('phase2a_history', text='qualify_insert',
                                message={'index':count,'records':128,'archive':count % 512 == 0})
                     allocated=density['databaseBytes']
                     count+=128
-                require(71_800_000 <= allocated <= 80_000_000, 'Unexpected synthetic density allocation')
+                    if checkpoint is not None and allocated >= checkpoint:
+                        proof = op('phase2a_history', text='qualify_lookup', message={'index':count//2})
+                        require(proof.get('present'), 'Density checkpoint lost exact history membership')
+                        density_samples.append({'allocation':allocated, 'facts':count, 'lookupTrace':proof.get('trace')})
+                        (out/'density-checkpoints.json').write_text(json.dumps(density_samples, indent=2)+'\n')
+                        checkpoint = next(checkpoints, None)
+                require(target <= allocated <= target + 8_200_000, 'Unexpected synthetic density allocation')
+                summary['densityCheckpoints'] = density_samples
                 for index in (0, count//2, count-1, count):
                     proof=op('phase2a_history',text='qualify_lookup',message={'index':index})
                     require(proof.get('present')==(index!=count), 'Large history membership was incorrect')
@@ -1159,13 +1178,15 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
         if args.pressure:
             requests=[]
             denied=None
+            pressure_input = None
             for i in range(20 if args.capacity_profile else 10):
                 params={'groupIdHex':group,'operationId':f'pressure-{i}','text':f'hosted pressure alert {i}'}
                 before=revision()
                 code,data,_=call(origin,'/qualification',operator,{'op':'send',**params})
                 if code == 400:
-                    require((data.get('failure') or {}).get('code')=='storage_capacity_exhausted',
-                        'Elective admission failed for a reason other than the settlement budget')
+                    failure = (data.get('failure') or {}).get('code')
+                    require(failure == 'storage_capacity_exhausted',
+                        f'Elective admission failed outside the settlement budget check: {failure}')
                     denied=params
                     require(revision()==before,'Denied elective admission changed authoritative revision')
                     before_events=relay_events(relay,{'kinds':[445]})
@@ -1186,16 +1207,65 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
             pressure = {'refusedBeforeRelay':True, 'statePreservedOnRefusal':True,
                 'peak':capacity(), 'alreadyAdmittedChatsPublished':0, 'alreadyAdmittedPushSettled':0}
             summary['pressure'] = pressure
+            if args.capacity_bytes == 1_000_000_000 and args.capacity_profile == 'near':
+                # Raw custody deliberately wakes native recovery. Own the input
+                # after measuring the byte refusal so the epoch guard cannot
+                # obscure which admission check refused the new publication.
+                pressure_input = peer('send', group=group, text='owned native input during capacity pressure')['message']
+                require(op('ingest', message=pressure_input).get('custody') == 'retained',
+                        'Native input was not owned with pressure debts outstanding')
+            before_reopen = capacity()
             restart()
             pressure['coldRestart'] = True
             if args.capacity_profile:
                 expected = (3,4) if args.capacity_profile=='near' else (18,19)
+                if args.capacity_bytes == 1_000_000_000 and args.capacity_profile == 'low':
+                    expected = (19,)
+                    require(pressure['peak']['remainingElectiveBytes'] > 800_000_000,
+                            '1 GB low-allocation refusal did not isolate the elective debt limit')
                 require(len(requests) in expected, 'Capacity trial did not reach the characterized debt boundary')
                 before_rollback = revision()
                 deploy('compatible')
-                require(revision()==before_rollback and capacity()==pressure['peak'],
+                require(revision()==before_rollback and capacity()==before_reopen,
                         'Rollback reader changed the outstanding capacity obligations')
                 pressure['rollbackReopenedWithDebt']=True
+                if pressure_input is not None:
+                    recovered = 0
+                    for _ in range(12):
+                        step = op('recover_replay')['recovery']
+                        recovered += step.get('chats', 0)
+                        if step['state'] == 'idle':
+                            break
+                    require(step['state'] == 'idle' and recovered == 1
+                            and op('ingest', message=pressure_input).get('custody') == 'canonical'
+                            and capacity()['unresolvedJournal'] == pressure['peak']['unresolvedJournal'],
+                            'Already-owned native work did not settle with publication debt outstanding')
+                    pressure['nativeRecoveryWithOutstandingDebt'] = True
+                if args.capacity_bytes == 1_000_000_000:
+                    before_refusal = revision()
+                    refused = op('send', expected=400, publish=True, **denied)
+                    require((refused.get('failure') or {}).get('code')=='storage_capacity_exhausted'
+                            and revision()==before_refusal and relay_events(relay, {'kinds':[445]})==before_events,
+                            'Rollback reader did not preserve the admission boundary')
+                    pressure['rollbackPreservedAdmissionBoundary']=True
+                    if args.capacity_profile == 'low':
+                        key_package = op('key_package', relays=[relay])
+                        key_event = key_package.get('event', {}).get('id')
+                        required = capacity()
+                        require(isinstance(key_event, str)
+                                and required['unresolvedJournal']['used'] == len(requests) + 1
+                                and required['settlementReserveBytes'] == 3_808_192 + (len(requests) + 1) * 4_761_530
+                                and required['settlementReserveDeficitBytes'] == 0,
+                                'Mandatory KeyPackage publication did not retain its reserve above the elective threshold')
+                        exact = op('key_package', relays=[relay], publish=True)
+                        require(exact.get('event', {}).get('id') == key_event
+                                and relay_event(relay, key_event)['kind'] == 30443
+                                and capacity()['unresolvedJournal']['used'] == len(requests),
+                                'Mandatory KeyPackage did not settle the exact prepared event')
+                        pressure['mandatoryKeyPackageAtElectiveBoundary'] = {
+                            'settled': True, 'peakDebt': required['unresolvedJournal']['used'],
+                            'peakReserve': required['settlementReserveBytes'],
+                        }
             wraps_before = {event['id'] for event in relay_events(relay, {'kinds':[1059]})}
             verified = set()
 
@@ -1317,12 +1387,16 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                         code,state=504,{}
                     if code==200 and len(state.get('projects',[]))==2:
                         rows={row['id']:row for row in state['orders']+state['foreground']}
-                        if all(rows.get(alert,{}).get('message_state')=='relay_accepted'
+                        sample = state.get('capacity') or {}
+                        observed_capacity = (args.capacity_bytes != 1_000_000_000 or
+                            (sample.get('fresh') == 1 and sample.get('comparableDays', 0) >= 1
+                             and sample.get('admissionLimit') == args.capacity_bytes))
+                        if observed_capacity and all(rows.get(alert,{}).get('message_state')=='relay_accepted'
                                and rows[alert].get('push_state')=='relay_accepted' for alert in alerts.values()):
                             break
                     time.sleep(10)
                 else:
-                    raise RuntimeError('Both hosted scheduled deliveries did not settle')
+                    raise RuntimeError('Hosted scheduled delivery or capacity observation did not complete')
                 for project,receiver in ((args.project,peer),(FOREGROUND,other_peer)):
                     alert=alerts[project]
                     settled=op('inspect_operation',project=project,operationId=alert)
@@ -1340,7 +1414,8 @@ def exercise(args, deploy, origin, relay, operator, grant, summary):
                         and settled['settlementReserveDeficitBytes']==0, 'Retirement or reserve verification failed')
                 summary['capacityCron']={'allocation':settled['sqliteDatabaseBytes'],
                     'retiredOperationsBefore':current['retiredOperations'],'retiredOperationsAfter':settled['retiredOperations'],
-                    'projectsWithLease':2,'scheduledChatsAndPushes':2,'coldNativeRecovered':True}
+                    'projectsWithLease':2,'scheduledChatsAndPushes':2,'coldNativeRecovered':True,
+                    'dailyCapacitySample':sample}
         native.stdin.close()
 
 
@@ -1420,8 +1495,20 @@ def main(args):
             'index.js':'3c5bfbd81459c0b8abad21192e485185edb7203b3603d1725bb004a0afa71a8e',
             'worker/shim.mjs':READER_SHIM_HASH,
         }
-        require(all(digest(args.compatible/file)==checksum for file,checksum in compatible_digests.items()),
-                'Capacity qualification requires the recorded deployed compatible reader')
+        if args.capacity_bytes == 1_000_000_000:
+            manifest = (args.compatible/'reader-build.txt').read_text().splitlines()
+            require(re.fullmatch(r'[a-f0-9]{40}', args.capacity_rollback_source or '')
+                    and args.capacity_rollback_source != writer_source
+                    and f'watchdog_source={args.capacity_rollback_source}' in manifest
+                    and 'profile=marmot-compatible-reader' in manifest,
+                    'The rollback artifact needs a verified distinct compatible reader source')
+            artifact_wasm = digest(args.compatible/'index_bg.wasm')
+            require(artifact_wasm == args.capacity_rollback_sha256 and artifact_wasm != writer_hash
+                    and all(f'{digest(args.compatible/file)}  {file}' in manifest for file in reader_files),
+                    'The rollback artifact and its deployable components must match the pinned build')
+        else:
+            require(all(digest(args.compatible/file)==checksum for file,checksum in compatible_digests.items()),
+                    '96 MB qualification requires the recorded deployed compatible reader')
         if args.capacity_seed_worker:
             readers['capacity-seed']=args.capacity_seed_worker
             receipt={file:checksum for checksum,file in (row.split() for row in
@@ -1504,7 +1591,7 @@ def main(args):
                     if capacity_account:
                         settings=json.loads((work/'secrets.json').read_text())
                         settings['MARMOT_PERSISTENCE_ACTIVATION_GRANT']=json.dumps({
-                            'token':grant,'project':args.project,'budget':96_000_000,
+                            'token':grant,'project':args.project,'budget':args.capacity_bytes,
                             'budgetAccountHex':capacity_account,'mayRaiseAdmissionBudget':True})
                         (work/'secrets.json').write_text(json.dumps(settings))
                 if synthetic_catalog:
@@ -1550,7 +1637,7 @@ def main(args):
                     config = worker_config(name,database_id,relay).replace('MARMOT_ALLOW_LOOPBACK = "0"',
                                                                           'MARMOT_ALLOW_LOOPBACK = "1"')
                     (work/'wrangler.toml').write_text(config + '\n[triggers]\ncrons = []\n')
-                (work/'qualification.mjs').write_text(entry(role, args.project))
+                (work/'qualification.mjs').write_text(entry(role, args.project, args.capacity_bytes))
                 worker_attempted=True
                 previous = len(list(out.glob(f'{role}-deploy*.log')))
                 deploy_log = out/(role+'-deploy.log' if not previous else f'{role}-deploy-{previous+1}.log')
@@ -1570,7 +1657,7 @@ def main(args):
                 print(f'Isolated {role} deployed and active inside the Durable Object',flush=True)
             deploy('writer')
             tails.append(tail(work,name,work/'tail.json'))
-            exercise(args, deploy, origin, relay, operator, grant, summary)
+            exercise(args, deploy, origin, relay, operator, grant, summary, out)
         finally:
             for process in tails:
                 if process.poll() is None:
@@ -1650,6 +1737,12 @@ if __name__=='__main__':
     mode.add_argument('--pressure', action='store_true', help='qualify the isolated admission budget instead of code replacement')
     parser.add_argument('--capacity-profile', choices=('near','low'),
                         help='exercise 96 MB under bounded high allocation or maximum simultaneous publication debt')
+    parser.add_argument('--capacity-bytes', type=int, default=96_000_000, choices=(96_000_000, 1_000_000_000),
+                        help='admission ceiling for the isolated pressure workload')
+    parser.add_argument('--capacity-rollback-source',
+                        help='verified source revision of the compatible 1 GB rollback artifact')
+    parser.add_argument('--capacity-rollback-sha256',
+                        help='verified WASM digest of the compatible 1 GB rollback artifact')
     parser.add_argument('--capacity-cron', action='store_true',
                         help='exercise real scheduled delivery, recovery and retention at high allocation')
     parser.add_argument('--capacity-seed-worker', type=Path,

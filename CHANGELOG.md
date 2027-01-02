@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.6.6 - 2027-01-02
+
+- Add revision-fenced Marmot capacity increases for granular accounts. Expanded storage keeps a separate elective-publication limit and preserves the existing settlement reserves and maintenance policies.
+
 ## 0.6.5 - 2027-01-02
 
 - Prepare a compatible Marmot rollback reader with an independent elective-publication limit for expanded accounts.
