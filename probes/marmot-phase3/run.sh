@@ -229,6 +229,15 @@ fi
 if [ "$mode" = workerd-selected ]; then
   qualify_workerd mwg5_delivery_recovers_from_a_pending_optional_notification_output
   qualify_workerd settled_chat_retirement_omits_only_the_redundant_preparation
+  if [ "${WATCHDOG_PHASE3_ORDINARY_MWIL:-0}" = 1 ] && [ -n "${WATCHDOG_PHASE3_MIGRATION_READER:-}" ]; then
+    # The ordinary compatibility reader above this suite predates the 1 GB
+    # admission guard. The distinct expanded-capacity rollback is qualified
+    # separately with the hosted pressure fixture.
+    (
+      unset WATCHDOG_PHASE3_ROLLBACK_READER
+      MARMOT_INTEROP_CAPACITY_READER="$WATCHDOG_PHASE3_MIGRATION_READER"       MARMOT_INTEROP_CAPACITY_BYTES=1000000000 MARMOT_INTEROP_CAPACITY_PRESSURE=low         qualify_workerd settled_chat_retirement_omits_only_the_redundant_preparation
+    )
+  fi
   if [ "${WATCHDOG_PHASE4_RETENTION_RUN:-0}" = 1 ]; then
     for setting in off on; do
       MARMOT_INTEROP_RETENTION_RUN="$setting" MARMOT_INTEROP_SQLITE_PROFILE=1 \
