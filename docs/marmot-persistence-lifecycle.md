@@ -194,6 +194,8 @@ Using the post-retention allocations of 4,272,128 B and 4,788,224 B, no open deb
 
 The old deployed v0.6.0 and v0.6.4 versions predate the independent elective guard. Do not select either as the writable rollback floor once a 1 GB grant has committed. The intended distinct rollback build includes the guard and must reopen the current committed state and settle its exact obligations under the larger ceiling. Restore neither a prior capacity setting nor a prior MLS snapshot. No new retention class is part of the 1 GB candidate.
 
+Production capacity rollups had seven historical observations per account and no fresh comparable MWIL sample. The existing monitor was selecting the legacy snapshot envelope for MWIL. Both capacity release candidates now use the authoritative `granularAdmissionBytes` envelope for MWIL readiness and the daily forecast. The required 28 comparable days and existing seven-day endpoint medians remain in force. A ceiling change starts a new comparable series. The 80% warning uses allocation plus the funded reserve and works without a mature trend.
+
 #### Isolated large-account evidence
 
 The pressure fixture uses genuine signed native input and publication operations. Its density loader writes authenticated synthetic retirement facts and sampled attempt archives through the real index. It does not represent that many native alerts. The 1 GB trial kept the existing queue, envelope, record and transaction limits. No physical exhaustion test was performed.
