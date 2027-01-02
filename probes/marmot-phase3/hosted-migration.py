@@ -88,8 +88,14 @@ def entry(role, project, capacity_bytes):
       const foreground = await env.DB.prepare("SELECT id, monitor_id, state, message_state, push_state, message_event_id, push_event_id, created_at, updated_at, message_updated_at, push_updated_at, attempt_count FROM alert_outbox WHERE project_id='qualification-foreground' AND destination='marmot' ORDER BY created_at,id").all();
       const scheduled = await env.DB.prepare("SELECT state, COUNT(*) AS count FROM alert_outbox WHERE project_id='orders' AND destination='marmot' GROUP BY state").all();
       const orders = await env.DB.prepare("SELECT id, state, message_state, push_state, message_event_id, push_event_id FROM alert_outbox WHERE project_id='orders' AND destination='marmot' ORDER BY created_at,id LIMIT 2").all();
+      const capacity = await env.DB.prepare(
+        "SELECT json_extract(payload_json, '$.view.capacity.trend.fresh') AS fresh, " +
+        "json_extract(payload_json, '$.view.capacity.trend.consecutiveComparableDays') AS comparableDays, " +
+        "json_extract(payload_json, '$.view.capacity.trend.latestDailySummary.admissionLimit') AS admissionLimit " +
+        "FROM upstream_cache WHERE source_key=?"
+      ).bind('transport-health/v1/' + defaultSender).first();
       return Response.json({leases:row.leases, states:scheduled.results, orders:orders.results,
-        projects:leases.results, foreground:foreground.results});
+        projects:leases.results, foreground:foreground.results, capacity});
     }
     if (path === '/qualification-activation')''')
         wrapper = wrapper.replace("marmot-sync:orders", f"marmot-sync:{project}")
@@ -1381,12 +1387,16 @@ def exercise(args, deploy, origin, relay, operator, grant, summary, out):
                         code,state=504,{}
                     if code==200 and len(state.get('projects',[]))==2:
                         rows={row['id']:row for row in state['orders']+state['foreground']}
-                        if all(rows.get(alert,{}).get('message_state')=='relay_accepted'
+                        sample = state.get('capacity') or {}
+                        observed_capacity = (args.capacity_bytes != 1_000_000_000 or
+                            (sample.get('fresh') == 1 and sample.get('comparableDays', 0) >= 1
+                             and sample.get('admissionLimit') == args.capacity_bytes))
+                        if observed_capacity and all(rows.get(alert,{}).get('message_state')=='relay_accepted'
                                and rows[alert].get('push_state')=='relay_accepted' for alert in alerts.values()):
                             break
                     time.sleep(10)
                 else:
-                    raise RuntimeError('Both hosted scheduled deliveries did not settle')
+                    raise RuntimeError('Hosted scheduled delivery or capacity observation did not complete')
                 for project,receiver in ((args.project,peer),(FOREGROUND,other_peer)):
                     alert=alerts[project]
                     settled=op('inspect_operation',project=project,operationId=alert)
@@ -1404,7 +1414,8 @@ def exercise(args, deploy, origin, relay, operator, grant, summary, out):
                         and settled['settlementReserveDeficitBytes']==0, 'Retirement or reserve verification failed')
                 summary['capacityCron']={'allocation':settled['sqliteDatabaseBytes'],
                     'retiredOperationsBefore':current['retiredOperations'],'retiredOperationsAfter':settled['retiredOperations'],
-                    'projectsWithLease':2,'scheduledChatsAndPushes':2,'coldNativeRecovered':True}
+                    'projectsWithLease':2,'scheduledChatsAndPushes':2,'coldNativeRecovered':True,
+                    'dailyCapacitySample':sample}
         native.stdin.close()
 
 
