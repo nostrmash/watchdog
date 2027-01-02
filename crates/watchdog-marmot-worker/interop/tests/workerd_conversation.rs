@@ -6824,11 +6824,13 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
             });
             let mut holds = Vec::new();
             let mut at_pressure = None;
+            let mut preparation_samples = Vec::new();
             for i in 0..20 {
                 let operation = format!("capacity-hold-{i}");
                 let request = json!({"op":"send","operationId":operation,"groupIdHex":group,
                     "text":"retention qualification"});
                 let before = readiness()["storageCapacity"].clone();
+                let started = std::time::Instant::now();
                 let (code, response) = post_raw(standalone_port(),project,&serde_json::to_vec(&request).unwrap(),true);
                 if code == 400 {
                     assert!(response.contains("granular elective admission capacity exhausted")
@@ -6840,6 +6842,9 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
                 assert_eq!(code, 200, "{response}");
                 let prepared: Value = serde_json::from_str(&response).unwrap();
                 assert!(prepared["messageEventId"].is_string(), "{prepared}");
+                if preparation_samples.len() < 3 {
+                    preparation_samples.push(json!({"elapsedMs":started.elapsed().as_millis(),"trace":prepared["trace"]}));
+                }
                 holds.push((operation, prepared["messageEventId"].clone()));
             }
             let at_pressure = at_pressure.expect("expected elective refusal");
@@ -6870,6 +6875,24 @@ async fn settled_chat_retirement_omits_only_the_redundant_preparation() {
                 holds.insert(0, (late_operation.into(), event));
                 println!("phase4_capacity_late_receipt {}", json!({"debt":20,
                     "reserve":at_reopen["settlementReserveBytes"], "trace":updated["trace"]}));
+            }
+            if candidate_budget == 1_000_000_000 {
+                let mut receipt_samples = Vec::new();
+                for (operation, event) in holds.iter().take(3) {
+                    let started = std::time::Instant::now();
+                    let updated = receipt(operation, "message", event, "capacity-unknown-reply", "completion_unknown");
+                    assert_eq!(updated["phase"], "completion_unknown");
+                    for field in ["protocolHydrations", "protocolSerializations", "protocolWrites"] {
+                        assert_eq!(updated["trace"][field], 0, "{updated}");
+                    }
+                    assert_eq!(updated["trace"]["readsByFamily"]["protocol"].as_u64().unwrap_or(0), 0);
+                    receipt_samples.push(json!({"elapsedMs":started.elapsed().as_millis(),"trace":updated["trace"]}));
+                }
+                at_reopen = readiness()["storageCapacity"].clone();
+                assert_eq!(at_reopen["unresolvedJournal"]["used"], holds.len());
+                assert_eq!(at_reopen["settlementReserveDeficitBytes"], 0);
+                println!("phase4_capacity_operation_cost {}", json!({"allocation":allocated,
+                    "preparation":preparation_samples,"receiptOnly":receipt_samples}));
             }
             stop_child(&mut server);
             if let Some(reader) = &rollback {

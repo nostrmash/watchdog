@@ -235,7 +235,9 @@ if [ "$mode" = workerd-selected ]; then
     # separately with the hosted pressure fixture.
     (
       unset WATCHDOG_PHASE3_ROLLBACK_READER
-      MARMOT_INTEROP_CAPACITY_READER="$WATCHDOG_PHASE3_MIGRATION_READER"       MARMOT_INTEROP_CAPACITY_BYTES=1000000000 MARMOT_INTEROP_CAPACITY_PRESSURE=low         qualify_workerd settled_chat_retirement_omits_only_the_redundant_preparation
+      MARMOT_INTEROP_CAPACITY_READER="$WATCHDOG_PHASE3_MIGRATION_READER" \
+      MARMOT_INTEROP_CAPACITY_BYTES=1000000000 MARMOT_INTEROP_CAPACITY_PRESSURE=low \
+        qualify_workerd settled_chat_retirement_omits_only_the_redundant_preparation
     )
   fi
   if [ "${WATCHDOG_PHASE4_RETENTION_RUN:-0}" = 1 ]; then
